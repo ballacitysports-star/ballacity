@@ -97,7 +97,9 @@ database, so a run never inherits another run's rows.
 ## Server-function warm-up
 
 Before any spec runs, global setup calls one server function in each `src/**/*.functions.ts`
-module, one module at a time (`e2e/helpers/server-fn-warmup.ts`). The output shows one line:
+module, one module at a time (`e2e/helpers/server-fn-warmup.ts`). Global setup imports that
+helper only after the target checks have passed and the service role key has been removed from
+its environment. The output shows one line:
 
 ```
 [e2e global-setup] Loaded 76 server-function modules in 4.8 s (slowest src/lib/audit-log.functions.ts 407 ms).
@@ -108,20 +110,51 @@ call that arrives while that first load is still running gets the half-loaded mo
 function, and the server logs `TypeError: Cannot read properties of undefined (reading 'method')`
 and answers with the 500 page. A page that fires a query and a mutation into a module nobody has
 called yet can hit that window. `team-post-create` did in CI on PR #487's re-run. A call that is
-the only one in flight always works, and once a module has loaded every later call finds its
+the only one in flight always works, and once a module has loaded every later lookup finds its
 functions. So the warm-up loads every module while nothing else is calling.
 
-Each call is a `PUT`, which no server function accepts. TanStack Start rejects it with
-`405 expected GET|POST method` right after the lookup and before it reads a payload, so no handler,
-middleware, auth check or database call runs. The warm-up talks only to the dev server the target
-checks verified and sends no credential.
+What it sends, to the dev server the target checks verified and with no credential, for each
+module:
 
-Global setup stops if any module does not answer with that 405: a module whose transform names
-no server function, an id that does not name its module, a 500 (the module threw while loading),
-or a request that fails. The error lists every module that failed. A server function outside a
-`*.functions.ts` file would not be warmed, and `src/lib/e2e-server-fn-warmup.test.ts` fails if
-one appears. The built app does not have this race (its resolver loads each module once) and
-does not include the warm-up.
+1. `GET /<module>`. Vite answers with the module transformed for the browser, as a page load
+   would fetch it, which carries the function ids. No app code runs for it.
+2. `PUT /_serverFn/<id>` with the `x-tsr-serverFn` header and no body. This runs the app's request
+   middleware in `src/start.ts` (the header check and the error wrapper), then TanStack Start's
+   lookup, which loads the module: the first time, its top-level code and that of every module it
+   imports statically run. TanStack Start then rejects the method with
+   `405 expected GET|POST method` before it reads a body. No server function accepts `PUT`, so the
+   function middleware (`attachSupabaseAuth`, `errorReportMiddleware`, `requireSupabaseAuth`), the
+   input validator and the handler never run. If loading the module throws, or the lookup finds no
+   function, the error wrapper logs it, records it in `app_error_events` with the dev server's
+   service-role client (in the database the target checks verified) and answers the 500 page, and
+   the warm-up fails.
+
+What it covers: the module behind every server function, and everything those modules import
+statically. `src/lib/e2e-server-fn-warmup.test.ts` fails if a `createServerFn` call appears
+outside a `*.functions.ts` file.
+
+What it does not cover: modules that a handler or middleware loads with `await import()`
+(`client.server`, most `*.server.ts` helpers). The first spec call that runs that code loads them,
+unless a warmed module also imports them statically. Warming them would mean running handlers. By
+a static reading of their imports, most are outside the import cycle, so a second call waits for
+the first load to finish. Two are in it today, because they import `@tanstack/react-start/server`:
+`src/lib/reel-visibility.server.ts` (loaded by six reel and highlight modules) and
+`src/lib/server-fn-report.server.ts` (loaded when a server function's failure is reported). Two
+calls that reach one of them for the first time at the same moment can still be handed it
+half-loaded. Their exports are function declarations, so the functions are there, but a call that
+runs before the module's own imports have finished can still fail. The same test file keeps this
+list current: it fails when a static reading of the imports finds another such module.
+
+Global setup stops with `ServerFnWarmupError` if any module does not answer with that 405: a
+module whose transform names no server function, an id that does not name its module, a 500 (the
+module threw while loading), or a request that fails. It also stops early, listing the modules it
+did not try, after three modules in a row whose request failed (the server is down or hung) or
+when the whole warm-up passes its 3-minute deadline. That deadline is 36 times the 4.4 to 5.3 s
+measured locally. The CI runner is about as fast at cold dev-server work: the first a11y page,
+which compiles the app, took 18.8 s in CI and 20.0 to 21.5 s locally. Without a deadline, a server
+that never answers would cost 60 s per module, about 76 minutes, past the E2E job's 75-minute
+limit, and the list would never be printed. The built app does not have this race (its resolver
+loads each module once) and does not include the warm-up.
 
 ## Real-auth integration tests
 
@@ -140,4 +173,3 @@ npm run test:realauth        # vitest -c vitest.realauth.config.ts; needs psql o
 `handover-browser-seed.itest.ts` makes a managed adult and a pending handover and writes the link to `.state/handover-browser.json`
 for `e2e/managed-handover-real-auth.spec.ts` (a spec never holds the service-role key; global setup removes it), which skips when
 the file or the local stack is missing (CI's Playwright job collects it and shows it as one skipped test).
-

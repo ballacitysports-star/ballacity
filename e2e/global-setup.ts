@@ -8,9 +8,11 @@
  * worker processes because they inherit process.env at spawn time.
  *
  * Flow:
- *  0. After the target checks, load every server-function module on the dev
- *     server once, one at a time (e2e/helpers/server-fn-warmup.ts), so no spec
- *     can call into a module while the dev server is still loading it.
+ *  0. After the target checks and the service-key removal, load every
+ *     server-function module on the dev server once, one at a time
+ *     (e2e/helpers/server-fn-warmup.ts), so no spec's server-function lookup
+ *     meets its module half-loaded. Modules handlers load later with
+ *     `await import()` are not loaded by this; the helper says which matter.
  *  1. If the sandbox already injected a session, pass it through.
  *  2. Otherwise, if a service role key is available, upsert the player
  *     fixture account (idempotent) via the Admin API so CI runs work
@@ -30,7 +32,6 @@ import {
   type PublishedLegalDocument,
 } from "../src/lib/legal-documents";
 import { TEST_ACCOUNTS } from "../src/lib/test-fixtures";
-import { listServerFnModules, warmServerFns } from "./helpers/server-fn-warmup";
 import { assertLaunchedDevServer } from "./safety/dev-server";
 import {
   assertSafeE2eTarget,
@@ -80,10 +81,17 @@ export default async function globalSetup(config?: Pick<FullConfig, "webServer">
   // Load every server-function module once, one at a time, before any spec runs. In
   // `vite dev` a call that arrives while another call is still loading the same module
   // finds no function and gets the 500 page (CI: team-post-create on PR #487's re-run).
-  // Each call is a PUT the function rejects with 405 before its handler runs, and only
-  // the server verified above is contacted. Throws if any module does not answer so.
-  // See e2e/helpers/server-fn-warmup.ts. Runs before the pass-through below, so every
-  // path gets it.
+  // Each call is a PUT: the app's request middleware and the lookup (which loads the
+  // module) run, then the function rejects the method with 405, so its own middleware
+  // and its handler never run. Only the server verified above is contacted, with no
+  // credential. Throws if any module does not answer so, if requests keep failing, or
+  // past a 3-minute deadline. See e2e/helpers/server-fn-warmup.ts for exactly what
+  // runs and what it does not cover. Runs before the pass-through below, so every path
+  // gets it.
+  //
+  // Imported here, not at the top of the file, so none of the helper's code runs until
+  // the checks above have passed and the service role key is gone from this process.
+  const { listServerFnModules, warmServerFns } = await import("./helpers/server-fn-warmup");
   const warmup = await warmServerFns({
     baseUrl: process.env.E2E_BASE_URL ?? "http://localhost:8080",
     modules: listServerFnModules(fileURLToPath(new URL("..", import.meta.url))),
