@@ -16,7 +16,7 @@ import {
   SlidersHorizontal,
 } from "lucide-react";
 import { toast } from "sonner";
-import { loadNormalizedDataUrl } from "@/lib/image-orientation";
+import { loadNormalizedSource } from "@/lib/image-orientation";
 import {
   FILTER_PRESETS,
   DEFAULT_ADJUST,
@@ -25,6 +25,7 @@ import {
 } from "@/lib/image-filters";
 import { removeBackground } from "@/lib/bg-remove.functions";
 import { errorText, userErrorMessage } from "@/lib/user-error";
+import { BG_REMOVE_METADATA_REFUSAL, METADATA_IMAGE_REFUSAL } from "@/lib/image-upload-errors";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { useCropGestures } from "@/hooks/use-crop-gestures";
 import { CropOverlay } from "@/components/crop/CropOverlay";
@@ -91,6 +92,8 @@ export function ImageEditorDialog({
 }: Props) {
   const isMobile = useIsMobile();
   const [imgSrc, setImgSrc] = useState<string | null>(null);
+  // Whether imgSrc is free of the file's metadata (G3). Only such a picture may go to background removal.
+  const [imgMetadataFree, setImgMetadataFree] = useState(false);
   const [img, setImg] = useState<HTMLImageElement | null>(null);
   const [hasAlpha, setHasAlpha] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -135,6 +138,7 @@ export function ImageEditorDialog({
   useEffect(() => {
     if (!open || !file) {
       setImgSrc(null);
+      setImgMetadataFree(false);
       setImg(null);
       return;
     }
@@ -149,9 +153,11 @@ export function ImageEditorDialog({
     setShowOptions(false);
     setTouched(false);
     let cancelled = false;
-    loadNormalizedDataUrl(file)
-      .then((url) => {
-        if (!cancelled) setImgSrc(url);
+    loadNormalizedSource(file)
+      .then((src) => {
+        if (cancelled) return;
+        setImgSrc(src.dataUrl);
+        setImgMetadataFree(src.metadataFree);
       })
       .catch(() => {
         if (!cancelled) setImgSrc(null);
@@ -277,20 +283,31 @@ export function ImageEditorDialog({
 
   async function handleBgRemove() {
     if (!img || !imgSrc || bgRemoving) return;
+    // The fallback for browsers without createImageBitmap shows the original file when it could not be stripped;
+    // that picture never goes to the AI provider (G3). The server strips again and refuses the same way.
+    if (!imgMetadataFree) {
+      toast.error(BG_REMOVE_METADATA_REFUSAL);
+      return;
+    }
     setBgRemoving(true);
     try {
       // Send the currently normalized image
       const res = await removeBackground({ data: { dataUrl: imgSrc } });
       setImgSrc(res.dataUrl);
+      // The AI's cut-out, not the member's file, so it can be sent again.
+      setImgMetadataFree(true);
       setHasAlpha(true);
       toast.success("Background removed");
     } catch (e: any) {
-      // removeBackground's own size refusal shows as it is; anything else never shows raw (WP 4.0).
+      // removeBackground's size refusal shows as it is, and its metadata refusal in the editor's own words (nothing
+      // was uploaded, and the picture can still be saved); anything else never shows raw (WP 4.0).
       const text = errorText(e) ?? "";
       toast.error(
-        text === "Image too large — please crop first"
-          ? text
-          : userErrorMessage(e, "Couldn't remove the background. Please try again."),
+        text === METADATA_IMAGE_REFUSAL
+          ? BG_REMOVE_METADATA_REFUSAL
+          : text === "Image too large — please crop first"
+            ? text
+            : userErrorMessage(e, "Couldn't remove the background. Please try again."),
       );
     } finally {
       setBgRemoving(false);
