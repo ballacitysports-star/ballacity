@@ -213,7 +213,14 @@ first: an answer never replaces what a read sent after it has already put in the
 - A read by id sent before a full read whose answer is already applied, or before another read by id whose row is
   already in, keeps nothing: it answers what the cache holds for the game, or no game when the newer full read left it
   out, and it does not bring the game back. A read by id sent after a full read wins over it when it answers, before or
-  after that full read.
+  after that full read. "Left it out, so no game" holds only for a row a full read can list (`hidden_at` null, the full
+  read's only filter; `fullReadCanList`): a full read never lists a hidden game, so its leaving one out says nothing
+  about it. A hidden game that its host or players open by id (the game page's lookup, the pay page's lookup and roster
+  count) is answered and kept as when no newer full read was applied, also over a hidden copy that a read by id sent
+  before it kept, unless the cache holds a copy that a full read sent after it listed (the game shown again): that
+  copy is answered. When a read by id sent after it brought the game's row and a full read sent after that one removed
+  it, the game is answered and nothing is kept, so its older count does not come back over that newer one. The
+  realtime and identity rules below still apply to it.
 - A read by id during which a realtime change deleted or hid the game answers no game, and puts nothing back into the
   cache, the feed or this browser's saved copy. A realtime change applies as it arrives.
 - A read sent as one identity (a user id, or signed out) never applies after the identity changed: the store's auth
@@ -1015,7 +1022,7 @@ Review round 1 (same branch, reviewer verdict "approve", three low findings, all
   `src/lib/hosted-games-store.realtime.test.tsx` (5 new: a read by id answering no game, and putting nothing back into
   the cache, the feed or the saved copy, for a game hidden or deleted while it was out, the game page's lookup by id
   likewise, that answer not counting as a read of the game, and a read sent after a hide still answering with its row),
-  `src/lib/hosted-games-store.send-order.test.tsx` (27, the send-order round: a full read sent after a read by id
+  `src/lib/hosted-games-store.send-order.test.tsx` (39; 27 of the send-order round: a full read sent after a read by id
   replacing its row or removing it whichever answers first, as the channel's catch-up, an auth event's reload and a
   Retry; a read by id sent before an applied full read keeping nothing and answering the newer row or no game; a read
   by id sent after a full read still winning over it; two reads by id out at once; and a change of identity: a read by
@@ -1023,7 +1030,12 @@ Review round 1 (same branch, reviewer verdict "approve", three low findings, all
   once, also before anything read the store, after another tab's reset and when the signed-out read fails, this
   device's unclaimed games kept, reporting loading and loading at once also within the pause after a failure, nothing
   dropped from signed out, the first auth event and a USER_UPDATED for the same user not a change,
-  `resetPerUserClientState` a change too, and a delete failing after a change putting nothing back),
+  `resetPerUserClientState` a change too, and a delete failing after a change putting nothing back; 12 of the
+  hidden-game round: a hidden game read by id, which no full read lists, answered and kept after a full read sent after
+  it left it out, as the game page's lookup, a game a full read can list still no game then, a newer read replacing the
+  hidden copy an older one kept, the copy a newer full read listed answered, an older read answering the game and
+  keeping nothing after a full read removed a newer read's row, its count answering while the first load is out, and
+  the realtime and identity rules holding for it),
   `src/lib/game-participants-store.test.tsx` (one expectation changed: a game read by id while the first full load was
   out keeps that read's count when the load answers), `src/lib/pay-entry-gate.deadlines.test.ts` (17: payEntryView and
   payManualMethodsStep past each deadline, over every flow state, join state and in-flow case, and `rosterCountState`
@@ -1034,7 +1046,10 @@ Review round 1 (same branch, reviewer verdict "approve", three low findings, all
   test, and 14 more of the store's by-id rules from the final review (a read by id never bringing back a game a change
   removed while it was out, a full read keeping a row read by id after it went out), each failing a named test, and 39
   more of the send-order round (the one send counter, a full read against a read by id either way round, two reads by
-  id, and every part of the change of identity), each failing a named test.
+  id, and every part of the change of identity), each failing a named test, and 20 more of the hidden-game round
+  (`fullReadCanList`, when a newer full read counts for a hidden row, its answer with no copy in the cache, the
+  realtime, order and identity checks, its send number and its read-by-id mark), each failing a named test; one more
+  (`=== null` for `== null` in `fullReadCanList`) changes nothing for a database row, which always carries `hidden_at`.
 - E2E on the local stack (probe specs kept out of the repo; every read the screen waits on mocked but auth, only the
   held one never answered, realtime blocked): with `game_payment_guardian_ready` held, the "We couldn't check…" card
   came 6.0 s after the loading card (5.94 s after the request), with Retry and no payment option, handle or proof form

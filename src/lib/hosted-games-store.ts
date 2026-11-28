@@ -342,8 +342,19 @@ function keepLaterChanges(read: Game[], since: number, sentAt: number): Game[] {
 // The send number (readsSent) of the newest full read whose answer was applied. Two full reads can be out at once (an
 // auth change while the first load is out, a catch-up, a Retry while a load is out), and they can answer in either
 // order: an answer from a full read sent earlier than one already applied is older, so it is dropped. A read by id sent
-// before that full read is older than it too: its answer is not cached (readHostedGame).
+// before that full read is older than it too: its answer is not cached (readHostedGame), unless it is a row no full read
+// can list (fullReadCanList), which that full read says nothing about.
 let newestFullReadApplied = 0;
+
+/**
+ * Whether a full read (fetchAll) can list this row: its query's only filter, `hidden_at` is null. A full read never
+ * lists any other row (a game its host or a moderator hid, which the database still shows its host, and its players
+ * when only the host hid it, by id), so its leaving such a game out says nothing about it (readHostedGame). Change this
+ * with fetchAll's filters.
+ */
+function fullReadCanList(r: DbRow): boolean {
+  return r.hidden_at == null;
+}
 
 /**
  * Read every game and replace the cache with the answer (keepLaterChanges). False when the read was sent as an identity
@@ -356,7 +367,8 @@ async function fetchAll(): Promise<boolean> {
   const { data, error } = await supabase
     .from("hosted_games")
     .select("*")
-    // Moderator-hidden games must never surface in the feed or on the map.
+    // Moderator-hidden games must never surface in the feed or on the map. fullReadCanList states this filter for a
+    // row read by id: change the two together.
     .is("hidden_at", null)
     .order("date", { ascending: true });
   if (error) throw error;
@@ -701,10 +713,17 @@ export async function fetchHostedGame(id: string): Promise<Game | null> {
  * keeps the row when it answers (keepLaterChanges), and a full read sent after it replaces or removes it.
  *
  * The row is not kept when the cache already holds something newer for this game: a realtime change that arrived while
- * the read was out, a full read sent after this read whose answer is already applied, or a row read by id by a read
- * sent after this one. It then answers what the cache holds for the game, and null when that is nothing (the change
- * deleted or hid the game, or the newer full read left it out): the game is gone for this viewer, and this older row
- * does not bring it back into the cache, the feed or this browser's saved copy. Null too when the database shows this
+ * the read was out, a row read by id by a read sent after this one, or a full read sent after this read whose answer is
+ * already applied. It then answers what the cache holds for the game, and null when that is nothing: a realtime change
+ * deleted or hid the game, or the newer read left out a game a full read can list (fullReadCanList). The game is gone
+ * for this viewer, and this older row does not bring it back into the cache, the feed or this browser's saved copy.
+ *
+ * A full read never lists any other row, a hidden game its host or players open by id (the game page's lookup, the pay
+ * page's lookup and roster count), so for such a row a newer full read says nothing, except through a copy of the game
+ * it listed (one not hidden), which is answered. Without one the row is kept as when no newer full read was applied,
+ * over a hidden copy that a read by id sent before this one left. When a read by id sent after this one brought the
+ * game's row and a full read sent after that removed it, the game is answered and nothing is kept: that row's count is
+ * newer than this one's. The realtime rule above holds for it as for any row. Null too when the database shows this
  * viewer no such game, and when the store's identity changed while the read was out (startNewIdentity): the row was
  * read as someone else, and nothing of it is kept.
  */
@@ -724,20 +743,31 @@ export async function readHostedGame(id: string): Promise<Game | null> {
   if (sentUnder !== identity) return null;
   if (!data) return null;
 
-  const game = rowToGame(data as DbRow);
-  if (
-    changedSince(game.id, since) ||
-    sentAt < newestFullReadApplied ||
-    byIdRowSentAfter(game.id, sentAt)
-  ) {
-    const live = cache.find((g) => g.id === game.id);
-    if (!live) return null;
-    // What the cache holds came from the database too, so useHostedGameJoined can follow this game from here on.
-    if (!dbReadIds.has(game.id)) {
-      dbReadIds.add(game.id);
-      emit();
+  const row = data as DbRow;
+  const game = rowToGame(row);
+  const live = cache.find((g) => g.id === game.id);
+  const changed = changedSince(game.id, since);
+  const newerRowById = byIdRowSentAfter(game.id, sentAt);
+  // A full read sent after this read is applied. For a row a full read can list, what it left (a copy, or no game) is
+  // newer than this row. It never lists any other row, so for a hidden game it says nothing, except through a copy it
+  // listed (one not hidden): a hidden copy came from a read by id, sent before this one when newerRowById is false.
+  const newerFullRead =
+    sentAt < newestFullReadApplied &&
+    (fullReadCanList(row) || (live !== undefined && !live.hidden));
+  if (changed || newerFullRead || newerRowById) {
+    if (live) {
+      // What the cache holds came from the database too, so useHostedGameJoined can follow this game from here on.
+      if (!dbReadIds.has(game.id)) {
+        dbReadIds.add(game.id);
+        emit();
+      }
+      return live;
     }
-    return live;
+    // No copy: a realtime change removed the game, or a newer read left out a game a full read can list.
+    if (changed || fullReadCanList(row)) return null;
+    // A hidden game whose newer row read by id a full read sent after that read removed (it cannot list the game): the
+    // game is there, but this older row does not put an older count back. The next read by id keeps the game again.
+    return game;
   }
   const exists = cache.some((g) => g.id === game.id);
   cache = exists ? cache.map((g) => (g.id === game.id ? game : g)) : [game, ...cache];

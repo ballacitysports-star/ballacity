@@ -5,9 +5,10 @@ import { act, renderHook, waitFor } from "@testing-library/react";
 /**
  * Every read of hosted_games the store sends, a full read or a read by id, takes its number from one counter when it
  * is sent. Whichever answers first, the read sent later wins for a game: a full read sent after a read by id replaces
- * or removes that row, and a read by id sent before a full read already applied keeps nothing. A read sent as one
- * identity (a user id, or signed out) never applies after the identity changed (the auth handler, or
- * resetPerUserClientState), and the previous signed-in identity's games leave the cache, the feed and the saved copy.
+ * or removes that row, and a read by id sent before a full read already applied keeps nothing, unless it read a hidden
+ * game, which no full read lists, so that full read says nothing about it. A read sent as one identity (a user id, or
+ * signed out) never applies after the identity changed (the auth handler, or resetPerUserClientState), and the previous
+ * signed-in identity's games leave the cache, the feed and the saved copy.
  */
 
 type Row = Record<string, unknown>;
@@ -97,6 +98,10 @@ function row(id: string, joined: number, over: Row = {}): Row {
   };
 }
 const privateGame = (id: string, joined: number) => row(id, joined, { is_private: true });
+// A game its host or a moderator hid: the database still shows it by id to its host (and to its players when only the
+// host hid it), but a full read (`.is("hidden_at", null)`) never lists it.
+const hiddenGame = (id: string, joined: number) =>
+  row(id, joined, { hidden_at: "2030-01-01T00:00:00.000Z" });
 
 function saved(): { id: string; joined?: number }[] {
   return JSON.parse(localStorage.getItem(KEY) ?? "[]") as { id: string; joined?: number }[];
@@ -122,12 +127,18 @@ const answerList = (i: number, rows: Row[]) =>
 const failList = (i: number) =>
   act(async () => h.listReads[i]!.resolve({ data: null, error: { message: "offline" } }));
 
-/** Sends a read of g1 by id; the function it returns answers that read and gives what the read resolved to. */
-function readG1(store: Awaited<ReturnType<typeof mount>>["store"]) {
+/**
+ * Sends a read of g1 by id (readHostedGame, or `send`: the game page's lookup, fetchHostedGame); the function it
+ * returns answers that read and gives what the read resolved to.
+ */
+function readG1(
+  store: Awaited<ReturnType<typeof mount>>["store"],
+  send: (id: string) => Promise<unknown> = store.readHostedGame,
+) {
   let read!: Promise<unknown>;
   const index = h.byIdReads.length;
   act(() => {
-    read = store.readHostedGame("g1");
+    read = send("g1");
   });
   expect(h.byIdReads).toHaveLength(index + 1);
   return async (answer: Row | null) => {
@@ -293,6 +304,170 @@ describe("hosted games store: two reads by id out at once", () => {
     await expect(answerNew(row("g1", 10))).resolves.toMatchObject({ joined: 10 });
     expect(hook.result.current.g1).toBe(10);
   });
+});
+
+describe("hosted games store: a hidden game read by id, which no full read lists", () => {
+  it("the game page's lookup answers it when a full read sent after the lookup answers first", async () => {
+    const { store, hook, ids } = await mount();
+    await answerList(0, [row("g2", 1)]);
+    const answerLookup = readG1(store, store.fetchHostedGame);
+    const catchUp = await channelJoins();
+    // The catch-up leaves g1 out, as it leaves out every hidden game: that says nothing about g1.
+    await answerList(catchUp, [row("g2", 1)]);
+    await expect(answerLookup(hiddenGame("g1", 4))).resolves.toMatchObject({
+      id: "g1",
+      hidden: true,
+      joined: 4,
+    });
+    // Kept like any row read by id.
+    expect(store.getHostedGame("g1")).toMatchObject({ id: "g1", hidden: true, joined: 4 });
+    expect(hook.result.current.g1).toBe(4);
+    expect(ids()).toEqual(["g1", "g2"]);
+  });
+
+  it("a game a full read can list, left out by a full read sent after the lookup, is still no game", async () => {
+    const { store, hook, ids } = await mount();
+    await answerList(0, [row("g2", 1)]);
+    const answerLookup = readG1(store, store.fetchHostedGame);
+    const catchUp = await channelJoins();
+    await answerList(catchUp, [row("g2", 1)]);
+    await expect(answerLookup(row("g1", 4))).resolves.toBeNull();
+    expect(store.getHostedGame("g1")).toBeUndefined();
+    expect(hook.result.current.g1).toBeUndefined();
+    expect(ids()).toEqual(["g2"]);
+    expect(savedIds()).toEqual(["g2"]);
+  });
+
+  it("two reads by id: the older one answers it after a full read sent after both removed the newer one's row", async () => {
+    const { store, hook } = await mount();
+    await answerList(0, [row("g2", 1)]);
+    // The page's lookup (fetchHostedGame), then a read by id sent after it (the roster count's, or its Retry).
+    const answerLookup = readG1(store, store.fetchHostedGame);
+    const answerCount = readG1(store);
+    const catchUp = await channelJoins();
+    await expect(answerCount(hiddenGame("g1", 5))).resolves.toMatchObject({ joined: 5 });
+    // The catch-up went out after the count's read: it replaces its row, and leaves the hidden game out.
+    await answerList(catchUp, [row("g2", 1)]);
+    expect(store.getHostedGame("g1")).toBeUndefined();
+    await expect(answerLookup(hiddenGame("g1", 4))).resolves.toMatchObject({
+      id: "g1",
+      hidden: true,
+      joined: 4,
+    });
+    // The newer read brought 5: the older 4 is not put back. The count waits for a read sent after the catch-up.
+    expect(store.getHostedGame("g1")).toBeUndefined();
+    expect(hook.result.current.g1).toBeUndefined();
+    expect(savedIds()).toEqual(["g2"]);
+    await readG1(store)(hiddenGame("g1", 5));
+    expect(hook.result.current.g1).toBe(5);
+  });
+
+  it("counts as read by id like any row: its count answers while the first full read is out", async () => {
+    // The pay page's roster count for a hidden game its host opens on a cold page.
+    const { store, hook } = await mount();
+    await readG1(store)(hiddenGame("g1", 6));
+    expect(hook.result.current).toMatchObject({ status: "loading", g1: 6 });
+  });
+
+  it("an older read answers the newer copy the cache holds, and keeps nothing", async () => {
+    const { store, hook } = await mount();
+    await answerList(0, [row("g2", 1)]);
+    const answerOld = readG1(store);
+    const answerNew = readG1(store);
+    await answerNew(hiddenGame("g1", 5));
+    await expect(answerOld(hiddenGame("g1", 4))).resolves.toMatchObject({ joined: 5 });
+    expect(store.getHostedGame("g1")?.joined).toBe(5);
+    expect(hook.result.current.g1).toBe(5);
+  });
+
+  it("a newer read replaces the copy an older read kept after a full read sent after both", async () => {
+    const { store, hook } = await mount();
+    await answerList(0, [row("g2", 1)]);
+    const answerLookup = readG1(store, store.fetchHostedGame);
+    const answerCount = readG1(store);
+    const catchUp = await channelJoins();
+    await answerList(catchUp, [row("g2", 1)]);
+    await expect(answerLookup(hiddenGame("g1", 4))).resolves.toMatchObject({ joined: 4 });
+    // The hidden copy the lookup kept is older than the count's read: that full read says nothing about either.
+    await expect(answerCount(hiddenGame("g1", 5))).resolves.toMatchObject({ joined: 5 });
+    expect(store.getHostedGame("g1")?.joined).toBe(5);
+    expect(hook.result.current.g1).toBe(5);
+    expect(saved().find((g) => g.id === "g1")?.joined).toBe(5);
+  });
+
+  it("answers the copy a full read sent after it listed (the game shown again), and keeps nothing", async () => {
+    const { store, hook } = await mount();
+    await answerList(0, [row("g2", 1)]);
+    const answerLookup = readG1(store, store.fetchHostedGame);
+    const catchUp = await channelJoins();
+    // The host showed the game again before the catch-up was answered: it lists the game, at a newer count.
+    await answerList(catchUp, [row("g1", 5), row("g2", 1)]);
+    await expect(answerLookup(hiddenGame("g1", 4))).resolves.toMatchObject({
+      id: "g1",
+      hidden: false,
+      joined: 5,
+    });
+    expect(store.getHostedGame("g1")).toMatchObject({ hidden: false, joined: 5 });
+    expect(hook.result.current.g1).toBe(5);
+    expect(saved().find((g) => g.id === "g1")).toMatchObject({ hidden: false, joined: 5 });
+  });
+
+  it.each([
+    ["hid", { eventType: "UPDATE", new: hiddenGame("g1", 5), old: { id: "g1" } }],
+    ["deleted", { eventType: "DELETE", new: null, old: { id: "g1" } }],
+  ])(
+    "is still no game when a realtime change %s it while the read was out",
+    async (_kind, change: unknown) => {
+      const { store, hook, ids } = await mount();
+      await answerList(0, [row("g1", 4), row("g2", 1)]);
+      const answerG1 = readG1(store);
+      act(() => h.onChange!(change));
+      expect(ids()).toEqual(["g2"]);
+      // The read was answered from before the change, when the game was already hidden by its host.
+      await expect(answerG1(hiddenGame("g1", 4))).resolves.toBeNull();
+      expect(store.getHostedGame("g1")).toBeUndefined();
+      expect(hook.result.current.g1).toBeUndefined();
+      expect(ids()).toEqual(["g2"]);
+      expect(savedIds()).toEqual(["g2"]);
+    },
+  );
+
+  it("is still no game when a realtime change removed it and a full read sent after the read answered first", async () => {
+    const { store, ids } = await mount();
+    await answerList(0, [row("g1", 4), row("g2", 1)]);
+    const answerG1 = readG1(store);
+    const catchUp = await channelJoins();
+    act(() => h.onChange!({ eventType: "DELETE", new: null, old: { id: "g1" } }));
+    await answerList(catchUp, [row("g2", 1)]);
+    await expect(answerG1(hiddenGame("g1", 4))).resolves.toBeNull();
+    expect(store.getHostedGame("g1")).toBeUndefined();
+    expect(ids()).toEqual(["g2"]);
+    expect(savedIds()).toEqual(["g2"]);
+  });
+
+  it.each([
+    ["after", true],
+    ["before", false],
+  ])(
+    "a read sent as one user is no game for the next one, answering %s the next one's full read",
+    async (_when, nextAnswersFirst: boolean) => {
+      const { store, hook, ids } = await mount();
+      act(() => h.onAuth!("INITIAL_SESSION", { user: { id: "user-a" } }));
+      await answerList(0, [row("g2", 1)]);
+      const answerG1 = readG1(store, store.fetchHostedGame);
+      act(() => h.onAuth!("SIGNED_IN", { user: { id: "user-b" } }));
+      await waitFor(() => expect(h.listReads).toHaveLength(2));
+      if (nextAnswersFirst) await answerList(1, [row("g2", 1)]);
+      // user-a hosts g1 and hid it: the database showed it to user-a.
+      await expect(answerG1(hiddenGame("g1", 4))).resolves.toBeNull();
+      expect(store.getHostedGame("g1")).toBeUndefined();
+      expect(hook.result.current.g1).toBeUndefined();
+      expect(savedIds()).not.toContain("g1");
+      if (!nextAnswersFirst) await answerList(1, [row("g2", 1)]);
+      expect(ids()).toEqual(["g2"]);
+      expect(savedIds()).toEqual(["g2"]);
+    },
+  );
 });
 
 describe("hosted games store: a change of identity", () => {
