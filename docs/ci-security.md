@@ -152,6 +152,13 @@ The Playwright step starts the dev server itself (`webServer` in `playwright.con
 built by `e2e/safety/dev-server.ts`). There are no separate server start or stop steps:
 the config refuses to reuse a running server.
 
+After its target checks, global setup loads every server-function module on that server
+once, one at a time, so no spec can call into a module the dev server is still loading
+(`e2e/helpers/server-fn-warmup.ts`; why and how in `e2e/local-stack/README.md`). It sends
+only `PUT` requests, which every server function rejects with 405 before its handler runs,
+to the server the guard verified, and no credential. It changes nothing in the guard, the
+launcher or the environment allowlist.
+
 | Step                                      | Browser-facing values | Payments placeholder | Service role key                                                                                       |
 | ----------------------------------------- | --------------------- | -------------------- | ------------------------------------------------------------------------------------------------------ |
 | Verify E2E target                         | `E2E_*`               | no                   | `E2E_` alias only (first-party script, before install)                                                 |

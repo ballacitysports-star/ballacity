@@ -94,6 +94,35 @@ acceptance of the current Terms and Privacy versions: on a fresh database they h
 legal re-accept dialog would otherwise cover every signed-in page. Each `up` starts from an empty
 database, so a run never inherits another run's rows.
 
+## Server-function warm-up
+
+Before any spec runs, global setup calls one server function in each `src/**/*.functions.ts`
+module, one module at a time (`e2e/helpers/server-fn-warmup.ts`). The output shows one line:
+
+```
+[e2e global-setup] Loaded 76 server-function modules in 4.8 s (slowest src/lib/audit-log.functions.ts 407 ms).
+```
+
+Why: `vite dev` loads a server function's module the first time something calls it. A second
+call that arrives while that first load is still running gets the half-loaded module, finds no
+function, and the server logs `TypeError: Cannot read properties of undefined (reading 'method')`
+and answers with the 500 page. A page that fires a query and a mutation into a module nobody has
+called yet can hit that window. `team-post-create` did in CI on PR #487's re-run. A call that is
+the only one in flight always works, and once a module has loaded every later call finds its
+functions. So the warm-up loads every module while nothing else is calling.
+
+Each call is a `PUT`, which no server function accepts. TanStack Start rejects it with
+`405 expected GET|POST method` right after the lookup and before it reads a payload, so no handler,
+middleware, auth check or database call runs. The warm-up talks only to the dev server the target
+checks verified and sends no credential.
+
+Global setup stops if any module does not answer with that 405: a module whose transform names
+no server function, an id that does not name its module, a 500 (the module threw while loading),
+or a request that fails. The error lists every module that failed. A server function outside a
+`*.functions.ts` file would not be warmed, and `src/lib/e2e-server-fn-warmup.test.ts` fails if
+one appears. The built app does not have this race (its resolver loads each module once) and
+does not include the warm-up.
+
 ## Real-auth integration tests
 
 Some behaviours only a real auth server (GoTrue) can show, such as the managed-account handover's Admin API calls

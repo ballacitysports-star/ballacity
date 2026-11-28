@@ -8,6 +8,9 @@
  * worker processes because they inherit process.env at spawn time.
  *
  * Flow:
+ *  0. After the target checks, load every server-function module on the dev
+ *     server once, one at a time (e2e/helpers/server-fn-warmup.ts), so no spec
+ *     can call into a module while the dev server is still loading it.
  *  1. If the sandbox already injected a session, pass it through.
  *  2. Otherwise, if a service role key is available, upsert the player
  *     fixture account (idempotent) via the Admin API so CI runs work
@@ -18,6 +21,7 @@
  * Missing env → warn + return; the specs auto-skip as before.
  */
 import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import type { FullConfig } from "@playwright/test";
 import { createClient, type User } from "@supabase/supabase-js";
 import {
@@ -26,6 +30,7 @@ import {
   type PublishedLegalDocument,
 } from "../src/lib/legal-documents";
 import { TEST_ACCOUNTS } from "../src/lib/test-fixtures";
+import { listServerFnModules, warmServerFns } from "./helpers/server-fn-warmup";
 import { assertLaunchedDevServer } from "./safety/dev-server";
 import {
   assertSafeE2eTarget,
@@ -71,6 +76,23 @@ export default async function globalSetup(config?: Pick<FullConfig, "webServer">
   // it through the launcher's inherited environment, not through the serialized config.
   const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
   delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+
+  // Load every server-function module once, one at a time, before any spec runs. In
+  // `vite dev` a call that arrives while another call is still loading the same module
+  // finds no function and gets the 500 page (CI: team-post-create on PR #487's re-run).
+  // Each call is a PUT the function rejects with 405 before its handler runs, and only
+  // the server verified above is contacted. Throws if any module does not answer so.
+  // See e2e/helpers/server-fn-warmup.ts. Runs before the pass-through below, so every
+  // path gets it.
+  const warmup = await warmServerFns({
+    baseUrl: process.env.E2E_BASE_URL ?? "http://localhost:8080",
+    modules: listServerFnModules(fileURLToPath(new URL("..", import.meta.url))),
+    fetch: (url, init) => fetch(url, init),
+  });
+  console.log(
+    `[e2e global-setup] Loaded ${warmup.modules} server-function modules in ${(warmup.ms / 1000).toFixed(1)} s ` +
+      `(slowest ${warmup.slowest?.module} ${warmup.slowest?.ms} ms).`,
+  );
 
   if (
     process.env.LOVABLE_BROWSER_SUPABASE_SESSION_JSON &&
