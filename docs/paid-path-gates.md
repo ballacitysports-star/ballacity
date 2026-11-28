@@ -198,11 +198,37 @@ the store sends its own re-load once its 15 s pause has passed (on the next read
 failure while that is out, so a Retry then sends a second full read beside it, as main's Retry does. Two full reads of
 the store can be out at once that way, and on an auth change while the first load is out, so the store drops an answer
 older than one it already applied, and only the newest read's failure says the load failed, and not once an earlier
-read has loaded the store. A full read also keeps the row of a game read by id after it went out, as it keeps a realtime
-change that arrived after it went out: an older full read never replaces the count the read by id brought (10 of 10
-back to 9 of 10), and a full read sent after the row was read replaces it as usual. A read by id during which a
-realtime change deleted or hid the game answers no game, and puts nothing back into the cache, the feed or this
-browser's saved copy.
+read has loaded the store.
+
+The store's order rule (hosted-games-store.ts, `readsSent`). Every read of the store, a full read or a read by id,
+takes its number from one counter when it is sent, and for each game the read sent later wins, whichever answers
+first: an answer never replaces what a read sent after it has already put in the cache. So:
+
+- A full read keeps the row of a game read by id only when that read by id was sent after the full read (as it keeps
+  a realtime change that arrived after it went out), also when it left the game out: an older full read never
+  replaces the count the read by id brought (10 of 10 back to 9 of 10).
+- A full read sent after a read by id replaces that row, or removes it when it left the game out, whichever of the two
+  answers first: a count the read by id brought from before a join (9 of 10 on a game now full) does not stand over
+  the channel's catch-up on each join, an auth event's reload or a Retry sent after it.
+- A read by id sent before a full read whose answer is already applied, or before another read by id whose row is
+  already in, keeps nothing: it answers what the cache holds for the game, or no game when the newer full read left it
+  out, and it does not bring the game back. A read by id sent after a full read wins over it when it answers, before or
+  after that full read.
+- A read by id during which a realtime change deleted or hid the game answers no game, and puts nothing back into the
+  cache, the feed or this browser's saved copy. A realtime change applies as it arrives.
+- A read sent as one identity (a user id, or signed out) never applies after the identity changed: the store's auth
+  handler sees another user id, a sign-out or a sign-in, or `resetPerUserClientState` runs (before a sign-out, on a
+  switch into a managed child's profile and back, after a handover). A read by id then answers no game and keeps nothing,
+  a full read is dropped (and does not count as the new identity's load, nor does its failure), and a delete that
+  fails puts nothing back. When the identity left was signed in, its games also leave the cache, the feed and the saved
+  copy at once (games hosted on this device that no account holds yet stay, as a full read keeps them) and the store
+  reports loading until the new identity's full read, sent at once, answers: no later write, in this tab or in another
+  whose reset cleared the saved copy, puts them back, and a failed new read leaves none of them. From signed out
+  nothing is dropped, since those reads only ever showed games anyone may list. The first auth event the store sees is
+  not a change (supabase-js holds every request until it has restored its session, so the reads before it went out as
+  whoever it names), nor is a USER_UPDATED for the same user, which reloads as before. Not covered: the realtime
+  channel stays joined across identities and supabase-js moves it to the new token on the auth event, so a change the
+  server sent under the previous token just before that is applied like any other.
 
 **The viewer's flow state (round 4).** `holdsPlace` (useIsJoined), `paymentIn` (their submissions) and `approved`
 (their request) only ever lift a block (a unit test checks this over every join state, participation and guardian
@@ -989,15 +1015,26 @@ Review round 1 (same branch, reviewer verdict "approve", three low findings, all
   `src/lib/hosted-games-store.realtime.test.tsx` (5 new: a read by id answering no game, and putting nothing back into
   the cache, the feed or the saved copy, for a game hidden or deleted while it was out, the game page's lookup by id
   likewise, that answer not counting as a read of the game, and a read sent after a hide still answering with its row),
+  `src/lib/hosted-games-store.send-order.test.tsx` (27, the send-order round: a full read sent after a read by id
+  replacing its row or removing it whichever answers first, as the channel's catch-up, an auth event's reload and a
+  Retry; a read by id sent before an applied full read keeping nothing and answering the newer row or no game; a read
+  by id sent after a full read still winning over it; two reads by id out at once; and a change of identity: a read by
+  id or a full read sent before it never applying, the signed-in user's games leaving the feed and the saved copy at
+  once, also before anything read the store, after another tab's reset and when the signed-out read fails, this
+  device's unclaimed games kept, reporting loading and loading at once also within the pause after a failure, nothing
+  dropped from signed out, the first auth event and a USER_UPDATED for the same user not a change,
+  `resetPerUserClientState` a change too, and a delete failing after a change putting nothing back),
   `src/lib/game-participants-store.test.tsx` (one expectation changed: a game read by id while the first full load was
   out keeps that read's count when the load answers), `src/lib/pay-entry-gate.deadlines.test.ts` (17: payEntryView and
   payManualMethodsStep past each deadline, over every flow state, join state and in-flow case, and `rosterCountState`
   over every store and read state) and `src/routes/pay-entry-deadlines.test.ts` (5, the page's wiring, read from the
-  source as pay-terms-wiring.test.ts does). `npx vitest run` (full): 527 files passed, 5672 passed, 22 skipped.
+  source as pay-terms-wiring.test.ts does). `npx vitest run` (full): 528 files passed, 5699 passed, 22 skipped.
   `npx tsc --noEmit -p .`, `npx vite build` and `npx vite build --mode development`: clean.
 - Mutation checks: 66 app-code mutants of the hooks, the gate, the store and the page's wiring, each failing a named
   test, and 14 more of the store's by-id rules from the final review (a read by id never bringing back a game a change
-  removed while it was out, a full read keeping a row read by id after it went out), each failing a named test.
+  removed while it was out, a full read keeping a row read by id after it went out), each failing a named test, and 39
+  more of the send-order round (the one send counter, a full read against a read by id either way round, two reads by
+  id, and every part of the change of identity), each failing a named test.
 - E2E on the local stack (probe specs kept out of the repo; every read the screen waits on mocked but auth, only the
   held one never answered, realtime blocked): with `game_payment_guardian_ready` held, the "We couldn't check…" card
   came 6.0 s after the loading card (5.94 s after the request), with Retry and no payment option, handle or proof form

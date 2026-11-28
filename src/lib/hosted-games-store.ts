@@ -5,6 +5,7 @@ import { normalizeCutoff } from "@/lib/cancel-window";
 import { imageFor, ME, resolveSportAsset, toStoredCover } from "@/lib/sample-data";
 import { supabase } from "@/integrations/supabase/client";
 import { trackIdentity, type SeenIdentity } from "@/lib/auth-identity";
+import { onPerUserReset } from "@/lib/per-user-state";
 import type { TablesInsert, TablesUpdate } from "@/integrations/supabase/types";
 
 const STORAGE_KEY = "openrun.hostedGames.v1";
@@ -31,14 +32,23 @@ function noteChange(id: string) {
 function changedSince(id: string, count: number): boolean {
   return (lastChangeAt.get(id) ?? 0) > count;
 }
-// Rows read by id (readHostedGame), counted as they are applied, and the count at each game's latest one. A full read
-// that was already out when one was applied may have been answered from before it, so it keeps that row
-// (keepLaterChanges), as it keeps a realtime change. A full read sent after it is newer: its answer is used.
-let byIdRowsApplied = 0;
-const lastByIdRowAt = new Map<string, number>();
-function readByIdSince(id: string, count: number): boolean {
-  return (lastByIdRowAt.get(id) ?? 0) > count;
+// Every read of hosted_games this store sends, a full read (fetchAll) or a read by id (readHostedGame), takes the next
+// number of one counter when it is sent. Two reads are ordered by when they were sent, whichever answers first: the one
+// sent later saw the database as it stood when it was sent or later, which the one sent earlier may not have. So an
+// answer never replaces what a read sent after it has already put in the cache for that game (keepLaterChanges for a
+// full read, readHostedGame for a read by id).
+let readsSent = 0;
+// For each game whose row in the cache came from a read by id, the send number of that read. A full read keeps that row
+// only when the read by id was sent after it; a full read sent after the read by id replaces or removes the row,
+// whichever of the two answers first.
+const byIdRowSentAt = new Map<string, number>();
+function byIdRowSentAfter(id: string, sentAt: number): boolean {
+  return (byIdRowSentAt.get(id) ?? 0) > sentAt;
 }
+// Who the store's reads go out as, counted: one more on each change of identity (another user id, signed in to signed
+// out or back, as the auth handler below sees it, and resetPerUserClientState). A read answers for the identity it was
+// sent as, so a read sent before a change never applies after it (startNewIdentity).
+let identity = 0;
 
 /** Where the first load from the database stands, so a screen can say so. */
 export type HostedGamesLoad = "loading" | "ready" | "error";
@@ -305,12 +315,13 @@ function gameToInsertRow(g: Game): TablesInsert<"hosted_games"> {
 /**
  * The games a full read answered, with every game a realtime change touched after `since` (the change count when the
  * read went out) as that change left it: kept in its changed form, left out when the change deleted or hid it, and
- * added when the change brought it in after the read was answered. A game whose row was read by id after `byIdSince`
- * (the by-id count when the read went out) is kept as that read left it the same way, also when the full read left it
- * out. Every other game is as the read answered it.
+ * added when the change brought it in after the read was answered. A game whose row in the cache came from a read by id
+ * sent after this full read (`sentAt`, its send number) is kept as that read left it the same way, also when the full
+ * read left it out. Every other game is as the read answered it, a row read by id before this full read was sent
+ * included: that row is older, whichever answered first.
  */
-function keepLaterChanges(read: Game[], since: number, byIdSince: number): Game[] {
-  const newer = (id: string) => changedSince(id, since) || readByIdSince(id, byIdSince);
+function keepLaterChanges(read: Game[], since: number, sentAt: number): Game[] {
+  const newer = (id: string) => changedSince(id, since) || byIdRowSentAfter(id, sentAt);
   const out: Game[] = [];
   const inRead = new Set<string>();
   for (const g of read) {
@@ -328,16 +339,20 @@ function keepLaterChanges(read: Game[], since: number, byIdSince: number): Game[
   return out;
 }
 
-// Full reads, numbered as they go out, and the number of the newest one whose answer was applied. Two can be out at once
-// (an auth change while the first load is out, a catch-up, a Retry while a load is out), and they can answer in either
-// order: an answer from a read sent earlier than one already applied is older, so it is dropped.
-let fullReadsSent = 0;
+// The send number (readsSent) of the newest full read whose answer was applied. Two full reads can be out at once (an
+// auth change while the first load is out, a catch-up, a Retry while a load is out), and they can answer in either
+// order: an answer from a full read sent earlier than one already applied is older, so it is dropped. A read by id sent
+// before that full read is older than it too: its answer is not cached (readHostedGame).
 let newestFullReadApplied = 0;
 
-async function fetchAll(): Promise<void> {
+/**
+ * Read every game and replace the cache with the answer (keepLaterChanges). False when the read was sent as an identity
+ * the store has since left: nothing was applied, and its answer says nothing about the current identity's load.
+ */
+async function fetchAll(): Promise<boolean> {
   const since = changeCount;
-  const byIdSince = byIdRowsApplied;
-  const readNo = ++fullReadsSent;
+  const sentUnder = identity;
+  const sentAt = ++readsSent;
   const { data, error } = await supabase
     .from("hosted_games")
     .select("*")
@@ -345,14 +360,16 @@ async function fetchAll(): Promise<void> {
     .is("hidden_at", null)
     .order("date", { ascending: true });
   if (error) throw error;
-  if (readNo < newestFullReadApplied) return;
-  newestFullReadApplied = readNo;
-  const games = keepLaterChanges((data as DbRow[] | null)?.map(rowToGame) ?? [], since, byIdSince);
+  if (sentUnder !== identity) return false;
+  if (sentAt < newestFullReadApplied) return true;
+  newestFullReadApplied = sentAt;
+  const games = keepLaterChanges((data as DbRow[] | null)?.map(rowToGame) ?? [], since, sentAt);
   // Preserve any unclaimed local-only games (no hostUserId, not in DB) as pending.
   const dbIds = new Set(games.map((g) => g.id));
   const pending = cache.filter((g) => !dbIds.has(g.id) && !g.hostUserId);
   cache = [...games, ...pending];
   emit();
+  return true;
 }
 
 function ensureDbHydrated() {
@@ -361,9 +378,11 @@ function ensureDbHydrated() {
   if (Date.now() < retryNotBefore) return;
   // An earlier load can still be out (an auth change, or retryHostedGames, sends another without waiting for it). Its
   // answer, if it comes, is used like any other; its failure says nothing about the newer load, so only the newest one
-  // reports one, and not once an earlier one has loaded the store.
+  // reports one, and not once an earlier one has loaded the store. A load sent as an identity the store has since left
+  // applies nothing (fetchAll), so it does not count as loaded either: startNewIdentity has sent the new identity's.
   const attempt: Promise<void> = fetchAll()
-    .then(() => {
+    .then((current) => {
+      if (!current) return;
       dbHydrated = true;
       dbLoadedOnce = true;
       setLoadStatus("ready");
@@ -446,20 +465,57 @@ function ensureRealtime() {
   }
 }
 
+/**
+ * The store now reads as someone else (the auth handler below), or is told the signed-in person's state must go
+ * (resetPerUserClientState, before a sign-out or after a switch of account). Every read still out was sent as the
+ * previous identity, so none of them applies: a full read is dropped (fetchAll), a read by id answers no game and
+ * caches nothing (readHostedGame), and a failed delete puts nothing back (deleteHostedGame). With `forgetGames` (the
+ * previous identity was signed in) the games it read are dropped from the cache, the feed and this browser's saved copy
+ * at once, and none counts as read by id any more (useHostedGameJoined); only games hosted on this device that no
+ * account holds yet stay, as a full read keeps them. Nothing else can then write that identity's games back into the
+ * saved copy, also from another tab that a reset in this one cleared it for, nor leave them there if the new read
+ * fails. The store reports loading until the new identity's full read, sent at once, answers. From signed out nothing
+ * is dropped: those reads only ever showed the games anyone may list. The send numbers of rows read by id stay: every
+ * read sent from now on is newer than all of them.
+ */
+function startNewIdentity(forgetGames: boolean) {
+  identity += 1;
+  // The previous identity's failed load says nothing about this one's: its pause does not hold this load back.
+  retryNotBefore = 0;
+  dbHydrated = false;
+  dbHydratePromise = null;
+  if (forgetGames) {
+    loadLocal();
+    cache = cache.filter((g) => !g.hostUserId);
+    dbReadIds.clear();
+    loadStatus = "loading";
+    emit();
+  }
+  ensureDbHydrated();
+}
+
 // Re-hydrate when auth state changes so newly signed-in users pull DB rows.
 // A SIGNED_IN for the user already loaded (re-emitted whenever any tab opens
 // or becomes visible) changes nothing, so it does not reload.
 if (typeof window !== "undefined") {
   let seenIdentity: SeenIdentity = undefined;
   supabase.auth.onAuthStateChange((event, session) => {
+    const before = seenIdentity;
     const step = trackIdentity(seenIdentity, event, session);
     seenIdentity = step.seen;
-    if (step.changed) {
-      dbHydrated = false;
-      dbHydratePromise = null;
-      ensureDbHydrated();
+    if (!step.changed) return;
+    // Another user id, or signed in to signed out or back. Not the first event this listener sees (nothing seen yet):
+    // supabase-js holds every request until it has restored its session, so the reads sent before that event went out
+    // as whoever it names. A USER_UPDATED for the same user reloads, but the identity is the same.
+    if (before !== undefined && step.seen !== before) {
+      startNewIdentity(before !== null);
+      return;
     }
+    dbHydrated = false;
+    dbHydratePromise = null;
+    ensureDbHydrated();
   });
+  onPerUserReset(() => startNewIdentity(true));
 }
 
 // ---------- Public API ----------
@@ -641,12 +697,22 @@ export async function fetchHostedGame(id: string): Promise<Game | null> {
  * Read one game's row from the database by id, whatever this browser saved (fetchHostedGame answers from the saved copy
  * when it holds one), and keep it: from then on useHostedGameJoined answers for it with the database's count. The pay
  * page's roster count asks for it while the store's full read is out or left the game out (usePayRosterCount): one
- * row, not every game; a full read sent before the row was applied keeps it (keepLaterChanges). Null when the database
- * shows this viewer no such game, and when a realtime change that arrived while the read was out deleted or hid it.
+ * row, not every game. The row is kept with this read's send number (readsSent): a full read sent before this read
+ * keeps the row when it answers (keepLaterChanges), and a full read sent after it replaces or removes it.
+ *
+ * The row is not kept when the cache already holds something newer for this game: a realtime change that arrived while
+ * the read was out, a full read sent after this read whose answer is already applied, or a row read by id by a read
+ * sent after this one. It then answers what the cache holds for the game, and null when that is nothing (the change
+ * deleted or hid the game, or the newer full read left it out): the game is gone for this viewer, and this older row
+ * does not bring it back into the cache, the feed or this browser's saved copy. Null too when the database shows this
+ * viewer no such game, and when the store's identity changed while the read was out (startNewIdentity): the row was
+ * read as someone else, and nothing of it is kept.
  */
 export async function readHostedGame(id: string): Promise<Game | null> {
   loadLocal();
   const since = changeCount;
+  const sentUnder = identity;
+  const sentAt = ++readsSent;
   const { data, error } = await supabase
     .from("hosted_games")
     .select("*")
@@ -655,16 +721,18 @@ export async function readHostedGame(id: string): Promise<Game | null> {
     // everyone but its host (and, when only the host hid it, its players).
     .maybeSingle();
   if (error) throw error;
+  if (sentUnder !== identity) return null;
   if (!data) return null;
 
   const game = rowToGame(data as DbRow);
-  if (changedSince(game.id, since)) {
-    // A realtime change to this game arrived while the read was out: what it left is newer than this answer. When it
-    // left no copy (it deleted or hid the game, or a newer full read left the game out since), the game is gone for
-    // this viewer: this older row must not bring it back into the cache, the feed or this browser's saved copy.
+  if (
+    changedSince(game.id, since) ||
+    sentAt < newestFullReadApplied ||
+    byIdRowSentAfter(game.id, sentAt)
+  ) {
     const live = cache.find((g) => g.id === game.id);
     if (!live) return null;
-    // The copy it left is a database row too, so useHostedGameJoined can follow this game from here on.
+    // What the cache holds came from the database too, so useHostedGameJoined can follow this game from here on.
     if (!dbReadIds.has(game.id)) {
       dbReadIds.add(game.id);
       emit();
@@ -674,9 +742,7 @@ export async function readHostedGame(id: string): Promise<Game | null> {
   const exists = cache.some((g) => g.id === game.id);
   cache = exists ? cache.map((g) => (g.id === game.id ? game : g)) : [game, ...cache];
   dbReadIds.add(game.id);
-  // A full read already out may have been answered from before this row: it keeps it (keepLaterChanges).
-  byIdRowsApplied += 1;
-  lastByIdRowAt.set(game.id, byIdRowsApplied);
+  byIdRowSentAt.set(game.id, sentAt);
   emit();
   return game;
 }
@@ -789,14 +855,19 @@ export async function updateHostedGame(
 export async function deleteHostedGame(id: string): Promise<void> {
   loadLocal();
   const prev = cache;
+  const sentUnder = identity;
   cache = cache.filter((g) => g.id !== id);
   emit();
   try {
     const { error } = await supabase.from("hosted_games").delete().eq("id", id);
     if (error) throw error;
   } catch (err) {
-    cache = prev;
-    emit();
+    // The cache as it was belongs to the identity that deleted: after a change of identity it would put that identity's
+    // games back (startNewIdentity), so it is not restored then.
+    if (sentUnder === identity) {
+      cache = prev;
+      emit();
+    }
     throw err;
   }
 }
