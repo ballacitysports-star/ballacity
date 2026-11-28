@@ -53,6 +53,12 @@ import { autocompletePlaces, getPlaceDetails } from "@/lib/places.functions";
 import { useUserLocation } from "@/lib/geo";
 import { toast } from "sonner";
 import { staffAvatarDataUrl } from "@/lib/image-metadata-file";
+import {
+  STAFF_PHOTO_REPLACED_TOAST_ID,
+  adoptSavedStaffAvatars,
+  staffPhotoReplacedMessage,
+  staffPhotosReplacedByInitials,
+} from "@/lib/staff-avatar-sync";
 import { useAutosave } from "@/hooks/use-autosave";
 import { SaveStatus } from "@/components/SaveStatus";
 import { CANCEL_CUTOFF_PRESETS, normalizeCutoff } from "@/lib/cancel-window";
@@ -423,7 +429,8 @@ export function EditOrgScreen({ org }: { org: Org }) {
     const handleClean = (handle.startsWith("@") ? handle.slice(1) : handle)
       .replace(/[^a-zA-Z0-9_]/g, "")
       .toLowerCase();
-    await updateOrg(org.id, {
+    const sentStaff = staff;
+    const saved = await updateOrg(org.id, {
       name,
       handle: `@${handleClean || org.handle.slice(1)}`,
       tagline,
@@ -490,6 +497,15 @@ export function EditOrgScreen({ org }: { org: Org }) {
       staff: kind === "team" ? staff : undefined,
       roster: kind === "team" ? staff.length : org.roster,
     });
+    if (kind === "team") {
+      // updateTeam may have replaced a photo it could not clean with initials: show and send what it stored.
+      const savedStaff = saved.staff ?? [];
+      setStaff((cur) => adoptSavedStaffAvatars(cur, sentStaff, savedStaff));
+      const replaced = staffPhotosReplacedByInitials(sentStaff, savedStaff);
+      if (replaced > 0) {
+        toast.warning(staffPhotoReplacedMessage(replaced), { id: STAFF_PHOTO_REPLACED_TOAST_ID });
+      }
+    }
   }
 
   const autosave = useAutosave({
