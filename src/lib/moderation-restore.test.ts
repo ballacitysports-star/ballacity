@@ -14,6 +14,7 @@ import {
   MESSAGE_STAYS_REMOVED,
   RESTORE_CHECK_FAILED,
   RESTORE_KEEPS,
+  RESTORE_KEEPS_STATE,
   RESTORE_KEEPS_WARNING,
   RESTORE_READ_FAILED,
   RESTORE_REFUSED_PREFIX,
@@ -29,6 +30,7 @@ import {
   otherContentReports,
   otherWarningReports,
   ownHides,
+  ownStateWrite,
   ownSuspensions,
   ownWarnings,
   planRestore,
@@ -38,6 +40,9 @@ import {
   restoreRefusal,
   restoreSummary,
   restoreTouches,
+  stateKeptReason,
+  stateOwnership,
+  stateWrittenSince,
   suspensionOwnership,
   timestampMicros,
   undoneLabel,
@@ -121,7 +126,7 @@ describe("content: the hide on a game, reel or post", () => {
     });
 
     it("judges ownership first: another report is the reason only for a hide this report owns", () => {
-      // a weak report that hid nothing: the reason is that, not the other report (Restore dismisses it)
+      // a weak report that hid nothing: the reason is that, not the other report (Restore leaves it as it is)
       expect(block({ resolutionNotes: null, otherReports: 2 })).toBe("notThisReport");
       expect(block({ hiddenAt: T_LATER, otherReports: 1 })).toBe("changedSince");
     });
@@ -443,6 +448,238 @@ describe("the warning", () => {
   });
 });
 
+describe("the moderation state, once suspended_at is cleared (a superadmin's lift leaves it)", () => {
+  /** A Suspend or Ban that records what it wrote. */
+  const wrote = (
+    reportId: string,
+    at: string,
+    over: Partial<ReportAction> = {},
+    action = "user.ban",
+  ) =>
+    act(reportId, action, {
+      moderationState: action === "user.ban" ? "banned" : "suspended",
+      fresh: true,
+      actedAt: at,
+      createdAt: at,
+      ...over,
+    });
+
+  it("owns the state its own latest Suspend or Ban wrote, while nothing else may have written it since", () => {
+    const ban = wrote(MINE_ID, T_MINE);
+    expect(stateOwnership([ban], MINE_ID, "banned")).toBe(ban);
+    // not a state it did not write, nor one that is not restricted
+    expect(stateOwnership([ban], MINE_ID, "suspended")).toBeNull();
+    expect(stateOwnership([ban], MINE_ID, "warned")).toBeNull();
+    expect(stateOwnership([ban], MINE_ID, "active")).toBeNull();
+    expect(stateOwnership([ban], OTHER_ID, "banned")).toBeNull();
+    // its latest one counts: a Suspend after its Ban (once the ban was lowered) owns 'suspended'
+    const later = wrote(MINE_ID, T_LATER, {}, "user.suspend");
+    expect(stateOwnership([ban, later], MINE_ID, "suspended")).toBe(later);
+    expect(stateOwnership([later, ban], MINE_ID, "banned")).toBeNull();
+    // a Warn never writes a restricted state
+    expect(
+      stateOwnership([ban, act(OTHER_ID, "user.warn", { createdAt: T_LATER })], MINE_ID, "banned"),
+    ).toBe(ban);
+  });
+
+  it("never owns it when another Suspend or Ban may have written it since", () => {
+    const ban = wrote(MINE_ID, T_MINE);
+    // one that does not record what it wrote (recorded before this was)
+    expect(
+      stateOwnership([ban, act(OTHER_ID, "user.ban", { createdAt: T_LATER })], MINE_ID, "banned"),
+    ).toBeNull();
+    // one that recorded a state it wrote
+    expect(
+      stateOwnership([ban, wrote(OTHER_ID, T_LATER, { fresh: false })], MINE_ID, "banned"),
+    ).toBeNull();
+    // at the same moment, or with no time, counts too
+    expect(
+      stateOwnership(
+        [ban, act(OTHER_ID, "user.suspend", { createdAt: T_MINE })],
+        MINE_ID,
+        "banned",
+      ),
+    ).toBeNull();
+    expect(
+      stateOwnership([ban, act(OTHER_ID, "user.suspend", { createdAt: null })], MINE_ID, "banned"),
+    ).toBeNull();
+    // its own unrecorded entry after it counts as well
+    expect(
+      stateOwnership([ban, act(MINE_ID, "user.ban", { createdAt: T_LATER })], MINE_ID, "banned"),
+    ).toBeNull();
+    // one before it does not; nor one that recorded its writes and wrote no state
+    expect(
+      stateOwnership(
+        [
+          ban,
+          act(OTHER_ID, "user.ban", { createdAt: T_EARLIER }),
+          act(OTHER_ID, "user.ban", { actedAt: T_LATER, createdAt: T_LATER }),
+        ],
+        MINE_ID,
+        "banned",
+      ),
+    ).toBe(ban);
+    expect(stateWrittenSince([ban], ban, T_MINE)).toBe(false);
+    expect(stateWrittenSince([ban, act(OTHER_ID, "user.ban")], ban, null)).toBe(true);
+  });
+
+  it("cannot tell its latest state write when one of them has no time", () => {
+    const ban = wrote(MINE_ID, T_MINE);
+    expect(
+      ownStateWrite([ban, wrote(MINE_ID, T_LATER, { actedAt: null, createdAt: null })], MINE_ID),
+    ).toBeNull();
+    expect(ownStateWrite([act(MINE_ID, "user.ban")], MINE_ID)).toBeNull();
+    expect(ownStateWrite([ban, act(MINE_ID, "user.ban", { createdAt: T_LATER })], MINE_ID)).toBe(
+      ban,
+    );
+  });
+
+  it("says why it keeps the state, in words true for what it knows", () => {
+    const reason = (actions: ReportAction[], notes: string | null = null) =>
+      stateKeptReason({ resolutionNotes: notes, actions, reportId: MINE_ID });
+    expect(reason([wrote(MINE_ID, T_MINE)])).toBe(RESTORE_KEEPS_STATE.changedSince);
+    expect(reason([act(MINE_ID, "user.ban", { actedAt: T_MINE })])).toBe(
+      RESTORE_KEEPS_STATE.already,
+    );
+    expect(reason([act(MINE_ID, "user.ban")])).toBe(RESTORE_KEEPS_STATE.unknown);
+    expect(reason([], "Account banned — x")).toBe(RESTORE_KEEPS_STATE.unknown);
+    expect(reason([act(OTHER_ID, "user.ban", { actedAt: T_MINE })], "Post hidden")).toBe(
+      RESTORE_KEEPS_STATE.notThisReport,
+    );
+  });
+
+  describe("what planRestore does with the account", () => {
+    const plan = (account: { suspendedAt: string | null; moderationState: string }, over = {}) =>
+      planRestore(
+        facts({
+          resolutionNotes: "Account banned — abuse",
+          account: { ...account, suspendedReason: account.suspendedAt ? "abuse" : null },
+          actions: [wrote(MINE_ID, T_MINE, { suspendedAt: T_MINE })],
+          ...over,
+        }),
+      );
+    const old = (reviewed_at: string) => ({
+      id: OTHER_ID,
+      status: "resolved",
+      resolution_notes: "Account banned — old",
+      reviewed_at,
+    });
+    const lifted = { suspendedAt: null, moderationState: "banned" };
+
+    it("resets the state its own fresh Ban set, and leaves out reports from before it", () => {
+      expect(plan(lifted)).toEqual({
+        steps: [
+          {
+            target: "account",
+            state: "banned",
+            changedAt: null,
+            reason: null,
+            resetState: true,
+            to: "active",
+            since: T_MINE,
+            stateStays: null,
+          },
+        ],
+        keeps: [],
+        refusals: [],
+      });
+      expect(plan(lifted, { accountReports: [old(T_EARLIER)] }).steps).toHaveLength(1);
+      expect(plan(lifted, { accountReports: [old(T_LATER)] }).refusals).toEqual([
+        { ...keptAccount("banned", RESTORE_KEEPS.account.otherReport), by: [OTHER_ID] },
+      ]);
+      expect(undoneLabel(plan(lifted).steps[0])).toBe("ban lifted");
+    });
+
+    it("counts every other report when an action it owns by found the account restricted", () => {
+      const raised = [wrote(MINE_ID, T_MINE, { fresh: false })];
+      expect(plan(lifted, { actions: raised, accountReports: [old(T_EARLIER)] }).refusals).toEqual([
+        { ...keptAccount("banned", RESTORE_KEEPS.account.otherReport), by: [OTHER_ID] },
+      ]);
+      // its fill on top of its own earlier fresh Ban: one of the two found it restricted
+      const both = [
+        wrote(MINE_ID, T_EARLIER),
+        act(MINE_ID, "user.ban", {
+          suspendedAt: T_MINE,
+          fresh: false,
+          actedAt: T_MINE,
+          createdAt: T_MINE,
+        }),
+      ];
+      const filled = { suspendedAt: T_MINE, moderationState: "banned" };
+      expect(
+        plan(filled, { actions: both, accountReports: [old("2026-11-26T09:00:00Z")] }).refusals,
+      ).toHaveLength(1);
+      expect(plan(filled, { actions: both }).steps).toMatchObject([
+        { target: "account", changedAt: T_MINE, resetState: true, since: null },
+      ]);
+    });
+
+    it("clears a suspended_at it owns, and keeps a state it did not set (saying why, after the lift)", () => {
+      const fill = [
+        act(MINE_ID, "user.suspend", {
+          suspendedAt: T_MINE,
+          fresh: false,
+          actedAt: T_MINE,
+          createdAt: T_MINE,
+        }),
+      ];
+      const p = plan({ suspendedAt: T_MINE, moderationState: "banned" }, { actions: fill });
+      expect(p.steps).toEqual([
+        {
+          target: "account",
+          state: "banned",
+          changedAt: T_MINE,
+          reason: "abuse",
+          resetState: false,
+          to: "banned",
+          since: null,
+          stateStays: RESTORE_KEEPS_STATE.already,
+        },
+      ]);
+      expect(undoneLabel(p.steps[0])).toBe("suspension lifted");
+      expect(keptAfter(p.steps[0])).toEqual([keptState("banned", RESTORE_KEEPS_STATE.already)]);
+      // nothing more to say once the state is not restricted, and no warning put back for a state it never set
+      const warned = plan({ suspendedAt: T_MINE, moderationState: "warned" }, { actions: fill });
+      expect(warned.steps[0]).toMatchObject({ resetState: false, stateStays: null });
+      expect(keptAfter(warned.steps[0])).toEqual([]);
+      expect(
+        stepsToPutBack(
+          [{ ...warned.steps[0], to: "active" } as RestoreStep],
+          facts({
+            accountReports: [{ id: OTHER_ID, status: "new", resolution_notes: "Warning issued" }],
+          }),
+        ),
+      ).toEqual([]);
+    });
+
+    it("keeps a suspension that is not its own, and the state with it", () => {
+      expect(plan({ suspendedAt: T_LATER, moderationState: "banned" })).toEqual({
+        steps: [],
+        keeps: [keptAccount("banned", RESTORE_KEEPS.account.changedSince)],
+        refusals: [],
+      });
+    });
+
+    it("keeps a state it cannot tell it set, and does nothing to an account nobody restricted", () => {
+      expect(plan(lifted, { actions: [] }).keeps).toEqual([
+        keptState("banned", RESTORE_KEEPS_STATE.unknown),
+      ]);
+      expect(plan({ suspendedAt: null, moderationState: "active" }, { actions: [] })).toEqual({
+        steps: [],
+        keeps: [],
+        refusals: [],
+      });
+    });
+
+    it("puts a reset state back, and names no superadmin screen for it", () => {
+      const step = plan(lifted).steps[0];
+      const back = keptPutBack({ step, put: "change", by: [OTHER_ID] });
+      expect(back).toMatchObject({ target: "account", state: "banned", held: true, screen: false });
+      expect(keptSentence(back)).not.toMatch(/superadmin/);
+    });
+  });
+});
+
 describe("planRestore", () => {
   const banned = (suspendedAt: string | null, moderationState = "banned") => ({
     account: { suspendedAt, suspendedReason: "abuse", moderationState },
@@ -456,8 +693,10 @@ describe("planRestore", () => {
           state: "banned",
           changedAt: T_MINE,
           reason: "abuse",
+          resetState: true,
           to: "active",
           since: null,
+          stateStays: null,
         },
       ],
       keeps: [],
@@ -479,8 +718,10 @@ describe("planRestore", () => {
         state: "suspended",
         changedAt: T_MINE,
         reason: "abuse",
+        resetState: true,
         to: "warned",
         since: null,
+        stateStays: null,
       },
     ]);
     expect(keptAfter(plan.steps[0])).toEqual([keptWarning(RESTORE_KEEPS_WARNING.otherReport)]);
@@ -501,15 +742,15 @@ describe("planRestore", () => {
     ).toEqual([{ target: "warning" }]);
   });
 
-  it("keeps a moderation state of banned or suspended with no suspended_at, and names no screen", () => {
+  it("keeps a moderation state of banned or suspended with no suspended_at it cannot tell it set, and names no screen", () => {
     for (const state of ["banned", "suspended"]) {
       const plan = planRestore(
         facts({ resolutionNotes: "Account banned", ...banned(null, state) }),
       );
       expect(plan.steps).toEqual([]);
-      expect(plan.keeps).toEqual([keptState(state)]);
+      expect(plan.keeps).toEqual([keptState(state, RESTORE_KEEPS_STATE.unknown)]);
       expect(keptSentence(plan.keeps[0])).toBe(
-        `The account stays ${state}: its suspension was lifted already, but its moderation state is still ${state}, and Restore does not change that.`,
+        `The account stays ${state}: its suspension is lifted, but its moderation state is still ${state}, and Restore cannot tell that this report's own Suspend or Ban set it.`,
       );
     }
   });
@@ -669,9 +910,22 @@ it("reads an audit row as a report's action", () => {
     action: "content.remove",
     hiddenAt: T_MINE,
     suspendedAt: null,
+    moderationState: null,
+    fresh: false,
+    actedAt: null,
     summary: "x",
     createdAt: T_MINE,
   });
+  expect(
+    reportActionFromAudit({
+      action: "user.ban",
+      before: { reportId: MINE_ID },
+      after: { suspendedAt: T_MINE, moderationState: "banned", fresh: true, actedAt: T_MINE },
+      created_at: T_MINE,
+    }),
+  ).toMatchObject({ suspendedAt: T_MINE, moderationState: "banned", fresh: true, actedAt: T_MINE });
+  // only a literal true is fresh
+  expect(reportActionFromAudit({ action: "user.ban", after: { fresh: "true" } }).fresh).toBe(false);
   // a superadmin's entry names no report
   expect(
     reportActionFromAudit({ action: "user.suspend", before: { suspended_at: null }, after: null }),
@@ -680,6 +934,9 @@ it("reads an audit row as a report's action", () => {
     action: "user.suspend",
     hiddenAt: null,
     suspendedAt: null,
+    moderationState: null,
+    fresh: false,
+    actedAt: null,
     summary: null,
     createdAt: null,
   });
@@ -705,16 +962,20 @@ describe("restoreSummary, refusals and sentences", () => {
       state: "banned",
       changedAt: T_MINE,
       reason: null,
+      resetState: true,
       to: "active",
       since: null,
+      stateStays: null,
     },
     {
       target: "account",
       state: "suspended",
       changedAt: T_MINE,
       reason: null,
+      resetState: true,
       to: "active",
       since: null,
+      stateStays: null,
     },
     { target: "warning" },
     { target: "game", changedAt: T_MINE, hostHidden: false },
@@ -762,7 +1023,7 @@ describe("restoreSummary, refusals and sentences", () => {
     expect(keptSentence({ target: "reel", state: "hidden", why: "x" })).toBe(
       "The reel stays hidden: x.",
     );
-    expect(keptSentence(keptState("suspended"))).not.toMatch(/superadmin|Restore account/);
+    expect(keptSentence(keptState("suspended", "x"))).not.toMatch(/superadmin|Restore account/);
     expect(keptSentence(keptWarning("x"))).toBe("The warning stays: x.");
   });
 
@@ -836,8 +1097,10 @@ describe("blockers by report, and what Restore puts back after it wrote", () => 
     state: "banned",
     changedAt: T_MINE,
     reason: "abuse",
+    resetState: true,
     to: "active",
     since: T_MINE,
+    stateStays: null,
   };
   const post: RestoreStep = { target: "post", changedAt: T_MINE, hostHidden: false };
 

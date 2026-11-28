@@ -11,6 +11,7 @@ import {
   REPORT_ACTION_AUDITS,
   RESTORE_CHECK_FAILED,
   RESTORE_KEEPS,
+  RESTORE_KEEPS_STATE,
   RESTORE_LEFT_AS_IS,
   RESTORE_LEFT_REPORT,
   RESTORE_PUT_BACK_FAILED,
@@ -21,6 +22,7 @@ import {
   keptAccount,
   keptAfter,
   keptPutBack,
+  keptState,
   keptWarning,
   planRestore,
   reportActionFromAudit,
@@ -103,15 +105,21 @@ export function isMissingPostIdColumn(
   );
 }
 
-type QueryResult = { data: unknown; error: { code?: string; message?: string } | null };
+type QueryResult = {
+  data: unknown;
+  error: { code?: string; message?: string } | null;
+  /** The rows the read matched in all, with `{ count: "exact" }`; may be more than `data` holds (max-rows). */
+  count?: number | null;
+};
 
 /**
  * The query-builder calls these reads and writes make, for what the generated client types do not know yet
  * (user_reports.post_id, the posts table, JSON paths into admin_audit_log).
  */
 type LooseQuery = PromiseLike<QueryResult> & {
-  select(columns: string): LooseQuery;
+  select(columns: string, options?: { count: "exact" }): LooseQuery;
   eq(column: string, value: unknown): LooseQuery;
+  gt(column: string, value: unknown): LooseQuery;
   neq(column: string, value: unknown): LooseQuery;
   is(column: string, value: null): LooseQuery;
   in(column: string, values: readonly unknown[]): LooseQuery;
@@ -128,7 +136,45 @@ const rowsOf = (res: QueryResult): unknown[] => (res.data ?? []) as unknown[];
 
 /** An admin_audit_log row as the queue reads it back (moderation-restore.ts reportActionFromAudit). */
 type AuditRow = Parameters<typeof reportActionFromAudit>[0];
-const AUDIT_COLUMNS = "action, before, after, created_at";
+/** With its id: a list of audit entries is read page by page in id order (readAllRows). */
+const AUDIT_COLUMNS = "id, action, before, after, created_at";
+
+/** The `{ count: "exact" }` a paged list read passes to select (readAllRows); none for a single read. */
+type Count = { count: "exact" } | undefined;
+
+/** Rows per page of a list read (PostgREST cuts a response at its max-rows, 1000 by default, and may cut it shorter). */
+const PAGE_ROWS = 1000;
+/** A list read gives up after this many pages: Restore then changes nothing, and the card says it could not check. */
+const MAX_PAGES = 25;
+
+/**
+ * Every row a list read matches, page by page in id order: `read` builds the filtered query, and each page asks for an
+ * exact count of the rows still to come, so a response the server cut short (max-rows) is never taken for the whole
+ * list: a flood of reports about an account or its content cannot push the one that keeps a change out of what Restore
+ * reads. A failed page, a page without a count, an empty page while rows remain, or more than MAX_PAGES pages returns
+ * an error instead: Restore fails closed on it (RESTORE_READ_FAILED), and the card says it could not check.
+ */
+async function readAllRows(read: (count: Count) => LooseQuery): Promise<QueryResult> {
+  const rows: unknown[] = [];
+  let after: unknown = null;
+  for (let page = 0; page < MAX_PAGES; page++) {
+    let q = read({ count: "exact" });
+    if (after !== null) q = q.gt("id", after);
+    const res = await q.order("id", { ascending: true }).limit(PAGE_ROWS);
+    if (res.error) return res;
+    const got = rowsOf(res);
+    rows.push(...got);
+    if (typeof res.count !== "number") {
+      return { data: null, error: { message: "The read did not say how many rows it matched." } };
+    }
+    if (got.length >= res.count) return { data: rows, error: null };
+    after = (got.at(-1) as { id?: unknown } | undefined)?.id ?? null;
+    if (after === null) {
+      return { data: null, error: { message: "The read was cut short." } };
+    }
+  }
+  return { data: null, error: { message: "Too many rows to read." } };
+}
 
 /** Runs `read` naming post_id, and again without it while the column does not exist. */
 async function withPostIdIfPresent(
@@ -247,10 +293,15 @@ const CONTENT_ORDER = ["post", "game", "reel"] as const;
  * The other reports about a post, game or reel, any status but dismissed. A post report is the only kind that names
  * post_id; a game or reel id can ride on other kinds of report, which never hid it, so those count by their subject.
  */
-function reportsAbout(admin: unknown, target: ContentTarget, ids: readonly string[]): LooseQuery {
+function reportsAbout(
+  admin: unknown,
+  target: ContentTarget,
+  ids: readonly string[],
+  count?: Count,
+): LooseQuery {
   const { idColumn } = CONTENT_ROW[target];
   const q = looseFrom(admin, "user_reports")
-    .select(`id, ${idColumn}, status, resolution_notes`)
+    .select(`id, ${idColumn}, status, resolution_notes`, count)
     .in(idColumn, ids);
   return (target === "post" ? q : q.eq("subject_type", target)).neq("status", "dismissed");
 }
@@ -260,9 +311,14 @@ function reportsAbout(admin: unknown, target: ContentTarget, ids: readonly strin
  * is about as the reporter chose (submitReport), so another report's Remove content may be filed under another user than
  * this report's: read by the content too. A post report always names the post's author (report_post).
  */
-function removalsOf(admin: unknown, target: ContentTarget, ids: readonly string[]): LooseQuery {
+function removalsOf(
+  admin: unknown,
+  target: ContentTarget,
+  ids: readonly string[],
+  count?: Count,
+): LooseQuery {
   return looseFrom(admin, "admin_audit_log")
-    .select(AUDIT_COLUMNS)
+    .select(AUDIT_COLUMNS, count)
     .eq("action", "content.remove")
     .eq("target_type", target)
     .in("target_id", ids);
@@ -310,6 +366,7 @@ export const listReports = createServerFn({ method: "GET" })
 
     // What Restore must not overturn, whatever the queue's filter: every report about these posts, games, reels and
     // accounts that is not dismissed, and the audit entries of the moderation actions about them (moderation-restore.ts).
+    // All of them, page by page (readAllRows), or the card says it could not check.
     const [
       profiles,
       games,
@@ -348,23 +405,39 @@ export const listReports = createServerFn({ method: "GET" })
       when(ids.post.length, () =>
         looseFrom(supabaseAdmin, "posts").select(POST_COLUMNS).in("id", ids.post),
       ),
-      when(ids.post.length, () => reportsAbout(supabaseAdmin, "post", ids.post)),
-      when(ids.post.length, () => removalsOf(supabaseAdmin, "post", ids.post)),
-      when(ids.game.length, () => reportsAbout(supabaseAdmin, "game", ids.game)),
-      when(ids.game.length, () => removalsOf(supabaseAdmin, "game", ids.game)),
-      when(ids.reel.length, () => reportsAbout(supabaseAdmin, "reel", ids.reel)),
-      when(ids.reel.length, () => removalsOf(supabaseAdmin, "reel", ids.reel)),
-      when(reportedIds.length, () =>
-        looseFrom(supabaseAdmin, "user_reports")
-          .select("id, reported_id, status, resolution_notes, reviewed_at")
-          .in("reported_id", reportedIds)
-          .neq("status", "dismissed"),
+      when(ids.post.length, () =>
+        readAllRows((count) => reportsAbout(supabaseAdmin, "post", ids.post, count)),
+      ),
+      when(ids.post.length, () =>
+        readAllRows((count) => removalsOf(supabaseAdmin, "post", ids.post, count)),
+      ),
+      when(ids.game.length, () =>
+        readAllRows((count) => reportsAbout(supabaseAdmin, "game", ids.game, count)),
+      ),
+      when(ids.game.length, () =>
+        readAllRows((count) => removalsOf(supabaseAdmin, "game", ids.game, count)),
+      ),
+      when(ids.reel.length, () =>
+        readAllRows((count) => reportsAbout(supabaseAdmin, "reel", ids.reel, count)),
+      ),
+      when(ids.reel.length, () =>
+        readAllRows((count) => removalsOf(supabaseAdmin, "reel", ids.reel, count)),
       ),
       when(reportedIds.length, () =>
-        looseFrom(supabaseAdmin, "admin_audit_log")
-          .select(AUDIT_COLUMNS)
-          .in("after->>reportedUserId", reportedIds)
-          .in("action", REPORT_ACTION_AUDITS),
+        readAllRows((count) =>
+          looseFrom(supabaseAdmin, "user_reports")
+            .select("id, reported_id, status, resolution_notes, reviewed_at", count)
+            .in("reported_id", reportedIds)
+            .neq("status", "dismissed"),
+        ),
+      ),
+      when(reportedIds.length, () =>
+        readAllRows((count) =>
+          looseFrom(supabaseAdmin, "admin_audit_log")
+            .select(AUDIT_COLUMNS, count)
+            .in("after->>reportedUserId", reportedIds)
+            .in("action", REPORT_ACTION_AUDITS),
+        ),
       ),
     ]);
 
@@ -617,8 +690,9 @@ type RestoreOutcome = {
  * Everything Restore reads before it writes (and again after it wrote), as the rule takes it: the report's post, game or
  * reel and every report about it that is not dismissed, the reported user's profile and every report about them that is
  * not dismissed, the audit entries of every moderation action about them (and, for a game or reel, about it), the
- * reported message, and for a hidden reel its owner's guardian controls and parental consent. Any failed read throws
- * RESTORE_READ_FAILED: without every read, Restore cannot tell whose change it would undo.
+ * reported message, and for a hidden reel its owner's guardian controls and parental consent. Every row of each list is
+ * read, page by page (readAllRows). Any failed read, or a list cut short that cannot be read in full, throws
+ * RESTORE_READ_FAILED: without every row of every read, Restore cannot tell whose change it would undo.
  */
 async function readRestoreFacts(admin: unknown, report: ActionReport): Promise<RestoreFacts> {
   const none = Promise.resolve<QueryResult>({ data: null, error: null });
@@ -636,8 +710,8 @@ async function readRestoreFacts(admin: unknown, report: ActionReport): Promise<R
         )
         .eq("id", idOf(t))
         .maybeSingle(),
-      reportsAbout(admin, t, [idOf(t)]),
-      t === "post" ? none : removalsOf(admin, t, [idOf(t)]),
+      readAllRows((count) => reportsAbout(admin, t, [idOf(t)], count)),
+      t === "post" ? none : readAllRows((count) => removalsOf(admin, t, [idOf(t)], count)),
     ]),
   );
   const [content, profile, accountRows, authorAudit, message] = await Promise.all([
@@ -646,15 +720,19 @@ async function readRestoreFacts(admin: unknown, report: ActionReport): Promise<R
       .select("id, suspended_at, suspended_reason, moderation_state")
       .eq("id", report.reported_id)
       .maybeSingle(),
-    looseFrom(admin, "user_reports")
-      .select("id, status, resolution_notes, reviewed_at")
-      .eq("reported_id", report.reported_id)
-      .neq("status", "dismissed"),
+    readAllRows((count) =>
+      looseFrom(admin, "user_reports")
+        .select("id, status, resolution_notes, reviewed_at", count)
+        .eq("reported_id", report.reported_id)
+        .neq("status", "dismissed"),
+    ),
     // Every moderation action on any report about the reported user, with what it wrote (this report's own among them).
-    looseFrom(admin, "admin_audit_log")
-      .select(AUDIT_COLUMNS)
-      .eq("after->>reportedUserId", report.reported_id)
-      .in("action", REPORT_ACTION_AUDITS),
+    readAllRows((count) =>
+      looseFrom(admin, "admin_audit_log")
+        .select(AUDIT_COLUMNS, count)
+        .eq("after->>reportedUserId", report.reported_id)
+        .in("action", REPORT_ACTION_AUDITS),
+    ),
     report.message_id
       ? looseFrom(admin, "messages")
           .select("id, deleted_at")
@@ -662,7 +740,7 @@ async function readRestoreFacts(admin: unknown, report: ActionReport): Promise<R
           .maybeSingle()
       : none,
   ]);
-  // Fail closed: without every read, Restore cannot tell whose change it would undo.
+  // Fail closed: without every row of every read, Restore cannot tell whose change it would undo.
   if ([...content.flat(), profile, accountRows, authorAudit, message].some((r) => r.error)) {
     throw new Error(RESTORE_READ_FAILED);
   }
@@ -753,19 +831,26 @@ async function restoreOwnAction(admin: unknown, report: ActionReport): Promise<R
   let failed = false;
   for (const step of plan.steps) {
     if (step.target === "account") {
-      // Only while suspended_at and moderation_state still hold what was read: a suspension, ban or lift made since is
-      // kept.
-      const res = await looseFrom(admin, "profiles")
-        .update({ suspended_at: null, suspended_reason: null, moderation_state: step.to })
-        .eq("id", report.reported_id)
-        .eq("suspended_at", step.changedAt)
-        .eq("moderation_state", step.state)
-        .select("id");
+      // Clears this report's own suspended_at, and resets a moderation_state this report's own action set (a state it
+      // did not set stays as it is). Only while suspended_at and moderation_state still hold what was read: a
+      // suspension, ban or lift made since is kept.
+      let q = looseFrom(admin, "profiles")
+        .update({
+          ...(step.changedAt !== null ? { suspended_at: null, suspended_reason: null } : {}),
+          ...(step.resetState ? { moderation_state: step.to } : {}),
+        })
+        .eq("id", report.reported_id);
+      q =
+        step.changedAt === null ? q.is("suspended_at", null) : q.eq("suspended_at", step.changedAt);
+      const res = await q.eq("moderation_state", step.state).select("id");
+      // With suspended_at already clear there is no suspension for a superadmin to lift: say what stays as it is.
+      const keptNow = (why: string, state: string) =>
+        step.changedAt === null ? keptState(step.state, state) : keptAccount(step.state, why);
       if (res.error) {
         failed = true;
-        keeps.push(keptAccount(step.state, "lifting it failed"));
+        keeps.push(keptNow("lifting it failed", "resetting it failed"));
       } else if (!rowsOf(res).length) {
-        keeps.push(keptAccount(step.state, RESTORE_KEEPS.account.changedSince));
+        keeps.push(keptNow(RESTORE_KEEPS.account.changedSince, RESTORE_KEEPS_STATE.changedSince));
       } else {
         done.push({
           step,
@@ -833,11 +918,13 @@ async function restoreOwnAction(admin: unknown, report: ActionReport): Promise<R
       const { step } = b;
       let q: LooseQuery;
       if (step.target === "account" && b.put === "change") {
+        // What it cleared goes back: this report's own suspended_at, and the state it reset.
         q = looseFrom(admin, "profiles")
           .update({
-            suspended_at: step.changedAt,
-            suspended_reason: step.reason,
-            moderation_state: step.state,
+            ...(step.changedAt !== null
+              ? { suspended_at: step.changedAt, suspended_reason: step.reason }
+              : {}),
+            ...(step.resetState ? { moderation_state: step.state } : {}),
           })
           .eq("id", report.reported_id)
           .is("suspended_at", null)
@@ -902,12 +989,24 @@ async function restoreOwnAction(admin: unknown, report: ActionReport): Promise<R
   };
 }
 
+/** What a Suspend or Ban wrote on the reported user's profile, as its audit entry records it (moderation-restore.ts). */
+type AccountWrite = {
+  /** The suspended_at it wrote: on an account nobody had restricted, or filled in where it was empty. */
+  suspendedAt?: string;
+  /** The moderation_state it wrote: on an account nobody had restricted, or a suspension (or none) raised to a ban. */
+  moderationState?: string;
+  /** It found the account unrestricted (suspended_at empty, 'active' or 'warned'). */
+  fresh: boolean;
+  /** Its `now`, before it wrote: entries with it record every profile write they made. */
+  actedAt: string;
+};
+
 /**
  * Suspend or Ban: restricts the reported user only where nobody has (suspended_at empty, moderation_state 'active' or
  * 'warned'), so a report owns only a suspension it made. On an account that is already restricted (by a superadmin, for
  * an abusive image upload, or by another report) it keeps that suspension's suspended_at and reason, fills suspended_at
  * only where it is empty (the gates that read only it), raises a suspension to a ban, and never lowers anything. A failed
- * write fails the action. Returns whether it made a new suspension.
+ * write fails the action. Returns what it wrote, which its audit entry records: Restore undoes only that.
  */
 async function restrictAccount(
   admin: unknown,
@@ -915,7 +1014,7 @@ async function restrictAccount(
   action: "suspend" | "ban",
   now: string,
   suspendedReason: string,
-): Promise<boolean> {
+): Promise<AccountWrite> {
   const state = action === "ban" ? "banned" : "suspended";
   const fresh = await looseFrom(admin, "profiles")
     .update({ suspended_at: now, suspended_reason: suspendedReason, moderation_state: state })
@@ -924,13 +1023,17 @@ async function restrictAccount(
     .in("moderation_state", ["active", "warned"])
     .select("id");
   if (fresh.error) throw new Error(fresh.error.message);
-  if (rowsOf(fresh).length) return true;
+  if (rowsOf(fresh).length) {
+    return { suspendedAt: now, moderationState: state, fresh: true, actedAt: now };
+  }
+  const wrote: AccountWrite = { fresh: false, actedAt: now };
   const fill = await looseFrom(admin, "profiles")
     .update({ suspended_at: now, suspended_reason: suspendedReason })
     .eq("id", userId)
     .is("suspended_at", null)
     .select("id");
   if (fill.error) throw new Error(fill.error.message);
+  if (rowsOf(fill).length) wrote.suspendedAt = now;
   const raise = await looseFrom(admin, "profiles")
     .update({ moderation_state: state })
     .eq("id", userId)
@@ -940,7 +1043,8 @@ async function restrictAccount(
     )
     .select("id");
   if (raise.error) throw new Error(raise.error.message);
-  return false;
+  if (rowsOf(raise).length) wrote.moderationState = state;
+  return wrote;
 }
 
 /**
@@ -1002,7 +1106,7 @@ export const applyModerationAction = createServerFn({ method: "POST" })
     const now = new Date().toISOString();
     let summary = "";
     // What the action wrote, recorded in its audit entry so Restore knows this report's own changes.
-    const wrote: { hiddenAt?: string; suspendedAt?: string } = {};
+    const wrote: { hiddenAt?: string } & Partial<AccountWrite> = {};
     const targetId =
       report.subject_type === "game"
         ? report.game_id
@@ -1116,15 +1220,15 @@ export const applyModerationAction = createServerFn({ method: "POST" })
 
     if (data.action === "suspend" || data.action === "ban") {
       const own = data.action === "ban" ? ACTION_SUMMARY.ban : ACTION_SUMMARY.suspend;
-      const fresh = await restrictAccount(
+      const account = await restrictAccount(
         supabaseAdmin,
         report.reported_id,
         data.action,
         now,
         reason ?? `Moderation action: ${data.action}`,
       );
-      if (fresh) wrote.suspendedAt = now;
-      summary = fresh ? own : `${own}${ALREADY_RESTRICTED_NOTE}`;
+      Object.assign(wrote, account);
+      summary = account.fresh ? own : `${own}${ALREADY_RESTRICTED_NOTE}`;
     }
 
     const resolve = () =>
@@ -1160,16 +1264,19 @@ export const applyModerationAction = createServerFn({ method: "POST" })
           summary = ACTION_SUMMARY[target];
           await resolve();
         }
-      } else if ((data.action === "suspend" || data.action === "ban") && !wrote.suspendedAt) {
-        const fresh = await restrictAccount(
+      } else if ((data.action === "suspend" || data.action === "ban") && !wrote.fresh) {
+        // Whatever this second run writes is this report's own too, and is recorded with the first.
+        const again = await restrictAccount(
           supabaseAdmin,
           report.reported_id,
           data.action,
           now,
           reason ?? `Moderation action: ${data.action}`,
         );
-        if (fresh) {
-          wrote.suspendedAt = now;
+        if (again.suspendedAt) wrote.suspendedAt = again.suspendedAt;
+        if (again.moderationState) wrote.moderationState = again.moderationState;
+        if (again.fresh) {
+          wrote.fresh = true;
           summary = data.action === "ban" ? ACTION_SUMMARY.ban : ACTION_SUMMARY.suspend;
           await resolve();
         }

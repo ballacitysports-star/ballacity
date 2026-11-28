@@ -15,6 +15,11 @@
  * Restore changes the report only when it undid something and holds nothing this report owns: a Restore that undoes
  * nothing, or keeps this report's own change for now (a guardian's hold on a reel, another report acted on while it ran),
  * leaves the report's status, notes and reviewed_at as they are, so a later Restore can still undo its own action.
+ *
+ * Suspend and Ban also record the moderation_state they wrote (after.moderationState), whether they found the account
+ * unrestricted (after.fresh), and when they ran (after.actedAt). A superadmin's lift clears suspended_at and leaves
+ * moderation_state, which the database's gates still read; Restore resets that state only when this report's own
+ * action wrote it and nothing else may have written it since (stateOwnership).
  */
 
 /** The summary each moderation action writes at the start of the report's resolution_notes ("<summary> — <reason>"). */
@@ -65,8 +70,11 @@ export const REPORT_ACTION_AUDITS = [
 /** Report statuses that mean a moderator acted on the report (report-status.ts: the Resolved queue). */
 export const ACTED_ON_STATUSES = ["resolved", "actioned"] as const;
 
-/** A profile in these states is restricted, as the database's own gates read it (with suspended_at set). */
+/** A profile in these states is restricted, as the database's own gates read it (with suspended_at set or not). */
 const RESTRICTED_STATES: readonly string[] = ["suspended", "banned"];
+
+/** The audit actions that may write moderation_state to suspended or banned. */
+const RESTRICTING_AUDITS: readonly string[] = ["user.suspend", "user.ban"];
 
 /**
  * Why Restore leaves a change in place:
@@ -113,6 +121,17 @@ export const RESTORE_KEEPS: Record<RestoreTarget, Record<RestoreBlock, string>> 
     changedSince: HIDDEN_SINCE,
   },
 };
+
+/**
+ * Why Restore leaves the reported user's moderation_state 'suspended' or 'banned' once suspended_at is cleared (a
+ * superadmin's lift, or this Restore's lift of a suspended_at this report filled in on an account already banned).
+ */
+export const RESTORE_KEEPS_STATE = {
+  notThisReport: "this report's latest action did not suspend or ban it",
+  unknown: "Restore cannot tell that this report's own Suspend or Ban set it",
+  already: "it was already suspended or banned when this report's action ran",
+  changedSince: "another action may have set it after this report's own Suspend or Ban",
+} as const;
 
 /** Why Restore leaves the reported user's warning in place. */
 export const RESTORE_KEEPS_WARNING = {
@@ -213,8 +232,17 @@ export type ReportAction = {
   action: string;
   /** The hidden_at this action's Remove content wrote; null when it wrote none (or before this was recorded). */
   hiddenAt: string | null;
-  /** The suspended_at this action's Suspend or Ban wrote on an unrestricted account; null otherwise. */
+  /** The suspended_at this action's Suspend or Ban wrote (on an unrestricted account, or filled in); null otherwise. */
   suspendedAt: string | null;
+  /** The moderation_state this action's Suspend or Ban wrote; null when it wrote none (or before this was recorded). */
+  moderationState?: string | null;
+  /** Its Suspend or Ban found the account unrestricted (suspended_at empty, 'active' or 'warned'). */
+  fresh?: boolean;
+  /**
+   * When its Suspend or Ban ran (its `now`, before it wrote); null before this was recorded. An entry with it records
+   * every profile write it made, so one without moderationState wrote none.
+   */
+  actedAt?: string | null;
   /** The summary the action wrote (after.summary), e.g. "Post already hidden"; null when none. */
   summary?: string | null;
   createdAt: string | null;
@@ -236,6 +264,9 @@ export function reportActionFromAudit(row: {
     action: text(row.action) ?? "",
     hiddenAt: text(after.hiddenAt),
     suspendedAt: text(after.suspendedAt),
+    moderationState: text(after.moderationState),
+    fresh: after.fresh === true,
+    actedAt: text(after.actedAt),
     summary: text(after.summary),
     createdAt: text(row.created_at),
   };
@@ -405,6 +436,91 @@ export function ownAccountActions(
   reportId: string,
 ): ReportAction[] {
   return actionsBy(actions, reportId, ["user.suspend", "user.ban"]);
+}
+
+/** When an action ran: its actedAt (before it wrote), else its audit entry's created_at. */
+const ranAt = (a: ReportAction) => a.actedAt ?? a.createdAt;
+
+/**
+ * This report's own latest Suspend or Ban that recorded the moderation_state it wrote, or null when none did (or when
+ * one of them has no time, so the latest cannot be told).
+ */
+export function ownStateWrite(
+  actions: readonly ReportAction[],
+  reportId: string,
+): ReportAction | null {
+  const writes = actionsBy(actions, reportId, RESTRICTING_AUDITS).filter((a) => a.moderationState);
+  const times = writes.map((a) => timestampMicros(ranAt(a)));
+  if (!writes.length || times.some((t) => t === null)) return null;
+  const at = times as number[];
+  return writes[at.indexOf(Math.max(...at))];
+}
+
+/**
+ * Whether an action other than `write` may have written moderation_state at or after `at`: a Suspend or Ban (of any
+ * report, this one included) whose audit entry recorded a state it wrote, or one that does not say (recorded before
+ * this was). An entry that records its writes and wrote no state did not write it. Warn never writes suspended or banned;
+ * Restore writes one back only as it puts back its own report's change (guarded on the state it left), and nothing
+ * else writes moderation_state. Entries are compared by created_at, which comes after their write; one with no time
+ * counts.
+ */
+export function stateWrittenSince(
+  actions: readonly ReportAction[],
+  write: ReportAction,
+  at: string | null,
+): boolean {
+  const from = timestampMicros(at);
+  return actions.some((a) => {
+    if (a === write || !RESTRICTING_AUDITS.includes(a.action)) return false;
+    if (a.actedAt && !a.moderationState) return false;
+    const t = timestampMicros(a.createdAt);
+    return from === null || t === null || t >= from;
+  });
+}
+
+/**
+ * This report's own Suspend or Ban that set the reported user's moderation_state as it is now ('suspended' or
+ * 'banned'), or null: its latest one that recorded a state wrote exactly this state, and no other action may have
+ * written it since (stateWrittenSince). With suspended_at cleared (a superadmin's lift leaves moderation_state as it
+ * was), this is what lets Restore reset the state this report's own action left, and nothing else.
+ */
+export function stateOwnership(
+  actions: readonly ReportAction[],
+  reportId: string,
+  moderationState: string,
+): ReportAction | null {
+  if (!RESTRICTED_STATES.includes(moderationState)) return null;
+  const write = ownStateWrite(actions, reportId);
+  if (!write || write.moderationState !== moderationState) return null;
+  return stateWrittenSince(actions, write, ranAt(write)) ? null : write;
+}
+
+/** Why Restore leaves moderation_state suspended or banned once suspended_at is clear (RESTORE_KEEPS_STATE). */
+export function stateKeptReason(input: {
+  resolutionNotes: string | null;
+  actions: readonly ReportAction[];
+  reportId: string;
+}): string {
+  const own = actionsBy(input.actions, input.reportId, RESTRICTING_AUDITS);
+  if (own.some((a) => a.moderationState)) return RESTORE_KEEPS_STATE.changedSince;
+  if (own.some((a) => a.actedAt)) return RESTORE_KEEPS_STATE.already;
+  if (own.length || notesClaimAccountAction(input.resolutionNotes)) {
+    return RESTORE_KEEPS_STATE.unknown;
+  }
+  return RESTORE_KEEPS_STATE.notThisReport;
+}
+
+/**
+ * When the other reports about the account start to count (accountBlockers' `since`): the earliest time of the actions
+ * this report owns the account by (the one that wrote suspended_at, the one that set moderation_state), when every one
+ * of them found the account unrestricted; whatever an older report did had been lifted by then. Otherwise null, and
+ * every other report counts, however old (also for an older report, owned by its notes).
+ */
+function ownedSince(owning: readonly ReportAction[]): string | null {
+  const times = owning.map((a) => timestampMicros(ranAt(a)));
+  return owning.length > 0 && owning.every((a) => a.fresh) && times.every((t) => t !== null)
+    ? ranAt(owning[times.indexOf(Math.min(...(times as number[])))])
+    : null;
 }
 
 /**
@@ -584,14 +700,19 @@ export type RestoreFacts = {
 export type RestoreStep =
   | {
       target: "account";
-      /** moderation_state as read: 'banned' lifts a ban, anything else a suspension. */
+      /** moderation_state as read: resetting 'banned' lifts a ban, anything else a suspension. */
       state: string;
-      changedAt: string;
+      /** The suspended_at it clears (this report's own); null when suspended_at is already clear (a state reset only). */
+      changedAt: string | null;
       reason: string | null;
-      /** Back to 'warned' while another report's warning stands, else 'active'. */
-      to: "active" | "warned";
-      /** The suspended_at this report's own Suspend or Ban recorded (accountBlockers' `since`); null when owned by notes. */
+      /** Whether it resets moderation_state: only one this report's own action set (stateOwnership), or by notes. */
+      resetState: boolean;
+      /** The state after: 'warned' while another report's warning stands, else 'active'; the state as read otherwise. */
+      to: string;
+      /** accountBlockers' `since` (ownedSince); null when every other report counts. */
       since: string | null;
+      /** When suspended_at is cleared and a restricted state this report did not set stays: why (RESTORE_KEEPS_STATE). */
+      stateStays: string | null;
     }
   | { target: "warning" }
   | { target: ContentTarget; changedAt: string; hostHidden: boolean };
@@ -622,15 +743,16 @@ export function keptAccount(moderationState: string, why: string): RestoreKept {
 }
 
 /**
- * The account Restore keeps when its suspended_at is already cleared but moderation_state still says suspended or banned
- * (a superadmin's lift leaves moderation_state as it was): no screen lifts what is left, so the sentence names none.
+ * The account Restore keeps when its suspended_at is cleared but moderation_state still says suspended or banned (a
+ * superadmin's lift leaves moderation_state as it was), and why (RESTORE_KEEPS_STATE): no screen resets what is left,
+ * so the sentence names none.
  */
-export function keptState(moderationState: string): RestoreKept {
+export function keptState(moderationState: string, why: string): RestoreKept {
   const state = moderationState === "banned" ? "banned" : "suspended";
   return {
     target: "account",
     state,
-    why: `its suspension was lifted already, but its moderation state is still ${state}, and Restore does not change that`,
+    why: `its suspension is lifted, but its moderation state is still ${state}, and ${why}`,
     screen: false,
   };
 }
@@ -642,9 +764,12 @@ export function keptWarning(why: string): RestoreKept {
 
 /**
  * What Restore would do with these facts, before any write:
- * - the account's suspension or ban is lifted only when this report owns it and no other report keeps it (a lift clears
- *   suspended_at and suspended_reason, and sets moderation_state to 'active', or back to 'warned' while another report's
- *   warning stands); with suspended_at cleared but moderation_state still suspended or banned, nothing is lifted;
+ * - the account: a suspended_at that is not this report's own stays, and so does the moderation_state with it; one this
+ *   report owns is cleared (with suspended_reason); moderation_state is set to 'active' (or back to 'warned' while another
+ *   report's warning stands) only when this report's own action set it (stateOwnership; for a report acted on before
+ *   that was recorded, its notes, as before), also once a superadmin cleared suspended_at; and only while no other report
+ *   keeps it (accountBlockers, from ownedSince), or Restore is refused. A suspended_at this report filled in on an
+ *   account already banned is cleared, and the ban state stays (`stateStays`);
  * - the warning is cleared only when this report issued it and no other report did;
  * - the report's game, reel or post is unhidden only when this report owns the hide and no other report keeps it, and a
  *   reel only while its owner's guardian has not made their media private and no parental consent of theirs is
@@ -659,40 +784,68 @@ export function planRestore(f: RestoreFacts): RestorePlan {
   const { account } = f;
   if (account) {
     const state = account.moderationState;
+    const suspendedAt = account.suspendedAt;
     const otherWarnings = otherWarningReports(f.accountReports, f.actions, f.reportId);
-    let lifting = false;
-    if (account.suspendedAt === null && RESTRICTED_STATES.includes(state)) {
-      keeps.push(keptState(state));
-    } else if (account.suspendedAt !== null) {
-      const base = {
+    const restricted = RESTRICTED_STATES.includes(state);
+    const base = {
+      resolutionNotes: f.resolutionNotes,
+      reviewedAt: f.reviewedAt,
+      suspendedAt,
+      ownSuspensions: ownSuspensions(f.actions, f.reportId),
+    };
+    const suspension = suspensionOwnership(base);
+    const stateStays = () =>
+      stateKeptReason({
         resolutionNotes: f.resolutionNotes,
-        reviewedAt: f.reviewedAt,
-        suspendedAt: account.suspendedAt,
-        ownSuspensions: ownSuspensions(f.actions, f.reportId),
-      };
-      const since = suspensionOwnership(base) === "audit" ? account.suspendedAt : null;
-      const by = accountBlockers(f.accountReports, f.actions, f.reportId, since);
-      const block = accountRestoreBlocker({
-        ...base,
-        ownAccountActions: ownAccountActions(f.actions, f.reportId),
-        otherReports: by.length,
+        actions: f.actions,
+        reportId: f.reportId,
       });
-      if (block === "otherReport") {
-        refusals.push({ ...keptAccount(state, RESTORE_KEEPS.account[block]), by });
-      } else if (block) keeps.push(keptAccount(state, RESTORE_KEEPS.account[block]));
-      else {
-        lifting = true;
-        steps.push({
-          target: "account",
-          state,
-          changedAt: account.suspendedAt,
-          reason: account.suspendedReason ?? null,
-          to: otherWarnings > 0 ? "warned" : "active",
-          since,
-        });
+    let resetting = false;
+    if (suspendedAt !== null && !suspension) {
+      // Not this report's suspension: everything stays, its moderation_state too.
+      const block =
+        accountRestoreBlocker({
+          ...base,
+          ownAccountActions: ownAccountActions(f.actions, f.reportId),
+          otherReports: 0,
+        }) ?? "notThisReport";
+      keeps.push(keptAccount(state, RESTORE_KEEPS.account[block]));
+    } else {
+      const stateWrite =
+        suspension === "notes" ? null : stateOwnership(f.actions, f.reportId, state);
+      const resetState = suspension === "notes" || stateWrite !== null;
+      if (suspendedAt === null && !resetState) {
+        if (restricted) keeps.push(keptState(state, stateStays()));
+      } else {
+        // This report owns the suspension, its moderation state, or both.
+        const at = timestampMicros(suspendedAt);
+        const since = ownedSince([
+          ...(suspension === "audit"
+            ? ownAccountActions(f.actions, f.reportId).filter(
+                (a) => at !== null && timestampMicros(a.suspendedAt) === at,
+              )
+            : []),
+          ...(stateWrite ? [stateWrite] : []),
+        ]);
+        const by = accountBlockers(f.accountReports, f.actions, f.reportId, since);
+        if (by.length) {
+          refusals.push({ ...keptAccount(state, RESTORE_KEEPS.account.otherReport), by });
+        } else {
+          resetting = resetState;
+          steps.push({
+            target: "account",
+            state,
+            changedAt: suspendedAt,
+            reason: account.suspendedReason ?? null,
+            resetState,
+            to: !resetState ? state : otherWarnings > 0 ? "warned" : "active",
+            since,
+            stateStays: !resetState && restricted ? stateStays() : null,
+          });
+        }
       }
     }
-    if (!lifting && state === "warned") {
+    if (!resetting && state === "warned") {
       const block = warningRestoreBlocker({
         resolutionNotes: f.resolutionNotes,
         ownWarnings: ownWarnings(f.actions, f.reportId),
@@ -759,7 +912,7 @@ export function keptSentence(k: RestoreKept): string {
 /** What one write undid, in the summary's words. */
 export function undoneLabel(step: RestoreStep): string {
   if (step.target === "account")
-    return step.state === "banned" ? "ban lifted" : "suspension lifted";
+    return step.resetState && step.state === "banned" ? "ban lifted" : "suspension lifted";
   if (step.target === "warning") return "warning cleared";
   // The host's own hide keeps the game hidden: only the moderators' hide was lifted.
   if (step.target === "game" && step.hostHidden) return "moderators' hide on the game lifted";
@@ -771,11 +924,15 @@ export function hostHideStays(): RestoreKept {
   return { target: "game", state: "hidden", why: HOST_HIDE_STAYS, screen: false };
 }
 
-/** What else stays once a step succeeded: the warning another report issued, the host's own hide on a game. */
+/**
+ * What else stays once a step succeeded: the warning another report issued, a ban state this report did not set, the
+ * host's own hide on a game.
+ */
 export function keptAfter(step: RestoreStep): RestoreKept[] {
-  if (step.target === "account" && step.to === "warned") {
+  if (step.target === "account" && step.resetState && step.to === "warned") {
     return [keptWarning(RESTORE_KEEPS_WARNING.otherReport)];
   }
+  if (step.target === "account" && step.stateStays) return [keptState(step.state, step.stateStays)];
   if (step.target === "game" && step.hostHidden) return [hostHideStays()];
   return [];
 }
@@ -802,7 +959,7 @@ export function stepsToPutBack(done: readonly RestoreStep[], f: RestoreFacts): P
       const by = accountBlockers(f.accountReports, f.actions, f.reportId, step.since);
       const warned = warningBlockers(f.accountReports, f.actions, f.reportId);
       if (by.length) out.push({ step, put: "change", by });
-      else if (step.to === "active" && warned.length)
+      else if (step.resetState && step.to === "active" && warned.length)
         out.push({ step, put: "warning", by: warned });
     } else if (step.target === "warning") {
       const by = warningBlockers(f.accountReports, f.actions, f.reportId);
@@ -829,7 +986,13 @@ export function keptPutBack(b: PutBack, why?: string): RestoreKept {
     return { ...keptWarning(why ?? RESTORE_KEEPS_WARNING.otherReport), ...own };
   }
   if (b.step.target === "account") {
-    return { ...keptAccount(b.step.state, why ?? RESTORE_KEEPS.account.otherReport), ...own };
+    // A state reset put back has no suspension for a superadmin to lift.
+    const screen = b.step.changedAt === null ? { screen: false } : {};
+    return {
+      ...keptAccount(b.step.state, why ?? RESTORE_KEEPS.account.otherReport),
+      ...own,
+      ...screen,
+    };
   }
   return {
     target: b.step.target,

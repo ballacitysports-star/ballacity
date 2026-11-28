@@ -28,7 +28,7 @@ export const reactStart = {
 };
 
 export type Row = Record<string, unknown>;
-type Filter = [kind: "eq" | "neq" | "is" | "in", column: string, value: unknown];
+type Filter = [kind: "eq" | "neq" | "is" | "in" | "gt", column: string, value: unknown];
 type Write = { table: string; set: Row; filters: Filter[] };
 
 export const h = (() => {
@@ -39,12 +39,19 @@ export const h = (() => {
     beforeWrite: null as null | ((table: string) => void),
     failWrite: null as null | ((table: string) => boolean),
     failRead: null as null | ((table: string) => boolean),
+    /** PostgREST's max-rows: a read sends at most this many rows (its exact count still says how many matched). */
+    maxRows: null as null | number,
+    /** Every read, with its table and filters: what the tests check paging by. */
+    reads: [] as { table: string; filters: unknown[] }[],
   };
   return {
     ...state,
-    // The audit log, as logAdminAction writes it: the actions read their own entries back.
+    // The audit log, as logAdminAction writes it: the actions read their own entries back. Ids sort in the order the
+    // entries were written, as a list is paged by id.
     audit: async (_admin: unknown, actorId: string, entry: Record<string, unknown>) => {
-      (h.db.admin_audit_log ??= []).push({
+      const log = (h.db.admin_audit_log ??= []);
+      log.push({
+        id: `audit-${String(log.length + 1).padStart(6, "0")}`,
         actor_id: actorId,
         action: entry.action,
         target_type: entry.targetType,
@@ -86,6 +93,7 @@ const matches = (row: Row, filters: Filter[]) =>
     if (kind === "eq") return v !== null && same(v, val);
     if (kind === "neq") return v !== null && !same(v, val);
     if (kind === "is") return v === val;
+    if (kind === "gt") return v !== null && String(v) > String(val);
     return (val as unknown[]).some((x) => v !== null && same(v, x));
   });
 /** sync_listing_hidden on hosted_games: a write of hidden_at is the moderators' hide; hidden_at combines both. */
@@ -105,6 +113,9 @@ export const supabaseAdmin = {
     let op: "select" | "update" | "insert" = "select";
     let set: Row = {};
     let returning = false;
+    let counted = false;
+    let orderBy: { column: string; ascending: boolean } | null = null;
+    let limit: number | null = null;
     const filters: Filter[] = [];
     const run = async (single: boolean) => {
       const rows = (h.db[table] ??= []);
@@ -113,9 +124,26 @@ export const supabaseAdmin = {
         return { data: null, error: null };
       }
       if (op === "select") {
+        h.reads.push({ table, filters: [...filters] });
         if (h.failRead?.(table)) return { data: null, error: { message: "read failed" } };
-        const found = rows.filter((r) => matches(r, filters)).map((r) => structuredClone(r));
-        return { data: single ? (found[0] ?? null) : found, error: null };
+        let found = rows.filter((r) => matches(r, filters)).map((r) => structuredClone(r));
+        const count = found.length;
+        if (orderBy) {
+          const { column, ascending } = orderBy;
+          const sign = ascending ? 1 : -1;
+          // Stable: rows that tie keep the order they were written in.
+          found.sort((a, b) => {
+            const [x, y] = [String(a[column]), String(b[column])];
+            return x < y ? -sign : x > y ? sign : 0;
+          });
+        }
+        const cap = Math.min(limit ?? Infinity, h.maxRows ?? Infinity);
+        if (!single) found = found.slice(0, cap);
+        return {
+          data: single ? (found[0] ?? null) : found,
+          error: null,
+          ...(counted ? { count } : {}),
+        };
       }
       h.beforeWrite?.(table);
       h.writes.push({ table, set, filters: [...filters] });
@@ -129,8 +157,9 @@ export const supabaseAdmin = {
       return { data: returning ? hit.map((r) => ({ id: r.id })) : null, error: null };
     };
     const q = {
-      select() {
+      select(_columns?: string, options?: { count?: string }) {
         if (op === "update") returning = true;
+        if (options?.count === "exact") counted = true;
         return q;
       },
       update(values: Row) {
@@ -159,8 +188,18 @@ export const supabaseAdmin = {
         filters.push(["in", col, vals]);
         return q;
       },
-      order: () => q,
-      limit: () => q,
+      gt(col: string, val: unknown) {
+        filters.push(["gt", col, val]);
+        return q;
+      },
+      order(column: string, options?: { ascending?: boolean }) {
+        orderBy = { column, ascending: options?.ascending !== false };
+        return q;
+      },
+      limit(n: number) {
+        limit = n;
+        return q;
+      },
       maybeSingle: () => run(true),
       then(resolve: (r: unknown) => unknown, reject?: (e: unknown) => unknown) {
         return run(false).then(resolve, reject);
@@ -237,4 +276,6 @@ export function resetDb() {
   h.beforeWrite = null;
   h.failWrite = null;
   h.failRead = null;
+  h.maxRows = null;
+  h.reads = [];
 }

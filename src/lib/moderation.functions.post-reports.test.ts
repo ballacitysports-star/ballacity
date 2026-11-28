@@ -34,7 +34,11 @@ vi.mock("@tanstack/react-start", () => ({
 }));
 vi.mock("@/integrations/supabase/auth-middleware", () => ({ requireSupabaseAuth: {} }));
 
-type Result = { data: unknown; error: { code?: string; message?: string } | null };
+type Result = {
+  data: unknown;
+  error: { code?: string; message?: string } | null;
+  count?: number | null;
+};
 type Call = { table: string; ops: [string, ...unknown[]][] };
 
 const h = vi.hoisted(() => ({
@@ -61,6 +65,7 @@ vi.mock("@/integrations/supabase/client.server", () => {
         "select",
         "eq",
         "neq",
+        "gt",
         "is",
         "in",
         "like",
@@ -82,8 +87,15 @@ vi.mock("@/integrations/supabase/client.server", () => {
           data: Array.isArray(r.data) ? (r.data[0] ?? null) : r.data,
         });
       };
+      // A read with { count: "exact" } is told how many rows it matched: all it got, unless the answer says more.
+      const counted = (r: Result): Result => {
+        const select = call.ops.find((o) => o[0] === "select");
+        const wantsCount = (select?.[2] as { count?: string } | undefined)?.count === "exact";
+        if (!wantsCount || "count" in r) return r;
+        return { ...r, count: Array.isArray(r.data) ? r.data.length : r.data ? 1 : 0 };
+      };
       q.then = (resolve: (r: Result) => unknown, reject?: (e: unknown) => unknown) =>
-        Promise.resolve(answer(table)).then(resolve, reject);
+        Promise.resolve(counted(answer(table))).then(resolve, reject);
       return q;
     },
   };
@@ -100,6 +112,7 @@ import { postBodyMd5, postEditedSinceReport } from "@/lib/post-fingerprint.serve
 import {
   RESTORE_CHECK_FAILED,
   RESTORE_KEEPS,
+  RESTORE_KEEPS_STATE,
   RESTORE_KEEPS_WARNING,
   RESTORE_LEFT_AS_IS,
   RESTORE_LEFT_REPORT,
@@ -120,7 +133,7 @@ const ACCOUNT = RESTORE_KEEPS.account;
 /** The sentences the summary and the card use for what Restore keeps. */
 const keptPostSentence = (why: string) => keptSentence({ target: "post", state: "hidden", why });
 const keptAccountSentence = (state: string, why: string) => keptSentence(keptAccount(state, why));
-const keptStateSentence = (state: string) => keptSentence(keptState(state));
+const keptStateSentence = (state: string, why: string) => keptSentence(keptState(state, why));
 const keptWarningSentence = (why: string) => keptSentence(keptWarning(why));
 /** What the card says while another report keeps this report's own hide: Restore would change nothing. */
 const REFUSED_ON_CARD =
@@ -175,6 +188,27 @@ const auditRow = (
   after: { summary: "x", reportedUserId: "author", ...after },
   created_at: createdAt,
 });
+
+/** A paged list read's last two steps (moderation.functions.ts readAllRows): id order, one page of rows. */
+const PAGE = [
+  ["order", "id", { ascending: true }],
+  ["limit", 1000],
+];
+const COUNT = { count: "exact" };
+
+/** The audit entry a Suspend or Ban writes on an account nobody had restricted (fresh). */
+const freshRestrict = (reportId: string, at: string, action = "user.ban") =>
+  auditRow(
+    reportId,
+    action,
+    {
+      suspendedAt: at,
+      moderationState: action === "user.ban" ? "banned" : "suspended",
+      fresh: true,
+      actedAt: at,
+    },
+    at,
+  );
 
 const selectsOf = (table: string) =>
   h.calls
@@ -299,17 +333,20 @@ describe("listReports with post reports", () => {
     h.answers.posts = [{ data: [visiblePost(T_MINE)], error: null }];
     const out = await listReports({ data: { status: "new", subjectType: "post" } });
     const others = h.calls.filter((c) => c.table === "user_reports")[1];
+    // every row, page by page, each page counted (readAllRows)
     expect(others.ops).toEqual([
-      ["select", "id, post_id, status, resolution_notes"],
+      ["select", "id, post_id, status, resolution_notes", COUNT],
       ["in", "post_id", ["post-1"]],
       ["neq", "status", "dismissed"],
+      ...PAGE,
     ]);
     const audit = h.calls.find((c) => c.table === "admin_audit_log");
     expect(audit?.ops).toEqual([
-      ["select", "action, before, after, created_at"],
+      ["select", "id, action, before, after, created_at", COUNT],
       ["eq", "action", "content.remove"],
       ["eq", "target_type", "post"],
       ["in", "target_id", ["post-1"]],
+      ...PAGE,
     ]);
     expect(out.reports[0].restoreKeeps).toEqual([REFUSED_ON_CARD]);
   });
@@ -405,6 +442,46 @@ describe("listReports with post reports", () => {
     h.answers.posts = [{ data: [visiblePost(null)], error: null }];
     const visible = await listReports({ data: { status: "all", subjectType: "post" } });
     expect(visible.reports[0].restoreKeeps).toEqual([]);
+  });
+
+  it("says it could not check when a list it reads was cut short and the rest cannot be read, and reads on when it can", async () => {
+    const r = mine();
+    const cut = {
+      data: [
+        {
+          id: "aaaaaaaa-0000-4000-8000-000000000001",
+          post_id: "post-1",
+          status: "new",
+          resolution_notes: null,
+        },
+      ],
+      error: null,
+      count: 2,
+    };
+    for (const [next, keeps] of [
+      // the rest of the post's reports never comes
+      [{ data: [], error: null, count: 1 }, [RESTORE_CHECK_FAILED]],
+      // the rest comes on the next page: a resolved report that keeps this report's own hide
+      [
+        {
+          data: [{ id: OTHER_ID, post_id: "post-1", status: "resolved", resolution_notes: "dup" }],
+          error: null,
+          count: 1,
+        },
+        [REFUSED_ON_CARD],
+      ],
+    ] as const) {
+      h.calls = [];
+      // the queue's list, the post's reports (cut short), the author's reports, then the post's next page
+      h.answers.user_reports = [{ data: [r], error: null }, cut, { data: [], error: null }, next];
+      h.answers.posts = [{ data: [visiblePost(T_MINE)], error: null }];
+      h.answers.admin_audit_log = [{ data: [], error: null }];
+      const out = await listReports({ data: { status: "all", subjectType: "post" } });
+      expect(out.reports[0].restoreKeeps).toEqual(keeps);
+      expect(
+        h.calls.filter((c) => c.ops.some((o) => o[0] === "gt" && o[2] === cut.data[0].id)),
+      ).toHaveLength(1);
+    }
   });
 
   it("tells a moderator before Restore when the post was hidden again after this report hid it", async () => {
@@ -610,7 +687,13 @@ describe("applyModerationAction on a post report", () => {
       expect(updatesOf("user_reports")[0].set).toMatchObject({ reviewed_at: set.suspended_at });
       expect(auditCall()).toMatchObject({
         action: "user.ban",
-        after: { summary: "Account banned", suspendedAt: set.suspended_at },
+        after: {
+          summary: "Account banned",
+          suspendedAt: set.suspended_at,
+          moderationState: "banned",
+          fresh: true,
+          actedAt: set.suspended_at,
+        },
       });
     });
 
@@ -649,9 +732,30 @@ describe("applyModerationAction on a post report", () => {
         ["in", "moderation_state", ["active", "warned", "suspended"]],
         ["select", "id"],
       ]);
+      // it wrote the ban state (raised), not the suspension: Restore may undo only that
       expect(auditCall().after).toEqual({
         summary: "Account banned (it was already restricted)",
         reportedUserId: "author",
+        moderationState: "banned",
+        fresh: false,
+        actedAt: expect.any(String),
+      });
+    });
+
+    it("Ban on an author still banned with suspended_at cleared fills it in, and records that it wrote it", async () => {
+      // a superadmin's Restore account cleared suspended_at and left 'banned'
+      h.answers.user_reports = [{ data: [report()], error: null }];
+      h.answers.profiles = [NONE, ok(), NONE];
+      const out = await act("ban");
+      expect(out.summary).toBe("Account banned (it was already restricted)");
+      const filled = (writesTo("profiles")[1].ops[0][1] as { suspended_at: string }).suspended_at;
+      // its own suspended_at, which its Restore may lift; not the ban state, which was there before
+      expect(auditCall().after).toEqual({
+        summary: "Account banned (it was already restricted)",
+        reportedUserId: "author",
+        suspendedAt: filled,
+        fresh: false,
+        actedAt: filled,
       });
     });
 
@@ -662,6 +766,13 @@ describe("applyModerationAction on a post report", () => {
       expect(out.summary).toBe("Account suspended (it was already restricted)");
       const raise = writesTo("profiles")[2].ops;
       expect(raise).toContainEqual(["in", "moderation_state", ["active", "warned"]]);
+      // it wrote nothing, and says so
+      expect(auditCall().after).toEqual({
+        summary: "Account suspended (it was already restricted)",
+        reportedUserId: "author",
+        fresh: false,
+        actedAt: expect.any(String),
+      });
     });
 
     it("Suspend or Ban fails without resolving the report when a write fails", async () => {
@@ -810,20 +921,24 @@ describe("applyModerationAction on a post report", () => {
       h.answers.posts = [hiddenAt(null)];
       await act("restore");
       const [, postReads, accountReads] = h.calls.filter((c) => c.table === "user_reports");
+      // every row of each list, page by page, each page counted (readAllRows)
       expect(postReads.ops).toEqual([
-        ["select", "id, post_id, status, resolution_notes"],
+        ["select", "id, post_id, status, resolution_notes", COUNT],
         ["in", "post_id", ["post-1"]],
         ["neq", "status", "dismissed"],
+        ...PAGE,
       ]);
       expect(accountReads.ops).toEqual([
-        ["select", "id, status, resolution_notes, reviewed_at"],
+        ["select", "id, status, resolution_notes, reviewed_at", COUNT],
         ["eq", "reported_id", "author"],
         ["neq", "status", "dismissed"],
+        ...PAGE,
       ]);
       expect(h.calls.find((c) => c.table === "admin_audit_log")?.ops).toEqual([
-        ["select", "action, before, after, created_at"],
+        ["select", "id, action, before, after, created_at", COUNT],
         ["eq", "after->>reportedUserId", "author"],
         ["in", "action", ["content.remove", "user.suspend", "user.ban", "user.warn"]],
+        ...PAGE,
       ]);
       expect(selectsOf("profiles")[0]).toBe("id, suspended_at, suspended_reason, moderation_state");
     });
@@ -931,7 +1046,7 @@ describe("applyModerationAction on a post report", () => {
           [row(OTHER_ID, "escalated", "Account banned (it was already restricted) — x")],
         );
         h.answers.profiles = [author(T_MINE, "banned")];
-        h.answers.admin_audit_log = [ok([auditRow(r.id, "user.ban", { suspendedAt: T_MINE })])];
+        h.answers.admin_audit_log = [ok([freshRestrict(r.id, T_MINE)])];
         await expect(act("restore")).rejects.toThrow(
           restoreRefusal([{ ...keptAccount("banned", ACCOUNT.otherReport), by: [OTHER_ID] }]),
         );
@@ -958,7 +1073,7 @@ describe("applyModerationAction on a post report", () => {
         h.answers.profiles = [author(T_MINE, "suspended")];
         h.answers.admin_audit_log = [
           ok([
-            auditRow(r.id, "user.suspend", { suspendedAt: T_MINE }),
+            freshRestrict(r.id, T_MINE, "user.suspend"),
             auditRow(OTHER_ID, "user.ban", {}, T_LATER),
           ]),
         ];
@@ -1034,7 +1149,7 @@ describe("applyModerationAction on a post report", () => {
         h.answers.admin_audit_log = [
           ok([
             auditRow(r.id, "content.remove", { hiddenAt: T_MINE }),
-            auditRow(r.id, "user.ban", { suspendedAt: T_LATER }, T_LATER),
+            freshRestrict(r.id, T_LATER),
           ]),
         ];
         expect((await act("restore")).summary).toBe("Ban lifted, post unhidden.");
@@ -1047,7 +1162,7 @@ describe("applyModerationAction on a post report", () => {
         h.answers.posts = [hiddenAt(T_LATER), ok()];
         h.answers.admin_audit_log = [
           ok([
-            auditRow(r.id, "user.ban", { suspendedAt: T_MINE }),
+            freshRestrict(r.id, T_MINE),
             auditRow(r.id, "content.remove", { hiddenAt: T_LATER }, T_LATER),
           ]),
         ];
@@ -1232,7 +1347,7 @@ describe("applyModerationAction on a post report", () => {
           [row(OTHER_ID, "resolved", "Account banned — months ago", T_EARLIER)],
         );
         h.answers.profiles = [author(T_MINE, "banned"), ok()];
-        h.answers.admin_audit_log = [ok([auditRow(r.id, "user.ban", { suspendedAt: T_MINE })])];
+        h.answers.admin_audit_log = [ok([freshRestrict(r.id, T_MINE)])];
         expect((await act("restore")).summary).toBe("Ban lifted.");
       });
 
@@ -1274,12 +1389,13 @@ describe("applyModerationAction on a post report", () => {
         }
       });
 
-      it("keeps a ban whose suspension a superadmin lifted (still 'banned', suspended_at cleared), and names no screen", async () => {
+      it("keeps a ban whose suspension a superadmin lifted when only its notes claim it (still 'banned'), and names no screen", async () => {
         h.answers.user_reports = reports(banned());
         h.answers.profiles = [author(null, "banned")];
         const out = await act("restore");
         expect(writesTo("profiles")).toEqual([]);
-        expect(out.summary).toBe(noOp(keptStateSentence("banned")));
+        expect(out.summary).toBe(noOp(keptStateSentence("banned", RESTORE_KEEPS_STATE.unknown)));
+        expect(out.summary).not.toMatch(/superadmin|Restore account/);
       });
 
       it("keeps a ban or lift made between its read and its write", async () => {
@@ -1361,6 +1477,30 @@ describe("applyModerationAction on a post report", () => {
       });
     });
 
+    it("changes nothing when a list is cut short and the rest cannot be read, or a page has no count", async () => {
+      const page = (rows: unknown[], count: number | null) => ({ data: rows, error: null, count });
+      const banned = (over: Record<string, unknown> = {}) =>
+        mine({ resolution_notes: "Account banned — abuse", ...over });
+      for (const answers of [
+        // the server says more rows match, then sends none
+        [page([{ id: "a-1", ...freshRestrict(MINE_ID, T_MINE) }], 2), page([], 1)],
+        // a page without a count
+        [page([], null)],
+        // a cut-short page whose last row has no id to read on from
+        [page([freshRestrict(MINE_ID, T_MINE)], 2)],
+      ]) {
+        h.calls = [];
+        h.audit.mockClear();
+        h.answers.user_reports = reports(banned());
+        h.answers.profiles = [author(T_MINE, "banned"), ok()];
+        h.answers.posts = [hiddenAt(null)];
+        h.answers.admin_audit_log = [...answers] as Result[];
+        await expect(act("restore")).rejects.toThrow(RESTORE_READ_FAILED);
+        expect(anyWrites()).toEqual([]);
+        expect(h.audit).not.toHaveBeenCalled();
+      }
+    });
+
     describe("changes nothing when a read fails (fail closed)", () => {
       const READS = [
         ["the post", "posts", 0],
@@ -1429,10 +1569,15 @@ describe("applyModerationAction on a post report", () => {
       ["in", "moderation_state", ["active", "warned"]],
       ["select", "id"],
     ]);
+    // it records what it wrote, as on a post report: Restore undoes only that
+    const at = (writesTo("profiles")[0].ops[0][1] as { suspended_at: string }).suspended_at;
     expect(auditCall().after).toEqual({
       summary: "Account banned",
       reportedUserId: "author",
-      suspendedAt: expect.any(String),
+      suspendedAt: at,
+      moderationState: "banned",
+      fresh: true,
+      actedAt: at,
     });
   });
 

@@ -8,6 +8,7 @@ import {
   MESSAGE_STAYS_REMOVED,
   RESTORE_CHECK_FAILED,
   RESTORE_KEEPS,
+  RESTORE_KEEPS_STATE,
   RESTORE_KEEPS_WARNING,
   keptAccount,
   keptSentence,
@@ -127,9 +128,9 @@ describe("RestoreKeeps (moderation queue card)", () => {
       expect(kept()).toEqual([stays("banned", RESTORE_KEEPS.account.notThisReport)]);
     });
 
-    it("names no screen once a superadmin lifted the suspension but left the state", () => {
+    it("names no screen once a superadmin lifted the suspension but left a state Restore cannot tell this report set", () => {
       card(facts({ resolutionNotes: "Account banned", ...banned(null) }));
-      expect(kept()).toEqual([keptSentence(keptState("banned"))]);
+      expect(kept()).toEqual([keptSentence(keptState("banned", RESTORE_KEEPS_STATE.unknown))]);
       expect(kept()[0]).not.toMatch(/superadmin/);
     });
 

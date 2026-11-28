@@ -33,6 +33,7 @@ import {
   MESSAGE_STAYS_REMOVED,
   RESTORE_CHECK_FAILED,
   RESTORE_KEEPS,
+  RESTORE_KEEPS_STATE,
   RESTORE_KEEPS_WARNING,
   RESTORE_LEFT_AS_IS,
   RESTORE_LEFT_REPORT,
@@ -214,13 +215,15 @@ describe("Restore on an account (a suspension or ban)", () => {
     expect(out.summary).toBe(left(`Nothing undone. ${accountStays("banned", WHO.changedSince)}`));
   });
 
-  it("leaves moderation_state as it is once a superadmin lifted only the suspension, and names no screen", async () => {
+  it("leaves moderation_state as it is once a superadmin lifted only the suspension, when only its notes claim the ban, and names no screen", async () => {
     h.db.user_reports = [report({ resolution_notes: "Account banned — abuse" })];
     h.db.profiles = [author({ moderation_state: "banned" })];
     const out = await restore();
     expect(writesTo("profiles")).toEqual([]);
     expect(profileNow()?.moderation_state).toBe("banned");
-    expect(out.summary).toBe(left(`Nothing undone. ${keptSentence(keptState("banned"))}`));
+    expect(out.summary).toBe(
+      left(`Nothing undone. ${keptSentence(keptState("banned", RESTORE_KEEPS_STATE.unknown))}`),
+    );
     expect(out.summary).not.toContain("superadmin");
   });
 
@@ -332,9 +335,13 @@ describe("Suspend, Ban and Warn, on any report type", () => {
       suspended_reason: "Abusive image upload",
       moderation_state: "banned",
     });
+    // it raised the state to a ban, and records that (not the suspension, which was there before)
     expect(audits()[0].after).toEqual({
       summary: "Account banned (it was already restricted)",
       reportedUserId: "author",
+      moderationState: "banned",
+      fresh: false,
+      actedAt: new Date(T_LATER).toISOString(),
     });
     const kept = await restore();
     expect(writesTo("profiles").filter((w) => w.set.suspended_at === null)).toEqual([]);

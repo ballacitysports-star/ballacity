@@ -98,15 +98,21 @@ it applies to accounts, games, reels and messages. For a post report:
   restricted)". **Warn** never lowers a suspension or ban to a warning. If a write fails, the action fails and the
   report is not resolved. Suspend, Ban and Warn do the same on every report type.
 - Each of these records what it wrote in its audit entry: Remove content the `hidden_at` it wrote
-  (`after.hiddenAt`), Suspend or Ban the `suspended_at` it wrote on an account nobody had restricted
-  (`after.suspendedAt`). That is how Restore knows this report's own changes, whatever happened to the report since:
+  (`after.hiddenAt`); Suspend or Ban the `suspended_at` it wrote, on an account nobody had restricted or filled in
+  where it was empty (`after.suspendedAt`), the `moderation_state` it wrote, on an account nobody had restricted or
+  raised to a ban (`after.moderationState`), whether it found the account unrestricted (`after.fresh`), and when it ran
+  (`after.actedAt`). That is how Restore knows this report's own changes, whatever happened to the report since:
   a second action on it (Remove content then Warn or Ban, or the other way round), a status change, or an earlier
   Restore. A report acted on before this was recorded is judged by its notes ("Post hidden", "Account suspended",
   "Account banned") and its `reviewed_at`, which its action wrote from the same timestamp; anything that changed the
   report since keeps the change in place (fail safe).
 - **Restore** on a post report reads everything it needs first: the post, every report about the post and every report
   about the author that is not dismissed, the author's profile, and the audit entries of every moderation action about
-  the author (a post report always names the post's author, so these include every Remove content on the post). If any read fails it changes nothing, leaves the report as it was, and says "Couldn't read what this report
+  the author (a post report always names the post's author, so these include every Remove content on the post). It
+  reads every row of each list, page by page in id order, each page with an exact count of the rows still to come, so a
+  server that cuts a response short (PostgREST's max-rows) never hides a report that keeps a change: a flood of reports
+  about the author or the post cannot push it out. If any read fails, is cut short and cannot be read on, or needs more
+  than 25 pages of 1,000 rows, it changes nothing, leaves the report as it was, and says "Couldn't read what this report
   changed, so Restore changed nothing. Please try again."
 
   It unhides the post only when this report owns the hide (an audit entry of its own Remove content holds exactly the
@@ -114,20 +120,25 @@ it applies to accounts, games, reels and messages. For a post report:
   `reviewed_at`, to the microsecond) and no other report keeps it: one resolved or actioned (as before), or one not
   dismissed that chose Remove content (its notes, or its audit entry).
 
-  It lifts the author's suspension or ban (clearing `suspended_at` and `suspended_reason`, and setting
-  `moderation_state` to 'active', or back to 'warned' while another report's warning stands) only by the same rule:
-  this report owns the suspension, and no other report not dismissed chose Suspend or Ban (its notes, with or without
-  "(it was already restricted)", or its audit entry). When this report's ownership comes from its
-  audit entry, its Suspend or Ban found the account unrestricted, so another report whose last change came before that
-  is left out: whatever it did had been lifted by then. An older report (notes only) counts every such report, however
-  old. With `suspended_at` already cleared but `moderation_state` still 'suspended' or 'banned' (a superadmin's lift
-  leaves it), Restore changes nothing and names no screen, since none resets it ("…its moderation state is still
-  banned, and Restore does not change that.").
+  It clears the author's `suspended_at` and `suspended_reason` only by the same rule: this report owns the suspension
+  (its audit entry, or for an older report its notes and `reviewed_at`). It sets `moderation_state` to 'active' (or
+  back to 'warned' while another report's warning stands) only when this report's own action set it: its latest Suspend
+  or Ban that recorded a state wrote exactly the state the account has, and no other Suspend or Ban may have written it
+  since (one that recorded a state, or one recorded before actions recorded what they wrote). An older report's own
+  ban, by its notes, resets the state as before. This also holds once `suspended_at` is cleared: a superadmin's Restore
+  account leaves `moderation_state` 'banned', which the database's gates still read, and Restore on the report whose
+  Ban set it resets it. A `suspended_at` this report filled in on an account already banned is cleared, and the ban
+  state, which was there before, stays (the summary says so). A suspension that is not this report's keeps everything,
+  its state included. Either way only while no other report not dismissed chose Suspend or Ban (its notes, with or
+  without "(it was already restricted)", or its audit entry); otherwise Restore is refused. When every action this
+  report owns by found the account unrestricted, another report whose last change came before is left out: whatever it
+  did had been lifted by then. Otherwise, and for an older report (notes only), every such report counts, however old.
+  A state Restore keeps names no screen, since none resets it.
 
   It clears a warning only when this report issued it (its notes start with "Warning issued", or its audit entry) and no
   other report not dismissed did, and only while the state is still 'warned'.
 
-  When this report owns a hide or suspension that another report keeps, Restore is refused: it changes nothing, leaves
+  When this report owns a hide, suspension or state that another report keeps, Restore is refused: it changes nothing, leaves
   the report as it is, and says why, naming that report by the reference on its card ("Restore changed nothing and
   left this report as it is. … (report 22222222). Dismiss that report first if its action no longer applies, then
   Restore this one again."). Restore on that other report, when it owns nothing, changes nothing either; the moderator
@@ -153,6 +164,10 @@ it applies to accounts, games, reels and messages. For a post report:
   - the account: "this report's latest action did not suspend or ban it", "it was already suspended or banned when this
     report's action ran", "the suspension was changed, or this report was updated, after this report's action", or
     (put back) "another report about this account that is not dismissed chose Suspend or Ban";
+  - the moderation state, once `suspended_at` is cleared: "The account stays banned: its suspension is lifted, but its
+    moderation state is still banned, and …" "this report's latest action did not suspend or ban it", "Restore cannot
+    tell that this report's own Suspend or Ban set it", "it was already suspended or banned when this report's action
+    ran", or "another action may have set it after this report's own Suspend or Ban";
   - the warning: "this report's latest action did not issue it", or "another report about this account that is not
     dismissed issued a warning".
 
@@ -162,7 +177,8 @@ it applies to accounts, games, reels and messages. For a post report:
   `suspended_reason` and `moderation_state`), what it kept (`metadata.restore.kept`) and what it put back
   (`metadata.restore.putBack`), and an account lift gets a second entry on the user. Before Restore runs, the card lists under "Restore keeps in place" what Restore would leave
   hidden, restricted or warned and why, or says that Restore changes nothing while another report keeps this report's
-  own action, naming that report; if the card cannot read what it needs, it says so (Restore checks again). A
+  own action, naming that report; if the card cannot read what it needs (a failed read, or a list cut short that it
+  cannot read on), it says so (Restore checks again). A
   superadmin unhides such a post from the content queue (`/superadmin`, Content, Network posts), and lifts a suspension
   on `/superadmin`, Users & profiles, Restore account (`superadminSuspendUser`, which clears `suspended_at` and
   `suspended_reason` only, and leaves `moderation_state` as it is).
