@@ -240,26 +240,37 @@ export function checkStateOf<T>(query: {
 /**
  * How long the pay page waits for the roster count before a count still unknown is the "We couldn't check…" card with
  * Retry: the bound of the page's other entry reads (the viewer's request and payments, the host's payment settings and
- * methods, the PayPal config and the guardian checks, 6 s each). The wait counts from when the page needs the count.
+ * methods, the PayPal config and the guardian checks, 6 s each), which like the count's own read of the game's row by
+ * id (usePayRosterCount) are small reads keyed by the game or the viewer. The wait counts from when the page needs the
+ * count.
  */
 export const ROSTER_COUNT_DEADLINE_MS = 6000;
 
 /**
  * The roster count payEntryView's full-roster block rests on (its `roster`, with max_players), from the hosted-games
- * store's live count (hosted_games.joined): 'ready' once the store holds it, from its full read or the game's by-id
- * lookup, also after the wait ran out (a late count is used); 'error' when the store's first read failed or the wait
- * ran out with no count; else 'loading'. An unknown count is never a number, so never "not full".
+ * store's live count (hosted_games.joined): 'ready' once the store holds it, from its full read or a read of the game
+ * by id, also after the wait ran out (a late count is used); 'error' once the wait ran out with no count, or once
+ * nothing still out can bring it (the store's first read failed, or it loaded without the count, and the wait's read
+ * by id settled without it); else 'loading'. An unknown count is never a number, so never "not full".
  */
 export function rosterCountState(input: {
   /** useLiveParticipantCount(game id): undefined until the store holds a count from the database. */
   liveCount: number | undefined;
   /** useHostedGamesStatus(): where the store's first read stands. */
   store: "loading" | "ready" | "error";
+  /**
+   * The wait's read of the game's row by id (usePayRosterCount): 'none' while the page does not wait for the count,
+   * 'out' until it settles, 'settled' when it settled without bringing the count.
+   */
+  read: "none" | "out" | "settled";
   /** The pay page has waited ROSTER_COUNT_DEADLINE_MS for the count (useWaitDeadline). */
   waitExpired: boolean;
 }): CheckState<number> {
   if (input.liveCount !== undefined) return { state: "ready", value: input.liveCount };
-  if (input.store === "error" || input.waitExpired) return { state: "error" };
+  if (input.waitExpired) return { state: "error" };
+  if (input.read === "out") return { state: "loading" };
+  if (input.store === "error") return { state: "error" };
+  if (input.store === "ready" && input.read === "settled") return { state: "error" };
   return { state: "loading" };
 }
 

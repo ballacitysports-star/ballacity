@@ -69,7 +69,7 @@ describe("a check past its deadline (the guardian checks and the roster count): 
   /** What useGamePaymentGuardianReady reports once its deadline passed with no answer (data dropped, isError). */
   const guardianPastDeadline = checkStateOf<boolean>({ data: undefined, isError: true });
   const rosterOf = (liveCount: number | undefined, waitExpired: boolean, maxPlayers = 10) => {
-    const count = rosterCountState({ liveCount, store: "loading", waitExpired });
+    const count = rosterCountState({ liveCount, store: "loading", read: "out", waitExpired });
     return count.state === "ready"
       ? { state: "ready" as const, value: { count: count.value, maxPlayers } }
       : count;
@@ -88,47 +88,75 @@ describe("a check past its deadline (the guardian checks and the roster count): 
   });
 
   describe("rosterCountState", () => {
-    it("is loading while the store has no count and the wait has not run out", () => {
+    const stores = ["loading", "ready", "error"] as const;
+    const reads = ["none", "out", "settled"] as const;
+
+    it("is loading while something still out may bring the count and the wait has not run out", () => {
+      // The wait's read by id is out: it may bring the count, whatever the store's full read did.
+      for (const store of stores) {
+        expect(
+          rosterCountState({ liveCount: undefined, store, read: "out", waitExpired: false }),
+        ).toEqual({ state: "loading" });
+      }
+      // The store's full read is out.
+      for (const read of ["none", "settled"] as const) {
+        expect(
+          rosterCountState({ liveCount: undefined, store: "loading", read, waitExpired: false }),
+        ).toEqual({ state: "loading" });
+      }
+      // Not waited for yet (no read sent): as before, loading unless the store's read failed.
       expect(
-        rosterCountState({ liveCount: undefined, store: "loading", waitExpired: false }),
+        rosterCountState({
+          liveCount: undefined,
+          store: "ready",
+          read: "none",
+          waitExpired: false,
+        }),
       ).toEqual({ state: "loading" });
-      expect(
-        rosterCountState({ liveCount: undefined, store: "ready", waitExpired: false }),
-      ).toEqual({
-        state: "loading",
-      });
     });
 
-    it("is an error once the wait ran out with no count, or the store's read failed", () => {
-      expect(
-        rosterCountState({ liveCount: undefined, store: "loading", waitExpired: true }),
-      ).toEqual({
-        state: "error",
-      });
-      expect(rosterCountState({ liveCount: undefined, store: "ready", waitExpired: true })).toEqual(
-        {
-          state: "error",
-        },
-      );
-      expect(
-        rosterCountState({ liveCount: undefined, store: "error", waitExpired: false }),
-      ).toEqual({
-        state: "error",
-      });
+    it("is an error once the wait ran out with no count, whatever is still out", () => {
+      for (const store of stores) {
+        for (const read of reads) {
+          expect(
+            rosterCountState({ liveCount: undefined, store, read, waitExpired: true }),
+          ).toEqual({ state: "error" });
+        }
+      }
     });
 
-    it("uses a count whenever the store has one: in time, late, or from the by-id lookup after a failed read", () => {
-      for (const store of ["loading", "ready", "error"] as const) {
-        for (const waitExpired of [false, true]) {
-          expect(rosterCountState({ liveCount: 7, store, waitExpired })).toEqual({
-            state: "ready",
-            value: 7,
-          });
-          // An empty roster is a count, not "no count".
-          expect(rosterCountState({ liveCount: 0, store, waitExpired })).toEqual({
-            state: "ready",
-            value: 0,
-          });
+    it("is an error at once when nothing still out can bring the count", () => {
+      // The store's read failed, and no read by id is out.
+      for (const read of ["none", "settled"] as const) {
+        expect(
+          rosterCountState({ liveCount: undefined, store: "error", read, waitExpired: false }),
+        ).toEqual({ state: "error" });
+      }
+      // The store loaded without the count, and the read by id settled without it (no such game for this viewer).
+      expect(
+        rosterCountState({
+          liveCount: undefined,
+          store: "ready",
+          read: "settled",
+          waitExpired: false,
+        }),
+      ).toEqual({ state: "error" });
+    });
+
+    it("uses a count whenever the store has one: in time, late, or from a read by id after a failed read", () => {
+      for (const store of stores) {
+        for (const read of reads) {
+          for (const waitExpired of [false, true]) {
+            expect(rosterCountState({ liveCount: 7, store, read, waitExpired })).toEqual({
+              state: "ready",
+              value: 7,
+            });
+            // An empty roster is a count, not "no count".
+            expect(rosterCountState({ liveCount: 0, store, read, waitExpired })).toEqual({
+              state: "ready",
+              value: 0,
+            });
+          }
         }
       }
     });

@@ -318,8 +318,8 @@ function keepLaterChanges(read: Game[], since: number): Game[] {
 }
 
 // Full reads, numbered as they go out, and the number of the newest one whose answer was applied. Two can be out at once
-// (a Retry while the first load is still out, an auth change, a catch-up), and they can answer in either order: an
-// answer from a read sent earlier than one already applied is older, so it is dropped.
+// (an auth change while the first load is out, a catch-up, a Retry while a load is out), and they can answer in either
+// order: an answer from a read sent earlier than one already applied is older, so it is dropped.
 let fullReadsSent = 0;
 let newestFullReadApplied = 0;
 
@@ -347,9 +347,9 @@ function ensureDbHydrated() {
   if (dbHydrated || typeof window === "undefined") return;
   if (dbHydratePromise) return;
   if (Date.now() < retryNotBefore) return;
-  // An earlier load can still be out (retryHostedGames sends another without waiting for it). Its answer, if it comes,
-  // is used like any other; its failure says nothing about the newer load, so only the newest one reports one, and not
-  // once an earlier one has loaded the store.
+  // An earlier load can still be out (an auth change, or retryHostedGames, sends another without waiting for it). Its
+  // answer, if it comes, is used like any other; its failure says nothing about the newer load, so only the newest one
+  // reports one, and not once an earlier one has loaded the store.
   const attempt: Promise<void> = fetchAll()
     .then(() => {
       dbHydrated = true;
@@ -372,9 +372,10 @@ function ensureDbHydrated() {
 }
 
 /**
- * Try the first load again now (a Retry button), also while one is still out (the pay page stops waiting for it at its
- * deadline): another read goes out. The first answer to come is used, and the newer read's answer replaces it if it
- * comes after (fetchAll drops an older answer that comes after a newer one).
+ * Try the first load again now (a Retry button). Called while a load is still out, it sends another: the first answer
+ * to come is used, and the newer read's answer replaces it if it comes after (fetchAll drops an older answer that comes
+ * after a newer one). The pay page does not: its roster count reads the game by id instead (readHostedGame), and calls
+ * this only once the store's load has failed.
  */
 export function retryHostedGames() {
   if (dbHydrated) return;
@@ -619,7 +620,17 @@ export async function fetchHostedGame(id: string): Promise<Game | null> {
   loadLocal();
   const local = cache.find((g) => g.id === id);
   if (local) return local;
+  return readHostedGame(id);
+}
 
+/**
+ * Read one game's row from the database by id, whatever this browser saved (fetchHostedGame answers from the saved copy
+ * when it holds one), and keep it: from then on useHostedGameJoined answers for it with the database's count. The pay
+ * page's roster count asks for it while the store's full read is out or left the game out (usePayRosterCount): one
+ * row, not every game. Null when the database shows this viewer no such game.
+ */
+export async function readHostedGame(id: string): Promise<Game | null> {
+  loadLocal();
   const since = changeCount;
   const { data, error } = await supabase
     .from("hosted_games")

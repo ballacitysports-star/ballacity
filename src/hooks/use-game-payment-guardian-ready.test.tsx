@@ -292,3 +292,167 @@ describe("useGamePaymentGuardianReady: the re-ask while the answer is no", () =>
     expect(h.calls).toHaveLength(2);
   });
 });
+
+const hooks = [
+  ["the payment check", useGamePaymentGuardianReady, "game_payment_guardian_ready"],
+  ["the manual-claim check", useGameManualClaimGuardianReady, "game_manual_claim_guardian_ready"],
+] as const;
+
+for (const [label, hook, rpc] of hooks) {
+  describe(`${label}: the previous answer stands in for one stretch of at most the deadline`, () => {
+    /** r1 answered yes, then the viewer's request changed (say their guardian's approval was withdrawn): r2 hangs. */
+    async function standingIn() {
+      const view = renderCheck({ gameId: "g1", userId: "u1", requestKey: "r1" }, hook);
+      await answer(h.calls[0], yes);
+      view.rerender({ gameId: "g1", userId: "u1", requestKey: "r2" });
+      await advance();
+      expect(h.calls.map((c) => c.name)).toEqual([rpc, rpc]);
+      expect(view.result.current).toMatchObject({ data: true, isError: false });
+      return view;
+    }
+
+    it("never brings it back on Retry after the deadline: loading, then failed, until the new request answers", async () => {
+      const { result } = await standingIn();
+      await advance(DEADLINE);
+      expect(result.current).toMatchObject({ data: undefined, isError: true, timedOut: true });
+      act(() => result.current.refetch());
+      await advance();
+      expect(h.calls).toHaveLength(3);
+      // A new wait for the new request, with no answer standing in.
+      expect(result.current).toMatchObject({ data: undefined, isError: false, timedOut: false });
+      await advance(DEADLINE - 1);
+      expect(result.current).toMatchObject({ data: undefined, isError: false });
+      await advance(1);
+      expect(result.current).toMatchObject({ data: undefined, isError: true, timedOut: true });
+      // Its own answer is used.
+      await answer(h.calls[2], no);
+      expect(result.current).toMatchObject({ data: false, isError: false });
+    });
+
+    it("never brings it back on react-query's own new try after a failure (on focus, say)", async () => {
+      const { result } = await standingIn();
+      // r2 fails, and so does react-query's one retry, well within the deadline.
+      await answer(h.calls[1], { data: null, error: { message: "boom" } });
+      await advance(1000);
+      await answer(h.calls[2], { data: null, error: { message: "boom" } });
+      expect(result.current).toMatchObject({ data: undefined, isError: true });
+      // As a window focus does: the observed query asks again.
+      await act(async () => {
+        void client.refetchQueries({ type: "active" });
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(h.calls).toHaveLength(4);
+      expect(result.current).toMatchObject({ data: undefined, isError: false, timedOut: false });
+      await advance(DEADLINE);
+      expect(result.current).toMatchObject({ data: undefined, isError: true, timedOut: true });
+    });
+
+    it("never brings it back for a later request key once its time is up", async () => {
+      const { result, rerender } = await standingIn();
+      await advance(DEADLINE);
+      expect(result.current).toMatchObject({ data: undefined, isError: true });
+      rerender({ gameId: "g1", userId: "u1", requestKey: "r3" });
+      await advance();
+      expect(h.calls).toHaveLength(3);
+      expect(result.current).toMatchObject({ data: undefined, isError: false, timedOut: false });
+      await advance(DEADLINE);
+      expect(result.current).toMatchObject({ data: undefined, isError: true, timedOut: true });
+    });
+
+    it("gives a later request key only what is left of the stretch, then waits for that request's own answer", async () => {
+      const { result, rerender } = await standingIn();
+      await advance(4000);
+      rerender({ gameId: "g1", userId: "u1", requestKey: "r3" });
+      await advance();
+      expect(result.current).toMatchObject({ data: true, isError: false });
+      await advance(DEADLINE - 4000 - 1);
+      expect(result.current).toMatchObject({ data: true, isError: false });
+      // 6 s after it first stood in: r1's answer stands in no more, and r3 has had 2 s of its own 6.
+      await advance(1);
+      expect(result.current).toMatchObject({ data: undefined, isError: false, timedOut: false });
+      await advance(4000 - 1);
+      expect(result.current).toMatchObject({ data: undefined, isError: false });
+      await advance(1);
+      expect(result.current).toMatchObject({ data: undefined, isError: true, timedOut: true });
+    });
+
+    it("shows it for no more than the deadline in all, however often Retry is pressed", async () => {
+      const { result } = await standingIn();
+      let shownMs = 0;
+      for (let press = 0; press < 5; press++) {
+        for (let t = 0; t < DEADLINE; t += 500) {
+          if (result.current.data === true) shownMs += 500;
+          await advance(500);
+        }
+        expect(result.current.isError).toBe(true);
+        act(() => result.current.refetch());
+        await advance();
+      }
+      expect(shownMs).toBe(DEADLINE);
+      expect(h.calls).toHaveLength(7);
+    });
+
+    it("ends the stretch at a failure, even before the deadline", async () => {
+      const { result } = await standingIn();
+      await advance(2000);
+      await answer(h.calls[1], { data: null, error: { message: "boom" } });
+      // react-query's own retry keeps it pending: still standing in.
+      expect(result.current).toMatchObject({ data: true, isError: false });
+      await advance(1000);
+      await answer(h.calls[2], { data: null, error: { message: "boom" } });
+      expect(result.current).toMatchObject({ data: undefined, isError: true, timedOut: false });
+      act(() => result.current.refetch());
+      await advance();
+      expect(result.current).toMatchObject({ data: undefined, isError: false });
+    });
+
+    it("gives a new answer a stretch of its own", async () => {
+      const { result, rerender } = await standingIn();
+      await advance(DEADLINE - 1000);
+      await answer(h.calls[1], yes);
+      expect(result.current).toMatchObject({ data: true, isError: false });
+      // r2's own answer now stands in for r3, for a full deadline.
+      rerender({ gameId: "g1", userId: "u1", requestKey: "r3" });
+      await advance();
+      await advance(DEADLINE - 1);
+      expect(result.current).toMatchObject({ data: true, isError: false });
+      await advance(1);
+      expect(result.current).toMatchObject({ data: undefined, isError: true, timedOut: true });
+    });
+
+    it("keeps the 15 s re-ask of a no, and a later request key's no-stand-in, apart", async () => {
+      const { result, rerender } = renderCheck(
+        { gameId: "g1", userId: "u1", requestKey: "r1" },
+        hook,
+      );
+      await answer(h.calls[0], no);
+      await advance(15_000);
+      expect(h.calls).toHaveLength(2);
+      await answer(h.calls[1], no);
+      // The no stands in for a new request like a yes does, for one stretch.
+      rerender({ gameId: "g1", userId: "u1", requestKey: "r2" });
+      await advance();
+      expect(result.current).toMatchObject({ data: false, isError: false });
+      await advance(DEADLINE);
+      expect(result.current).toMatchObject({ data: undefined, isError: true });
+    });
+  });
+}
+
+describe("useGamePaymentGuardianReady: the clock runs per request", () => {
+  it("starts again when the request key changes before any answer (the viewer's request read landing)", async () => {
+    const { result, rerender } = renderCheck({ gameId: "g1", userId: "u1", requestKey: "none::" });
+    await advance(5000);
+    expect(result.current).toMatchObject({ data: undefined, isError: false });
+    rerender({ gameId: "g1", userId: "u1", requestKey: "req1:approved:" });
+    await advance();
+    // The first request was for the old key: aborted, and a new one sent with its own deadline.
+    expect(h.calls).toHaveLength(2);
+    expect(h.calls[0]!.signal.aborted).toBe(true);
+    await advance(DEADLINE - 1);
+    expect(result.current).toMatchObject({ data: undefined, isError: false });
+    // So with both hung, the card comes the request read's time plus the deadline after the page drew (11 s here).
+    await advance(1);
+    expect(result.current).toMatchObject({ data: undefined, isError: true, timedOut: true });
+  });
+});

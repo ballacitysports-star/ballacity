@@ -25,7 +25,7 @@ describe("pay page: the roster count's deadline", () => {
     expect(pay).not.toContain("useHostedGamesStatus");
   });
 
-  it("Retry reads the store again and starts a new wait (usePayRosterCount's retry)", () => {
+  it("Retry asks for the count again and starts a new wait (usePayRosterCount's retry)", () => {
     expect(pay).toContain('if (rosterCount.state === "error") rosterRead.retry();');
     expect(pay).not.toContain("retryHostedGames");
   });

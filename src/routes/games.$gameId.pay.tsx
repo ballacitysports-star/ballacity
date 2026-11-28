@@ -286,9 +286,9 @@ function PayPage() {
   const maxPlayers = game?.maxPlayers ?? 0;
   // The roster count a full-game block rests on (payment_claim_block's GAME_FULL): the store's live count, which
   // answers once the store has loaded from the database, or once the by-id lookup (fetchHostedGame) has read this
-  // game from it. Only this browser's saved copy waits for the store's first load: fail closed. The page waits for it
-  // as long as for its other entry reads (ROSTER_COUNT_DEADLINE_MS), then shows the Retry; a count that comes later is
-  // used (usePayRosterCount).
+  // game from it. Only this browser's saved copy waits for more: fail closed. While it waits the page reads this game's
+  // row by id, and it waits as long as for its other entry reads (ROSTER_COUNT_DEADLINE_MS), then shows the Retry; a
+  // count that comes later is used (usePayRosterCount).
   const rosterRead = usePayRosterCount({ gameId, liveCount, needed: hasGame && !!userId });
   const rosterCount: CheckState<number> = rosterRead.count;
   const rosterCheck: CheckState<{ count: number; maxPlayers: number }> =
@@ -843,7 +843,8 @@ function PayPage() {
     if (lookupFor?.req === "error" || lookupFor?.subs === "error") setViewerAttempt((n) => n + 1);
     if (rosterLoad === "error") retryRosterLoad();
     if (myAge.error) myAge.retry();
-    // The store's read failed or ran past the deadline: read it again (alongside one still out) and wait anew.
+    // The count's reads failed or ran past the deadline: read the game's row again (and the store once its own load
+    // failed, never beside a load still out) and wait anew.
     if (rosterCount.state === "error") rosterRead.retry();
   };
 

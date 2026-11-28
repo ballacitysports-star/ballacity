@@ -1,7 +1,7 @@
 import { useCallback, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
-import { useWaitDeadline } from "@/hooks/use-wait-deadline";
+import { useWaitDeadline, useWindowClosed } from "@/hooks/use-wait-deadline";
 
 type GuardianCheckRpc = "game_payment_guardian_ready" | "game_manual_claim_guardian_ready";
 
@@ -14,9 +14,10 @@ export const GUARDIAN_CHECK_DEADLINE_MS = 6000;
 
 export type GuardianCheck = {
   /**
-   * The answer for this game, viewer and request. While the answer for a new request loads, the previous request's
-   * answer for the same game and viewer stands in, up to the deadline. Undefined when there is none, and once the
-   * deadline passed with no answer for this request: an unanswered check is never an answer.
+   * The answer for this game, viewer and request. While the answer for a new request loads, the previous answer for the
+   * same game and viewer stands in, for one stretch of at most the deadline, ended early by a failure: a Retry, a new
+   * try after a failure or a later request key gives it no more time. Undefined when there is none, once that stretch
+   * is over, and once the deadline passed with no answer for this request: an unanswered check is never an answer.
    */
   data: boolean | undefined;
   /** The check failed with nothing loaded, or its deadline passed first. The caller fails closed. */
@@ -35,7 +36,11 @@ export type GuardianCheck = {
  *
  * The wait for an answer has a deadline (`deadlineMs`). Past it, with no answer for this request, the check reads as
  * failed (data undefined, isError), the previous request's answer included. The request is not given up: an answer
- * that comes after the deadline is used. `refetch` cancels a request still out and sends a new one.
+ * that comes after the deadline is used. `refetch` cancels a request still out and sends a new one. Each request, Retry
+ * and new try after a failure waits its own `deadlineMs` (so a request key that changes while a request is out, as it
+ * does when the viewer's request read lands, starts the clock again), but the previous answer stands in for one
+ * stretch only, of at most `deadlineMs`: once it ends (an answer, a failure, a deadline) a check with no answer of its
+ * own reads as loading, then failed, never as that answer again.
  */
 function useGuardianCheck(
   rpc: GuardianCheckRpc,
@@ -77,12 +82,19 @@ function useGuardianCheck(
   const [attempt, setAttempt] = useState(0);
   // The viewer is waiting on this request's answer: none yet, or the previous request's standing in for it.
   const awaiting = enabled && (query.isPending || query.isPlaceholderData);
-  // A new request, a Retry, or a new try after a failure is a new wait.
-  const timedOut = useWaitDeadline(
-    awaiting,
-    `${JSON.stringify(queryKey)}#${attempt}#${query.errorUpdateCount}`,
-    deadlineMs,
-  );
+  // A new request or a Retry is a new wait, and so is a new try after a failure (the failure ended the wait).
+  const timedOut = useWaitDeadline(awaiting, `${JSON.stringify(queryKey)}#${attempt}`, deadlineMs);
+  // The latest answer to this hook's own request (a placeholder is not one): the one a placeholder stands in with. It
+  // stands in for one stretch only: from when it first stood in until the first of an answer, a failure, or
+  // `deadlineMs` in all (the first try's own deadline). A Retry, a new try after a failure or a later request key gives
+  // it no more time; only a new answer has a stretch of its own.
+  const ownAnswer =
+    query.data !== undefined && !query.isPlaceholderData
+      ? `${query.dataUpdatedAt}@${JSON.stringify(queryKey)}`
+      : null;
+  const [lastAnswer, setLastAnswer] = useState<string | null>(null);
+  if (ownAnswer !== null && ownAnswer !== lastAnswer) setLastAnswer(ownAnswer);
+  const standInSpent = useWindowClosed(query.isPlaceholderData, lastAnswer ?? "", deadlineMs);
   const { refetch } = query;
   const askAgain = useCallback(() => {
     if (!enabled) return;
@@ -91,7 +103,7 @@ function useGuardianCheck(
     void queryClient.cancelQueries({ queryKey, exact: true }).then(() => refetch());
   }, [enabled, queryClient, queryKey, refetch]);
   return {
-    data: timedOut ? undefined : query.data,
+    data: timedOut || (query.isPlaceholderData && standInSpent) ? undefined : query.data,
     isError: query.isError || timedOut,
     timedOut,
     refetch: askAgain,

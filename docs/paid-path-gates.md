@@ -151,25 +151,41 @@ permanently, when it errored.
 
 **Bounded waits (2026-11-28, branch claude/pay-checks-deadline).** A read that never answers is `check_failed`, not
 `checking` for good. The viewer's request and payments, the host's payment settings and methods and the PayPal config
-already stopped waiting at 6 s each; the guardian checks (`GUARDIAN_CHECK_DEADLINE_MS`,
+already stopped waiting at 6 s each, per read; the guardian checks (`GUARDIAN_CHECK_DEADLINE_MS`,
 src/hooks/use-game-payment-guardian-ready.ts, through `useWaitDeadline`) and the roster count
 (`ROSTER_COUNT_DEADLINE_MS` and `rosterCountState`, src/lib/pay-entry-gate.ts, through `usePayRosterCount`,
-src/hooks/use-pay-roster-count.ts) now do too, at the same 6 s: one bound for every read behind the card, so the
-"We couldn't check…" card comes at one time whichever read hangs. A late answer is still used, so a deadline a little
-short for a slow backend costs a brief Retry card, not a dead end, while a long one leaves the viewer on "Loading
-payment options…" with nothing to press. A guardian check's clock starts when the check for the viewer's current
-request goes out (a new request key, a new try after a failure or a Retry starts a new one); the roster count's when
-the page has the game and the viewer and the store has no count yet (a Retry starts a new one). Past it the check
-reads as failed: the "We couldn't check…" card with Retry (for the manual-claim check, the manual-methods card with
-Retry, PayPal beside it as before), never a payment option, a handle or the proof form. A guardian check's previous
-answer for the same viewer stands in while a new request's answer loads only up to the deadline (an unanswered check
-is never an answer), and an unknown roster still counts as full. The 15 s re-ask while the answer is no is unchanged,
-and a re-ask of an answer already loaded has no deadline: its last answer stands, as on a failed refresh. The reads are
-not given up: an answer that comes after the deadline is used and the card moves on. Retry sends a new guardian
-request (react-query cancels and aborts the one still out first; without that, a refetch with nothing loaded would
-wait on the same request) and reads the hosted-games store again (`retryHostedGames`). Two full reads of the store can
-then be out at once, so the store drops an answer older than one it already applied, and only the newest read's
-failure says the load failed, and not once an earlier read has loaded the store.
+src/hooks/use-pay-roster-count.ts) now do too, at the same 6 s per request. Each of these is a small read keyed by the
+game or the viewer: the roster count no longer rests on the hosted-games store's full read of every game alone, since
+each wait for it also reads this game's row by id (`readHostedGame`, past this browser's saved copy, which
+`fetchHostedGame` answers from without a read). A late answer is still used, so a deadline a little short for a slow
+backend costs a brief Retry card, not a dead end, while a long one leaves the viewer on "Loading payment options…" with
+nothing to press.
+
+The bound is per request, not one time for the whole card. A guardian check's clock starts when the check for the
+viewer's current request goes out, and a new request key starts a new one (so do a new try after a failure and a Retry).
+The key changes once the viewer's request read lands (from `none::` to the request's id, status and guardian stamp),
+which sends a new check and aborts the one out, so with both hung the card comes up to the request read's own 6 s plus 6
+s after the page draws (about 12 s at worst), as the settings, join policy and methods reads, one after the other,
+already can for the payment-service retry. The roster count's clock starts when the page has the game and the viewer and
+the store has no count, and again whenever the count is lost later (a full read that left the game out) and on a Retry,
+each time with a new read by id. Past it the check reads as failed: the "We couldn't check…" card with Retry (for the
+manual-claim check, the manual-methods card with Retry, PayPal beside it as before), never a payment option, a handle or
+the proof form. The count is also 'error' at once when nothing still out can bring it (the store's load failed, or
+finished without it, and the read by id settled without it).
+
+A guardian check's previous answer for the same viewer stands in while a new request's answer loads for one stretch only
+(`useWindowClosed`, src/hooks/use-wait-deadline.ts): from when it first stood in until the first of the new answer, a
+failure, or 6 s in all (the first try's own deadline). A Retry, a new try after a failure or a later request key gives
+it no more time, so once the stretch is over a check with no answer of its own is "Loading payment options…" and then
+the card, never the old answer (an unanswered check is never an answer); only a new answer has a stretch of its own. An
+unknown roster still counts as full. The 15 s re-ask while the answer is no is unchanged, and a re-ask of an answer
+already loaded has no deadline: its last answer stands, as on a failed refresh. The reads are not given up: an answer
+that comes after the deadline is used and the card moves on. Retry sends a new guardian request (react-query cancels and
+aborts the one still out first; without that, a refetch with nothing loaded would wait on the same request), reads the
+game's row by id again, and reads the hosted-games store again (`retryHostedGames`) only once its own load failed, never
+beside a load still out. Two full reads of the store can still be out at once (an auth change while the first load is
+out), so the store drops an answer older than one it already applied, and only the newest read's failure says the load
+failed, and not once an earlier read has loaded the store.
 
 **The viewer's flow state (round 4).** `holdsPlace` (useIsJoined), `paymentIn` (their submissions) and `approved`
 (their request) only ever lift a block (a unit test checks this over every join state, participation and guardian
@@ -218,7 +234,7 @@ the game page's own source and rule, which is that read (`useMyAge`). See sectio
 - Calls `game_payment_guardian_ready` through `useGamePaymentGuardianReady` (src/hooks/use-game-payment-guardian-ready.ts;
   react-query, keyed on the game, the viewer and the request's id/status/guardian stamp, so it asks again when the
   request changes; polls every 15s while the answer is false; keeps the previous answer for the same game and viewer
-  while re-asking, never another viewer's, and only up to its 6 s deadline: see "Bounded waits" in 5a). The function
+  while re-asking, never another viewer's, and for one stretch of at most 6 s: see "Bounded waits" in 5a). The function
   exists in 20261111100000 and is granted to `authenticated` only; it reads `auth.uid()`, so it answers for the caller.
 - Order of the body: the block card (when `blockOutranksApproval`) → checking → check failed → "Waiting on host
   approval" → the block card (a lock the host's approval would lift, while the request is pending) → the usual
@@ -940,24 +956,39 @@ Review round 1 (same branch, reviewer verdict "approve", three low findings, all
 
 ### Bounded waits (branch claude/pay-checks-deadline, 2026-11-28)
 
-- App only, no database change. Unit tests: `src/hooks/use-game-payment-guardian-ready.test.tsx` (16: the deadline,
+- App only, no database change. Unit tests: `src/hooks/use-game-payment-guardian-ready.test.tsx` (33: the deadline,
   a late yes and a late no, Retry cancelling the held request and asking again with a new deadline, Retry after a
-  failure, react-query's own new try getting its own deadline, the same viewer's previous answer up to the deadline,
-  never another viewer's, the 15 s re-ask while no), `src/hooks/use-pay-roster-count.test.tsx` (10),
-  `src/hooks/use-wait-deadline.test.tsx` (4), `src/lib/hosted-games-store.retry.test.tsx` (6: two full reads out at
-  once), `src/lib/pay-entry-gate.deadlines.test.ts` (16: payEntryView and payManualMethodsStep past each deadline, over
-  every flow state, join state and in-flow case) and `src/routes/pay-entry-deadlines.test.ts` (5, the page's wiring,
-  read from the source as pay-terms-wiring.test.ts does). `npx vitest run` (full): 526 files passed, 5628 passed, 22
-  skipped. `npx tsc --noEmit -p .`, `npx vite build` and `npx vite build --mode development`: clean.
-- Mutation checks: 44 app-code mutants of the hooks, the gate, the store and the page's wiring, each failing a named
+  failure, react-query's own new try getting its own deadline, never another viewer's answer, the 15 s re-ask while
+  no, the clock per request key, and for both checks the same viewer's previous answer standing in for one stretch of
+  at most the deadline: never again on Retry, on a new try after a failure or for a later request key, however often
+  Retry is pressed; a new answer has a stretch of its own), `src/hooks/use-pay-roster-count.test.tsx` (19: the
+  deadline, the read of the game's row by id each wait sends, Retry reading the row again and the store only once its
+  load failed, Retry when the store loaded without the count, a late count, a count lost later after it came in time
+  or late), `src/hooks/use-wait-deadline.test.tsx` (8, `useWindowClosed` included),
+  `src/lib/hosted-games-store.retry.test.tsx` (6: two full reads out at once),
+  `src/lib/hosted-games-store.read-by-id.test.tsx` (4: `readHostedGame` past the saved copy, its count answering while
+  the full read is out and after a full read left the game out), `src/lib/pay-entry-gate.deadlines.test.ts` (17:
+  payEntryView and payManualMethodsStep past each deadline, over every flow state, join state and in-flow case, and
+  `rosterCountState` over every store and read state) and `src/routes/pay-entry-deadlines.test.ts` (5, the page's
+  wiring, read from the source as pay-terms-wiring.test.ts does). `npx vitest run` (full): 527 files passed, 5663
+  passed, 22 skipped. `npx tsc --noEmit -p .`, `npx vite build` and `npx vite build --mode development`: clean.
+- Mutation checks: 66 app-code mutants of the hooks, the gate, the store and the page's wiring, each failing a named
   test.
 - E2E on the local stack (probe specs kept out of the repo; every read the screen waits on mocked but auth, only the
   held one never answered, realtime blocked): with `game_payment_guardian_ready` held, the "We couldn't check…" card
-  came 6.0 s after the loading card (5.96 s after the request), with Retry and no payment option, handle or proof form
+  came 6.0 s after the loading card (5.94 s after the request), with Retry and no payment option, handle or proof form
   ever drawn; after the hold was lifted, Retry aborted the held request, sent a new one and reached the payment options
-  in 94 ms. Left held, a late answer (8.2 s) moved the card on in 19 ms with no second request. The manual-claim check
-  held: the manual-methods Retry card at 6.0 s, PayPal beside it; Retry reached the methods. The store's full read held
-  (the game from this browser's saved copy, so no by-id lookup): the Retry card at 6.0 s; Retry sent a second full
-  read and reached the payment options; a late answer moved the card on. Negative control, the same probes against
-  origin/main: still "Loading payment options…" 15 s after the loading card, no Retry card, for all three holds. All 25
-  `e2e/*pay*.spec.ts` files on the new code: 59 passed.
+  in 79 ms. Left held, a late answer (8.2 s) moved the card on in 25 ms with no second request. The manual-claim check
+  held: the manual-methods Retry card at 6.0 s, PayPal beside it; Retry reached the methods. The roster count's reads
+  held (the game from this browser's saved copy, so no lookup of the game itself; the store's full read and the
+  count's read by id both held): the Retry card at 6.0 s; Retry read the row by id again, sent no second full read, and
+  reached the payment options in 52 ms; a late full read moved the card on. The full read held but the row answered:
+  the payment options 1.7 s after the reload, the card never drawn. A guardian approval withdrawn while on the page
+  (the request's stamp cleared) with the new check held, for each check: the old yes stood in for 6.0 s, then the card;
+  two Retry presses each drew no payment option, handle or proof form, and the card again about 6.05 s after the
+  press; with the hold lifted, Retry reached the payment options. Negative controls: origin/main stays on "Loading
+  payment options…" 15 s after the loading card, no Retry card, for all three holds; d7dbc50 (before review round 1)
+  drew the payment buttons again 43-136 ms after each Retry press, showed the Retry card at 6.0 s with only the full
+  read slow though the row would have answered, and on Retry sent a second full read and no read by id. All 25
+  `e2e/*pay*.spec.ts` files on the new code: 58 passed, and invite-deeplink-to-pay, the run's first test, timed out on
+  the game page's cold "Loading…" before any pay-page code ran; it passed 3 of 3 on a re-run.
