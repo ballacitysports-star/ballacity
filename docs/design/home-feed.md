@@ -83,29 +83,27 @@ reported." when they differ. The reported words themselves are not on the card o
 the reporter's note may describe them. A post that is gone shows "(the post was deleted for good)", without saying
 who deleted it.
 
-The existing actions apply as they do to a reported game or reel, with one difference for **Restore**:
+The existing actions apply as they do to a reported game or reel:
 
 - **Remove content** hides the post and resolves the report.
-- **Restore** lifts the author's suspension or ban (as it does for every report), marks the report dismissed, and
-  never unhides a post that anyone else hid after this report's own Remove content (owner decision 2026-11-28). It
-  unhides the post only when all three hold:
+- **Restore** marks the report dismissed and undoes only what this report's own action did, the same rule as for every
+  report type (owner decisions 2026-11-28 a and b, `docs/moderation-restore.md`). It unhides the post only when all
+  three hold:
   - this report's own Remove content hid it: the report's notes start with "Post hidden";
   - the post's `hidden_at` is exactly the report's `reviewed_at`, to the microsecond. Remove content writes both from
     one timestamp, so a later hide (from the superadmin content queue, or by another moderator through another report)
     moves `hidden_at` away from it;
   - no other report about the same post has been resolved or actioned.
 
-  Anything that changes the report's `reviewed_at` after its Remove content also keeps the post hidden: a status
-  change from the queue (Investigating, Escalate, Resolve, Dismiss), a second action on the same report, or a
-  moderator's direct update of the report (a trigger stamps `reviewed_at` then). The rule fails safe: Restore cannot
-  tell such a report from one whose hide was replaced, so it leaves the post hidden. The unhide itself applies only
-  while `hidden_at` still holds the value Restore read, so a hide made in between is kept; a post that is not hidden is
-  not written at all.
+  Anything that changes the report's `reviewed_at` after its Remove content also keeps the post hidden (the rule fails
+  safe). The unhide applies only while `hidden_at` still holds the value Restore read, so a hide made in between is
+  kept; a post that is not hidden is not written at all. Otherwise the post stays hidden, the card says so before
+  Restore runs, and the summary says why: "another report about this post was acted on", "this report did not hide
+  it", or "it was hidden again, or this report was updated, after this report hid it". A superadmin unhides such a post
+  from the content queue (`/superadmin`, Content, Network posts).
 
-  Otherwise the post stays hidden, the card says so before Restore runs, and the summary says why: "another report
-  about this post was acted on", "this report did not hide it", or "it was hidden again, or this report was updated,
-  after this report hid it". A superadmin unhides such a post from the content queue (`/superadmin`, Content, Network
-  posts).
+  Restore on a post report no longer lifts the author's suspension or ban: it lifts one only when this report's own
+  Suspend or Ban made it (`docs/moderation-restore.md`).
 
 - Warn, Suspend, Ban, Resolve and Dismiss act on the author and the report as before.
 

@@ -15,10 +15,11 @@ export function reportedPostState(post: ModerationPost): string | null {
 
 /**
  * The reported network post on a moderation queue card (subject 'post', 20261205100000): its text as it is now, whether
- * that is still the text that was reported, who could read it, where it stands, what Restore would leave alone, and a
- * link to the team or venue it was posted as. The reported user (its author) is linked on the card already. The text is
- * read with the service role, so a moderator sees it whatever its audience. A report keeps only a fingerprint of the
- * text, never a copy, so once a post is edited or deleted the reported words are not on the card.
+ * that is still the text that was reported, who could read it, where it stands, and a link to the team or venue it was
+ * posted as. What Restore would leave in place is on the card for every report (RestoreKeeps). The reported user (its
+ * author) is linked on the card already. The text is read with the service role, so a moderator sees it whatever its
+ * audience. A report keeps only a fingerprint of the text, never a copy, so once a post is edited or deleted the
+ * reported words are not on the card.
  */
 export function ReportedPostEvidence({
   postId,
@@ -76,12 +77,6 @@ export function ReportedPostEvidence({
             </>
           ) : null}
         </p>
-        {post.restoreKeepsHidden ? (
-          <p className="text-muted-foreground">
-            Restore lifts the author's suspension or ban and dismisses this report, but leaves the
-            post hidden: {post.restoreKeepsHidden}.
-          </p>
-        ) : null}
       </dd>
     </div>
   );

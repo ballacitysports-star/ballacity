@@ -4,8 +4,9 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
  * Post reports in the moderation queue (20261205100000): a moderator sees the reported post as it is now, whether its
  * text changed after the report, and its context. Remove content hides it; Restore unhides it only when this report's own
  * Remove content hid it, the post's hidden_at is still that hide's timestamp (the report's reviewed_at), and no other
- * report about it was acted on (owner decision 2026-11-28). user_reports.post_id is read only where it exists, so the
- * queue keeps working before the migration is applied and after its rollback.
+ * report about it was acted on (owner decisions 2026-11-28, moderation-restore.ts; every other report type is in
+ * moderation.functions.restore.test.ts). user_reports.post_id is read only where it exists, so the queue keeps working
+ * before the migration is applied and after its rollback.
  */
 
 // A server function is its handler for these tests: validate the input, then run it.
@@ -53,7 +54,7 @@ vi.mock("@/integrations/supabase/client.server", () => {
       const call: Call = { table, ops: [] };
       h.calls.push(call);
       const q: Record<string, unknown> = {};
-      for (const m of ["select", "eq", "in", "order", "limit", "update", "insert"]) {
+      for (const m of ["select", "eq", "in", "like", "order", "limit", "update", "insert"]) {
         q[m] = (...args: unknown[]) => {
           call.ops.push([m, ...args]);
           return q;
@@ -83,11 +84,16 @@ import {
 } from "@/lib/moderation.functions";
 import { postBodyMd5, postEditedSinceReport } from "@/lib/post-fingerprint.server";
 import {
-  RESTORE_KEEPS_HIDDEN,
-  postRestoreBlocker,
-  restoreKeepsHidden,
+  RESTORE_KEEPS,
+  keptSentence,
+  ownActionBlocker,
+  restoreKeeps,
   timestampMicros,
-} from "@/lib/post-restore";
+} from "@/lib/moderation-restore";
+
+const WHY = RESTORE_KEEPS.post;
+/** What the card and the summary say when Restore keeps the post hidden. */
+const postStays = (why: string) => keptSentence({ target: "post", state: "hidden", why });
 
 const md5 = (s: string) => createHash("md5").update(s, "utf8").digest("hex");
 
@@ -203,8 +209,8 @@ describe("listReports with post reports", () => {
         deleted: false,
         moderationStatus: "approved",
         editedSinceReport: false,
-        restoreKeepsHidden: null,
       },
+      restoreKeeps: [],
     });
   });
 
@@ -254,15 +260,15 @@ describe("listReports with post reports", () => {
     ];
     h.answers.posts = [{ data: [hiddenPost], error: null }];
     const out = await listReports({ data: { status: "new", subjectType: "post" } });
-    const acted = h.calls.filter((c) => c.table === "user_reports")[1];
-    expect(acted.ops).toEqual([
+    const acted = h.calls.find((c) => c.ops.some((o) => o[0] === "in" && o[1] === "post_id"));
+    expect(acted?.ops).toEqual([
       ["select", "id, post_id"],
       ["in", "post_id", ["post-1"]],
       ["in", "status", ["resolved", "actioned"]],
     ]);
-    expect(out.reports[0].post?.restoreKeepsHidden).toBe(
-      "another report about this post was acted on",
-    );
+    expect(out.reports[0].restoreKeeps).toEqual([
+      postStays("another report about this post was acted on"),
+    ]);
   });
 
   it("tells a moderator before Restore when the post was hidden again after this report hid it", async () => {
@@ -288,7 +294,7 @@ describe("listReports with post reports", () => {
     ];
     h.answers.posts = [{ data: [post(T_LATER)], error: null }];
     const later = await listReports({ data: { status: "all", subjectType: "post" } });
-    expect(later.reports[0].post?.restoreKeepsHidden).toBe(RESTORE_KEEPS_HIDDEN.hiddenSince);
+    expect(later.reports[0].restoreKeeps).toEqual([postStays(WHY.changedSince)]);
 
     h.answers.user_reports = [
       { data: [mine], error: null },
@@ -296,7 +302,8 @@ describe("listReports with post reports", () => {
     ];
     h.answers.posts = [{ data: [post(T_MINE)], error: null }];
     const own = await listReports({ data: { status: "all", subjectType: "post" } });
-    expect(own.reports[0].post).toMatchObject({ hidden: true, restoreKeepsHidden: null });
+    expect(own.reports[0].post).toMatchObject({ hidden: true });
+    expect(own.reports[0].restoreKeeps).toEqual([]);
   });
 
   it("keeps a report whose post was deleted for good, without the post", async () => {
@@ -313,7 +320,8 @@ describe("listReports with post reports", () => {
       { data: [old], error: null },
     ];
     const out = await listReports({ data: { status: "all", subjectType: "all" } });
-    const reads = selectsOf("user_reports");
+    // the queue's own read of the reports (not Restore's look-ups of other reports)
+    const reads = selectsOf("user_reports").filter((cols) => cols.includes("subject_type"));
     expect(reads).toHaveLength(2);
     expect(reads[0]).toMatch(/post_id/);
     expect(reads[1]).not.toMatch(/post_id/);
@@ -334,54 +342,48 @@ describe("listReports with post reports", () => {
   });
 });
 
-describe("postRestoreBlocker and the text fingerprint", () => {
-  const own = {
+describe("the post restore rule and the text fingerprint", () => {
+  const own: Parameters<typeof ownActionBlocker>[0] = {
+    target: "post",
     resolutionNotes: "Post hidden — abuse",
     reviewedAt: T_MINE,
-    hiddenAt: T_MINE,
-    otherClosedReports: 0,
+    changedAt: T_MINE,
+    otherReports: 0,
   };
+  const block = (over: Partial<typeof own>) => ownActionBlocker({ ...own, ...over });
 
   it("lets Restore unhide only this report's own hide, while no other report was acted on", () => {
-    expect(postRestoreBlocker(own)).toBeNull();
-    expect(postRestoreBlocker({ ...own, resolutionNotes: "Post hidden" })).toBeNull();
-    expect(postRestoreBlocker({ ...own, otherClosedReports: 1 })).toBe(
-      RESTORE_KEEPS_HIDDEN.otherReport,
-    );
-    expect(postRestoreBlocker({ ...own, resolutionNotes: "Warning issued" })).toBe(
-      RESTORE_KEEPS_HIDDEN.notThisReport,
-    );
-    expect(postRestoreBlocker({ ...own, resolutionNotes: null })).toBe(
-      RESTORE_KEEPS_HIDDEN.notThisReport,
-    );
+    expect(block({})).toBeNull();
+    expect(block({ resolutionNotes: "Post hidden" })).toBeNull();
+    expect(block({ otherReports: 1 })).toBe("otherReport");
+    expect(block({ resolutionNotes: "Warning issued" })).toBe("notThisReport");
+    expect(block({ resolutionNotes: null })).toBe("notThisReport");
   });
 
   it("keeps a post hidden whose hidden_at is not exactly this report's reviewed_at", () => {
     // a later hide (superadmin, another moderator)
-    expect(postRestoreBlocker({ ...own, hiddenAt: T_LATER })).toBe(
-      RESTORE_KEEPS_HIDDEN.hiddenSince,
-    );
+    expect(block({ changedAt: T_LATER })).toBe("changedSince");
     // this report changed after its Remove content (a status change, a second action): fail safe
-    expect(postRestoreBlocker({ ...own, reviewedAt: T_LATER })).toBe(
-      RESTORE_KEEPS_HIDDEN.hiddenSince,
-    );
+    expect(block({ reviewedAt: T_LATER })).toBe("changedSince");
     // a microsecond apart is not the same `now`
-    expect(postRestoreBlocker({ ...own, hiddenAt: "2026-11-27T11:00:00.123001+00:00" })).toBe(
-      RESTORE_KEEPS_HIDDEN.hiddenSince,
-    );
-    expect(postRestoreBlocker({ ...own, reviewedAt: null })).toBe(RESTORE_KEEPS_HIDDEN.hiddenSince);
-    expect(postRestoreBlocker({ ...own, hiddenAt: "not a time", reviewedAt: "not a time" })).toBe(
-      RESTORE_KEEPS_HIDDEN.hiddenSince,
-    );
+    expect(block({ changedAt: "2026-11-27T11:00:00.123001+00:00" })).toBe("changedSince");
+    expect(block({ reviewedAt: null })).toBe("changedSince");
+    expect(block({ changedAt: "not a time", reviewedAt: "not a time" })).toBe("changedSince");
     // the same instant however PostgREST or toISOString spells it
-    expect(postRestoreBlocker({ ...own, reviewedAt: "2026-11-27T11:00:00.123Z" })).toBeNull();
+    expect(block({ reviewedAt: "2026-11-27T11:00:00.123Z" })).toBeNull();
   });
 
   it("says nothing before Restore about a post that is not hidden", () => {
-    expect(restoreKeepsHidden({ ...own, hiddenAt: null, resolutionNotes: null })).toBeNull();
-    expect(restoreKeepsHidden({ ...own, hiddenAt: T_LATER })).toBe(
-      RESTORE_KEEPS_HIDDEN.hiddenSince,
-    );
+    const facts = (hiddenAt: string | null) => ({
+      resolutionNotes: null,
+      reviewedAt: T_MINE,
+      account: null,
+      otherAccountReports: 0,
+      content: [{ target: "post" as const, hiddenAt, otherReports: 0 }],
+      messageRemoved: false,
+    });
+    expect(restoreKeeps(facts(null))).toEqual([]);
+    expect(restoreKeeps(facts(T_LATER))).toEqual([postStays(WHY.notThisReport)]);
   });
 
   it("reads a timestamptz to the microsecond, whatever its spelling", () => {
@@ -469,7 +471,11 @@ describe("applyModerationAction on a post report", () => {
   /** Every write to posts, with all its filters. */
   const postWrites = () =>
     h.calls.filter((c) => c.table === "posts" && c.ops.some((o) => o[0] === "update"));
-  const staysHidden = (why: string) => `Access restored; the post stays hidden (${why})`;
+  /** Restore's summary when it undoes nothing and keeps the post hidden. */
+  const staysHidden = (why: string) => `Nothing undone. ${postStays(why)}`;
+  /** The query Restore makes for the other reports about the post a moderator acted on. */
+  const postActedQuery = () =>
+    h.calls.find((c) => c.table === "user_reports" && c.ops.some((o) => o[1] === "post_id"));
 
   it("Remove content writes one timestamp to the post's hidden_at and the report's reviewed_at", async () => {
     h.answers.user_reports = [{ data: [report()], error: null }];
@@ -487,7 +493,7 @@ describe("applyModerationAction on a post report", () => {
     ];
     h.answers.posts = [hiddenAt(T_MINE)];
     const out = await act("restore");
-    expect(out.summary).toBe("Access and content restored");
+    expect(out.summary).toBe("Post unhidden.");
     expect(selectsOf("user_reports")[0]).toMatch(/\breviewed_at\b/);
     // only while hidden_at still holds this report's hide
     expect(postWrites().map((c) => c.ops)).toEqual([
@@ -499,10 +505,8 @@ describe("applyModerationAction on a post report", () => {
       ],
     ]);
     expect(updatesOf("user_reports").at(-1)?.set).toMatchObject({ status: "dismissed" });
-    expect(updatesOf("profiles")[0]).toMatchObject({
-      set: { suspended_at: null, moderation_state: "active" },
-      where: ["id", "author"],
-    });
+    // this report hid the post; it did not suspend or ban the author, so Restore writes nothing to the account
+    expect(updatesOf("profiles")).toEqual([]);
   });
 
   it("Restore leaves a post hidden that a superadmin hid after this report's Remove content", async () => {
@@ -514,9 +518,9 @@ describe("applyModerationAction on a post report", () => {
     h.answers.posts = [hiddenAt(T_LATER)];
     const out = await act("restore");
     expect(postWrites()).toEqual([]);
-    expect(out.summary).toBe(staysHidden(RESTORE_KEEPS_HIDDEN.hiddenSince));
+    expect(out.summary).toBe(staysHidden(WHY.changedSince));
     expect(h.audit.mock.calls[0][2]).toMatchObject({
-      after: { summary: staysHidden(RESTORE_KEEPS_HIDDEN.hiddenSince) },
+      after: { summary: staysHidden(WHY.changedSince) },
     });
   });
 
@@ -529,7 +533,7 @@ describe("applyModerationAction on a post report", () => {
     h.answers.posts = [hiddenAt(T_LATER)];
     const out = await act("restore");
     expect(postWrites()).toEqual([]);
-    expect(out.summary).toBe(staysHidden(RESTORE_KEEPS_HIDDEN.otherReport));
+    expect(out.summary).toBe(staysHidden(WHY.otherReport));
   });
 
   it("Restore leaves the post hidden while another report about it is resolved, even with this report's own hide", async () => {
@@ -541,9 +545,8 @@ describe("applyModerationAction on a post report", () => {
     h.answers.posts = [hiddenAt(T_MINE)];
     const out = await act("restore");
     expect(postWrites()).toEqual([]);
-    expect(out.summary).toBe(staysHidden(RESTORE_KEEPS_HIDDEN.otherReport));
-    const acted = h.calls.filter((c) => c.table === "user_reports")[1];
-    expect(acted.ops).toEqual([
+    expect(out.summary).toBe(staysHidden(WHY.otherReport));
+    expect(postActedQuery()?.ops).toEqual([
       ["select", "id"],
       ["eq", "post_id", "post-1"],
       ["in", "status", ["resolved", "actioned"]],
@@ -559,11 +562,16 @@ describe("applyModerationAction on a post report", () => {
     h.answers.posts = [hiddenAt(T_MINE)];
     const out = await act("restore");
     expect(postWrites()).toEqual([]);
-    expect(out.summary).toBe(staysHidden(RESTORE_KEEPS_HIDDEN.otherReport));
+    expect(out.summary).toBe(staysHidden(WHY.otherReport));
   });
 
   it("Restore leaves a post hidden that this report's notes do not say it hid, even at the same instant", async () => {
-    for (const notes of [null, "Warning issued — abuse", "Access and content restored"]) {
+    for (const notes of [
+      null,
+      "Warning issued — abuse",
+      "Post unhidden.",
+      "Access and content restored",
+    ]) {
       h.calls = [];
       const r = mine({ resolution_notes: notes });
       h.answers.user_reports = [
@@ -573,7 +581,7 @@ describe("applyModerationAction on a post report", () => {
       h.answers.posts = [hiddenAt(T_MINE)];
       const out = await act("restore");
       expect(postWrites()).toEqual([]);
-      expect(out.summary).toBe(staysHidden(RESTORE_KEEPS_HIDDEN.notThisReport));
+      expect(out.summary).toBe(staysHidden(WHY.notThisReport));
     }
   });
 
@@ -587,7 +595,7 @@ describe("applyModerationAction on a post report", () => {
     h.answers.posts = [hiddenAt(T_MINE)];
     const out = await act("restore");
     expect(postWrites()).toEqual([]);
-    expect(out.summary).toBe(staysHidden(RESTORE_KEEPS_HIDDEN.hiddenSince));
+    expect(out.summary).toBe(staysHidden(WHY.changedSince));
   });
 
   it("Restore keeps a hide made between its read and its write", async () => {
@@ -600,7 +608,7 @@ describe("applyModerationAction on a post report", () => {
     h.answers.posts = [hiddenAt(T_MINE), { data: [], error: null }];
     const out = await act("restore");
     expect(postWrites()).toHaveLength(1);
-    expect(out.summary).toBe(staysHidden(RESTORE_KEEPS_HIDDEN.hiddenSince));
+    expect(out.summary).toBe(staysHidden(WHY.changedSince));
   });
 
   it("Restore says so when unhiding the post failed", async () => {
@@ -615,7 +623,7 @@ describe("applyModerationAction on a post report", () => {
     expect(updatesOf("user_reports").at(-1)?.set).toMatchObject({ status: "dismissed" });
   });
 
-  it("Restore writes nothing to a post that is already visible, and still restores access", async () => {
+  it("Restore writes nothing to a post that is already visible", async () => {
     const r = mine();
     h.answers.user_reports = [
       { data: [r], error: null },
@@ -623,9 +631,10 @@ describe("applyModerationAction on a post report", () => {
     ];
     h.answers.posts = [hiddenAt(null)];
     const out = await act("restore");
-    expect(out.summary).toBe("Access and content restored");
+    expect(out.summary).toBe("Nothing to undo.");
     expect(postWrites()).toEqual([]);
-    expect(updatesOf("profiles")[0].where).toEqual(["id", "author"]);
+    expect(updatesOf("profiles")).toEqual([]);
+    expect(updatesOf("user_reports").at(-1)?.set).toMatchObject({ status: "dismissed" });
   });
 
   it("Remove content refuses a report whose post is gone", async () => {

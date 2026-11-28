@@ -24,6 +24,8 @@ import {
 } from "@/lib/moderation.functions";
 import { reportReasonLabel, reportStatusLabel } from "@/lib/moderation";
 import { ReportedPostEvidence } from "@/components/admin/ReportedPostEvidence";
+import { RestoreKeeps } from "@/components/admin/RestoreKeeps";
+import { RESTORE_READ_FAILED } from "@/lib/moderation-restore";
 
 export const Route = createFileRoute("/admin/moderation")({
   head: () =>
@@ -186,6 +188,7 @@ function ReportsTab() {
 const MODERATION_OWN_MESSAGES: ReadonlySet<string> = new Set([
   "Report not found",
   "This report has no removable content attached",
+  RESTORE_READ_FAILED,
 ]);
 
 /** Moderator screen: our sentence, else a readable one with the code for support, never raw SQL (WP 4.0). */
@@ -313,6 +316,7 @@ function ReportCard({ report, onDone }: { report: ModerationReport; onDone: () =
               <dd className="whitespace-pre-wrap">{report.resolutionNotes}</dd>
             </div>
           ) : null}
+          <RestoreKeeps keeps={report.restoreKeeps} />
         </dl>
 
         <Textarea
