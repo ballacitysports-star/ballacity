@@ -843,8 +843,8 @@ function PayPage() {
     if (lookupFor?.req === "error" || lookupFor?.subs === "error") setViewerAttempt((n) => n + 1);
     if (rosterLoad === "error") retryRosterLoad();
     if (myAge.error) myAge.retry();
-    // The count's reads failed or ran past the deadline: read the game's row again (and the store once its own load
-    // failed, never beside a load still out) and wait anew.
+    // The count's reads failed or ran past the deadline: read the game's row again (and the store while it reports its
+    // load failed) and wait anew.
     if (rosterCount.state === "error") rosterRead.retry();
   };
 

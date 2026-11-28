@@ -31,6 +31,14 @@ function noteChange(id: string) {
 function changedSince(id: string, count: number): boolean {
   return (lastChangeAt.get(id) ?? 0) > count;
 }
+// Rows read by id (readHostedGame), counted as they are applied, and the count at each game's latest one. A full read
+// that was already out when one was applied may have been answered from before it, so it keeps that row
+// (keepLaterChanges), as it keeps a realtime change. A full read sent after it is newer: its answer is used.
+let byIdRowsApplied = 0;
+const lastByIdRowAt = new Map<string, number>();
+function readByIdSince(id: string, count: number): boolean {
+  return (lastByIdRowAt.get(id) ?? 0) > count;
+}
 
 /** Where the first load from the database stands, so a screen can say so. */
 export type HostedGamesLoad = "loading" | "ready" | "error";
@@ -297,14 +305,17 @@ function gameToInsertRow(g: Game): TablesInsert<"hosted_games"> {
 /**
  * The games a full read answered, with every game a realtime change touched after `since` (the change count when the
  * read went out) as that change left it: kept in its changed form, left out when the change deleted or hid it, and
- * added when the change brought it in after the read was answered. Every other game is as the read answered it.
+ * added when the change brought it in after the read was answered. A game whose row was read by id after `byIdSince`
+ * (the by-id count when the read went out) is kept as that read left it the same way, also when the full read left it
+ * out. Every other game is as the read answered it.
  */
-function keepLaterChanges(read: Game[], since: number): Game[] {
+function keepLaterChanges(read: Game[], since: number, byIdSince: number): Game[] {
+  const newer = (id: string) => changedSince(id, since) || readByIdSince(id, byIdSince);
   const out: Game[] = [];
   const inRead = new Set<string>();
   for (const g of read) {
     inRead.add(g.id);
-    if (!changedSince(g.id, since)) {
+    if (!newer(g.id)) {
       out.push(g);
       continue;
     }
@@ -312,7 +323,7 @@ function keepLaterChanges(read: Game[], since: number): Game[] {
     if (live) out.push(live);
   }
   for (const g of cache) {
-    if (!inRead.has(g.id) && g.hostUserId && changedSince(g.id, since)) out.push(g);
+    if (!inRead.has(g.id) && g.hostUserId && newer(g.id)) out.push(g);
   }
   return out;
 }
@@ -325,6 +336,7 @@ let newestFullReadApplied = 0;
 
 async function fetchAll(): Promise<void> {
   const since = changeCount;
+  const byIdSince = byIdRowsApplied;
   const readNo = ++fullReadsSent;
   const { data, error } = await supabase
     .from("hosted_games")
@@ -335,7 +347,7 @@ async function fetchAll(): Promise<void> {
   if (error) throw error;
   if (readNo < newestFullReadApplied) return;
   newestFullReadApplied = readNo;
-  const games = keepLaterChanges((data as DbRow[] | null)?.map(rowToGame) ?? [], since);
+  const games = keepLaterChanges((data as DbRow[] | null)?.map(rowToGame) ?? [], since, byIdSince);
   // Preserve any unclaimed local-only games (no hostUserId, not in DB) as pending.
   const dbIds = new Set(games.map((g) => g.id));
   const pending = cache.filter((g) => !dbIds.has(g.id) && !g.hostUserId);
@@ -374,8 +386,10 @@ function ensureDbHydrated() {
 /**
  * Try the first load again now (a Retry button). Called while a load is still out, it sends another: the first answer
  * to come is used, and the newer read's answer replaces it if it comes after (fetchAll drops an older answer that comes
- * after a newer one). The pay page does not: its roster count reads the game by id instead (readHostedGame), and calls
- * this only once the store's load has failed.
+ * after a newer one). The pay page's roster count reads the game by id instead (readHostedGame), and calls this only
+ * while the store reports its load failed. That can still be beside a load out: after a failure the next read of the
+ * store sends its own re-load once the pause (RETRY_BACKOFF_MS) has passed, and the status stays 'error' while that is
+ * out, so a Retry then sends a second full read beside it.
  */
 export function retryHostedGames() {
   if (dbHydrated) return;
@@ -627,7 +641,8 @@ export async function fetchHostedGame(id: string): Promise<Game | null> {
  * Read one game's row from the database by id, whatever this browser saved (fetchHostedGame answers from the saved copy
  * when it holds one), and keep it: from then on useHostedGameJoined answers for it with the database's count. The pay
  * page's roster count asks for it while the store's full read is out or left the game out (usePayRosterCount): one
- * row, not every game. Null when the database shows this viewer no such game.
+ * row, not every game; a full read sent before the row was applied keeps it (keepLaterChanges). Null when the database
+ * shows this viewer no such game, and when a realtime change that arrived while the read was out deleted or hid it.
  */
 export async function readHostedGame(id: string): Promise<Game | null> {
   loadLocal();
@@ -643,10 +658,13 @@ export async function readHostedGame(id: string): Promise<Game | null> {
   if (!data) return null;
 
   const game = rowToGame(data as DbRow);
-  // A realtime change to this game arrived while the read was out: the copy it left is newer than this answer. That
-  // copy is a database row too, so useHostedGameJoined can follow this game from here on.
-  const live = changedSince(game.id, since) ? cache.find((g) => g.id === game.id) : undefined;
-  if (live) {
+  if (changedSince(game.id, since)) {
+    // A realtime change to this game arrived while the read was out: what it left is newer than this answer. When it
+    // left no copy (it deleted or hid the game, or a newer full read left the game out since), the game is gone for
+    // this viewer: this older row must not bring it back into the cache, the feed or this browser's saved copy.
+    const live = cache.find((g) => g.id === game.id);
+    if (!live) return null;
+    // The copy it left is a database row too, so useHostedGameJoined can follow this game from here on.
     if (!dbReadIds.has(game.id)) {
       dbReadIds.add(game.id);
       emit();
@@ -656,6 +674,9 @@ export async function readHostedGame(id: string): Promise<Game | null> {
   const exists = cache.some((g) => g.id === game.id);
   cache = exists ? cache.map((g) => (g.id === game.id ? game : g)) : [game, ...cache];
   dbReadIds.add(game.id);
+  // A full read already out may have been answered from before this row: it keeps it (keepLaterChanges).
+  byIdRowsApplied += 1;
+  lastByIdRowAt.set(game.id, byIdRowsApplied);
   emit();
   return game;
 }

@@ -165,13 +165,18 @@ The bound is per request, not one time for the whole card. A guardian check's cl
 viewer's current request goes out, and a new request key starts a new one (so do a new try after a failure and a Retry).
 The key changes once the viewer's request read lands (from `none::` to the request's id, status and guardian stamp),
 which sends a new check and aborts the one out, so with both hung the card comes up to the request read's own 6 s plus 6
-s after the page draws (about 12 s at worst), as the settings, join policy and methods reads, one after the other,
-already can for the payment-service retry. The roster count's clock starts when the page has the game and the viewer and
-the store has no count, and again whenever the count is lost later (a full read that left the game out) and on a Retry,
-each time with a new read by id. Past it the check reads as failed: the "We couldn't check…" card with Retry (for the
-manual-claim check, the manual-methods card with Retry, PayPal beside it as before), never a payment option, a handle or
-the proof form. The count is also 'error' at once when nothing still out can bring it (the store's load failed, or
-finished without it, and the read by id settled without it).
+s after the page draws (about 12 s), as the settings, join policy and methods reads, one after the other, already can
+for the payment-service retry. That figure holds when the request read answers, or times out, within its own 6 s. The
+page reads the request again later with no deadline of its own (the join-request channel's catch-up on each join, a
+focus or visibility change, the 15 s poll), and an answer from one of those that changes the key starts a new 6 s wait:
+a "We couldn't check…" card already shown gives way to "Loading payment options…" and comes back 6 s after that answer,
+past 12 s in all. The roster count's clock starts when the page has the game and the viewer and the store has no count,
+and again whenever the count is lost later (a full read that left the game out) and on a Retry, each time with a new
+read by id. Past it the check reads as failed: the "We couldn't check…" card with Retry (for the manual-claim check, the
+manual-methods card with Retry, PayPal beside it as before), never a payment option, a handle or the proof form. The
+count is also 'error' at once when nothing still out can bring it (the store's load failed, or finished without it, and
+the read by id settled without it). A store whose load failed still reports the failure while its own re-load after its
+15 s pause is out, so the count can read 'error' then, though that re-load may still bring it.
 
 A guardian check's previous answer for the same viewer stands in while a new request's answer loads for one stretch only
 (`useWindowClosed`, src/hooks/use-wait-deadline.ts): from when it first stood in until the first of the new answer, a
@@ -179,13 +184,25 @@ failure, or 6 s in all (the first try's own deadline). A Retry, a new try after 
 it no more time, so once the stretch is over a check with no answer of its own is "Loading payment options…" and then
 the card, never the old answer (an unanswered check is never an answer); only a new answer has a stretch of its own. An
 unknown roster still counts as full. The 15 s re-ask while the answer is no is unchanged, and a re-ask of an answer
-already loaded has no deadline: its last answer stands, as on a failed refresh. The reads are not given up: an answer
-that comes after the deadline is used and the card moves on. Retry sends a new guardian request (react-query cancels and
-aborts the one still out first; without that, a refetch with nothing loaded would wait on the same request), reads the
-game's row by id again, and reads the hosted-games store again (`retryHostedGames`) only once its own load failed, never
-beside a load still out. Two full reads of the store can still be out at once (an auth change while the first load is
-out), so the store drops an answer older than one it already applied, and only the newest read's failure says the load
-failed, and not once an earlier read has loaded the store.
+already loaded has no deadline: its last answer stands, as on a failed refresh. So does an answer react-query still
+holds for the same key from an earlier visit within its gcTime (5 min): /games/A/pay to /games/B/pay and back to A with
+the route still mounted, or the page mounted again, the `none::` key used before the viewer's request read lands
+included. That answer is the query's own data, not a stand-in, so it is shown while its refetch is out, with no
+deadline, as on main. The deadline and the one-stretch rule cover a check with no answer of its own for the current key:
+"an unanswered check is never an answer" means an answer this key never had, not one it had on an earlier visit. The
+reads are not given up: an answer that comes after the deadline is used and the card moves on. Retry sends a new
+guardian request (react-query cancels and aborts the one still out first; without that, a refetch with nothing loaded
+would wait on the same request), reads the game's row by id again, and reads the hosted-games store again
+(`retryHostedGames`) while the store reports its load failed. That can be beside a full read still out: after a failure
+the store sends its own re-load once its 15 s pause has passed (on the next read of the store) and still reports the
+failure while that is out, so a Retry then sends a second full read beside it, as main's Retry does. Two full reads of
+the store can be out at once that way, and on an auth change while the first load is out, so the store drops an answer
+older than one it already applied, and only the newest read's failure says the load failed, and not once an earlier
+read has loaded the store. A full read also keeps the row of a game read by id after it went out, as it keeps a realtime
+change that arrived after it went out: an older full read never replaces the count the read by id brought (10 of 10
+back to 9 of 10), and a full read sent after the row was read replaces it as usual. A read by id during which a
+realtime change deleted or hid the game answers no game, and puts nothing back into the cache, the feed or this
+browser's saved copy.
 
 **The viewer's flow state (round 4).** `holdsPlace` (useIsJoined), `paymentIn` (their submissions) and `approved`
 (their request) only ever lift a block (a unit test checks this over every join state, participation and guardian
@@ -966,14 +983,21 @@ Review round 1 (same branch, reviewer verdict "approve", three low findings, all
   load failed, Retry when the store loaded without the count, a late count, a count lost later after it came in time
   or late), `src/hooks/use-wait-deadline.test.tsx` (8, `useWindowClosed` included),
   `src/lib/hosted-games-store.retry.test.tsx` (6: two full reads out at once),
-  `src/lib/hosted-games-store.read-by-id.test.tsx` (4: `readHostedGame` past the saved copy, its count answering while
-  the full read is out and after a full read left the game out), `src/lib/pay-entry-gate.deadlines.test.ts` (17:
-  payEntryView and payManualMethodsStep past each deadline, over every flow state, join state and in-flow case, and
-  `rosterCountState` over every store and read state) and `src/routes/pay-entry-deadlines.test.ts` (5, the page's
-  wiring, read from the source as pay-terms-wiring.test.ts does). `npx vitest run` (full): 527 files passed, 5663
-  passed, 22 skipped. `npx tsc --noEmit -p .`, `npx vite build` and `npx vite build --mode development`: clean.
+  `src/lib/hosted-games-store.read-by-id.test.tsx` (8: `readHostedGame` past the saved copy, its count answering while
+  the full read is out and after a full read left the game out, the row kept over the answer of a full read sent before
+  it, also when that read left the game out, and given up to a full read sent after it),
+  `src/lib/hosted-games-store.realtime.test.tsx` (5 new: a read by id answering no game, and putting nothing back into
+  the cache, the feed or the saved copy, for a game hidden or deleted while it was out, the game page's lookup by id
+  likewise, that answer not counting as a read of the game, and a read sent after a hide still answering with its row),
+  `src/lib/game-participants-store.test.tsx` (one expectation changed: a game read by id while the first full load was
+  out keeps that read's count when the load answers), `src/lib/pay-entry-gate.deadlines.test.ts` (17: payEntryView and
+  payManualMethodsStep past each deadline, over every flow state, join state and in-flow case, and `rosterCountState`
+  over every store and read state) and `src/routes/pay-entry-deadlines.test.ts` (5, the page's wiring, read from the
+  source as pay-terms-wiring.test.ts does). `npx vitest run` (full): 527 files passed, 5672 passed, 22 skipped.
+  `npx tsc --noEmit -p .`, `npx vite build` and `npx vite build --mode development`: clean.
 - Mutation checks: 66 app-code mutants of the hooks, the gate, the store and the page's wiring, each failing a named
-  test.
+  test, and 14 more of the store's by-id rules from the final review (a read by id never bringing back a game a change
+  removed while it was out, a full read keeping a row read by id after it went out), each failing a named test.
 - E2E on the local stack (probe specs kept out of the repo; every read the screen waits on mocked but auth, only the
   held one never answered, realtime blocked): with `game_payment_guardian_ready` held, the "We couldn't check…" card
   came 6.0 s after the loading card (5.94 s after the request), with Retry and no payment option, handle or proof form

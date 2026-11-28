@@ -143,6 +143,93 @@ describe("hosted games store: readHostedGame", () => {
     expect(hook.result.current.g1).toBe(6);
   });
 
+  it("keeps the row it read over the answer of a full read sent before it", async () => {
+    // A cold pay page: the store's full read goes out first, the roster count's read by id after it, and the read by id
+    // answers first. The full read may have been answered from before the row was read: its count must not replace it
+    // (10 of 10 must not go back to 9 of 10, which would show the handles for a full game).
+    savedCopy(9);
+    const { store, hook } = await storeWithFullReadOut();
+    let read!: Promise<unknown>;
+    act(() => {
+      read = store.readHostedGame("g1");
+    });
+    await act(async () => {
+      h.byIdReads[0]!.resolve({ data: row("g1", 10), error: null });
+      await read;
+    });
+    expect(hook.result.current.g1).toBe(10);
+    await act(async () =>
+      h.listReads[0]!.resolve({ data: [row("g1", 9), row("g2", 1)], error: null }),
+    );
+    expect(hook.result.current).toMatchObject({ status: "ready", g1: 10 });
+    expect(store.getHostedGame("g1")?.joined).toBe(10);
+    const saved = JSON.parse(localStorage.getItem("openrun.hostedGames.v1") ?? "[]") as {
+      id: string;
+      joined: number;
+    }[];
+    expect(saved.find((g) => g.id === "g1")?.joined).toBe(10);
+    // Every game it did not read by id is as the full read answered it.
+    expect(store.getHostedGame("g2")?.joined).toBe(1);
+  });
+
+  it("keeps a row it read that a full read sent before it left out", async () => {
+    const { store, hook } = await storeWithFullReadOut();
+    let read!: Promise<unknown>;
+    act(() => {
+      read = store.readHostedGame("g1");
+    });
+    await act(async () => {
+      h.byIdReads[0]!.resolve({
+        data: { ...row("g1", 6), hidden_at: "2030-01-01T00:00:00.000Z" },
+        error: null,
+      });
+      await read;
+    });
+    await act(async () => h.listReads[0]!.resolve({ data: [row("g2", 1)], error: null }));
+    expect(hook.result.current).toMatchObject({ status: "ready", g1: 6 });
+    expect(store.getHostedGame("g1")?.joined).toBe(6);
+  });
+
+  it("gives way to a full read sent after the row was read", async () => {
+    const { store, hook } = await storeWithFullReadOut();
+    let read!: Promise<unknown>;
+    act(() => {
+      read = store.readHostedGame("g1");
+    });
+    await act(async () => {
+      h.byIdReads[0]!.resolve({ data: row("g1", 10), error: null });
+      await read;
+    });
+    // A second full read (a Retry), sent after the row was read: its answer is newer, and it replaces the row.
+    act(() => store.retryHostedGames());
+    await waitFor(() => expect(h.listReads).toHaveLength(2));
+    await act(async () =>
+      h.listReads[1]!.resolve({ data: [row("g1", 8), row("g2", 1)], error: null }),
+    );
+    expect(hook.result.current).toMatchObject({ status: "ready", g1: 8 });
+    // The first full read, sent before the row was read, still answers older than the second: dropped.
+    await act(async () => h.listReads[0]!.resolve({ data: [row("g1", 9)], error: null }));
+    expect(hook.result.current.g1).toBe(8);
+    expect(store.getHostedGame("g2")?.joined).toBe(1);
+  });
+
+  it("lets a full read sent after the row was read leave the game out", async () => {
+    const { store, hook } = await storeWithFullReadOut();
+    let read!: Promise<unknown>;
+    act(() => {
+      read = store.readHostedGame("g1");
+    });
+    await act(async () => {
+      h.byIdReads[0]!.resolve({ data: row("g1", 10), error: null });
+      await read;
+    });
+    act(() => store.retryHostedGames());
+    await waitFor(() => expect(h.listReads).toHaveLength(2));
+    await act(async () => h.listReads[1]!.resolve({ data: [row("g2", 1)], error: null }));
+    expect(hook.result.current).toMatchObject({ status: "ready", g1: undefined });
+    expect(store.getHostedGame("g1")).toBeUndefined();
+  });
+
   it("answers null and leaves the count unknown when the database shows no such game", async () => {
     savedCopy(9);
     const { store, hook } = await storeWithFullReadOut();

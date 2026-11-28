@@ -7,8 +7,8 @@ import { act, renderHook } from "@testing-library/react";
  * until ROSTER_COUNT_DEADLINE_MS after the page needs it, then 'error' (the "We couldn't check…" card with Retry), never
  * a number. Each wait reads the game's row by id (readHostedGame, one row), so the count does not rest on the store's
  * full read of every game alone. A count that comes after the deadline is used; a count lost later is read and waited
- * for again. Retry reads the row again with a new wait, and the store only once its own read failed (never a second
- * full read beside one still out). Once nothing still out can bring the count it is 'error' at once.
+ * for again. Retry reads the row again with a new wait, and the store only while it reports its own read failed. Once
+ * nothing still out can bring the count it is 'error' at once.
  */
 
 type ByIdRead = { id: string; resolve: (found: boolean) => void; reject: (e: Error) => void };
