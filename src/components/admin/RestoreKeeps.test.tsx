@@ -3,27 +3,42 @@ import { afterEach, describe, expect, it } from "vitest";
 import { cleanup, render, screen } from "@testing-library/react";
 import { RestoreKeeps } from "./RestoreKeeps";
 import {
+  GUARDIAN_MADE_MEDIA_PRIVATE,
+  HOST_HIDE_STAYS,
   MESSAGE_STAYS_REMOVED,
+  RESTORE_CHECK_FAILED,
   RESTORE_KEEPS,
+  RESTORE_KEEPS_WARNING,
+  keptAccount,
   keptSentence,
+  keptState,
+  keptWarning,
   restoreKeeps,
+  type ReportAction,
   type RestoreFacts,
 } from "@/lib/moderation-restore";
 
 /**
- * The moderation queue card says, before Restore runs, what Restore would keep in place, for every report type. The
- * card's sentences come from the same rule Restore runs (moderation-restore.ts), built here from the same facts.
+ * The moderation queue card says, before Restore runs, what Restore would keep in place, or that it would change
+ * nothing while another report keeps this report's own action, for every report type. The card's sentences come from
+ * the same rule Restore runs (moderation-restore.ts), built here from the same facts; listReports builds the facts
+ * (moderation.functions.restore.test.ts and moderation.functions.post-reports.test.ts).
  */
 
 /** This report's action: the change's timestamp and its reviewed_at, as PostgREST returns them. */
 const T_MINE = "2026-11-27T11:00:00.123+00:00";
 const T_LATER = "2026-11-27T12:30:00.456+00:00";
+const ME = "11111111-1111-4111-8111-111111111111";
+const OTHER = "22222222-2222-4222-8222-222222222222";
 
 const facts = (over: Partial<RestoreFacts> = {}): RestoreFacts => ({
+  reportId: ME,
+  subjectType: "user",
   resolutionNotes: null,
   reviewedAt: T_MINE,
   account: { suspendedAt: null, moderationState: "active" },
-  otherAccountReports: 0,
+  accountReports: [],
+  actions: [],
   content: [],
   messageRemoved: false,
   ...over,
@@ -35,6 +50,13 @@ const card = (f: RestoreFacts) =>
     </dl>,
   );
 const kept = () => screen.queryAllByRole("listitem").map((li) => li.textContent);
+const removal = (reportId: string, hiddenAt: string | null): ReportAction => ({
+  reportId,
+  action: "content.remove",
+  hiddenAt,
+  suspendedAt: null,
+  createdAt: T_MINE,
+});
 
 afterEach(cleanup);
 
@@ -44,24 +66,45 @@ describe("RestoreKeeps (moderation queue card)", () => {
     expect(screen.queryByText("Restore keeps in place")).toBeNull();
   });
 
+  it("says when it could not check, as listReports gives it", () => {
+    render(
+      <dl>
+        <RestoreKeeps keeps={[RESTORE_CHECK_FAILED]} />
+      </dl>,
+    );
+    expect(kept()).toEqual([RESTORE_CHECK_FAILED]);
+  });
+
   describe("an account", () => {
     const banned = (at: string | null, state = "banned") => ({
       account: { suspendedAt: at, moderationState: state },
     });
-    const stays = (state: "banned" | "suspended", why: string) =>
-      keptSentence({ target: "account", state, why });
+    const stays = (state: string, why: string) => keptSentence(keptAccount(state, why));
 
     it("warns of nothing when Restore would lift this report's own ban", () => {
       card(facts({ resolutionNotes: "Account banned — abuse", ...banned(T_MINE) }));
       expect(kept()).toEqual([]);
     });
 
-    it("warns that a later ban by another report stays, and where a superadmin lifts it", () => {
+    it("says Restore changes nothing while another report not dismissed banned the account too", () => {
       card(
-        facts({ resolutionNotes: "Account suspended", ...banned(T_LATER), otherAccountReports: 1 }),
+        facts({
+          resolutionNotes: "Account banned — abuse",
+          ...banned(T_MINE),
+          accountReports: [
+            { id: OTHER, status: "escalated", resolution_notes: "Account banned — x" },
+          ],
+        }),
       );
       expect(screen.getByText("Restore keeps in place")).toBeTruthy();
-      expect(kept()).toEqual([stays("banned", RESTORE_KEEPS.account.otherReport)]);
+      expect(kept()).toEqual([
+        "Restore changes nothing while another report about this account that is not dismissed suspended or banned it: this report's own suspension or ban stays, and so does the report. Dismiss that report first if its action no longer applies.",
+      ]);
+    });
+
+    it("warns that a later ban stays, and where a superadmin lifts it", () => {
+      card(facts({ resolutionNotes: "Account suspended", ...banned(T_LATER) }));
+      expect(kept()).toEqual([stays("banned", RESTORE_KEEPS.account.changedSince)]);
       expect(kept()[0]).toContain(
         "A superadmin lifts the suspension on /superadmin, Users & profiles, Restore account.",
       );
@@ -72,14 +115,11 @@ describe("RestoreKeeps (moderation queue card)", () => {
       expect(kept()).toEqual([stays("suspended", RESTORE_KEEPS.account.changedSince)]);
     });
 
-    it("warns that a superadmin's later suspension of this report's suspended account stays", () => {
-      card(facts({ resolutionNotes: "Account suspended", ...banned(T_LATER, "suspended") }));
-      expect(kept()).toEqual([stays("suspended", RESTORE_KEEPS.account.changedSince)]);
-    });
-
-    it("warns that the ban stays once this report's reviewed_at changed after its Ban", () => {
-      card(facts({ resolutionNotes: "Account banned", reviewedAt: T_LATER, ...banned(T_MINE) }));
-      expect(kept()).toEqual([stays("banned", RESTORE_KEEPS.account.changedSince)]);
+    it("warns that a suspension that was already there when this report's Ban ran stays", () => {
+      card(
+        facts({ resolutionNotes: "Account banned (it was already restricted)", ...banned(T_MINE) }),
+      );
+      expect(kept()).toEqual([stays("banned", RESTORE_KEEPS.account.already)]);
     });
 
     it("warns that a ban this report did not make stays", () => {
@@ -87,17 +127,35 @@ describe("RestoreKeeps (moderation queue card)", () => {
       expect(kept()).toEqual([stays("banned", RESTORE_KEEPS.account.notThisReport)]);
     });
 
-    it("warns of nothing for a warning, which Restore clears", () => {
-      card(facts({ account: { suspendedAt: null, moderationState: "warned" } }));
+    it("names no screen once a superadmin lifted the suspension but left the state", () => {
+      card(facts({ resolutionNotes: "Account banned", ...banned(null) }));
+      expect(kept()).toEqual([keptSentence(keptState("banned"))]);
+      expect(kept()[0]).not.toMatch(/superadmin/);
+    });
+
+    it("warns of nothing for a warning this report issued, which Restore clears", () => {
+      card(facts({ resolutionNotes: "Warning issued", ...banned(null, "warned") }));
       expect(kept()).toEqual([]);
+    });
+
+    it("warns that a warning this report did not issue stays", () => {
+      card(facts(banned(null, "warned")));
+      expect(kept()).toEqual([keptSentence(keptWarning(RESTORE_KEEPS_WARNING.notThisReport))]);
     });
   });
 
   describe.each(["game", "reel", "post"] as const)("a %s", (target) => {
     const notes = { game: "Game hidden", reel: "Reel hidden", post: "Post hidden" }[target];
-    const hidden = (hiddenAt: string | null, otherReports = 0) => ({
+    const hidden = (hiddenAt: string | null, otherStatus?: string) => ({
+      subjectType: target,
       resolutionNotes: `${notes} — abuse`,
-      content: [{ target, hiddenAt, otherReports }],
+      content: [
+        {
+          target,
+          hiddenAt,
+          reports: otherStatus ? [{ id: OTHER, status: otherStatus, resolution_notes: null }] : [],
+        },
+      ],
     });
     const stays = (why: string) => keptSentence({ target, state: "hidden", why });
     const WHY = RESTORE_KEEPS[target];
@@ -107,19 +165,39 @@ describe("RestoreKeeps (moderation queue card)", () => {
       expect(kept()).toEqual([]);
     });
 
-    it("warns that a later superadmin hide stays", () => {
+    it("warns that a later hide stays, whoever made it", () => {
       card(facts(hidden(T_LATER)));
+      expect(kept()).toEqual([stays(WHY.changedSince)]);
+      cleanup();
+      // another report acted on: ownership is judged first, and this report does not own a later hide
+      card(facts(hidden(T_LATER, "resolved")));
       expect(kept()).toEqual([stays(WHY.changedSince)]);
     });
 
-    it("warns that another moderator's later hide through another report stays", () => {
-      card(facts(hidden(T_LATER, 1)));
-      expect(kept()).toEqual([stays(WHY.otherReport)]);
+    it("says Restore changes nothing, and keeps the report, while another report keeps this report's own hide", () => {
+      card(facts(hidden(T_MINE, "resolved")));
+      expect(kept()).toEqual([
+        `Restore changes nothing while ${WHY.otherReport}: this report's own hide stays, and so does the report. Dismiss that report first if its action no longer applies.`,
+      ]);
+      expect(screen.queryByText(/stays hidden/)).toBeNull();
     });
 
-    it("warns that it stays hidden while another report about it is acted on", () => {
-      card(facts(hidden(T_MINE, 1)));
-      expect(kept()).toEqual([stays(WHY.otherReport)]);
+    it("knows this report's own hide after a second action, from its audit entry", () => {
+      card(
+        facts({
+          ...hidden(T_MINE),
+          resolutionNotes: "Warning issued — abuse",
+          reviewedAt: T_LATER,
+          actions: [removal(ME, T_MINE)],
+        }),
+      );
+      expect(kept()).toEqual([]);
+    });
+
+    it("warns that a hide that was there before this report's Remove content stays", () => {
+      const already = { game: "Game", reel: "Reel", post: "Post" }[target];
+      card(facts({ ...hidden(T_MINE), resolutionNotes: `${already} already hidden — abuse` }));
+      expect(kept()).toEqual([stays(WHY.already)]);
     });
 
     it("warns that a hide this report's notes do not claim stays", () => {
@@ -127,7 +205,7 @@ describe("RestoreKeeps (moderation queue card)", () => {
       expect(kept()).toEqual([stays(WHY.notThisReport)]);
     });
 
-    it("warns that it stays hidden once this report's reviewed_at changed after its hide", () => {
+    it("warns that it stays hidden once this report's reviewed_at changed after a hide it did not record", () => {
       card(facts({ ...hidden(T_MINE), reviewedAt: T_LATER }));
       expect(kept()).toEqual([stays(WHY.changedSince)]);
     });
@@ -138,6 +216,35 @@ describe("RestoreKeeps (moderation queue card)", () => {
     });
   });
 
+  it("says the host's own hide on a game stays, and a guardian's private media keeps a reel hidden", () => {
+    card(
+      facts({
+        subjectType: "game",
+        resolutionNotes: "Game hidden",
+        content: [{ target: "game", hiddenAt: T_MINE, reports: [], hostHidden: true }],
+      }),
+    );
+    expect(kept()).toEqual([
+      keptSentence({ target: "game", state: "hidden", why: HOST_HIDE_STAYS, screen: false }),
+    ]);
+    cleanup();
+    card(
+      facts({
+        subjectType: "reel",
+        resolutionNotes: "Reel hidden",
+        content: [{ target: "reel", hiddenAt: T_MINE, reports: [], guardianPrivate: true }],
+      }),
+    );
+    expect(kept()).toEqual([
+      keptSentence({
+        target: "reel",
+        state: "hidden",
+        why: GUARDIAN_MADE_MEDIA_PRIVATE,
+        screen: false,
+      }),
+    ]);
+  });
+
   it("warns that a removed message stays removed", () => {
     card(facts({ messageRemoved: true }));
     expect(kept()).toEqual([
@@ -145,7 +252,7 @@ describe("RestoreKeeps (moderation queue card)", () => {
     ]);
   });
 
-  it("lists everything Restore would keep, the account first", () => {
+  it("lists everything Restore would keep, the account first, and never promises a lift", () => {
     card(
       facts({
         resolutionNotes: "Message removed — abuse",
@@ -154,8 +261,9 @@ describe("RestoreKeeps (moderation queue card)", () => {
       }),
     );
     expect(kept()).toEqual([
-      "The account stays banned: this report did not suspend or ban it. A superadmin lifts the suspension on /superadmin, Users & profiles, Restore account.",
+      "The account stays banned: this report's latest action did not suspend or ban it. A superadmin lifts the suspension on /superadmin, Users & profiles, Restore account.",
       "The message stays removed: Restore never brings a message back.",
     ]);
+    expect(screen.queryByText(/lifts the author's suspension or ban/)).toBeNull();
   });
 });
