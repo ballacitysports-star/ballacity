@@ -21,6 +21,7 @@ import {
   RESTORE_READ_FAILED,
   RESTORE_REPORT_CHANGED,
   RESTORE_REPORT_UPDATE_FAILED,
+  WARNING_ISSUED_SUMMARY,
   accountRestorePlan,
   keptAccountSentence,
   keptPostSentence,
@@ -254,6 +255,11 @@ export type ModerationReport = {
   /** The reported network post (subject 'post') as it is now; null once it was deleted for good. */
   postId: string | null;
   post: ModerationPost | null;
+  /**
+   * The posts read failed, so `post` is null for a post that may still be there (and visible): the card says it could
+   * not load it, never that it is gone.
+   */
+  postReadFailed: boolean;
 };
 
 const REPORT_COLUMNS =
@@ -346,6 +352,7 @@ export const listReports = createServerFn({ method: "GET" })
     const mMap = new Map((messages.data ?? []).map((m: any) => [m.id, m]));
     const rMap = new Map((reels.data ?? []).map((r: any) => [r.id, r]));
     const postMap = new Map(((posts.data ?? []) as PostRow[]).map((p) => [p.id, p]));
+    const postReadFailed = !!posts.error;
     const postReportRows = (postReports.data ?? []) as (OtherReport & { post_id: string })[];
     const postActions = ((postAudit.data ?? []) as AuditRow[]).map(reportActionFromAudit);
     // The card is advice; Restore reads everything again and fails closed. Without these it cannot advise.
@@ -415,6 +422,7 @@ export const listReports = createServerFn({ method: "GET" })
               restoreKeepsHidden: keepsHidden(r, post.hidden_at),
             }
           : null,
+        postReadFailed: !!r.post_id && postReadFailed,
       };
     });
 
@@ -486,9 +494,10 @@ type PostRestoreOutcome = {
   /** The account lift (the values it cleared), for an audit entry on the user; null when none. */
   accountLift: Record<string, unknown> | null;
   /**
-   * Whether Restore marks the report dismissed and writes its summary into the notes: only when it undid something and
-   * no write failed. Otherwise the report keeps its status, notes and reviewed_at, so it keeps counting as a report that
-   * acted, and a later Restore can still undo its own action.
+   * Whether Restore marks the report dismissed and writes its summary into the notes: only when it undid something, no
+   * write failed, and nothing it keeps is a moderation_state this report's own action set. Otherwise the report keeps
+   * its status, notes and reviewed_at, so it keeps counting as a report that acted, and a later Restore can still undo
+   * its own action.
    */
   updateReport: boolean;
 };
@@ -559,6 +568,9 @@ async function restorePostReport(
   } | null = null;
   let clearWarning = false;
   let unhide: string | null = null;
+  // What stays includes a moderation_state this report's own action set: the report is left as it is
+  // (accountRestorePlan).
+  let holdsOwn = false;
 
   const p = profile.data as {
     suspended_at: string | null;
@@ -584,6 +596,7 @@ async function restorePostReport(
       );
     } else if (plan.kept) {
       kept.push(plan.kept);
+      holdsOwn = plan.holdsOwn;
     } else if (plan.clearSuspension || plan.resetState) {
       lift = {
         suspendedAt,
@@ -706,7 +719,7 @@ async function restorePostReport(
     }
   }
   const summary = restoreSummary(undone, kept);
-  const updateReport = undone.length > 0 && !failed;
+  const updateReport = undone.length > 0 && !failed && !holdsOwn;
   return {
     summary: failed
       ? `${summary} ${RESTORE_LEFT_REPORT}`
@@ -871,13 +884,19 @@ export const applyModerationAction = createServerFn({ method: "POST" })
     }
 
     if (data.action === "warn") {
+      let warned = true;
       if (isPost) {
-        // A post report's Warn never lowers a suspension or ban to a warning.
+        // A post report's Warn never lowers a suspension or ban to a warning. It records whether it wrote the warning
+        // (after.moderationState, with after.actedAt): one that found the account suspended or banned owns none.
         const res = await looseFrom(supabaseAdmin, "profiles")
           .update({ moderation_state: "warned" })
           .eq("id", report.reported_id)
-          .in("moderation_state", ["active", "warned"]);
+          .in("moderation_state", ["active", "warned"])
+          .select("id");
         if (res.error) throw new Error(res.error.message);
+        warned = rowsOf(res).length > 0;
+        wrote.actedAt = now;
+        if (warned) wrote.moderationState = "warned";
       } else {
         await supabaseAdmin
           .from("profiles")
@@ -893,7 +912,9 @@ export const applyModerationAction = createServerFn({ method: "POST" })
           "A moderator reviewed activity on your account and issued a warning. Please review the community guidelines.",
         link: "/terms",
       });
-      summary = "Warning issued";
+      summary = warned
+        ? WARNING_ISSUED_SUMMARY
+        : `${WARNING_ISSUED_SUMMARY}${ALREADY_RESTRICTED_NOTE}`;
     }
 
     if (data.action === "remove_content") {

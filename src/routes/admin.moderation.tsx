@@ -300,7 +300,11 @@ function ReportCard({ report, onDone }: { report: ModerationReport; onDone: () =
             </div>
           ) : null}
           {report.subjectType === "post" ? (
-            <ReportedPostEvidence postId={report.postId} post={report.post} />
+            <ReportedPostEvidence
+              postId={report.postId}
+              post={report.post}
+              readFailed={report.postReadFailed}
+            />
           ) : null}
           {report.details ? (
             <div className="sm:col-span-2">

@@ -369,7 +369,30 @@ describe("listReports with post reports", () => {
     const out = await listReports({ data: { status: "new", subjectType: "all" } });
     expect(h.calls.some((c) => c.table === "posts")).toBe(false);
     expect(h.calls.some((c) => c.table === "admin_audit_log")).toBe(false);
-    expect(out.reports[0]).toMatchObject({ subjectType: "post", postId: null, post: null });
+    expect(out.reports[0]).toMatchObject({
+      subjectType: "post",
+      postId: null,
+      post: null,
+      postReadFailed: false,
+    });
+  });
+
+  it("says the post could not be read when the posts read failed, never that it is gone (finding: '(post not found)' for a visible post)", async () => {
+    h.answers.user_reports = [
+      { data: [report(), report({ id: OTHER_ID, post_id: null })], error: null },
+    ];
+    h.answers.posts = [BOOM];
+    const out = await listReports({ data: { status: "all", subjectType: "post" } });
+    expect(out.reports[0]).toMatchObject({ postId: "post-1", post: null, postReadFailed: true });
+    // a report whose post is gone for good has no post to read
+    expect(out.reports[1]).toMatchObject({ postId: null, post: null, postReadFailed: false });
+
+    // read, or found missing: no failure
+    h.calls = [];
+    h.answers.user_reports = [{ data: [report()], error: null }];
+    h.answers.posts = [ok([])];
+    const missing = await listReports({ data: { status: "all", subjectType: "post" } });
+    expect(missing.reports[0]).toMatchObject({ post: null, postReadFailed: false });
   });
 
   it("reads again without post_id while the column does not exist", async () => {
@@ -626,6 +649,7 @@ describe("applyModerationAction on a post report", () => {
 
     it("Warn touches the author, never the post, and never lowers a suspension or ban", async () => {
       h.answers.user_reports = [{ data: [report()], error: null }];
+      h.answers.profiles = [ok()];
       const out = await act("warn");
       expect(out.summary).toBe("Warning issued");
       expect(updatesOf("posts")).toEqual([]);
@@ -633,8 +657,29 @@ describe("applyModerationAction on a post report", () => {
         ["update", { moderation_state: "warned" }],
         ["eq", "id", "author"],
         ["in", "moderation_state", ["active", "warned"]],
+        ["select", "id"],
       ]);
       expect(h.calls.some((c) => c.table === "notifications")).toBe(true);
+      // it records that it wrote the warning, and when it ran
+      expect(auditCall(0).after).toMatchObject({
+        summary: "Warning issued",
+        moderationState: "warned",
+        actedAt: expect.any(String),
+      });
+    });
+
+    it("Warn on a suspended or banned author writes nothing, says so, and records that it wrote no warning (finding: a Warn that never wrote owned the warning)", async () => {
+      h.answers.user_reports = [{ data: [report()], error: null }];
+      h.answers.profiles = [NONE];
+      const out = await act("warn");
+      expect(out.summary).toBe("Warning issued (it was already restricted)");
+      const after = auditCall(0).after as Record<string, unknown>;
+      expect(after).toMatchObject({ actedAt: expect.any(String) });
+      expect(after).not.toHaveProperty("moderationState");
+      expect(writesTo("user_reports")[0].ops[0][1]).toMatchObject({
+        status: "resolved",
+        resolution_notes: "Warning issued (it was already restricted) — abuse",
+      });
     });
 
     it("Warn fails without resolving the report when its write fails", async () => {
@@ -1234,6 +1279,37 @@ describe("applyModerationAction on a post report", () => {
         expect(shared.summary).toBe(
           nothingUndone(keptWarningSentence(RESTORE_KEEPS_WARNING.otherReport)),
         );
+      });
+
+      it("keeps a warning another report wrote after this report's own Warn wrote none (finding: a no-op Warn owned the warning)", async () => {
+        // this report warned a banned author (nothing written); the ban was lifted, then a legacy report's Warn set
+        // 'warned' and was dismissed
+        const r = mine({
+          resolution_notes: "Warning issued (it was already restricted) — abuse",
+        });
+        h.answers.user_reports = reports(r);
+        h.answers.profiles = [author(null, "warned")];
+        h.answers.posts = [hiddenAt(null)];
+        h.answers.admin_audit_log = [
+          ok([auditRow(r.id, "user.warn", { actedAt: T_MINE }, T_MINE)]),
+        ];
+        const out = await act("restore");
+        expect(writesTo("profiles")).toEqual([]);
+        expect(out.summary).toBe(
+          nothingUndone(keptWarningSentence(RESTORE_KEEPS_WARNING.notThisReport)),
+        );
+
+        // one that wrote it still owns it, whatever its notes say since
+        h.calls = [];
+        h.answers.user_reports = reports(mine());
+        h.answers.profiles = [author(null, "warned"), ok()];
+        h.answers.posts = [hiddenAt(null)];
+        h.answers.admin_audit_log = [
+          ok([
+            auditRow(MINE_ID, "user.warn", { actedAt: T_MINE, moderationState: "warned" }, T_MINE),
+          ]),
+        ];
+        expect((await act("restore")).summary).toBe("Warning cleared.");
       });
 
       it("leaves the report as it was when clearing the warning failed", async () => {

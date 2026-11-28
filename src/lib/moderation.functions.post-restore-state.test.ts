@@ -35,6 +35,7 @@ import {
   RESTORE_READ_FAILED,
   RESTORE_REFUSED_PREFIX,
   keptAccountSentence,
+  keptOwnStateSentence,
   keptStateSentence,
   keptWarningSentence,
   restoreRefusal,
@@ -134,12 +135,13 @@ describe("Restore on a post report", () => {
         { moderationState: "banned", fresh: false, actedAt: T_MINE },
         T_MINE,
       );
-      // while the image-upload suspension stands, everything stays (it is not this report's)
+      // while the image-upload suspension stands, everything stays (it is not this report's), and the summary says the
+      // ban state is this report's own and what to do once that suspension is lifted
       h.answers.user_reports = reports(r);
       h.answers.profiles = [author(T_EARLIER, "banned")];
       h.answers.admin_audit_log = [ok([raise])];
       const before = await act("restore");
-      expect(before.summary).toBe(nothingUndone(keptBan(RESTORE_KEEPS_ACCOUNT.alreadyRestricted)));
+      expect(before.summary).toBe(nothingUndone(keptOwnStateSentence("banned")));
       expect(anyWrites()).toEqual([]);
 
       // once the superadmin lifted it, the ban state this report set is reset
@@ -149,6 +151,63 @@ describe("Restore on a post report", () => {
       h.answers.admin_audit_log = [ok([raise])];
       expect((await act("restore")).summary).toBe("Ban lifted.");
       expect(writesTo("profiles").map((c) => c.ops)).toEqual([resetOps()]);
+    });
+
+    it("says its own Ban set the ban state on someone else's suspension, after a later Remove content, and leaves the report as it is (finding: false reason and dead end)", async () => {
+      // a superadmin suspended the author at T_EARLIER (state 'active'); this report's Ban kept that suspension and
+      // raised the state to 'banned' at T_MINE; its Remove content then hid the post at T_LATER and rewrote its notes
+      const r = mine({ resolution_notes: "Post hidden — abuse", reviewed_at: T_LATER });
+      const raise = auditRow(
+        r.id,
+        "user.ban",
+        { moderationState: "banned", fresh: false, actedAt: T_MINE },
+        T_MINE,
+      );
+      const hide = auditRow(r.id, "content.remove", { hiddenAt: T_LATER }, T_LATER);
+      h.answers.user_reports = reports(r);
+      h.answers.profiles = [author(T_EARLIER, "banned")];
+      h.answers.posts = [hiddenAt(T_LATER), ok()];
+      h.answers.admin_audit_log = [ok([raise, hide])];
+      const out = await act("restore");
+      expect(out.summary).toBe(
+        `Post unhidden. ${keptOwnStateSentence("banned")} ${RESTORE_LEFT_AS_IS}`,
+      );
+      expect(out.summary).not.toContain(RESTORE_KEEPS_ACCOUNT.notThisReport);
+      // the post is unhidden; the account is not written; the report keeps its status, notes and reviewed_at
+      expect(writesTo("posts")).toHaveLength(1);
+      expect(writesTo("profiles")).toEqual([]);
+      expect(writesTo("user_reports")).toEqual([]);
+
+      // once the superadmin lifted the suspension, Restore on this report resets the ban state it set
+      h.calls = [];
+      h.answers.user_reports = reports(r);
+      h.answers.profiles = [author(null, "banned"), ok()];
+      h.answers.posts = [hiddenAt(null)];
+      h.answers.admin_audit_log = [ok([raise, hide])];
+      expect((await act("restore")).summary).toBe("Ban lifted.");
+    });
+
+    it("gives the reason from its own audit entries, not its rewritten notes, when another action may have set the state since", async () => {
+      // as above, but another report's unguarded Ban came later: the ban state is not this report's to reset
+      const r = mine({ resolution_notes: "Post hidden — abuse", reviewed_at: T_LATER });
+      h.answers.user_reports = reports(r);
+      h.answers.profiles = [author(T_EARLIER, "banned")];
+      h.answers.posts = [hiddenAt(null)];
+      h.answers.admin_audit_log = [
+        ok([
+          auditRow(
+            r.id,
+            "user.ban",
+            { moderationState: "banned", fresh: false, actedAt: T_MINE },
+            T_MINE,
+          ),
+          auditRow(OTHER_ID, "user.ban", {}, T_LATER),
+        ]),
+      ];
+      expect((await act("restore")).summary).toBe(
+        nothingUndone(keptBan(RESTORE_KEEPS_ACCOUNT.alreadyRestricted)),
+      );
+      expect(anyWrites()).toEqual([]);
     });
 
     it("is refused while another report not dismissed suspended or banned the account, however old, when the raise found it restricted", async () => {
@@ -318,6 +377,36 @@ describe("Restore on a post report", () => {
           },
         },
       });
+    });
+
+    it("lifts an older report's own suspension by its notes but keeps a ban another report raised since (finding: its own audit insert failed)", async () => {
+      // this report's Suspend at T_MINE left no audit entry; another report's Ban raised the state at T_LATER
+      const r = banned({ resolution_notes: "Account suspended — abuse" });
+      h.answers.user_reports = reports(r);
+      h.answers.profiles = [author(T_MINE, "banned"), ok()];
+      h.answers.admin_audit_log = [
+        ok([
+          auditRow(
+            OTHER_ID,
+            "user.ban",
+            { moderationState: "banned", fresh: false, actedAt: T_LATER },
+            T_LATER,
+          ),
+        ]),
+      ];
+      const out = await act("restore");
+      expect(writesTo("profiles").map((c) => c.ops)).toEqual([
+        [
+          ["update", { suspended_at: null, suspended_reason: null }],
+          ["eq", "id", "author"],
+          ["eq", "suspended_at", T_MINE],
+          ["eq", "moderation_state", "banned"],
+          ["select", "id"],
+        ],
+      ]);
+      expect(out.summary).toBe(
+        `Suspension lifted. ${keptStateSentence("banned", RESTORE_KEEPS_STATE.changedSince)}`,
+      );
     });
 
     it("counts every other report for a filled-in suspension, however old (the account was restricted)", async () => {

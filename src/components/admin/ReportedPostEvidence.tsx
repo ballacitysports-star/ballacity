@@ -14,6 +14,10 @@ export function reportedPostState(post: ModerationPost): string | null {
   return notes.length ? notes.join(", ") : null;
 }
 
+/** What the card says when the queue could not read the post: it may still be up, so it never says the post is gone. */
+export const POST_READ_FAILED =
+  "Couldn't load the post, so it may still be up. Reload the queue to check again.";
+
 /**
  * The reported network post on a moderation queue card (subject 'post', 20261205100000): its text as it is now, whether
  * that is still the text that was reported, who could read it, where it stands, what Restore would leave alone, and a
@@ -24,9 +28,12 @@ export function reportedPostState(post: ModerationPost): string | null {
 export function ReportedPostEvidence({
   postId,
   post,
+  readFailed = false,
 }: {
   postId: string | null;
   post: ModerationPost | null;
+  /** The queue's read of the post failed (ModerationReport.postReadFailed). */
+  readFailed?: boolean;
 }) {
   if (!post) {
     return (
@@ -34,7 +41,11 @@ export function ReportedPostEvidence({
         <dt className="text-muted-foreground">Network post</dt>
         <dd className="rounded-lg border border-border bg-surface p-2">
           {/* Its author, a manager of its team, or the removal of its team, venue or author: the report cannot tell. */}
-          {postId ? "(post not found)" : "(the post was deleted for good)"}
+          {postId
+            ? readFailed
+              ? POST_READ_FAILED
+              : "(post not found)"
+            : "(the post was deleted for good)"}
         </dd>
       </div>
     );
