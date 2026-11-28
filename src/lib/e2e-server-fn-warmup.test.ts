@@ -559,6 +559,10 @@ describe("which modules it loads", () => {
       .filter(
         (f) =>
           /\.(functions|server)\.ts$/.test(f) ||
+          // Server routes (API endpoints such as /sitemap.xml) run their handlers in the dev
+          // server's module runner too; .tsx routes are pages, whose dynamic imports run in the
+          // browser.
+          (/^src\/routes\//.test(f) && /\.ts$/.test(f)) ||
           f.endsWith("src/start.ts") ||
           f.endsWith("src/lib/error-report-middleware.ts"),
       );
@@ -577,6 +581,7 @@ describe("which modules it loads", () => {
     // does not help. Name it in e2e/local-stack/README.md ("Server-function warm-up") and in the
     // helper's header, or load it statically from a warmed module instead.
     expect(cold).toEqual([
+      "src/lib/city-sitemap.server.ts",
       "src/lib/reel-visibility.server.ts",
       "src/lib/server-fn-report.server.ts",
     ]);

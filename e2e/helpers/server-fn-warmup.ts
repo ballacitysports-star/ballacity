@@ -35,13 +35,14 @@
  *   server's service-role client, so into the database the target checks verified) and answers
  *   the 500 page. The warm-up then fails.
  *
- * What it does not cover. Modules that a handler or a middleware loads with `await import()`
+ * What it does not cover. Modules that a handler, a middleware or a server route loads with `await import()`
  * (client.server, most *.server.ts helpers) are loaded by the first spec call that runs that
  * code, not here, unless a warmed module also imports them statically. Loading them here would
  * mean running handlers. By a static reading of the imports, most of them are outside the import
- * cycle, so a second call waits for the first load to finish. Two are in it today (they import
- * @tanstack/react-start/server): src/lib/reel-visibility.server.ts and
- * src/lib/server-fn-report.server.ts. Two calls that reach one of those for the first time at the
+ * cycle, so a second call waits for the first load to finish. Three are in it today (they import
+ * @tanstack/react-start/server or a server-function module): src/lib/reel-visibility.server.ts,
+ * src/lib/server-fn-report.server.ts and src/lib/city-sitemap.server.ts (the /sitemap.xml route,
+ * which no spec requests). Two calls that reach one of those for the first time at the
  * same moment can still be handed it half-loaded. src/lib/e2e-server-fn-warmup.test.ts fails when
  * that reading finds another. See e2e/local-stack/README.md, "Server-function warm-up".
  *

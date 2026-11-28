@@ -133,14 +133,15 @@ What it covers: the module behind every server function, and everything those mo
 statically. `src/lib/e2e-server-fn-warmup.test.ts` fails if a `createServerFn` call appears
 outside a `*.functions.ts` file.
 
-What it does not cover: modules that a handler or middleware loads with `await import()`
+What it does not cover: modules that a handler, a middleware or a server route loads with `await import()`
 (`client.server`, most `*.server.ts` helpers). The first spec call that runs that code loads them,
 unless a warmed module also imports them statically. Warming them would mean running handlers. By
 a static reading of their imports, most are outside the import cycle, so a second call waits for
-the first load to finish. Two are in it today, because they import `@tanstack/react-start/server`:
-`src/lib/reel-visibility.server.ts` (loaded by six reel and highlight modules) and
-`src/lib/server-fn-report.server.ts` (loaded when a server function's failure is reported). Two
-calls that reach one of them for the first time at the same moment can still be handed it
+the first load to finish. Three are in it today, because they import `@tanstack/react-start/server`
+or a server-function module: `src/lib/reel-visibility.server.ts` (loaded by six reel and highlight
+modules), `src/lib/server-fn-report.server.ts` (loaded when a server function's failure is
+reported) and `src/lib/city-sitemap.server.ts` (loaded by the `/sitemap.xml` route, which no spec
+requests). Two calls that reach one of them for the first time at the same moment can still be handed it
 half-loaded. Their exports are function declarations, so the functions are there, but a call that
 runs before the module's own imports have finished can still fail. The same test file keeps this
 list current: it fails when a static reading of the imports finds another such module.
