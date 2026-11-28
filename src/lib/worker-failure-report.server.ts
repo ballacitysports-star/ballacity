@@ -52,6 +52,10 @@ export const REELS_WORKER: WorkerEndpoint = {
   job: "process-highlight-reels",
   route: "/api/public/reels/process",
 };
+export const DATA_EXPORT_EXPIRY_WORKER: WorkerEndpoint = {
+  job: "expire-data-exports",
+  route: "/api/public/data-exports/expire",
+};
 
 /** The same failure (same fingerprint and route) is filed at most once in this long. */
 export const WORKER_REPORT_EVERY_MS = 30 * 60_000;
