@@ -360,7 +360,7 @@ describe("a report whose own Restore undid its change keeps nothing (finding: a 
     at(T_LAST);
     await act("warn");
     await act("ban", OTHER);
-    const stays = keptSentence(keptWarning(RESTORE_KEEPS_WARNING.otherReport));
+    const stays = keptSentence(keptWarning(RESTORE_KEEPS_WARNING.otherReport, [ME]));
     expect((await restore(OTHER)).summary).toBe(`Ban lifted. ${stays}`);
     expect(kid()?.moderation_state).toBe("warned");
   });
@@ -424,7 +424,7 @@ describe("a report whose own Restore undid its change keeps nothing (finding: a 
       data: { reportId: ME, status: "resolved", notes: "Warning issued — again" },
     });
     await act("ban", OTHER);
-    const stays = keptSentence(keptWarning(RESTORE_KEEPS_WARNING.otherReport));
+    const stays = keptSentence(keptWarning(RESTORE_KEEPS_WARNING.otherReport, [ME]));
     expect((await restore(OTHER)).summary).toBe(`Ban lifted. ${stays}`);
   });
 });

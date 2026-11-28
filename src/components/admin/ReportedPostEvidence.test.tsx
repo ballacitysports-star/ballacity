@@ -20,7 +20,7 @@ vi.mock("@tanstack/react-router", () => ({
   ),
 }));
 
-import { ReportedPostEvidence, reportedPostState } from "./ReportedPostEvidence";
+import { POST_READ_FAILED, ReportedPostEvidence, reportedPostState } from "./ReportedPostEvidence";
 
 const post = (over: Partial<ModerationPost> = {}): ModerationPost => ({
   id: "post-1",
@@ -85,6 +85,20 @@ describe("ReportedPostEvidence (moderation queue, post reports)", () => {
     show(null, null);
     expect(screen.getByText("(the post was deleted for good)")).toBeTruthy();
     expect(screen.queryByText(/author/)).toBeNull();
+  });
+
+  it("says it could not load the post when the queue's read failed, never that it is gone (finding: '(post not found)' for a visible post)", () => {
+    render(
+      <dl>
+        <ReportedPostEvidence postId="post-1" post={null} readFailed />
+      </dl>,
+    );
+    expect(screen.getByText(POST_READ_FAILED)).toBeTruthy();
+    expect(screen.queryByText("(post not found)")).toBeNull();
+    cleanup();
+    // read, and not there
+    show("post-1", null);
+    expect(screen.getByText("(post not found)")).toBeTruthy();
   });
 
   it("says when the text was edited after the report, and when nobody can tell", () => {

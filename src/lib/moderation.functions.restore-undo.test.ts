@@ -405,7 +405,13 @@ describe("another report acted on while Restore ran (finding: races between mode
     };
     const out = await restore();
     expect(row("posts", "post-1")?.hidden_at).toBe(T_LATER);
-    expect(out.summary).toBe(left("Post unhidden."));
+    // hidden again by then: Restore says it stays hidden and names the report that keeps it, not that it unhid it
+    expect(out.summary).toBe(
+      left(
+        `Nothing undone. ${keptSentence({ target: "post", state: "hidden", why: RESTORE_KEEPS.post.otherReport, by: [OTHER] })}`,
+      ),
+    );
+    expect(restoreAudit().after).toMatchObject({ undid: [] });
     // Restore tried to put a change back: the report stays as it is (fail closed)
     expect(reportNow()).toMatchObject({
       status: "resolved",
@@ -439,7 +445,14 @@ describe("another report acted on while Restore ran (finding: races between mode
       suspended_reason: "superadmin",
       moderation_state: "active",
     });
-    expect(out.summary).toBe(left("Ban lifted."));
+    // the account changed again: Restore names the report that keeps the ban, asks to check, and does not record the
+    // lift as undone, so this report keeps counting (finding: a put-back that matched nothing)
+    expect(out.summary).toBe(
+      left(
+        "Ban lifted. The account changed again after Restore lifted it, so Restore did not put the suspension or ban back, although another report keeps it (report 22222222); please check this report.",
+      ),
+    );
+    expect(restoreAudit().after).toMatchObject({ undid: [] });
     expect(reportNow()?.status).toBe("resolved");
   });
 

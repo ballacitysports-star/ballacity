@@ -18,7 +18,8 @@ A report **owns** a change when its own action made it and the row still holds e
   filled in where it was empty (`after.suspendedAt`), the `moderation_state` they wrote, on an account nobody had
   restricted or raised to a ban (`after.moderationState`), the state that write replaced (`after.previousState`:
   'active', 'warned' or 'suspended'), whether they found the account unrestricted (`after.fresh`), and when they ran
-  (`after.actedAt`). An entry with `actedAt` records every profile write its action made, so one without
+  (`after.actedAt`). Warn records when it ran (`after.actedAt`) and, only when it wrote the warning,
+  `after.moderationState` 'warned'. An entry with `actedAt` records every profile write its action made, so one without
   `moderationState` wrote none. Ownership by audit entry survives a second action on the same report, a status change,
   and an earlier Restore.
 - **Moderation state.** A report owns the account's `moderation_state` ('suspended' or 'banned') when its latest
@@ -33,7 +34,11 @@ A report **owns** a change when its own action made it and the row still holds e
   notes must be exactly the action's summary, or `"<summary> — <reason>"`. The summaries are "Account suspended",
   "Account banned", "Game hidden", "Reel hidden" and "Post hidden". The row's value must also be exactly its
   `reviewed_at`, to the microsecond, because the action wrote both from one timestamp. Anything that changed either
-  since keeps the change in place (fail safe). `timestampMicros` compares them, so "…123Z" and "…123+00:00" match.
+  since keeps the change in place (fail safe). `timestampMicros` compares them, so "…123Z" and "…123+00:00" match. Its
+  notes stand in for its own audit entry, which may also be missing because the insert failed: so it resets the state
+  with its suspension only while no other report's Suspend or Ban that may have written the state has an entry from its
+  `reviewed_at` on (otherwise the state stays, "another action may have set it after this report's own Suspend or
+  Ban").
 
 Content counts only for the report's own subject. A user report that carries a `game_id` never owns the game's hide.
 
@@ -54,9 +59,12 @@ Other reports are read in any status but dismissed:
   decision (a) counts every resolved or actioned report, and Restore keeps to it (fail safe; see "Known gaps"). For
   games and reels, Restore also reads every Remove content audit entry on the content itself. That is because a game
   or reel report names the user the reporter chose.
-- **Warning:** another report about the same user that issued a warning (its notes or its audit entry), unless its own
-  Restore cleared that warning since (`after.undid` holds "warning", and the report has not changed or acted since).
-  The same goes for this report's own warning: once its own Restore cleared it, a warning there now is not its own.
+- **Warning:** another report about the same user that chose Warn (its notes, "Warning issued" with or without "(it
+  was already restricted)", or its audit entry), unless its own Restore cleared that warning since (`after.undid` holds
+  "warning", and the report has not changed or acted since). This report's own warning is one its own Warn wrote: its
+  notes are exactly "Warning issued" or "Warning issued — <reason>", or an audit entry of its Warn records
+  `moderationState` 'warned' (or predates Warn recording that). A Warn that found the account suspended or banned wrote
+  nothing and owns no warning. Once its own Restore cleared its warning, a warning there now is not its own.
 
 ### When another report keeps this report's own change
 
@@ -77,10 +85,11 @@ undo it.
 
 **Restore changes the report only when it undid something and holds nothing this report owns.** Otherwise it leaves
 the report's status, notes and `reviewed_at` as they are and ends its summary with "Restore left this report as it
-is." It still writes its audit entry (`reportUpdated: false`). Three cases:
+is." It still writes its audit entry (`reportUpdated: false`). Four cases:
 
 - it undid nothing ("Nothing undone." or "Nothing to undo.");
 - it keeps one of this report's own changes for now, while a reel's owner's guardian holds it (below);
+- it keeps a moderation state this report's own Suspend or Ban set on a suspension that is not this report's (below);
 - it put a change back, because another report acted while it ran (below).
 
 A later Restore of the same report can then still undo this report's own action. Use Dismiss to close a report whose
@@ -99,12 +108,14 @@ Restore had nothing to undo.
   is guarded on one state at a time ('active', then 'warned', and for a raise by Ban 'suspended'), so the entry records
   the state it replaced. When the action's second run writes a state too, the entry keeps the more restrictive of the
   two replaced states.
-- **Warn** never lowers a suspension or ban to a warning.
+- **Warn** never lowers a suspension or ban to a warning. On an account that is suspended or banned it writes nothing,
+  says "Warning issued (it was already restricted)" (the warning notification is still sent), and owns no warning.
 
 If the action's write fails, the action fails and the report is not resolved.
 
 Once the report is resolved, the action **checks again** by repeating its own guarded write: Remove content hides
-again if the content is not hidden, Suspend or Ban restrict again if nobody has, and Warn warns again. That catches a
+again if the content is not hidden, Suspend or Ban restrict again if nobody has, and Warn warns again (a Warn that
+wrote nothing the first time and writes the warning then owns it, and says "Warning issued"). That catches a
 Restore of another report that read before this report was resolved and then undid what this action found in place.
 A change made then is this report's own: it is recorded in the audit entry, and the notes become the action's own
 summary. If that check fails, the action still stands and its audit entry says `metadata.recheckFailed: true`.
@@ -123,7 +134,11 @@ Restore reads everything first:
 Every list (the reports, the audit entries) is read in full, page by page in id order, and each page asks for an exact
 count of the rows still to come. A server that cuts a response short (PostgREST's max-rows) therefore never hides a
 report that keeps a change: a flood of reports about an account or its content cannot push it out of what Restore
-reads. The card reads its lists the same way.
+reads. The card pages its lists the same way, but reads them once for every report on the queue's page (every user and
+piece of content on it), so its cap of 25 pages covers the whole page (see "Known gaps"). It groups what it read by user
+and by content, and gives each card exactly the audit entries Restore on that report reads: those about its reported
+user, and the Remove content entries on its game or reel. So another user's Suspend or Ban on the same page never
+changes what a card says.
 
 **If any read fails, or a list is cut short and cannot be read on, or needs more than 25 pages of 1,000 rows, Restore
 changes nothing**, leaves the report as it was, and says "Couldn't read what this report changed, so Restore changed
@@ -141,11 +156,20 @@ Then, by the rule:
   on the report whose Ban set it resets it ("Ban lifted."). A `suspended_at` this report filled in on an account already
   banned is cleared, and the ban state, which was there before, stays ("Suspension lifted. The account stays banned:
   its suspension is lifted, but its moderation state is still banned, and it was already suspended or banned when this
-  report's action ran."). A suspension that is not this report's keeps everything, its state included. Each write
-  applies only while `suspended_at` and `moderation_state` still hold what Restore read. A state Restore keeps names no
-  screen, since none resets it.
-- **Warning.** It is cleared only when this report issued it and no other report did, and only while the state is
-  still 'warned'.
+  report's action ran."). A suspension that is not this report's keeps everything, its state included. When that state
+  is this report's own (its Suspend or Ban raised it on that suspension, or the suspension was made again after its
+  own) and Restore would reset it once the suspension is lifted, the summary says so and what to do next: "The account
+  stays banned: its suspension is not this report's, but its moderation state is (this report's own Ban set it to
+  banned). Once a superadmin lifts that suspension on /superadmin, Users & profiles, Restore account, Restore this
+  report again to reset the moderation state." Restore then leaves the report as it is, even when it undid something
+  else, so the report keeps counting and keeps its own undo. Each write applies only while `suspended_at` and
+  `moderation_state` still hold what Restore read. A state Restore keeps names no screen, since none resets it. A reset
+  to 'active' over a warning this report's own Warn wrote (a Warn, then a Suspend or Ban, on one report) clears that
+  warning too, and Restore records that it undid it (`after.undid` holds "warning" as well as "account"), unless it
+  then put something back over the account (below).
+- **Warning.** It is cleared only when this report's own Warn wrote it and no other report chose Warn, and only while
+  the state is still 'warned'. A warning that stays because another report issued it names that report ("The warning
+  stays: another report about this account that is not dismissed issued a warning (report 22222222).").
 - **Game, reel, post.** Each is unhidden only while its hide still holds what Restore read. Nothing is written to
   content that is not hidden.
   - On a game, Restore clears only the moderators' hide (`moderator_hidden_at`). The trigger `sync_listing_hidden`
@@ -153,8 +177,11 @@ Then, by the rule:
     hidden: its host hid it as well, and only the host can show it again."
   - A reel this report hid stays hidden while its owner's guardian has made their media private
     (`child_controls.media_visibility` 'private'), or while a parental consent of theirs is not approved
-    (`parental_consents.status` other than 'approved'), when that row changed at or after this report's hide
-    (`updated_at`, which the touch triggers set on every write; a time that cannot be read holds too). Setting media to
+    (`parental_consents.status` other than 'approved'), when that row changed at or after this report's hide, or less
+    than 10 seconds before it (`updated_at`, which the touch triggers set on every write; a time that cannot be read
+    holds too). The margin is there because the hide's `hidden_at` comes from the Worker's clock and `updated_at` from
+    the database's `now()`, which is when the guardian's transaction began: one that began just before the hide and hid
+    the reels just after keeps this report's `hidden_at` too. Setting media to
     private and revoking consent both hide reels with `COALESCE(hidden_at, now())`. That keeps the earlier
     `hidden_at`, so the timestamp alone cannot tell the guardian's hide from this report's. A setting that changed
     before the hide did not hide the reel: it was visible until this report hid it (Remove content writes only on a
@@ -168,7 +195,9 @@ Then, by the rule:
 ### Restore checks again after it writes
 
 Once it has written, Restore reads everything again. A change it undid that another report now keeps goes back, only
-while the row still holds what Restore wrote. That other report acted while Restore ran: a status change, or an action
+while the row still holds what Restore wrote (for an account, `suspended_at` still clear and the state still 'active'
+or 'warned': a warning another report issued in between does not stop it, since writing the suspension or ban back only
+raises the state). That other report acted while Restore ran: a status change, or an action
 that found the change still in place. A lift whose only new blocker is another report's warning goes back to 'warned'
 instead. A reel it unhid goes back hidden too when its owner's guardian made the media private or a consent was
 revoked while Restore ran (a setting that changed at or after the hide it undid): `COALESCE(hidden_at, now())` kept
@@ -179,7 +208,12 @@ the player's guardian has made their media private"). If this second read fails,
 Between them, the action's check and Restore's check cover each other. Each side writes first and checks after, so
 whichever checks last sees the other's write. A status-only change (Resolve, Escalate) of another report that lands after Restore's second read
 has the same effect as one made just after Restore. If a put-back write fails, the change stays undone and the summary
-ends "Putting back what Restore undid failed; please check this report."
+ends "Putting back what Restore undid failed; please check this report." If a put-back matches nothing because the row
+changed again, Restore does not claim what it can no longer see: content hidden again (by another hide, or a guardian's)
+"stays hidden" with the reason, and is not listed as undone; an account restricted again is not put back, and the
+summary says "The account changed again after Restore lifted it, so Restore did not put the suspension or ban back,
+although another report keeps it (report 22222222); please check this report." Neither is recorded in `after.undid`,
+so the report keeps counting.
 
 ### The report
 
@@ -212,7 +246,7 @@ The reasons:
   - "it was already suspended or banned when this report's action ran"
   - "another action may have set it after this report's own Suspend or Ban"
 - **Warning:**
-  - "another report about this account that is not dismissed issued a warning"
+  - "another report about this account that is not dismissed issued a warning", naming that report
   - "this report's latest action did not issue it"
   - "the account was already warned when this report's Suspend or Ban ran" (after a lift that goes back to 'warned')
 - **Game, reel or post:**
@@ -228,11 +262,14 @@ The reasons:
   failed"
 - **A second read that failed:** "Restore could not check it again after undoing it, so it put it back"
 
-When this report does not own a change, its notes and its own audit entries decide the reason. Notes or an entry
-saying it found the change already there mean "already". Notes of the action itself, or an entry that hid the content
-or restricted the account (including one written before hides and suspensions were recorded), mean it changed since. The "latest action" wording is
-deliberate: for a report with no audit entry of that action, the rule can read only its notes, and only its latest
-action wrote them.
+When this report does not own a change, its notes and its own audit entries decide the reason. For the account its
+own Suspend and Ban entries come first, since a later action or status change rewrites the notes: one that wrote a
+`suspended_at` that is not there now means it changed since, and recorded ones that wrote none mean "already". Then
+notes or an entry saying it found the change already there mean "already". Notes of the action itself, or an entry that
+hid the content or restricted the account (including one written before hides and suspensions were recorded), mean it
+changed since. The "latest action" wording is deliberate: for a report with no audit entry of that action, the rule can
+read only its notes, and only its latest action wrote them. When the account's state is this report's own on a
+suspension that is not, the sentence above says so instead.
 
 The superadmin hints:
 
@@ -268,8 +305,9 @@ The audit entry's metadata records what Restore cleared, what it kept and what i
 ```
 
 The entry's `after` also lists what Restore undid and did not put back (`undid`: "account", "warning", "game", "reel"
-or "post"). Restore reads these entries back: a report whose own Restore undid its warning or its suspension or ban no
-longer counts as keeping one (above).
+or "post"; "warning" also when the account's reset to 'active' cleared this report's own warning). Restore reads these
+entries back: a report whose own Restore undid its warning or its suspension or ban no longer counts as keeping one
+(above).
 
 An account lift records `suspended_at`, `suspended_reason`, `moderation_state` and `moderation_state_after`. It also
 gets a second audit entry on the user. `putBack` appears only when Restore put something back. Each entry there lists
@@ -289,8 +327,8 @@ gets a second audit entry on the user. `putBack` appears only when Restore put s
   The last two do not touch `moderation_state`. Suspend and Ban never overwrite what they write.
 
 - **`profiles.moderation_state`:** only `applyModerationAction` (Suspend and Ban raise it, never lower it; Warn sets
-  'warned' only from 'active' or 'warned'; Restore resets a state this report's own action set, and puts it back when
-  another report acted while it ran). The trigger `guard_profile_moderation_fields` keeps users from writing it, and
+  'warned' only from 'active' or 'warned', and records whether it did; Restore resets a state this report's own action
+  set, and puts it back when another report acted while it ran). The trigger `guard_profile_moderation_fields` keeps users from writing it, and
   the profile insert guard starts it at 'active'.
 
 - **`hidden_at` on `hosted_games`:**
@@ -325,7 +363,10 @@ gets a second audit entry on the user. `putBack` appears only when Restore put s
 - **A flood of reports past 25 pages.** Restore and the card read at most 25 pages of 1,000 rows per list. Past that
   (more than 25,000 reports not dismissed about one user or one piece of content, which any signed-in member can file)
   Restore changes nothing and the card says it could not check, until enough of them are dismissed. That fails closed:
-  it can keep a restriction, never lift one.
+  it can keep a restriction, never lift one. The card reads each list once for the whole queue page (up to 300 reports,
+  and every user and piece of content they name), so for the card the cap covers all of them together: past 25,000
+  such rows across the page, every card on it that touches anything says it could not check, not only the flooded
+  user's. Restore itself still reads per report. Reading the card's lists per user would take up to 300 reads each.
 - **Old resolved reports about content.** For a game, reel or post, every other report that is resolved or actioned
   keeps this report's hide, even one closed before this report hid the content (owner decision a). Its Restore is then
   refused until that report is dismissed, which rewrites that report's own decision. The same holds for a report left
@@ -335,9 +376,36 @@ gets a second audit entry on the user. `putBack` appears only when Restore put s
   report's Suspend set, Restore leaves 'banned' as it is (it was restricted before this report's action). Once a
   superadmin has cleared `suspended_at` and the other report is dismissed, nothing in the app resets that state.
 - **Guardian holds go by when the row last changed.** `child_controls.updated_at` changes with any guardian setting,
-  so a guardian's unrelated change after the hide, while media is private, holds the reel too (fail closed).
+  so a guardian's unrelated change after the hide (or less than 10 seconds before it), while media is private, holds
+  the reel too (fail closed).
 - **Older entries and the moderation state.** A report acted on before actions recorded the state they wrote cannot
   show it set the state, so once a superadmin cleared `suspended_at`, Restore on it leaves 'suspended' or 'banned' as
   it is ("Restore cannot tell…"). Restore on any newer report that set it resets it.
 - **Performance.** `listReports` reads the audit log by `after->>reportedUserId` for every user on the page, and
-  Restore reads it again after it writes. That JSON path is not indexed.
+  Restore reads it again after it writes. That JSON path is not indexed. The card's rule looks up each report's audit
+  entries by report (indexed once per list) and runs once per card, so a flood of reports about one user costs about
+  one pass over those reports per card (300 cards over 25,000 reports and 2,000 entries: under half a second in Node).
+- **The audit log as the record of who wrote the state.** An action's audit insert never fails the action (a failed
+  insert is only logged), so a Suspend or Ban can write `moderation_state` without an entry. When another report's
+  entry is missing, Restore cannot see that it wrote the state, and once `suspended_at` is cleared and that report is
+  dismissed, Restore on the report whose own Ban set the state earlier resets it. (When this report's own entry is
+  missing, its notes stand in, and another report's later entry keeps the state.) Main's Restore always resets it.
+- **Two clocks.** `after.actedAt`, `reviewed_at` and a hide's `hidden_at` come from the Worker's clock; an audit
+  entry's `created_at` and a guardian row's `updated_at` from the database's. Restore compares them to tell whether
+  another report's action came after this one's, so skew between the two clocks could misorder two actions taken a few
+  milliseconds apart, and Restore could then reset a state another report wrote just after (once `suspended_at` is
+  cleared and that report is dismissed). For a guardian's setting, a margin of 10 seconds covers the skew and a
+  guardian's transaction that began just before the hide (it holds the reel, fail closed); a skew larger than that
+  would not be covered.
+- **A warning has no timestamp.** A Warn that found the account already 'warned' counts as writing the warning, so it
+  owns it alongside the report that wrote it first (while that report is dismissed, Restore on this one clears it). A
+  Warn that found the account suspended or banned owns nothing, but still counts as another report's warning: Restore
+  on another report puts 'warned' back for it when it lifts a ban, and nothing on this report then clears it.
+- **The action's check again can override a superadmin's lift or unhide.** Once its report is resolved, an action
+  repeats its own guarded write, which cannot tell a superadmin's Unhide or Restore account from another report's
+  Restore. If a superadmin unhides the content (or lifts the suspension) in the milliseconds between the action's first
+  write, which found it already hidden or restricted, and that check, the check hides or restricts it again, and this
+  report then owns that change (its notes become the action's own summary, and its Restore undoes it). This only ever
+  keeps a restriction a moderator just chose, and main's unconditional write has the same last-writer-wins outcome.
+  Limiting the check to undoing a Restore would need that Restore's audit entry, which it writes only after its own
+  writes, so the check would miss the race it is there for.

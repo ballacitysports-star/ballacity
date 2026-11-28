@@ -41,6 +41,7 @@ import {
   RESTORE_REFUSED_PREFIX,
   RESTORE_REPORT_CHANGED,
   keptAccount,
+  keptOwnState,
   keptSentence,
   keptState,
   keptWarning,
@@ -325,7 +326,7 @@ describe("Suspend, Ban and Warn, on any report type", () => {
     expect(profileNow()).toMatchObject({ suspended_at: null, moderation_state: "active" });
   });
 
-  it("Ban keeps a suspension that was already there (an image-upload suspension), and owns nothing", async () => {
+  it("Ban keeps a suspension that was already there (an image-upload suspension), owns none of it, and says the ban state it set is its own", async () => {
     h.db.user_reports = [fresh()];
     h.db.profiles = [author({ suspended_at: T_EARLIER, suspended_reason: "Abusive image upload" })];
     const out = await act("ban");
@@ -347,7 +348,9 @@ describe("Suspend, Ban and Warn, on any report type", () => {
     const kept = await restore();
     expect(writesTo("profiles").filter((w) => w.set.suspended_at === null)).toEqual([]);
     expect(profileNow()).toMatchObject({ suspended_at: T_EARLIER, moderation_state: "banned" });
-    expect(kept.summary).toBe(left(`Nothing undone. ${accountStays("banned", WHO.already)}`));
+    // the ban state is this report's own: the summary says what to do next, and the report is left as it is
+    expect(kept.summary).toBe(left(`Nothing undone. ${keptSentence(keptOwnState("banned"))}`));
+    expect(reportNow()?.status).toBe("resolved");
   });
 
   it("Suspend never lowers a ban, and Warn never lowers a suspension or ban", async () => {
@@ -355,7 +358,7 @@ describe("Suspend, Ban and Warn, on any report type", () => {
     h.db.profiles = [banned(T_EARLIER)];
     expect((await act("suspend")).summary).toBe("Account suspended (it was already restricted)");
     expect(profileNow()).toMatchObject({ suspended_at: T_EARLIER, moderation_state: "banned" });
-    expect((await act("warn")).summary).toBe("Warning issued");
+    expect((await act("warn")).summary).toBe("Warning issued (it was already restricted)");
     expect(profileNow()?.moderation_state).toBe("banned");
   });
 
@@ -432,7 +435,9 @@ describe("Restore and a warning", () => {
       other({ status: "escalated", resolution_notes: "Warning issued — spam" }),
     ];
     expect((await restore()).summary).toBe(
-      left(`Nothing undone. ${keptSentence(keptWarning(RESTORE_KEEPS_WARNING.otherReport))}`),
+      left(
+        `Nothing undone. ${keptSentence(keptWarning(RESTORE_KEEPS_WARNING.otherReport, [OTHER]))}`,
+      ),
     );
     expect(writesTo("profiles")).toEqual([]);
     expect(profileNow()?.moderation_state).toBe("warned");
@@ -445,7 +450,7 @@ describe("Restore and a warning", () => {
     ];
     h.db.profiles = [banned(T_MINE)];
     expect((await restore()).summary).toBe(
-      `Ban lifted. ${keptSentence(keptWarning(RESTORE_KEEPS_WARNING.otherReport))}`,
+      `Ban lifted. ${keptSentence(keptWarning(RESTORE_KEEPS_WARNING.otherReport, [OTHER]))}`,
     );
     expect(profileNow()).toMatchObject({ suspended_at: null, moderation_state: "warned" });
   });

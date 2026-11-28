@@ -342,7 +342,7 @@ describe("listReports with post reports", () => {
     ]);
     const audit = h.calls.find((c) => c.table === "admin_audit_log");
     expect(audit?.ops).toEqual([
-      ["select", "id, action, before, after, created_at", COUNT],
+      ["select", "id, action, before, after, created_at, target_id", COUNT],
       ["eq", "action", "content.remove"],
       ["eq", "target_type", "post"],
       ["in", "target_id", ["post-1"]],
@@ -524,7 +524,30 @@ describe("listReports with post reports", () => {
         (c) => c.table === "admin_audit_log" && c.ops.some((o) => o[1] === "target_type"),
       ),
     ).toBe(false);
-    expect(out.reports[0]).toMatchObject({ subjectType: "post", postId: null, post: null });
+    expect(out.reports[0]).toMatchObject({
+      subjectType: "post",
+      postId: null,
+      post: null,
+      postReadFailed: false,
+    });
+  });
+
+  it("says the post could not be read when the posts read failed, never that it is gone (finding: '(post not found)' for a visible post)", async () => {
+    h.answers.user_reports = [
+      { data: [report(), report({ id: OTHER_ID, post_id: null })], error: null },
+    ];
+    h.answers.posts = [{ data: null, error: { message: "boom" } }];
+    const out = await listReports({ data: { status: "all", subjectType: "post" } });
+    expect(out.reports[0]).toMatchObject({ postId: "post-1", post: null, postReadFailed: true });
+    // a report whose post is gone for good has no post to read
+    expect(out.reports[1]).toMatchObject({ postId: null, post: null, postReadFailed: false });
+
+    // read, or found missing: no failure
+    h.calls = [];
+    h.answers.user_reports = [{ data: [report()], error: null }];
+    h.answers.posts = [{ data: [], error: null }];
+    const missing = await listReports({ data: { status: "all", subjectType: "post" } });
+    expect(missing.reports[0]).toMatchObject({ post: null, postReadFailed: false });
   });
 
   it("reads again without post_id while the column does not exist", async () => {
@@ -831,6 +854,7 @@ describe("applyModerationAction on a post report", () => {
 
     it("Warn touches the author, never the post, and never lowers a suspension or ban", async () => {
       h.answers.user_reports = [{ data: [report()], error: null }];
+      h.answers.profiles = [ok()];
       const out = await act("warn");
       expect(out.summary).toBe("Warning issued");
       expect(updatesOf("posts")).toEqual([]);
@@ -838,8 +862,15 @@ describe("applyModerationAction on a post report", () => {
         ["update", { moderation_state: "warned" }],
         ["eq", "id", "author"],
         ["in", "moderation_state", ["active", "warned"]],
+        ["select", "id"],
       ]);
       expect(h.calls.some((c) => c.table === "notifications")).toBe(true);
+      // it records that it wrote the warning, and when it ran
+      expect(auditCall(0).after).toMatchObject({
+        summary: "Warning issued",
+        moderationState: "warned",
+        actedAt: expect.any(String),
+      });
     });
 
     it("Warn fails without resolving the report when its write fails", async () => {
@@ -1344,7 +1375,7 @@ describe("applyModerationAction on a post report", () => {
         const out = await act("restore");
         expect(writesTo("profiles")[0].ops).toEqual(liftOps("warned"));
         expect(out.summary).toBe(
-          `Ban lifted. ${keptWarningSentence(RESTORE_KEEPS_WARNING.otherReport)}`,
+          `Ban lifted. ${keptSentence(keptWarning(RESTORE_KEEPS_WARNING.otherReport, [OTHER_ID]))}`,
         );
       });
 
@@ -1493,7 +1524,9 @@ describe("applyModerationAction on a post report", () => {
         h.answers.profiles = [author(null, "warned")];
         const shared = await act("restore");
         expect(writesTo("profiles")).toEqual([]);
-        expect(shared.summary).toBe(noOp(keptWarningSentence(RESTORE_KEEPS_WARNING.otherReport)));
+        expect(shared.summary).toBe(
+          noOp(keptSentence(keptWarning(RESTORE_KEEPS_WARNING.otherReport, [OTHER_ID]))),
+        );
       });
 
       it("leaves the report as it was when clearing the warning failed", async () => {

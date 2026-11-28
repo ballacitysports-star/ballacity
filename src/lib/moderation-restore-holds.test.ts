@@ -10,6 +10,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   CONSENT_NOT_APPROVED,
+  GUARDIAN_HOLD_MARGIN_MS,
   GUARDIAN_MADE_MEDIA_PRIVATE,
   RESTORE_KEEPS_STATE,
   guardianHold,
@@ -73,13 +74,28 @@ describe("guardianHold", () => {
     expect(guardianHold([media(T_EARLIER)], null)).toBe(GUARDIAN_MADE_MEDIA_PRIVATE);
   });
 
-  it("does not hold for settings that changed before the hide, and names the first that holds", () => {
+  it("does not hold for settings that changed well before the hide, and names the first that holds", () => {
     expect(guardianHold([media(T_EARLIER), consent(T_EARLIER)], T_MINE)).toBeNull();
-    // a microsecond before
-    expect(guardianHold([media("2026-11-27T11:00:00.122999+00:00")], T_MINE)).toBeNull();
+    // a microsecond more than the margin before
+    expect(guardianHold([media("2026-11-27T10:59:50.122999+00:00")], T_MINE)).toBeNull();
     expect(guardianHold([], T_MINE)).toBeNull();
     expect(guardianHold(undefined, T_MINE)).toBeNull();
     expect(guardianHold([media(T_EARLIER), consent(T_LATER)], T_MINE)).toBe(CONSENT_NOT_APPROVED);
+  });
+
+  it("holds for a setting that changed less than the margin before the hide: the hide is the Worker's clock, the setting's updated_at the database's (finding: two clocks)", () => {
+    expect(GUARDIAN_HOLD_MARGIN_MS).toBe(10_000);
+    // the database's clock a second behind the Worker's, or a guardian's transaction that began just before the hide
+    for (const changedAt of [
+      "2026-11-27T11:00:00.122999+00:00",
+      "2026-11-27T10:59:59.123+00:00",
+      "2026-11-27T10:59:50.123+00:00",
+    ]) {
+      expect(guardianHold([media(changedAt)], T_MINE)).toBe(GUARDIAN_MADE_MEDIA_PRIVATE);
+      expect(guardianHold([consent(changedAt)], T_MINE)).toBe(CONSENT_NOT_APPROVED);
+    }
+    // a setting from well before did not hide the reel (a controls row starts with media private)
+    expect(guardianHold([media("2026-11-27T10:59:50.122999+00:00")], T_MINE)).toBeNull();
   });
 
   it("plans the unhide only without a hold, and puts the reel back when one appears after it wrote", () => {
