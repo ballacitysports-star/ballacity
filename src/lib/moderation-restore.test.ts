@@ -720,6 +720,7 @@ describe("planRestore", () => {
         reason: "abuse",
         resetState: true,
         to: "warned",
+        warnedBy: "otherReport",
         since: null,
         stateStays: null,
       },
@@ -793,7 +794,16 @@ describe("planRestore", () => {
         facts({
           subjectType: "reel",
           resolutionNotes: "Reel hidden",
-          content: [{ target: "reel", hiddenAt: T_MINE, reports: [], guardianPrivate }],
+          content: [
+            {
+              target: "reel",
+              hiddenAt: T_MINE,
+              reports: [],
+              guardianHolds: guardianPrivate
+                ? [{ why: GUARDIAN_MADE_MEDIA_PRIVATE, changedAt: null }]
+                : [],
+            },
+          ],
         }),
       );
     expect(reel(false).steps).toEqual([{ target: "reel", changedAt: T_MINE, hostHidden: false }]);
@@ -911,8 +921,10 @@ it("reads an audit row as a report's action", () => {
     hiddenAt: T_MINE,
     suspendedAt: null,
     moderationState: null,
+    previousState: null,
     fresh: false,
     actedAt: null,
+    undid: [],
     summary: "x",
     createdAt: T_MINE,
   });
@@ -920,10 +932,34 @@ it("reads an audit row as a report's action", () => {
     reportActionFromAudit({
       action: "user.ban",
       before: { reportId: MINE_ID },
-      after: { suspendedAt: T_MINE, moderationState: "banned", fresh: true, actedAt: T_MINE },
+      after: {
+        suspendedAt: T_MINE,
+        moderationState: "banned",
+        previousState: "warned",
+        fresh: true,
+        actedAt: T_MINE,
+      },
       created_at: T_MINE,
     }),
-  ).toMatchObject({ suspendedAt: T_MINE, moderationState: "banned", fresh: true, actedAt: T_MINE });
+  ).toMatchObject({
+    suspendedAt: T_MINE,
+    moderationState: "banned",
+    previousState: "warned",
+    fresh: true,
+    actedAt: T_MINE,
+  });
+  // a Restore's entry: what it undid (only strings)
+  expect(
+    reportActionFromAudit({
+      action: "user.restore",
+      before: { reportId: MINE_ID },
+      after: { summary: "Warning cleared.", undid: ["warning", 7, "reel"] },
+      created_at: T_LATER,
+    }),
+  ).toMatchObject({ action: "user.restore", undid: ["warning", "reel"] });
+  expect(
+    reportActionFromAudit({ action: "user.restore", after: { undid: "account" } }).undid,
+  ).toEqual([]);
   // only a literal true is fresh
   expect(reportActionFromAudit({ action: "user.ban", after: { fresh: "true" } }).fresh).toBe(false);
   // a superadmin's entry names no report
@@ -935,8 +971,10 @@ it("reads an audit row as a report's action", () => {
     hiddenAt: null,
     suspendedAt: null,
     moderationState: null,
+    previousState: null,
     fresh: false,
     actedAt: null,
+    undid: [],
     summary: null,
     createdAt: null,
   });
@@ -1214,7 +1252,14 @@ describe("blockers by report, and what Restore puts back after it wrote", () => 
       f({
         subjectType: "reel",
         resolutionNotes: "Reel hidden",
-        content: [{ target: "reel", hiddenAt: T_MINE, reports: [], consentNotApproved: true }],
+        content: [
+          {
+            target: "reel",
+            hiddenAt: T_MINE,
+            reports: [],
+            guardianHolds: [{ why: CONSENT_NOT_APPROVED, changedAt: T_MINE }],
+          },
+        ],
       }),
     );
     expect(plan.steps).toEqual([]);

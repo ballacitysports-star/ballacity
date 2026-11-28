@@ -8,6 +8,8 @@ import {
   ACTION_SUMMARY,
   ALREADY_HIDDEN_SUMMARY,
   ALREADY_RESTRICTED_NOTE,
+  CONSENT_NOT_APPROVED,
+  GUARDIAN_MADE_MEDIA_PRIVATE,
   REPORT_ACTION_AUDITS,
   RESTORE_CHECK_FAILED,
   RESTORE_KEEPS,
@@ -24,6 +26,7 @@ import {
   keptPutBack,
   keptState,
   keptWarning,
+  moreRestrictiveState,
   planRestore,
   reportActionFromAudit,
   restoreKeeps,
@@ -34,6 +37,7 @@ import {
   undoneLabel,
   type ContentFacts,
   type ContentTarget,
+  type GuardianHold,
   type OtherReport,
   type PutBack,
   type RestoreFacts,
@@ -327,6 +331,34 @@ function removalsOf(
 const unique = (values: (string | null | undefined)[]) =>
   Array.from(new Set(values.filter(Boolean))) as string[];
 
+/** What Restore and the card read of a reel owner's guardian controls and parental consents (guardianHoldsOf). */
+const CONTROLS_COLUMNS = "child_user_id, media_visibility, updated_at";
+const CONSENT_COLUMNS = "child_user_id, status, updated_at";
+
+/**
+ * The guardian holds on a reel of `userId` (moderation-restore.ts guardianHold): its owner's guardian controls while
+ * their media is private, and each parental consent of theirs that is not approved, with when that row last changed
+ * (updated_at, which child_controls_touch and parental_consents_touch set on every write). A reel whose owner is unknown
+ * is held, at a time unknown (fail closed).
+ */
+function guardianHoldsOf(
+  userId: unknown,
+  controls: readonly Record<string, unknown>[],
+  consents: readonly Record<string, unknown>[],
+): GuardianHold[] {
+  if (!userId) return [{ why: GUARDIAN_MADE_MEDIA_PRIVATE, changedAt: null }];
+  const at = (x: Record<string, unknown>) =>
+    typeof x.updated_at === "string" ? x.updated_at : null;
+  return [
+    ...controls
+      .filter((x) => x.child_user_id === userId && x.media_visibility === "private")
+      .map((x): GuardianHold => ({ why: GUARDIAN_MADE_MEDIA_PRIVATE, changedAt: at(x) })),
+    ...consents
+      .filter((x) => x.child_user_id === userId && x.status !== "approved")
+      .map((x): GuardianHold => ({ why: CONSENT_NOT_APPROVED, changedAt: at(x) })),
+  ];
+}
+
 export const listReports = createServerFn({ method: "GET" })
   .middleware([requireSupabaseAuth])
   .inputValidator((d: { status?: string; subjectType?: string } | undefined) =>
@@ -450,33 +482,23 @@ export const listReports = createServerFn({ method: "GET" })
     const rMap = byId(reels);
     const postMap = byId(posts) as Map<string, PostRow>;
 
-    // A reel's guardian hide keeps the reel's earlier hidden_at, so the card reads whether the guardian made its owner's
-    // media private (child_controls) and whether a parental consent of theirs is not approved, for every hidden reel.
+    // A reel's guardian hide keeps the reel's earlier hidden_at, so the card reads its owner's guardian controls
+    // (child_controls) and parental consents, with when each last changed, for every hidden reel (guardianHoldsOf).
     const reelOwners = unique(
       (rowsOf(reels) as Row[]).filter((x) => x.hidden_at).map((x) => x.user_id),
     );
     const [controls, consents] = await Promise.all([
       when(reelOwners.length, () =>
         looseFrom(supabaseAdmin, "child_controls")
-          .select("child_user_id, media_visibility")
+          .select(CONTROLS_COLUMNS)
           .in("child_user_id", reelOwners),
       ),
       when(reelOwners.length, () =>
         looseFrom(supabaseAdmin, "parental_consents")
-          .select("child_user_id, status")
+          .select(CONSENT_COLUMNS)
           .in("child_user_id", reelOwners),
       ),
     ]);
-    const privateMedia = new Set(
-      (rowsOf(controls) as Row[])
-        .filter((x) => x.media_visibility === "private")
-        .map((x) => x.child_user_id as string),
-    );
-    const unapprovedConsent = new Set(
-      (rowsOf(consents) as Row[])
-        .filter((x) => x.status !== "approved")
-        .map((x) => x.child_user_id as string),
-    );
 
     const actions = [postAudit, gameAudit, reelAudit, accountAudit].flatMap((res) =>
       (rowsOf(res) as AuditRow[]).map(reportActionFromAudit),
@@ -525,8 +547,11 @@ export const listReports = createServerFn({ method: "GET" })
                 target: "reel" as const,
                 hiddenAt: reel.hidden_at ?? null,
                 reports: about(reelReports, "reel_id", r.reel_id),
-                guardianPrivate: !reel.user_id || privateMedia.has(reel.user_id),
-                consentNotApproved: !!reel.user_id && unapprovedConsent.has(reel.user_id),
+                guardianHolds: guardianHoldsOf(
+                  reel.user_id,
+                  rowsOf(controls) as Row[],
+                  rowsOf(consents) as Row[],
+                ),
               },
             ]
           : []),
@@ -679,6 +704,11 @@ type RestoreOutcome = {
   /** The account lift (the values it cleared), for an audit entry on the user; null when none. */
   accountLift: Record<string, unknown> | null;
   /**
+   * What it undid and did not put back ("account", "warning", "game", "reel", "post"), recorded as after.undid: a report
+   * whose own Restore undid its warning or its suspension or ban no longer keeps one (undoneByOwnRestore).
+   */
+  undid: string[];
+  /**
    * Whether Restore marks the report dismissed and writes its summary into the notes: only when it undid something and
    * holds nothing this report owns, and no write failed. Otherwise the report keeps its status, notes and reviewed_at,
    * so a later Restore can still undo this report's own action.
@@ -690,7 +720,7 @@ type RestoreOutcome = {
  * Everything Restore reads before it writes (and again after it wrote), as the rule takes it: the report's post, game or
  * reel and every report about it that is not dismissed, the reported user's profile and every report about them that is
  * not dismissed, the audit entries of every moderation action about them (and, for a game or reel, about it), the
- * reported message, and for a hidden reel its owner's guardian controls and parental consent. Every row of each list is
+ * reported message, and for a reel its owner's guardian controls and parental consents. Every row of each list is
  * read, page by page (readAllRows). Any failed read, or a list cut short that cannot be read in full, throws
  * RESTORE_READ_FAILED: without every row of every read, Restore cannot tell whose change it would undo.
  */
@@ -747,27 +777,30 @@ async function readRestoreFacts(admin: unknown, report: ActionReport): Promise<R
   type Row = Record<string, any>;
   const rowOf = (i: number) => content[i][0].data as Row | null;
 
-  // A guardian's hide on a reel (media made private, or consent revoked) keeps the reel's earlier hidden_at: read
-  // whether its owner's media is private and whether a parental consent of theirs is not approved.
+  // A guardian's hide on a reel (media made private, or consent revoked) keeps the reel's earlier hidden_at: read its
+  // owner's guardian controls and parental consents, with when each last changed (guardianHoldsOf). Whether the reel is
+  // hidden or not: after its unhide, Restore reads again to catch a guardian's hide made while it ran.
   const reelAt = targets.indexOf("reel");
   const reel = reelAt >= 0 ? rowOf(reelAt) : null;
-  let guardianPrivate = false;
-  let consentNotApproved = false;
-  if (reel?.hidden_at) {
-    if (!reel.user_id) guardianPrivate = true;
+  let guardianHolds: GuardianHold[] = [];
+  if (reel) {
+    if (!reel.user_id) guardianHolds = guardianHoldsOf(null, [], []);
     else {
       const [controls, consents] = await Promise.all([
         looseFrom(admin, "child_controls")
-          .select("child_user_id, media_visibility")
+          .select(CONTROLS_COLUMNS)
           .eq("child_user_id", reel.user_id)
           .maybeSingle(),
         looseFrom(admin, "parental_consents")
-          .select("child_user_id, status")
+          .select(CONSENT_COLUMNS)
           .eq("child_user_id", reel.user_id),
       ]);
       if (controls.error || consents.error) throw new Error(RESTORE_READ_FAILED);
-      guardianPrivate = (controls.data as Row | null)?.media_visibility === "private";
-      consentNotApproved = (rowsOf(consents) as Row[]).some((c) => c.status !== "approved");
+      guardianHolds = guardianHoldsOf(
+        reel.user_id,
+        controls.data ? [controls.data as Row] : [],
+        rowsOf(consents) as Row[],
+      );
     }
   }
 
@@ -801,8 +834,7 @@ async function readRestoreFacts(admin: unknown, report: ActionReport): Promise<R
               hiddenAt: row[CONTENT_ROW[target].hideColumn] ?? null,
               reports: rowsOf(content[i][1]) as OtherReport[],
               hostHidden: target === "game" && !!row.owner_hidden_at,
-              guardianPrivate: target === "reel" && guardianPrivate,
-              consentNotApproved: target === "reel" && consentNotApproved,
+              ...(target === "reel" ? { guardianHolds } : {}),
             },
           ]
         : [];
@@ -985,6 +1017,7 @@ async function restoreOwnAction(admin: unknown, report: ActionReport): Promise<R
     accountLift: accountDone
       ? (({ what: _what, ...cleared }) => cleared)(accountDone.lifted)
       : null,
+    undid: Array.from(new Set(done.map((d) => d.step.target))),
     updateReport,
   };
 }
@@ -995,6 +1028,8 @@ type AccountWrite = {
   suspendedAt?: string;
   /** The moderation_state it wrote: on an account nobody had restricted, or a suspension (or none) raised to a ban. */
   moderationState?: string;
+  /** The moderation_state that write replaced ('active', 'warned' or 'suspended'), with moderationState. */
+  previousState?: string;
   /** It found the account unrestricted (suspended_at empty, 'active' or 'warned'). */
   fresh: boolean;
   /** Its `now`, before it wrote: entries with it record every profile write they made. */
@@ -1005,8 +1040,10 @@ type AccountWrite = {
  * Suspend or Ban: restricts the reported user only where nobody has (suspended_at empty, moderation_state 'active' or
  * 'warned'), so a report owns only a suspension it made. On an account that is already restricted (by a superadmin, for
  * an abusive image upload, or by another report) it keeps that suspension's suspended_at and reason, fills suspended_at
- * only where it is empty (the gates that read only it), raises a suspension to a ban, and never lowers anything. A failed
- * write fails the action. Returns what it wrote, which its audit entry records: Restore undoes only that.
+ * only where it is empty (the gates that read only it), raises a suspension to a ban, and never lowers anything. Each
+ * state write is guarded on one state at a time, so it knows the state it replaced (previousState): Restore goes back to
+ * that, never further (a warning that was there stays). A failed write fails the action. Returns what it wrote, which its
+ * audit entry records: Restore undoes only that.
  */
 async function restrictAccount(
   admin: unknown,
@@ -1016,15 +1053,23 @@ async function restrictAccount(
   suspendedReason: string,
 ): Promise<AccountWrite> {
   const state = action === "ban" ? "banned" : "suspended";
-  const fresh = await looseFrom(admin, "profiles")
-    .update({ suspended_at: now, suspended_reason: suspendedReason, moderation_state: state })
-    .eq("id", userId)
-    .is("suspended_at", null)
-    .in("moderation_state", ["active", "warned"])
-    .select("id");
-  if (fresh.error) throw new Error(fresh.error.message);
-  if (rowsOf(fresh).length) {
-    return { suspendedAt: now, moderationState: state, fresh: true, actedAt: now };
+  for (const from of ["active", "warned"]) {
+    const fresh = await looseFrom(admin, "profiles")
+      .update({ suspended_at: now, suspended_reason: suspendedReason, moderation_state: state })
+      .eq("id", userId)
+      .is("suspended_at", null)
+      .eq("moderation_state", from)
+      .select("id");
+    if (fresh.error) throw new Error(fresh.error.message);
+    if (rowsOf(fresh).length) {
+      return {
+        suspendedAt: now,
+        moderationState: state,
+        previousState: from,
+        fresh: true,
+        actedAt: now,
+      };
+    }
   }
   const wrote: AccountWrite = { fresh: false, actedAt: now };
   const fill = await looseFrom(admin, "profiles")
@@ -1034,16 +1079,19 @@ async function restrictAccount(
     .select("id");
   if (fill.error) throw new Error(fill.error.message);
   if (rowsOf(fill).length) wrote.suspendedAt = now;
-  const raise = await looseFrom(admin, "profiles")
-    .update({ moderation_state: state })
-    .eq("id", userId)
-    .in(
-      "moderation_state",
-      action === "ban" ? ["active", "warned", "suspended"] : ["active", "warned"],
-    )
-    .select("id");
-  if (raise.error) throw new Error(raise.error.message);
-  if (rowsOf(raise).length) wrote.moderationState = state;
+  for (const from of action === "ban" ? ["active", "warned", "suspended"] : ["active", "warned"]) {
+    const raise = await looseFrom(admin, "profiles")
+      .update({ moderation_state: state })
+      .eq("id", userId)
+      .eq("moderation_state", from)
+      .select("id");
+    if (raise.error) throw new Error(raise.error.message);
+    if (rowsOf(raise).length) {
+      wrote.moderationState = state;
+      wrote.previousState = from;
+      break;
+    }
+  }
   return wrote;
 }
 
@@ -1149,7 +1197,7 @@ export const applyModerationAction = createServerFn({ method: "POST" })
         targetId,
         reason,
         before: { reportId: report.id, reportReason: report.reason },
-        after: { summary, reportedUserId: report.reported_id },
+        after: { summary, reportedUserId: report.reported_id, undid: out.undid },
         metadata: {
           restore: {
             lifted: out.lifted,
@@ -1274,7 +1322,12 @@ export const applyModerationAction = createServerFn({ method: "POST" })
           reason ?? `Moderation action: ${data.action}`,
         );
         if (again.suspendedAt) wrote.suspendedAt = again.suspendedAt;
-        if (again.moderationState) wrote.moderationState = again.moderationState;
+        if (again.moderationState) {
+          wrote.moderationState = again.moderationState;
+          // Both runs wrote a state: Restore goes back no further than the more restrictive state either replaced.
+          wrote.previousState =
+            moreRestrictiveState(wrote.previousState, again.previousState) ?? undefined;
+        }
         if (again.fresh) {
           wrote.fresh = true;
           summary = data.action === "ban" ? ACTION_SUMMARY.ban : ACTION_SUMMARY.suspend;

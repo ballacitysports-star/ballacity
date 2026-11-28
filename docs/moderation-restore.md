@@ -16,15 +16,19 @@ A report **owns** a change when its own action made it and the row still holds e
 - **Audit entry.** Every action records what it wrote in its audit entry: Remove content records the hide it wrote
   (`after.hiddenAt`). Suspend or Ban record the `suspended_at` they wrote, on an account nobody had restricted or
   filled in where it was empty (`after.suspendedAt`), the `moderation_state` they wrote, on an account nobody had
-  restricted or raised to a ban (`after.moderationState`), whether they found the account unrestricted
-  (`after.fresh`), and when they ran (`after.actedAt`). An entry with `actedAt` records every profile write its action
-  made, so one without `moderationState` wrote none. Ownership by audit entry survives a second action on the same
-  report, a status change, and an earlier Restore.
+  restricted or raised to a ban (`after.moderationState`), the state that write replaced (`after.previousState`:
+  'active', 'warned' or 'suspended'), whether they found the account unrestricted (`after.fresh`), and when they ran
+  (`after.actedAt`). An entry with `actedAt` records every profile write its action made, so one without
+  `moderationState` wrote none. Ownership by audit entry survives a second action on the same report, a status change,
+  and an earlier Restore.
 - **Moderation state.** A report owns the account's `moderation_state` ('suspended' or 'banned') when its latest
   Suspend or Ban that recorded a state wrote exactly that state, and no other Suspend or Ban may have written it since:
   one that recorded a state, or one recorded before actions recorded what they wrote (compared by `created_at`, which
   comes after the write; one with no time counts). Warn never writes a restricted state, and nothing else writes
-  `moderation_state`.
+  `moderation_state`. Restore sets it back only to the state that action replaced (`stateBefore`): through this
+  report's own Suspend when a Ban of the same report raised it, but not past another action that may have written the
+  state in between. A state it replaced that another report's Suspend set ('suspended') stays: Restore then leaves the
+  state as it is ("it was already suspended or banned when this report's action ran").
 - **Older reports.** A report acted on before this was recorded owns a change by its notes and its `reviewed_at`. Its
   notes must be exactly the action's summary, or `"<summary> — <reason>"`. The summaries are "Account suspended",
   "Account banned", "Game hidden", "Reel hidden" and "Post hidden". The row's value must also be exactly its
@@ -37,17 +41,22 @@ Restore may undo a change only when this report owns it **and no other report ke
 Other reports are read in any status but dismissed:
 
 - **Account:** another report about the same user that chose Suspend or Ban. That can show in its notes ("Account
-  suspended" or "Account banned", with or without "(it was already restricted)") or in its audit entry. When every
+  suspended" or "Account banned", with or without "(it was already restricted)") or in its audit entry. A report whose
+  own Restore lifted that suspension or ban since (its Restore entry's `after.undid` holds "account", and the report has
+  not changed or acted since) no longer counts, even while that Restore left it as it is. When every
   action this report owns the account by (the one that wrote `suspended_at`, the one that set `moderation_state`)
   found the account unrestricted (`after.fresh`), another report whose last change came before is left out: what it
   did had been lifted by then. Otherwise every such report counts, however old: a fill or a raise found the account
   restricted, and an older report that owns by its notes may have overwritten theirs.
 - **Game, reel or post:** another report about it (of that subject) that is resolved or actioned, or that chose Remove
   content (its notes, including "… already hidden", or its audit entry). A resolved report counts even if its action
-  was only Warn, or none: a moderator closed it while the content was hidden (fail safe). For games and reels, Restore
-  also reads every Remove content audit entry on the content itself. That is because a game or reel report names the
-  user the reporter chose.
-- **Warning:** another report about the same user that issued a warning (its notes or its audit entry).
+  was only Warn, or none, and even if it was closed before this report hid the content, while nothing was hidden: owner
+  decision (a) counts every resolved or actioned report, and Restore keeps to it (fail safe; see "Known gaps"). For
+  games and reels, Restore also reads every Remove content audit entry on the content itself. That is because a game
+  or reel report names the user the reporter chose.
+- **Warning:** another report about the same user that issued a warning (its notes or its audit entry), unless its own
+  Restore cleared that warning since (`after.undid` holds "warning", and the report has not changed or acted since).
+  The same goes for this report's own warning: once its own Restore cleared it, a warning there now is not its own.
 
 ### When another report keeps this report's own change
 
@@ -86,7 +95,10 @@ Restore had nothing to undo.
 - **Suspend** and **Ban** restrict the account only while nobody has (`suspended_at` empty, `moderation_state` 'active'
   or 'warned'). On an account that is already restricted they keep its `suspended_at` and reason. They fill
   `suspended_at` only where it is empty, raise a suspension to a ban, and never lower anything. The summary then ends
-  with "(it was already restricted)". What they filled in or raised is still their own, and recorded.
+  with "(it was already restricted)". What they filled in or raised is still their own, and recorded. Each state write
+  is guarded on one state at a time ('active', then 'warned', and for a raise by Ban 'suspended'), so the entry records
+  the state it replaced. When the action's second run writes a state too, the entry keeps the more restrictive of the
+  two replaced states.
 - **Warn** never lowers a suspension or ban to a warning.
 
 If the action's write fails, the action fails and the report is not resolved.
@@ -105,7 +117,8 @@ Restore reads everything first:
 - the reported user's profile, and every report about them that is not dismissed;
 - the audit entries of every moderation action about the user, and, for a game or reel, about the content;
 - the reported message;
-- for a hidden reel, its owner's guardian controls (`child_controls`) and parental consent (`parental_consents`).
+- for a reel, hidden or not, its owner's guardian controls (`child_controls`) and parental consents
+  (`parental_consents`), each with its `updated_at`.
 
 Every list (the reports, the audit entries) is read in full, page by page in id order, and each page asks for an exact
 count of the rows still to come. A server that cuts a response short (PostgREST's max-rows) therefore never hides a
@@ -118,9 +131,12 @@ nothing. Please try again."
 
 Then, by the rule:
 
-- **Account.** A `suspended_at` this report owns is cleared, with `suspended_reason`. `moderation_state` is set to
-  'active', or back to 'warned' while another report's warning stands, only when this report owns it (above), or, for
-  an older report, its notes own the suspension (as before). That holds with `suspended_at` already cleared too: a
+- **Account.** A `suspended_at` this report owns is cleared, with `suspended_reason`. `moderation_state` is set back
+  only when this report owns it (above), or, for an older report, its notes own the suspension (as before). It goes to
+  'warned' while another report's warning stands ("The warning stays: another report …"), or when the state this
+  report's own action replaced was 'warned' and that warning is not this report's own ("The warning stays: the account
+  was already warned when this report's Suspend or Ban ran"), for example one a report since dismissed issued (Dismiss
+  leaves the warning in place). Otherwise it goes to 'active'. That holds with `suspended_at` already cleared too: a
   superadmin's Restore account leaves `moderation_state` 'banned', which the database's gates still read, and Restore
   on the report whose Ban set it resets it ("Ban lifted."). A `suspended_at` this report filled in on an account already
   banned is cleared, and the ban state, which was there before, stays ("Suspension lifted. The account stays banned:
@@ -137,11 +153,16 @@ Then, by the rule:
     hidden: its host hid it as well, and only the host can show it again."
   - A reel this report hid stays hidden while its owner's guardian has made their media private
     (`child_controls.media_visibility` 'private'), or while a parental consent of theirs is not approved
-    (`parental_consents.status` other than 'approved'). Setting media to private and revoking consent both hide reels
-    with `COALESCE(hidden_at, now())`. That keeps the earlier `hidden_at`, so the timestamp alone cannot tell the
-    guardian's hide from this report's. Revoking consent sets media to private only where a `child_controls` row
-    exists, so Restore reads the consent too. A reel whose owner is unknown stays hidden too. This is a hold on this
-    report's own hide: the report is left as it is, and Restore unhides the reel once the hold ends.
+    (`parental_consents.status` other than 'approved'), when that row changed at or after this report's hide
+    (`updated_at`, which the touch triggers set on every write; a time that cannot be read holds too). Setting media to
+    private and revoking consent both hide reels with `COALESCE(hidden_at, now())`. That keeps the earlier
+    `hidden_at`, so the timestamp alone cannot tell the guardian's hide from this report's. A setting that changed
+    before the hide did not hide the reel: it was visible until this report hid it (Remove content writes only on a
+    reel that is not hidden). That matters because every minor cohort gets a `child_controls` row with media private
+    by default, and a 16-17-year-old's reels are shown to members whatever it says. Revoking consent sets media to
+    private only where a `child_controls` row exists, so Restore reads the consent too. A reel whose owner is unknown
+    stays hidden too. This is a hold on this report's own hide: the report is left as it is, and Restore unhides the
+    reel once the hold ends.
 - **Message.** Restore never brings a removed message back.
 
 ### Restore checks again after it writes
@@ -149,8 +170,11 @@ Then, by the rule:
 Once it has written, Restore reads everything again. A change it undid that another report now keeps goes back, only
 while the row still holds what Restore wrote. That other report acted while Restore ran: a status change, or an action
 that found the change still in place. A lift whose only new blocker is another report's warning goes back to 'warned'
-instead. If this second read fails, Restore puts back everything it undid ("Restore could not check it again after
-undoing it, so it put it back").
+instead. A reel it unhid goes back hidden too when its owner's guardian made the media private or a consent was
+revoked while Restore ran (a setting that changed at or after the hide it undid): `COALESCE(hidden_at, now())` kept
+this report's `hidden_at`, so the guarded unhide still matched. The reel is then held as above ("The reel stays hidden:
+the player's guardian has made their media private"). If this second read fails, Restore puts back everything it undid
+("Restore could not check it again after undoing it, so it put it back").
 
 Between them, the action's check and Restore's check cover each other. Each side writes first and checks after, so
 whichever checks last sees the other's write. A status-only change (Resolve, Escalate) of another report that lands after Restore's second read
@@ -190,6 +214,7 @@ The reasons:
 - **Warning:**
   - "another report about this account that is not dismissed issued a warning"
   - "this report's latest action did not issue it"
+  - "the account was already warned when this report's Suspend or Ban ran" (after a lift that goes back to 'warned')
 - **Game, reel or post:**
   - "another report about this game was acted on" (or reel, or post; Restore is refused, or the hide was put back)
   - "this report's latest action did not hide it"
@@ -241,6 +266,10 @@ The audit entry's metadata records what Restore cleared, what it kept and what i
   }
 }
 ```
+
+The entry's `after` also lists what Restore undid and did not put back (`undid`: "account", "warning", "game", "reel"
+or "post"). Restore reads these entries back: a report whose own Restore undid its warning or its suspension or ban no
+longer counts as keeping one (above).
 
 An account lift records `suspended_at`, `suspended_reason`, `moderation_state` and `moderation_state_after`. It also
 gets a second audit entry on the user. `putBack` appears only when Restore put something back. Each entry there lists
@@ -297,6 +326,16 @@ gets a second audit entry on the user. `putBack` appears only when Restore put s
   (more than 25,000 reports not dismissed about one user or one piece of content, which any signed-in member can file)
   Restore changes nothing and the card says it could not check, until enough of them are dismissed. That fails closed:
   it can keep a restriction, never lift one.
+- **Old resolved reports about content.** For a game, reel or post, every other report that is resolved or actioned
+  keeps this report's hide, even one closed before this report hid the content (owner decision a). Its Restore is then
+  refused until that report is dismissed, which rewrites that report's own decision. The same holds for a report left
+  as it is after its own Restore unhid the content (its status still says resolved). Leaving out a report closed
+  before an audit-owned hide, as the account rule does, would undo more, so it waits for the owner.
+- **A Ban raised over another report's suspension state.** When this report's Ban raised a 'suspended' state another
+  report's Suspend set, Restore leaves 'banned' as it is (it was restricted before this report's action). Once a
+  superadmin has cleared `suspended_at` and the other report is dismissed, nothing in the app resets that state.
+- **Guardian holds go by when the row last changed.** `child_controls.updated_at` changes with any guardian setting,
+  so a guardian's unrelated change after the hide, while media is private, holds the reel too (fail closed).
 - **Older entries and the moderation state.** A report acted on before actions recorded the state they wrote cannot
   show it set the state, so once a superadmin cleared `suspended_at`, Restore on it leaves 'suspended' or 'banned' as
   it is ("Restore cannot tell…"). Restore on any newer report that set it resets it.

@@ -233,7 +233,14 @@ describe("RestoreKeeps (moderation queue card)", () => {
       facts({
         subjectType: "reel",
         resolutionNotes: "Reel hidden",
-        content: [{ target: "reel", hiddenAt: T_MINE, reports: [], guardianPrivate: true }],
+        content: [
+          {
+            target: "reel",
+            hiddenAt: T_MINE,
+            reports: [],
+            guardianHolds: [{ why: GUARDIAN_MADE_MEDIA_PRIVATE, changedAt: null }],
+          },
+        ],
       }),
     );
     expect(kept()).toEqual([

@@ -677,10 +677,11 @@ describe("applyModerationAction on a post report", () => {
         suspended_reason: "abuse",
         moderation_state: "banned",
       });
+      // one state at a time, so it knows the state it replaced
       expect(ban.ops.slice(1)).toEqual([
         ["eq", "id", "author"],
         ["is", "suspended_at", null],
-        ["in", "moderation_state", ["active", "warned"]],
+        ["eq", "moderation_state", "active"],
         ["select", "id"],
       ]);
       expect(writesTo("profiles")).toHaveLength(1);
@@ -691,9 +692,26 @@ describe("applyModerationAction on a post report", () => {
           summary: "Account banned",
           suspendedAt: set.suspended_at,
           moderationState: "banned",
+          previousState: "active",
           fresh: true,
           actedAt: set.suspended_at,
         },
+      });
+    });
+
+    it("Ban on a warned author records that it replaced the warning", async () => {
+      h.answers.user_reports = [{ data: [report()], error: null }];
+      h.answers.profiles = [NONE, ok()];
+      expect((await act("ban")).summary).toBe("Account banned");
+      const [active, warned] = writesTo("profiles").map((c) => c.ops);
+      expect(active).toContainEqual(["eq", "moderation_state", "active"]);
+      expect(warned).toContainEqual(["eq", "moderation_state", "warned"]);
+      expect(warned).toContainEqual(["is", "suspended_at", null]);
+      expect(writesTo("profiles")).toHaveLength(2);
+      expect(auditCall().after).toMatchObject({
+        moderationState: "banned",
+        previousState: "warned",
+        fresh: true,
       });
     });
 
@@ -708,13 +726,14 @@ describe("applyModerationAction on a post report", () => {
     it("Ban on an author already suspended keeps that suspension, raises it to a ban, and claims no suspension", async () => {
       // e.g. a superadmin's suspension for an abusive image upload
       h.answers.user_reports = [{ data: [report()], error: null }];
-      // its own three writes, then the same check again once the report is resolved (still restricted: nothing more)
-      h.answers.profiles = [NONE, NONE, ok(), NONE];
+      // its own writes (two fresh tries, the fill, the raise from 'active'), then the same check again once the report is
+      // resolved (still restricted: nothing more, each state tried in turn)
+      h.answers.profiles = [NONE, NONE, NONE, ok(), NONE];
       const out = await act("ban");
       expect(out.summary).toBe("Account banned (it was already restricted)");
-      const [fresh, fill, raise, again] = writesTo("profiles").map((c) => c.ops);
+      const [fresh, , fill, raise, again] = writesTo("profiles").map((c) => c.ops);
       expect(again).toEqual(fresh);
-      expect(writesTo("profiles")).toHaveLength(6);
+      expect(writesTo("profiles")).toHaveLength(10);
       expect(fresh.slice(1, 3)).toEqual([
         ["eq", "id", "author"],
         ["is", "suspended_at", null],
@@ -729,14 +748,21 @@ describe("applyModerationAction on a post report", () => {
       expect(raise).toEqual([
         ["update", { moderation_state: "banned" }],
         ["eq", "id", "author"],
-        ["in", "moderation_state", ["active", "warned", "suspended"]],
+        ["eq", "moderation_state", "active"],
         ["select", "id"],
       ]);
-      // it wrote the ban state (raised), not the suspension: Restore may undo only that
+      // the second run tries each state a ban raises, in turn
+      expect(
+        writesTo("profiles")
+          .slice(8)
+          .map((c) => c.ops.find((o) => o[0] === "eq" && o[1] === "moderation_state")?.[2]),
+      ).toEqual(["warned", "suspended"]);
+      // it wrote the ban state (raised) and the state it replaced, not the suspension: Restore may undo only that
       expect(auditCall().after).toEqual({
         summary: "Account banned (it was already restricted)",
         reportedUserId: "author",
         moderationState: "banned",
+        previousState: "active",
         fresh: false,
         actedAt: expect.any(String),
       });
@@ -745,10 +771,10 @@ describe("applyModerationAction on a post report", () => {
     it("Ban on an author still banned with suspended_at cleared fills it in, and records that it wrote it", async () => {
       // a superadmin's Restore account cleared suspended_at and left 'banned'
       h.answers.user_reports = [{ data: [report()], error: null }];
-      h.answers.profiles = [NONE, ok(), NONE];
+      h.answers.profiles = [NONE, NONE, ok(), NONE];
       const out = await act("ban");
       expect(out.summary).toBe("Account banned (it was already restricted)");
-      const filled = (writesTo("profiles")[1].ops[0][1] as { suspended_at: string }).suspended_at;
+      const filled = (writesTo("profiles")[2].ops[0][1] as { suspended_at: string }).suspended_at;
       // its own suspended_at, which its Restore may lift; not the ban state, which was there before
       expect(auditCall().after).toEqual({
         summary: "Account banned (it was already restricted)",
@@ -764,8 +790,18 @@ describe("applyModerationAction on a post report", () => {
       h.answers.profiles = [NONE, NONE, NONE];
       const out = await act("suspend");
       expect(out.summary).toBe("Account suspended (it was already restricted)");
-      const raise = writesTo("profiles")[2].ops;
-      expect(raise).toContainEqual(["in", "moderation_state", ["active", "warned"]]);
+      // a Suspend raises only 'active' or 'warned', never 'banned' (nor 'suspended', which it already is)
+      const raises = writesTo("profiles")
+        .slice(3, 5)
+        .map((c) => c.ops);
+      expect(raises.map((o) => o[0])).toEqual([
+        ["update", { moderation_state: "suspended" }],
+        ["update", { moderation_state: "suspended" }],
+      ]);
+      expect(raises.map((o) => o[2])).toEqual([
+        ["eq", "moderation_state", "active"],
+        ["eq", "moderation_state", "warned"],
+      ]);
       // it wrote nothing, and says so
       expect(auditCall().after).toEqual({
         summary: "Account suspended (it was already restricted)",
@@ -777,9 +813,11 @@ describe("applyModerationAction on a post report", () => {
 
     it("Suspend or Ban fails without resolving the report when a write fails", async () => {
       for (const answers of [
-        [BOOM, NONE, NONE],
+        [BOOM, NONE],
         [NONE, BOOM, NONE],
-        [NONE, NONE, BOOM],
+        [NONE, NONE, BOOM, NONE],
+        [NONE, NONE, NONE, BOOM, NONE],
+        [NONE, NONE, NONE, NONE, NONE, BOOM, NONE],
       ]) {
         h.calls = [];
         h.audit.mockClear();
@@ -937,7 +975,11 @@ describe("applyModerationAction on a post report", () => {
       expect(h.calls.find((c) => c.table === "admin_audit_log")?.ops).toEqual([
         ["select", "id, action, before, after, created_at", COUNT],
         ["eq", "after->>reportedUserId", "author"],
-        ["in", "action", ["content.remove", "user.suspend", "user.ban", "user.warn"]],
+        [
+          "in",
+          "action",
+          ["content.remove", "user.suspend", "user.ban", "user.warn", "user.restore"],
+        ],
         ...PAGE,
       ]);
       expect(selectsOf("profiles")[0]).toBe("id, suspended_at, suspended_reason, moderation_state");
@@ -1566,7 +1608,7 @@ describe("applyModerationAction on a post report", () => {
       ],
       ["eq", "id", "author"],
       ["is", "suspended_at", null],
-      ["in", "moderation_state", ["active", "warned"]],
+      ["eq", "moderation_state", "active"],
       ["select", "id"],
     ]);
     // it records what it wrote, as on a post report: Restore undoes only that
@@ -1576,6 +1618,7 @@ describe("applyModerationAction on a post report", () => {
       reportedUserId: "author",
       suspendedAt: at,
       moderationState: "banned",
+      previousState: "active",
       fresh: true,
       actedAt: at,
     });

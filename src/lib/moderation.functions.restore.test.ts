@@ -335,11 +335,12 @@ describe("Suspend, Ban and Warn, on any report type", () => {
       suspended_reason: "Abusive image upload",
       moderation_state: "banned",
     });
-    // it raised the state to a ban, and records that (not the suspension, which was there before)
+    // it raised the state to a ban, and records that and the state it replaced (not the suspension, which was there before)
     expect(audits()[0].after).toEqual({
       summary: "Account banned (it was already restricted)",
       reportedUserId: "author",
       moderationState: "banned",
+      previousState: "active",
       fresh: false,
       actedAt: new Date(T_LATER).toISOString(),
     });

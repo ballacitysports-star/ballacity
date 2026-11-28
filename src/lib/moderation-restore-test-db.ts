@@ -1,6 +1,8 @@
 /**
  * Test helper for the moderation Restore tests (not a test file itself): a small in-memory database that applies each
- * query's filters the way PostgREST does (and the hosted_games hide trigger, sync_listing_hidden), the audit log as
+ * query's filters the way PostgREST does, returns only the columns a read names (so a read that leaves out a column the
+ * code needs fails its test, as it would against the database), applies the hosted_games hide trigger
+ * (sync_listing_hidden), and keeps the audit log as
  * logAdminAction writes it, a server-function stand-in, and the rows and moments the tests use. The test files mock
  * @/integrations/supabase/client.server, @/lib/audit-log.server and @tanstack/react-start with these.
  */
@@ -87,6 +89,22 @@ const value = (row: Row, col: string) => {
   const v = key === undefined ? row[c] : (row[c] as Row | null)?.[key];
   return v ?? null;
 };
+/**
+ * The columns a select names ("id, hidden_at"), or null for every column ("*", or none named). Only plain column names
+ * are supported: anything else (an embedded resource, an alias, a cast) throws, so a test never passes on a read the
+ * stand-in cannot answer like PostgREST.
+ */
+const columnsOf = (columns: string | undefined): string[] | null => {
+  const list = (columns ?? "*").split(",").map((c) => c.trim());
+  if (list.length === 1 && list[0] === "*") return null;
+  for (const c of list) {
+    if (!/^[a-z_][a-z0-9_]*$/.test(c)) throw new Error(`test db: unsupported select column "${c}"`);
+  }
+  return list;
+};
+/** A row as a read that names `columns` returns it: those columns only (a column the row has no value for is left out). */
+const project = (row: Row, columns: string[] | null): Row =>
+  columns ? Object.fromEntries(columns.filter((c) => c in row).map((c) => [c, row[c]])) : row;
 const matches = (row: Row, filters: Filter[]) =>
   filters.every(([kind, col, val]) => {
     const v = value(row, col);
@@ -114,6 +132,7 @@ export const supabaseAdmin = {
     let set: Row = {};
     let returning = false;
     let counted = false;
+    let columns: string[] | null = null;
     let orderBy: { column: string; ascending: boolean } | null = null;
     let limit: number | null = null;
     const filters: Filter[] = [];
@@ -139,6 +158,7 @@ export const supabaseAdmin = {
         }
         const cap = Math.min(limit ?? Infinity, h.maxRows ?? Infinity);
         if (!single) found = found.slice(0, cap);
+        found = found.map((r) => project(r, columns));
         return {
           data: single ? (found[0] ?? null) : found,
           error: null,
@@ -157,8 +177,9 @@ export const supabaseAdmin = {
       return { data: returning ? hit.map((r) => ({ id: r.id })) : null, error: null };
     };
     const q = {
-      select(_columns?: string, options?: { count?: string }) {
+      select(names?: string, options?: { count?: string }) {
         if (op === "update") returning = true;
+        else columns = columnsOf(names);
         if (options?.count === "exact") counted = true;
         return q;
       },

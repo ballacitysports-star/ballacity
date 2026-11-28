@@ -100,8 +100,8 @@ it applies to accounts, games, reels and messages. For a post report:
 - Each of these records what it wrote in its audit entry: Remove content the `hidden_at` it wrote
   (`after.hiddenAt`); Suspend or Ban the `suspended_at` it wrote, on an account nobody had restricted or filled in
   where it was empty (`after.suspendedAt`), the `moderation_state` it wrote, on an account nobody had restricted or
-  raised to a ban (`after.moderationState`), whether it found the account unrestricted (`after.fresh`), and when it ran
-  (`after.actedAt`). That is how Restore knows this report's own changes, whatever happened to the report since:
+  raised to a ban (`after.moderationState`), the state that write replaced (`after.previousState`), whether it found
+  the account unrestricted (`after.fresh`), and when it ran (`after.actedAt`). That is how Restore knows this report's own changes, whatever happened to the report since:
   a second action on it (Remove content then Warn or Ban, or the other way round), a status change, or an earlier
   Restore. A report acted on before this was recorded is judged by its notes ("Post hidden", "Account suspended",
   "Account banned") and its `reviewed_at`, which its action wrote from the same timestamp; anything that changed the
@@ -116,13 +116,15 @@ it applies to accounts, games, reels and messages. For a post report:
   changed, so Restore changed nothing. Please try again."
 
   It unhides the post only when this report owns the hide (an audit entry of its own Remove content holds exactly the
-  post's `hidden_at`, or, for an older report, its notes start with "Post hidden" and `hidden_at` is exactly its
+  post's `hidden_at`, or, for an older report, its notes are exactly "Post hidden" or "Post hidden — <reason>" and
+  `hidden_at` is exactly its
   `reviewed_at`, to the microsecond) and no other report keeps it: one resolved or actioned (as before), or one not
   dismissed that chose Remove content (its notes, or its audit entry).
 
   It clears the author's `suspended_at` and `suspended_reason` only by the same rule: this report owns the suspension
   (its audit entry, or for an older report its notes and `reviewed_at`). It sets `moderation_state` to 'active' (or
-  back to 'warned' while another report's warning stands) only when this report's own action set it: its latest Suspend
+  back to 'warned' while another report's warning stands, or when the state this report's own action replaced was
+  'warned' and that warning is not this report's) only when this report's own action set it: its latest Suspend
   or Ban that recorded a state wrote exactly the state the account has, and no other Suspend or Ban may have written it
   since (one that recorded a state, or one recorded before actions recorded what they wrote). An older report's own
   ban, by its notes, resets the state as before. This also holds once `suspended_at` is cleared: a superadmin's Restore
