@@ -237,6 +237,32 @@ export function checkStateOf<T>(query: {
   return { state: "loading" };
 }
 
+/**
+ * How long the pay page waits for the roster count before a count still unknown is the "We couldn't check…" card with
+ * Retry: the bound of the page's other entry reads (the viewer's request and payments, the host's payment settings and
+ * methods, the PayPal config and the guardian checks, 6 s each). The wait counts from when the page needs the count.
+ */
+export const ROSTER_COUNT_DEADLINE_MS = 6000;
+
+/**
+ * The roster count payEntryView's full-roster block rests on (its `roster`, with max_players), from the hosted-games
+ * store's live count (hosted_games.joined): 'ready' once the store holds it, from its full read or the game's by-id
+ * lookup, also after the wait ran out (a late count is used); 'error' when the store's first read failed or the wait
+ * ran out with no count; else 'loading'. An unknown count is never a number, so never "not full".
+ */
+export function rosterCountState(input: {
+  /** useLiveParticipantCount(game id): undefined until the store holds a count from the database. */
+  liveCount: number | undefined;
+  /** useHostedGamesStatus(): where the store's first read stands. */
+  store: "loading" | "ready" | "error";
+  /** The pay page has waited ROSTER_COUNT_DEADLINE_MS for the count (useWaitDeadline). */
+  waitExpired: boolean;
+}): CheckState<number> {
+  if (input.liveCount !== undefined) return { state: "ready", value: input.liveCount };
+  if (input.store === "error" || input.waitExpired) return { state: "error" };
+  return { state: "loading" };
+}
+
 export type PayEntryView =
   /**
    * A minor-safety check, or the viewer's own flow state a block hangs on, has not answered yet: show the loading
@@ -307,7 +333,10 @@ export function payEntryView(input: {
     payments: PayEntryInput["payments"];
     ageUnknown: boolean;
   }>;
-  /** game_payment_guardian_ready(game) for the viewer. */
+  /**
+   * game_payment_guardian_ready(game) for the viewer. A check that did not answer within its deadline
+   * (GUARDIAN_CHECK_DEADLINE_MS, src/hooks/use-game-payment-guardian-ready.ts) comes in as 'error'.
+   */
   guardian: CheckState<boolean>;
   /**
    * The viewer was already shown how to pay: a method was picked while nothing blocked, or the pay-opened marker
@@ -325,9 +354,10 @@ export function payEntryView(input: {
    */
   viewerAge?: CheckState<number | null>;
   /**
-   * The game's participant count and max_players (the pay page's live count, hosted_games.joined). Until it answers
-   * the roster counts as full (fail closed), so a viewer not on it sees 'checking' (or 'check_failed'), never the
-   * handles; a viewer on the roster and the host never wait for it.
+   * The game's participant count and max_players (the pay page's live count, hosted_games.joined; rosterCountState).
+   * Until it answers the roster counts as full (fail closed), so a viewer not on it sees 'checking', or 'check_failed'
+   * once the read failed or ran past ROSTER_COUNT_DEADLINE_MS, never the handles; a viewer on the roster and the host
+   * never wait for it.
    */
   roster: CheckState<{ count: number; maxPlayers: number }>;
   /** The host removed the viewer from this game (getMyGameRemoval; a failed read counts as not removed). */
@@ -452,7 +482,8 @@ export function manualGuardianHoldNext(input: {
  * checkout is drawn next to whatever stands in place of the manual list.
  *   - 'offer_all': as before (every manual method; PayPal when offered and no method is picked).
  *   - 'checking' / 'check_failed': the manual-claim check (game_manual_claim_guardian_ready) has not answered, or
- *     failed with nothing loaded; or it said no and PayPal checkout has not settled yet. Fail closed on the manual
+ *     failed with nothing loaded or did not answer within its deadline (GUARDIAN_CHECK_DEADLINE_MS); or it said no and
+ *     PayPal checkout has not settled yet. Fail closed on the manual
  *     methods only: no handles, no proof form, a Retry on failure in place of the manual list. PayPal stays where it
  *     was offered before this check existed (offered, and no manual method picked).
  *   - 'paypal_only': it said no and PayPal is offered (paypal_payment_precondition asks game_payment_guardian_ready,
@@ -469,7 +500,7 @@ export type ManualMethodsStep =
   | { kind: "blocked"; block: PayEntryBlock; paymentStarted: boolean };
 
 export function payManualMethodsStep(input: {
-  /** game_manual_claim_guardian_ready(game) for the viewer. */
+  /** game_manual_claim_guardian_ready(game) for the viewer ('error' also when it ran past its deadline). */
   manualClaim: CheckState<boolean>;
   /** The host offers at least one manual method to this viewer. */
   hasManualMethods: boolean;

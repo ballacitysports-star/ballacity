@@ -108,9 +108,10 @@ const fulfillJson = (body: string) => ({ status: 200, contentType: "application/
 /**
  * Answer the pay page's entry checks for an adult with no removal: the guardian checks
  * (`game_payment_guardian_ready`, `game_manual_claim_guardian_ready`, both true) and the viewer's
- * `game_removals` read (none). Left to the shared staging project, the guardian check has no client
- * deadline, so a slow staging read kept the page on "Loading payment options…" past the specs'
- * budgets (run 1439, 2026-11-28). Install before the page loads.
+ * `game_removals` read (none). Left to the shared staging project, a slow staging read kept the page
+ * on "Loading payment options…" past the specs' budgets (run 1439, 2026-11-28); since the guardian
+ * checks got their 6 s deadline (GUARDIAN_CHECK_DEADLINE_MS) it would turn the page to the "We
+ * couldn't check…" card instead. Install before the page loads.
  */
 export async function answerPayEntryChecks(page: Page): Promise<void> {
   for (const rpc of ["game_payment_guardian_ready", "game_manual_claim_guardian_ready"]) {

@@ -139,15 +139,37 @@ the commit after that. No database change.
 
 `payEntryView(...)` decides what the pay page may show before any payment option is drawn. It returns one of:
 
-| View           | When                                                                                                                                                                                                                                                                     | What the page shows                                                                                                                                                                                                                                                                                                                                                                                            |
-| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `checking`     | the child-status policy (`useMyChildStatus`) or the guardian check (`game_payment_guardian_ready`) has not answered yet; or the viewer's own flow state (their request, their payments, the roster store) has not loaded and the only block is one that state could lift | "Loading payment options…". Never the handles, links, PayPal or proof form, and never "You can't pay" to a player who may be approved or on the roster.                                                                                                                                                                                                                                                        |
-| `check_failed` | any of those failed before it ever answered (a later refresh failure keeps the last answer)                                                                                                                                                                              | "We couldn't check whether this account can pay for this game." with Retry (`data-testid="pay-entry-check-failed"`), which re-asks whatever failed. Never the handles.                                                                                                                                                                                                                                         |
-| `blocked`      | `payEntryBlock` answers a block (below)                                                                                                                                                                                                                                  | "You can't pay for this game" card (`data-testid="pay-entry-blocked"`, `data-block=<kind>`) with the reason, "Don't send the host any money for it." (plus "If you already paid, message the host to ask for a refund." for a viewer who already started paying) and "Back to game", in place of PayPal, the handles and deep links, the proof form, the stepper and the "arrange payment with the host" card. |
-| `clear`        | nothing blocks                                                                                                                                                                                                                                                           | the page as before.                                                                                                                                                                                                                                                                                                                                                                                            |
+| View           | When                                                                                                                                                                                                                                                                                           | What the page shows                                                                                                                                                                                                                                                                                                                                                                                            |
+| -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `checking`     | the child-status policy (`useMyChildStatus`) or the guardian check (`game_payment_guardian_ready`) has not answered yet (within its deadline); or the viewer's own flow state (their request, their payments, the roster store) has not loaded and the only block is one that state could lift | "Loading payment options…". Never the handles, links, PayPal or proof form, and never "You can't pay" to a player who may be approved or on the roster.                                                                                                                                                                                                                                                        |
+| `check_failed` | any of those failed before it ever answered, or the guardian check or the roster count did not answer within its 6 s deadline ("Bounded waits" below; a later refresh failure keeps the last answer)                                                                                           | "We couldn't check whether this account can pay for this game." with Retry (`data-testid="pay-entry-check-failed"`), which re-asks whatever failed. Never the handles.                                                                                                                                                                                                                                         |
+| `blocked`      | `payEntryBlock` answers a block (below)                                                                                                                                                                                                                                                        | "You can't pay for this game" card (`data-testid="pay-entry-blocked"`, `data-block=<kind>`) with the reason, "Don't send the host any money for it." (plus "If you already paid, message the host to ask for a refund." for a viewer who already started paying) and "Back to game", in place of PayPal, the handles and deep links, the proof form, the stepper and the "arrange payment with the host" card. |
+| `clear`        | nothing blocks                                                                                                                                                                                                                                                                                 | the page as before.                                                                                                                                                                                                                                                                                                                                                                                            |
 
 So the page now fails closed for minor safety: before, `can()` answered "allowed" while the child status loaded and,
 permanently, when it errored.
+
+**Bounded waits (2026-11-28, branch claude/pay-checks-deadline).** A read that never answers is `check_failed`, not
+`checking` for good. The viewer's request and payments, the host's payment settings and methods and the PayPal config
+already stopped waiting at 6 s each; the guardian checks (`GUARDIAN_CHECK_DEADLINE_MS`,
+src/hooks/use-game-payment-guardian-ready.ts, through `useWaitDeadline`) and the roster count
+(`ROSTER_COUNT_DEADLINE_MS` and `rosterCountState`, src/lib/pay-entry-gate.ts, through `usePayRosterCount`,
+src/hooks/use-pay-roster-count.ts) now do too, at the same 6 s: one bound for every read behind the card, so the
+"We couldn't check…" card comes at one time whichever read hangs. A late answer is still used, so a deadline a little
+short for a slow backend costs a brief Retry card, not a dead end, while a long one leaves the viewer on "Loading
+payment options…" with nothing to press. A guardian check's clock starts when the check for the viewer's current
+request goes out (a new request key, a new try after a failure or a Retry starts a new one); the roster count's when
+the page has the game and the viewer and the store has no count yet (a Retry starts a new one). Past it the check
+reads as failed: the "We couldn't check…" card with Retry (for the manual-claim check, the manual-methods card with
+Retry, PayPal beside it as before), never a payment option, a handle or the proof form. A guardian check's previous
+answer for the same viewer stands in while a new request's answer loads only up to the deadline (an unanswered check
+is never an answer), and an unknown roster still counts as full. The 15 s re-ask while the answer is no is unchanged,
+and a re-ask of an answer already loaded has no deadline: its last answer stands, as on a failed refresh. The reads are
+not given up: an answer that comes after the deadline is used and the card moves on. Retry sends a new guardian
+request (react-query cancels and aborts the one still out first; without that, a refetch with nothing loaded would
+wait on the same request) and reads the hosted-games store again (`retryHostedGames`). Two full reads of the store can
+then be out at once, so the store drops an answer older than one it already applied, and only the newest read's
+failure says the load failed, and not once an earlier read has loaded the store.
 
 **The viewer's flow state (round 4).** `holdsPlace` (useIsJoined), `paymentIn` (their submissions) and `approved`
 (their request) only ever lift a block (a unit test checks this over every join state, participation and guardian
@@ -196,8 +218,8 @@ the game page's own source and rule, which is that read (`useMyAge`). See sectio
 - Calls `game_payment_guardian_ready` through `useGamePaymentGuardianReady` (src/hooks/use-game-payment-guardian-ready.ts;
   react-query, keyed on the game, the viewer and the request's id/status/guardian stamp, so it asks again when the
   request changes; polls every 15s while the answer is false; keeps the previous answer for the same game and viewer
-  while re-asking, never another viewer's). The function exists in 20261111100000 and is granted to `authenticated`
-  only; it reads `auth.uid()`, so it answers for the caller.
+  while re-asking, never another viewer's, and only up to its 6 s deadline: see "Bounded waits" in 5a). The function
+  exists in 20261111100000 and is granted to `authenticated` only; it reads `auth.uid()`, so it answers for the caller.
 - Order of the body: the block card (when `blockOutranksApproval`) → checking → check failed → "Waiting on host
   approval" → the block card (a lock the host's approval would lift, while the request is pending) → the usual
   loading / retry / empty / picker / proof. So a 13-15, a consent-locked account, a guardian block or a cancelled or
@@ -915,3 +937,27 @@ Review round 1 (same branch, reviewer verdict "approve", three low findings, all
   (3461|07a451c6) equals a full replay with the file; a second run stopped on the ledger key.
 - App: `npx tsc --noEmit -p .` clean; `npx vitest run` (full) 465 files passed, 4949 passed, 22 skipped. E2E not run by
   the session that wrote it (shared stack, serial phase).
+
+### Bounded waits (branch claude/pay-checks-deadline, 2026-11-28)
+
+- App only, no database change. Unit tests: `src/hooks/use-game-payment-guardian-ready.test.tsx` (16: the deadline,
+  a late yes and a late no, Retry cancelling the held request and asking again with a new deadline, Retry after a
+  failure, react-query's own new try getting its own deadline, the same viewer's previous answer up to the deadline,
+  never another viewer's, the 15 s re-ask while no), `src/hooks/use-pay-roster-count.test.tsx` (10),
+  `src/hooks/use-wait-deadline.test.tsx` (4), `src/lib/hosted-games-store.retry.test.tsx` (6: two full reads out at
+  once), `src/lib/pay-entry-gate.deadlines.test.ts` (16: payEntryView and payManualMethodsStep past each deadline, over
+  every flow state, join state and in-flow case) and `src/routes/pay-entry-deadlines.test.ts` (5, the page's wiring,
+  read from the source as pay-terms-wiring.test.ts does). `npx vitest run` (full): 526 files passed, 5628 passed, 22
+  skipped. `npx tsc --noEmit -p .`, `npx vite build` and `npx vite build --mode development`: clean.
+- Mutation checks: 44 app-code mutants of the hooks, the gate, the store and the page's wiring, each failing a named
+  test.
+- E2E on the local stack (probe specs kept out of the repo; every read the screen waits on mocked but auth, only the
+  held one never answered, realtime blocked): with `game_payment_guardian_ready` held, the "We couldn't check…" card
+  came 6.0 s after the loading card (5.96 s after the request), with Retry and no payment option, handle or proof form
+  ever drawn; after the hold was lifted, Retry aborted the held request, sent a new one and reached the payment options
+  in 94 ms. Left held, a late answer (8.2 s) moved the card on in 19 ms with no second request. The manual-claim check
+  held: the manual-methods Retry card at 6.0 s, PayPal beside it; Retry reached the methods. The store's full read held
+  (the game from this browser's saved copy, so no by-id lookup): the Retry card at 6.0 s; Retry sent a second full
+  read and reached the payment options; a late answer moved the card on. Negative control, the same probes against
+  origin/main: still "Loading payment options…" 15 s after the loading card, no Retry card, for all three holds. All 25
+  `e2e/*pay*.spec.ts` files on the new code: 59 passed.

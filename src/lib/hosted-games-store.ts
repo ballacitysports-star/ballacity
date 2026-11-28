@@ -317,8 +317,15 @@ function keepLaterChanges(read: Game[], since: number): Game[] {
   return out;
 }
 
+// Full reads, numbered as they go out, and the number of the newest one whose answer was applied. Two can be out at once
+// (a Retry while the first load is still out, an auth change, a catch-up), and they can answer in either order: an
+// answer from a read sent earlier than one already applied is older, so it is dropped.
+let fullReadsSent = 0;
+let newestFullReadApplied = 0;
+
 async function fetchAll(): Promise<void> {
   const since = changeCount;
+  const readNo = ++fullReadsSent;
   const { data, error } = await supabase
     .from("hosted_games")
     .select("*")
@@ -326,6 +333,8 @@ async function fetchAll(): Promise<void> {
     .is("hidden_at", null)
     .order("date", { ascending: true });
   if (error) throw error;
+  if (readNo < newestFullReadApplied) return;
+  newestFullReadApplied = readNo;
   const games = keepLaterChanges((data as DbRow[] | null)?.map(rowToGame) ?? [], since);
   // Preserve any unclaimed local-only games (no hostUserId, not in DB) as pending.
   const dbIds = new Set(games.map((g) => g.id));
@@ -338,7 +347,10 @@ function ensureDbHydrated() {
   if (dbHydrated || typeof window === "undefined") return;
   if (dbHydratePromise) return;
   if (Date.now() < retryNotBefore) return;
-  dbHydratePromise = fetchAll()
+  // An earlier load can still be out (retryHostedGames sends another without waiting for it). Its answer, if it comes,
+  // is used like any other; its failure says nothing about the newer load, so only the newest one reports one, and not
+  // once an earlier one has loaded the store.
+  const attempt: Promise<void> = fetchAll()
     .then(() => {
       dbHydrated = true;
       dbLoadedOnce = true;
@@ -349,14 +361,21 @@ function ensureDbHydrated() {
       }
     })
     .catch(() => {
-      // Keep the local cache, say the load failed, and try again after a pause.
+      if (dbHydratePromise !== attempt) return;
       dbHydratePromise = null;
+      if (dbHydrated) return;
+      // Keep the local cache, say the load failed, and try again after a pause.
       retryNotBefore = Date.now() + RETRY_BACKOFF_MS;
       setLoadStatus("error");
     });
+  dbHydratePromise = attempt;
 }
 
-/** Try the first load again now (a Retry button). */
+/**
+ * Try the first load again now (a Retry button), also while one is still out (the pay page stops waiting for it at its
+ * deadline): another read goes out. The first answer to come is used, and the newer read's answer replaces it if it
+ * comes after (fetchAll drops an older answer that comes after a newer one).
+ */
 export function retryHostedGames() {
   if (dbHydrated) return;
   retryNotBefore = 0;
