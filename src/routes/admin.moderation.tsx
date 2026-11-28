@@ -25,7 +25,7 @@ import {
 import { reportReasonLabel, reportStatusLabel } from "@/lib/moderation";
 import { ReportedPostEvidence } from "@/components/admin/ReportedPostEvidence";
 import { RestoreKeeps } from "@/components/admin/RestoreKeeps";
-import { restoreMessageShownAsIs } from "@/lib/moderation-restore";
+import { reportRef, restoreMessageShownAsIs } from "@/lib/moderation-restore";
 
 export const Route = createFileRoute("/admin/moderation")({
   head: () =>
@@ -241,7 +241,8 @@ function ReportCard({ report, onDone }: { report: ModerationReport; onDone: () =
           </span>
           <span className="text-sm font-medium">{reportReasonLabel(report.reason)}</span>
           <span className="ml-auto text-xs text-muted-foreground">
-            {new Date(report.createdAt).toLocaleString()}
+            {/* The reference Restore's refusals name another report by. */}
+            Report {reportRef(report.id)} · {new Date(report.createdAt).toLocaleString()}
           </span>
         </div>
 

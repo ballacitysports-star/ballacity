@@ -11,6 +11,10 @@
  * from one timestamp; anything that changed either since keeps the change (the rule fails safe). Remove content, Suspend
  * and Ban never overwrite a hide or suspension that is already there, so a report never takes over a change someone
  * else made.
+ *
+ * Restore changes the report only when it undid something and holds nothing this report owns: a Restore that undoes
+ * nothing, or keeps this report's own change for now (a guardian's hold on a reel, another report acted on while it ran),
+ * leaves the report's status, notes and reviewed_at as they are, so a later Restore can still undo its own action.
  */
 
 /** The summary each moderation action writes at the start of the report's resolution_notes ("<summary> — <reason>"). */
@@ -84,7 +88,7 @@ const HIDDEN_SINCE = "it was hidden again, or this report was updated, after thi
  */
 export const RESTORE_KEEPS: Record<RestoreTarget, Record<RestoreBlock, string>> = {
   account: {
-    otherReport: "another report about this account that is not dismissed suspended or banned it",
+    otherReport: "another report about this account that is not dismissed chose Suspend or Ban",
     notThisReport: "this report's latest action did not suspend or ban it",
     already: "it was already suspended or banned when this report's action ran",
     changedSince:
@@ -123,6 +127,13 @@ export const RESTORE_KEEPS_WARNING = {
  */
 export const GUARDIAN_MADE_MEDIA_PRIVATE = "the player's guardian has made their media private";
 
+/**
+ * A reel this report hid whose owner has a parental consent record that is not approved (revoke_parental_consent hides
+ * reels with COALESCE(hidden_at, now()) too, and sets media private only where child_controls has a row). Restore keeps
+ * it hidden until the consent is approved again.
+ */
+export const CONSENT_NOT_APPROVED = "the player's parental consent is not approved";
+
 /** A game whose host hid it too: Restore lifts only the moderators' hide, and the host's own stays. */
 export const HOST_HIDE_STAYS = "its host hid it as well, and only the host can show it again";
 
@@ -145,6 +156,17 @@ export const RESTORE_REPORT_CHANGED =
 export const RESTORE_REPORT_UPDATE_FAILED =
   "Couldn't update this report, so its status and notes were left as they are.";
 
+/** A Restore that undid nothing, or keeps this report's own change for now, leaves the report as it is. */
+export const RESTORE_LEFT_AS_IS = "Restore left this report as it is.";
+
+/** Restore could not read again after it wrote, so it put back what it undid. */
+export const RESTORE_RECHECK_FAILED =
+  "Restore could not check it again after undoing it, so it put it back";
+
+/** Putting back an undone change failed: it stays undone although another report now keeps it. */
+export const RESTORE_PUT_BACK_FAILED =
+  "Putting back what Restore undid failed; please check this report.";
+
 /** How a refused Restore starts: this report's own action is in force, but another report stands behind it. */
 export const RESTORE_REFUSED_PREFIX = "Restore changed nothing and left this report as it is.";
 
@@ -159,8 +181,9 @@ export function restoreMessageShownAsIs(text: string): boolean {
 
 /** Where a superadmin undoes what Restore keeps, when a screen does. No superadmin screen unhides a reel. */
 const SUPERADMIN_UNDOES: Partial<Record<RestoreTarget, string>> = {
-  account: "A superadmin lifts the suspension on /superadmin, Users & profiles, Restore account.",
-  game: "A superadmin unhides it on /superadmin, Content, Games.",
+  account:
+    "A superadmin lifts the suspension on /superadmin, Users & profiles, Restore account, which leaves its moderation state as it is.",
+  game: "A superadmin lifts the moderators' hide on /superadmin, Content, Games.",
   post: "A superadmin unhides it on /superadmin, Content, Network posts.",
 };
 
@@ -192,6 +215,8 @@ export type ReportAction = {
   hiddenAt: string | null;
   /** The suspended_at this action's Suspend or Ban wrote on an unrestricted account; null otherwise. */
   suspendedAt: string | null;
+  /** The summary the action wrote (after.summary), e.g. "Post already hidden"; null when none. */
+  summary?: string | null;
   createdAt: string | null;
 };
 
@@ -211,6 +236,7 @@ export function reportActionFromAudit(row: {
     action: text(row.action) ?? "",
     hiddenAt: text(after.hiddenAt),
     suspendedAt: text(after.suspendedAt),
+    summary: text(after.summary),
     createdAt: text(row.created_at),
   };
 }
@@ -233,27 +259,54 @@ const notesAre = (notes: string | null, summary: string) =>
 const actionsBy = (actions: readonly ReportAction[], reportId: string, names: readonly string[]) =>
   actions.filter((a) => a.reportId === reportId && names.includes(a.action));
 
+const unique = (ids: readonly string[]) => Array.from(new Set(ids));
+
+/** A report as the queue card names it (its id's first eight characters, shown on every card). */
+export function reportRef(id: string): string {
+  return id.slice(0, 8);
+}
+
+/** " (report 22222222)" or " (reports 22222222, 33333333)": the other reports a refusal is about. */
+export function byReports(ids: readonly string[] | undefined): string {
+  if (!ids?.length) return "";
+  return ` (${ids.length === 1 ? "report" : "reports"} ${ids.map(reportRef).join(", ")})`;
+}
+
 /**
  * The other reports about a game, reel or post that keep its hide in place: every one resolved or actioned (owner
  * decision a), and every one not dismissed that hid it or chose to (Remove content, by its notes or its audit entries).
  */
+export function contentBlockers(
+  target: ContentTarget,
+  rows: readonly OtherReport[],
+  actions: readonly ReportAction[],
+  selfId: string,
+): string[] {
+  return unique(
+    rows
+      .filter(
+        (r) =>
+          r.id !== selfId &&
+          r.status !== "dismissed" &&
+          ((ACTED_ON_STATUSES as readonly string[]).includes(r.status ?? "") ||
+            startsWithAny(r.resolution_notes, [
+              ACTION_SUMMARY[target],
+              ALREADY_HIDDEN_SUMMARY[target],
+            ]) ||
+            actionsBy(actions, r.id, ["content.remove"]).length > 0),
+      )
+      .map((r) => r.id),
+  );
+}
+
+/** How many other reports keep a game's, reel's or post's hide (contentBlockers). */
 export function otherContentReports(
   target: ContentTarget,
   rows: readonly OtherReport[],
   actions: readonly ReportAction[],
   selfId: string,
 ): number {
-  return rows.filter(
-    (r) =>
-      r.id !== selfId &&
-      r.status !== "dismissed" &&
-      ((ACTED_ON_STATUSES as readonly string[]).includes(r.status ?? "") ||
-        startsWithAny(r.resolution_notes, [
-          ACTION_SUMMARY[target],
-          ALREADY_HIDDEN_SUMMARY[target],
-        ]) ||
-        actionsBy(actions, r.id, ["content.remove"]).length > 0),
-  ).length;
+  return contentBlockers(target, rows, actions, selfId).length;
 }
 
 /**
@@ -261,37 +314,65 @@ export function otherContentReports(
  * notes or their audit entries). With `since` (the suspended_at this report's own Suspend or Ban wrote on an account
  * nobody had restricted), a report whose last change was before it is left out: whatever it did had been lifted by then.
  */
+export function accountBlockers(
+  rows: readonly OtherReport[],
+  actions: readonly ReportAction[],
+  selfId: string,
+  since: string | null,
+): string[] {
+  const from = timestampMicros(since);
+  return unique(
+    rows
+      .filter((r) => {
+        if (r.id === selfId || r.status === "dismissed") return false;
+        const own = actionsBy(actions, r.id, ["user.suspend", "user.ban"]);
+        if (!startsWithAny(r.resolution_notes, ACCOUNT_ACTION_SUMMARIES) && !own.length)
+          return false;
+        if (from === null) return true;
+        // Its last change: its reviewed_at, or a later audit entry. Unknown counts (fail closed).
+        const times = [r.reviewed_at ?? null, ...own.map((a) => a.createdAt)].map(timestampMicros);
+        return times.some((t) => t === null || t >= from);
+      })
+      .map((r) => r.id),
+  );
+}
+
+/** How many other reports keep the reported user's suspension or ban (accountBlockers). */
 export function otherAccountReports(
   rows: readonly OtherReport[],
   actions: readonly ReportAction[],
   selfId: string,
   since: string | null,
 ): number {
-  const from = timestampMicros(since);
-  return rows.filter((r) => {
-    if (r.id === selfId || r.status === "dismissed") return false;
-    const own = actionsBy(actions, r.id, ["user.suspend", "user.ban"]);
-    if (!startsWithAny(r.resolution_notes, ACCOUNT_ACTION_SUMMARIES) && !own.length) return false;
-    if (from === null) return true;
-    // Its last change: its reviewed_at, or a later audit entry. Unknown counts (fail closed).
-    const times = [r.reviewed_at ?? null, ...own.map((a) => a.createdAt)].map(timestampMicros);
-    return times.some((t) => t === null || t >= from);
-  }).length;
+  return accountBlockers(rows, actions, selfId, since).length;
 }
 
 /** The other reports about the reported user, not dismissed, that warned them (by their notes or audit entries). */
+export function warningBlockers(
+  rows: readonly OtherReport[],
+  actions: readonly ReportAction[],
+  selfId: string,
+): string[] {
+  return unique(
+    rows
+      .filter(
+        (r) =>
+          r.id !== selfId &&
+          r.status !== "dismissed" &&
+          (startsWithAny(r.resolution_notes, [ACTION_SUMMARY.warn]) ||
+            actionsBy(actions, r.id, ["user.warn"]).length > 0),
+      )
+      .map((r) => r.id),
+  );
+}
+
+/** How many other reports keep the reported user's warning (warningBlockers). */
 export function otherWarningReports(
   rows: readonly OtherReport[],
   actions: readonly ReportAction[],
   selfId: string,
 ): number {
-  return rows.filter(
-    (r) =>
-      r.id !== selfId &&
-      r.status !== "dismissed" &&
-      (startsWithAny(r.resolution_notes, [ACTION_SUMMARY.warn]) ||
-        actionsBy(actions, r.id, ["user.warn"]).length > 0),
-  ).length;
+  return warningBlockers(rows, actions, selfId).length;
 }
 
 /** The hidden_at values this report's own Remove content wrote, from its audit entries. */
@@ -313,6 +394,19 @@ export function ownSuspensions(actions: readonly ReportAction[], reportId: strin
   );
 }
 
+/** This report's own Remove content entries, whatever they recorded (one acted on before hides were recorded too). */
+export function ownRemovals(actions: readonly ReportAction[], reportId: string): ReportAction[] {
+  return actionsBy(actions, reportId, ["content.remove"]);
+}
+
+/** This report's own Suspend and Ban entries, whatever they recorded. */
+export function ownAccountActions(
+  actions: readonly ReportAction[],
+  reportId: string,
+): ReportAction[] {
+  return actionsBy(actions, reportId, ["user.suspend", "user.ban"]);
+}
+
 /**
  * Why Restore must leave a hidden game, reel or post hidden, or null when it may unhide it. It may only when:
  * - it is the content this report is about (its subject): no other action hides anything;
@@ -330,6 +424,12 @@ export function contentRestoreBlocker(input: {
   reviewedAt: string | null;
   hiddenAt: string | null;
   ownHides: readonly string[];
+  /**
+   * This report's own Remove content entries (ownRemovals), to give the true reason when it does not own the hide: one
+   * that hid it, or ran before hides were recorded, means the hide changed since ("changedSince"); one that found it
+   * hidden means it was already hidden ("already").
+   */
+  ownRemovals?: readonly Pick<ReportAction, "summary">[];
   otherReports: number;
 }): RestoreBlock | null {
   if (input.subjectType !== input.target) return "notThisReport";
@@ -342,8 +442,17 @@ export function contentRestoreBlocker(input: {
     hidden === timestampMicros(input.reviewedAt);
   if (!byAudit && !byNotes) {
     const notes = input.resolutionNotes ?? "";
-    if (notes.startsWith(ALREADY_HIDDEN_SUMMARY[input.target])) return "already";
-    if (notes.startsWith(summary) || input.ownHides.length) return "changedSince";
+    const already = ALREADY_HIDDEN_SUMMARY[input.target];
+    const removals = input.ownRemovals ?? [];
+    if (notes.startsWith(already)) return "already";
+    if (
+      notes.startsWith(summary) ||
+      input.ownHides.length ||
+      removals.some((a) => !(a.summary ?? "").startsWith(already))
+    ) {
+      return "changedSince";
+    }
+    if (removals.length) return "already";
     return "notThisReport";
   }
   if (input.otherReports > 0) return "otherReport";
@@ -389,14 +498,28 @@ export function accountRestoreBlocker(input: {
   reviewedAt: string | null;
   suspendedAt: string | null;
   ownSuspensions: readonly string[];
+  /**
+   * This report's own Suspend and Ban entries (ownAccountActions), to give the true reason when it does not own the
+   * suspension: one that restricted the account, or ran before suspensions were recorded, means it changed since; one
+   * that found it restricted means it was already restricted.
+   */
+  ownAccountActions?: readonly Pick<ReportAction, "summary">[];
   otherReports: number;
 }): RestoreBlock | null {
   if (!suspensionOwnership(input)) {
     const notes = input.resolutionNotes ?? "";
+    const acts = input.ownAccountActions ?? [];
     if (ACCOUNT_ACTION_SUMMARIES.some((s) => notes.startsWith(`${s}${ALREADY_RESTRICTED_NOTE}`))) {
       return "already";
     }
-    if (notesClaimAccountAction(notes) || input.ownSuspensions.length) return "changedSince";
+    if (
+      notesClaimAccountAction(notes) ||
+      input.ownSuspensions.length ||
+      acts.some((a) => !(a.summary ?? "").includes(ALREADY_RESTRICTED_NOTE))
+    ) {
+      return "changedSince";
+    }
+    if (acts.length) return "already";
     return "notThisReport";
   }
   if (input.otherReports > 0) return "otherReport";
@@ -431,6 +554,8 @@ export type ContentFacts = {
   hostHidden?: boolean;
   /** A reel whose owner's guardian has made their media private (child_controls.media_visibility). */
   guardianPrivate?: boolean;
+  /** A reel whose owner has a parental consent record that is not approved (parental_consents.status). */
+  consentNotApproved?: boolean;
 };
 
 /** Everything Restore reads before it writes. */
@@ -465,6 +590,8 @@ export type RestoreStep =
       reason: string | null;
       /** Back to 'warned' while another report's warning stands, else 'active'. */
       to: "active" | "warned";
+      /** The suspended_at this report's own Suspend or Ban recorded (accountBlockers' `since`); null when owned by notes. */
+      since: string | null;
     }
   | { target: "warning" }
   | { target: ContentTarget; changedAt: string; hostHidden: boolean };
@@ -477,6 +604,10 @@ export type RestoreKept = {
   why: string;
   /** false when no superadmin screen undoes it, so the sentence names none. */
   screen?: boolean;
+  /** This report's own change, kept for now: Restore can undo it later, so the report is left as it is. */
+  held?: boolean;
+  /** The other reports that keep it (refusals, and a change put back after Restore wrote). */
+  by?: readonly string[];
 };
 
 /**
@@ -516,8 +647,10 @@ export function keptWarning(why: string): RestoreKept {
  *   warning stands); with suspended_at cleared but moderation_state still suspended or banned, nothing is lifted;
  * - the warning is cleared only when this report issued it and no other report did;
  * - the report's game, reel or post is unhidden only when this report owns the hide and no other report keeps it, and a
- *   reel only while its owner's guardian has not made their media private;
+ *   reel only while its owner's guardian has not made their media private and no parental consent of theirs is
+ *   unapproved (those keep this report's own hide for now: `held`);
  * - a removed message stays removed.
+ * Each refusal names the other reports that keep the change (`by`).
  */
 export function planRestore(f: RestoreFacts): RestorePlan {
   const steps: RestoreStep[] = [];
@@ -538,12 +671,15 @@ export function planRestore(f: RestoreFacts): RestorePlan {
         ownSuspensions: ownSuspensions(f.actions, f.reportId),
       };
       const since = suspensionOwnership(base) === "audit" ? account.suspendedAt : null;
+      const by = accountBlockers(f.accountReports, f.actions, f.reportId, since);
       const block = accountRestoreBlocker({
         ...base,
-        otherReports: otherAccountReports(f.accountReports, f.actions, f.reportId, since),
+        ownAccountActions: ownAccountActions(f.actions, f.reportId),
+        otherReports: by.length,
       });
-      if (block === "otherReport") refusals.push(keptAccount(state, RESTORE_KEEPS.account[block]));
-      else if (block) keeps.push(keptAccount(state, RESTORE_KEEPS.account[block]));
+      if (block === "otherReport") {
+        refusals.push({ ...keptAccount(state, RESTORE_KEEPS.account[block]), by });
+      } else if (block) keeps.push(keptAccount(state, RESTORE_KEEPS.account[block]));
       else {
         lifting = true;
         steps.push({
@@ -552,6 +688,7 @@ export function planRestore(f: RestoreFacts): RestorePlan {
           changedAt: account.suspendedAt,
           reason: account.suspendedReason ?? null,
           to: otherWarnings > 0 ? "warned" : "active",
+          since,
         });
       }
     }
@@ -567,6 +704,7 @@ export function planRestore(f: RestoreFacts): RestorePlan {
   }
   for (const c of f.content) {
     if (!c.hiddenAt) continue;
+    const by = contentBlockers(c.target, c.reports, f.actions, f.reportId);
     const block = contentRestoreBlocker({
       target: c.target,
       subjectType: f.subjectType,
@@ -574,18 +712,27 @@ export function planRestore(f: RestoreFacts): RestorePlan {
       reviewedAt: f.reviewedAt,
       hiddenAt: c.hiddenAt,
       ownHides: ownHides(f.actions, f.reportId),
-      otherReports: otherContentReports(c.target, c.reports, f.actions, f.reportId),
+      ownRemovals: ownRemovals(f.actions, f.reportId),
+      otherReports: by.length,
     });
-    const kept = (why: string, screen?: boolean): RestoreKept => ({
+    const kept = (why: string, extra: Partial<RestoreKept> = {}): RestoreKept => ({
       target: c.target,
       state: "hidden",
       why,
-      ...(screen === false ? { screen } : {}),
+      ...extra,
     });
-    if (block === "otherReport") refusals.push(kept(RESTORE_KEEPS[c.target][block]));
-    else if (block) keeps.push(kept(RESTORE_KEEPS[c.target][block]));
-    else if (c.guardianPrivate) keeps.push(kept(GUARDIAN_MADE_MEDIA_PRIVATE, false));
-    else steps.push({ target: c.target, changedAt: c.hiddenAt, hostHidden: !!c.hostHidden });
+    if (block === "otherReport") refusals.push(kept(RESTORE_KEEPS[c.target][block], { by }));
+    else if (block) {
+      keeps.push(kept(RESTORE_KEEPS[c.target][block]));
+    } else if (c.guardianPrivate) {
+      keeps.push(kept(GUARDIAN_MADE_MEDIA_PRIVATE, { screen: false, held: true }));
+    } else if (c.consentNotApproved) {
+      keeps.push(kept(CONSENT_NOT_APPROVED, { screen: false, held: true }));
+    } else steps.push({ target: c.target, changedAt: c.hiddenAt, hostHidden: !!c.hostHidden });
+    // A game its host hid too stays hidden whatever Restore does with the moderators' hide.
+    if (block && block !== "otherReport" && c.target === "game" && c.hostHidden) {
+      keeps.push(hostHideStays());
+    }
   }
   if (f.messageRemoved) {
     keeps.push({ target: "message", state: "removed", why: MESSAGE_STAYS_REMOVED });
@@ -603,10 +750,10 @@ const NOUN: Record<Exclude<RestoreKept["target"], "warning">, string> = {
 
 /** One thing Restore keeps, as the card and the summary say it, with where a superadmin undoes it when a screen does. */
 export function keptSentence(k: RestoreKept): string {
-  if (k.target === "warning") return `The warning stays: ${k.why}.`;
+  if (k.target === "warning") return `The warning stays: ${k.why}${byReports(k.by)}.`;
   const where =
     k.target === "message" || k.screen === false ? undefined : SUPERADMIN_UNDOES[k.target];
-  return `${NOUN[k.target]} stays ${k.state}: ${k.why}.${where ? ` ${where}` : ""}`;
+  return `${NOUN[k.target]} stays ${k.state}: ${k.why}${byReports(k.by)}.${where ? ` ${where}` : ""}`;
 }
 
 /** What one write undid, in the summary's words. */
@@ -614,7 +761,14 @@ export function undoneLabel(step: RestoreStep): string {
   if (step.target === "account")
     return step.state === "banned" ? "ban lifted" : "suspension lifted";
   if (step.target === "warning") return "warning cleared";
+  // The host's own hide keeps the game hidden: only the moderators' hide was lifted.
+  if (step.target === "game" && step.hostHidden) return "moderators' hide on the game lifted";
   return `${step.target} unhidden`;
+}
+
+/** The host's own hide on a game, which only the host can lift. */
+export function hostHideStays(): RestoreKept {
+  return { target: "game", state: "hidden", why: HOST_HIDE_STAYS, screen: false };
 }
 
 /** What else stays once a step succeeded: the warning another report issued, the host's own hide on a game. */
@@ -622,10 +776,67 @@ export function keptAfter(step: RestoreStep): RestoreKept[] {
   if (step.target === "account" && step.to === "warned") {
     return [keptWarning(RESTORE_KEEPS_WARNING.otherReport)];
   }
-  if (step.target === "game" && step.hostHidden) {
-    return [{ target: "game", state: "hidden", why: HOST_HIDE_STAYS, screen: false }];
-  }
+  if (step.target === "game" && step.hostHidden) return [hostHideStays()];
   return [];
+}
+
+/** An undone change that another report now keeps, and what Restore puts back (stepsToPutBack). */
+export type PutBack = {
+  step: RestoreStep;
+  /** "change": the hide, suspension or warning goes back; "warning": the lift stands, but the account goes back to 'warned'. */
+  put: "change" | "warning";
+  by: string[];
+};
+
+/**
+ * What Restore puts back once it has written, from everything read again then: each change it undid that another report
+ * now keeps. Its first read saw no such report (or it would have refused), so that report acted while Restore ran: a
+ * status change, or an action that found the change still in place. An action re-checks after resolving its report too
+ * (applyModerationAction): each side writes first and checks after, so whichever checks last sees the other's write. A
+ * lift whose only new blocker is another report's warning goes back to 'warned'.
+ */
+export function stepsToPutBack(done: readonly RestoreStep[], f: RestoreFacts): PutBack[] {
+  const out: PutBack[] = [];
+  for (const step of done) {
+    if (step.target === "account") {
+      const by = accountBlockers(f.accountReports, f.actions, f.reportId, step.since);
+      const warned = warningBlockers(f.accountReports, f.actions, f.reportId);
+      if (by.length) out.push({ step, put: "change", by });
+      else if (step.to === "active" && warned.length)
+        out.push({ step, put: "warning", by: warned });
+    } else if (step.target === "warning") {
+      const by = warningBlockers(f.accountReports, f.actions, f.reportId);
+      if (by.length) out.push({ step, put: "change", by });
+    } else {
+      const c = f.content.find((x) => x.target === step.target);
+      const by = c ? contentBlockers(step.target, c.reports, f.actions, f.reportId) : [];
+      if (by.length) out.push({ step, put: "change", by });
+    }
+  }
+  return out;
+}
+
+/**
+ * What Restore keeps once it put a change back: this report's own change, held while the other report stands (`why`
+ * replaces the reason when Restore could not read again). A lift that went back to 'warned' keeps the other report's
+ * warning, which is not this report's.
+ */
+export function keptPutBack(b: PutBack, why?: string): RestoreKept {
+  const extra: Partial<RestoreKept> = why ? { screen: false } : { by: b.by };
+  if (b.put === "warning") return { ...keptWarning(RESTORE_KEEPS_WARNING.otherReport), by: b.by };
+  const own = { ...extra, held: true };
+  if (b.step.target === "warning") {
+    return { ...keptWarning(why ?? RESTORE_KEEPS_WARNING.otherReport), ...own };
+  }
+  if (b.step.target === "account") {
+    return { ...keptAccount(b.step.state, why ?? RESTORE_KEEPS.account.otherReport), ...own };
+  }
+  return {
+    target: b.step.target,
+    state: "hidden",
+    why: why ?? RESTORE_KEEPS[b.step.target].otherReport,
+    ...own,
+  };
 }
 
 /**
@@ -649,7 +860,7 @@ export function restoreKeeps(f: RestoreFacts): string[] {
   if (plan.refusals.length) {
     return plan.refusals.map(
       (k) =>
-        `Restore changes nothing while ${k.why}: this report's own ${k.target === "account" ? "suspension or ban" : "hide"} stays, and so does the report. Dismiss that report first if its action no longer applies.`,
+        `Restore changes nothing while ${k.why}${byReports(k.by)}: this report's own ${k.target === "account" ? "suspension or ban" : "hide"} stays, and so does the report. Dismiss that report first if its action no longer applies.`,
     );
   }
   return [...plan.keeps, ...plan.steps.flatMap(keptAfter)].map(keptSentence);

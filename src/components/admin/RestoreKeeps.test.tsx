@@ -98,7 +98,7 @@ describe("RestoreKeeps (moderation queue card)", () => {
       );
       expect(screen.getByText("Restore keeps in place")).toBeTruthy();
       expect(kept()).toEqual([
-        "Restore changes nothing while another report about this account that is not dismissed suspended or banned it: this report's own suspension or ban stays, and so does the report. Dismiss that report first if its action no longer applies.",
+        "Restore changes nothing while another report about this account that is not dismissed chose Suspend or Ban (report 22222222): this report's own suspension or ban stays, and so does the report. Dismiss that report first if its action no longer applies.",
       ]);
     });
 
@@ -106,7 +106,7 @@ describe("RestoreKeeps (moderation queue card)", () => {
       card(facts({ resolutionNotes: "Account suspended", ...banned(T_LATER) }));
       expect(kept()).toEqual([stays("banned", RESTORE_KEEPS.account.changedSince)]);
       expect(kept()[0]).toContain(
-        "A superadmin lifts the suspension on /superadmin, Users & profiles, Restore account.",
+        "A superadmin lifts the suspension on /superadmin, Users & profiles, Restore account, which leaves its moderation state as it is.",
       );
     });
 
@@ -177,7 +177,7 @@ describe("RestoreKeeps (moderation queue card)", () => {
     it("says Restore changes nothing, and keeps the report, while another report keeps this report's own hide", () => {
       card(facts(hidden(T_MINE, "resolved")));
       expect(kept()).toEqual([
-        `Restore changes nothing while ${WHY.otherReport}: this report's own hide stays, and so does the report. Dismiss that report first if its action no longer applies.`,
+        `Restore changes nothing while ${WHY.otherReport} (report 22222222): this report's own hide stays, and so does the report. Dismiss that report first if its action no longer applies.`,
       ]);
       expect(screen.queryByText(/stays hidden/)).toBeNull();
     });
@@ -261,7 +261,7 @@ describe("RestoreKeeps (moderation queue card)", () => {
       }),
     );
     expect(kept()).toEqual([
-      "The account stays banned: this report's latest action did not suspend or ban it. A superadmin lifts the suspension on /superadmin, Users & profiles, Restore account.",
+      "The account stays banned: this report's latest action did not suspend or ban it. A superadmin lifts the suspension on /superadmin, Users & profiles, Restore account, which leaves its moderation state as it is.",
       "The message stays removed: Restore never brings a message back.",
     ]);
     expect(screen.queryByText(/lifts the author's suspension or ban/)).toBeNull();

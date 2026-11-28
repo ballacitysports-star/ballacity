@@ -47,6 +47,13 @@ import {
   type RestoreFacts,
   type RestoreKept,
   type RestoreStep,
+  CONSENT_NOT_APPROVED,
+  RESTORE_RECHECK_FAILED,
+  accountBlockers,
+  contentBlockers,
+  keptPutBack,
+  stepsToPutBack,
+  warningBlockers,
 } from "@/lib/moderation-restore";
 
 /** An earlier moment: a superadmin's hide or suspension, or another report's action, before this report's. */
@@ -444,7 +451,14 @@ describe("planRestore", () => {
   it("lifts this report's own ban and nothing else", () => {
     expect(planRestore(facts({ resolutionNotes: "Account banned", ...banned(T_MINE) }))).toEqual({
       steps: [
-        { target: "account", state: "banned", changedAt: T_MINE, reason: "abuse", to: "active" },
+        {
+          target: "account",
+          state: "banned",
+          changedAt: T_MINE,
+          reason: "abuse",
+          to: "active",
+          since: null,
+        },
       ],
       keeps: [],
       refusals: [],
@@ -460,7 +474,14 @@ describe("planRestore", () => {
       }),
     );
     expect(plan.steps).toEqual([
-      { target: "account", state: "suspended", changedAt: T_MINE, reason: "abuse", to: "warned" },
+      {
+        target: "account",
+        state: "suspended",
+        changedAt: T_MINE,
+        reason: "abuse",
+        to: "warned",
+        since: null,
+      },
     ]);
     expect(keptAfter(plan.steps[0])).toEqual([keptWarning(RESTORE_KEEPS_WARNING.otherReport)]);
   });
@@ -516,8 +537,9 @@ describe("planRestore", () => {
     });
     const plan = planRestore(f);
     expect(plan.steps).toEqual([]);
+    // the refusal names the other report, so the moderator knows which to dismiss
     expect(plan.refusals).toEqual([
-      { target: "post", state: "hidden", why: RESTORE_KEEPS.post.otherReport },
+      { target: "post", state: "hidden", why: RESTORE_KEEPS.post.otherReport, by: [OTHER_ID] },
     ]);
     expect(plan.keeps).toEqual([keptAccount("banned", RESTORE_KEEPS.account.notThisReport)]);
     // the card says Restore changes nothing, not what it would keep
@@ -536,7 +558,16 @@ describe("planRestore", () => {
     expect(reel(false).steps).toEqual([{ target: "reel", changedAt: T_MINE, hostHidden: false }]);
     expect(reel(true)).toEqual({
       steps: [],
-      keeps: [{ target: "reel", state: "hidden", why: GUARDIAN_MADE_MEDIA_PRIVATE, screen: false }],
+      // held: this report's own hide, kept for now, so Restore leaves the report as it is
+      keeps: [
+        {
+          target: "reel",
+          state: "hidden",
+          why: GUARDIAN_MADE_MEDIA_PRIVATE,
+          screen: false,
+          held: true,
+        },
+      ],
       refusals: [],
     });
     expect(keptSentence(reel(true).keeps[0])).toBe(
@@ -582,7 +613,7 @@ describe("what the card says (restoreKeeps)", () => {
       ],
     });
     expect(restoreKeeps(owned)).toEqual([
-      "Restore changes nothing while another report about this post was acted on: this report's own hide stays, and so does the report. Dismiss that report first if its action no longer applies.",
+      "Restore changes nothing while another report about this post was acted on (report 22222222): this report's own hide stays, and so does the report. Dismiss that report first if its action no longer applies.",
     ]);
     const ban = facts({
       resolutionNotes: "Account banned",
@@ -590,7 +621,7 @@ describe("what the card says (restoreKeeps)", () => {
       accountReports: [{ id: OTHER_ID, status: "escalated", resolution_notes: "Account banned" }],
     });
     expect(restoreKeeps(ban)).toEqual([
-      "Restore changes nothing while another report about this account that is not dismissed suspended or banned it: this report's own suspension or ban stays, and so does the report. Dismiss that report first if its action no longer applies.",
+      "Restore changes nothing while another report about this account that is not dismissed chose Suspend or Ban (report 22222222): this report's own suspension or ban stays, and so does the report. Dismiss that report first if its action no longer applies.",
     ]);
   });
 
@@ -605,7 +636,7 @@ describe("what the card says (restoreKeeps)", () => {
         }),
       ),
     ).toEqual([
-      "The account stays banned: this report's latest action did not suspend or ban it. A superadmin lifts the suspension on /superadmin, Users & profiles, Restore account.",
+      "The account stays banned: this report's latest action did not suspend or ban it. A superadmin lifts the suspension on /superadmin, Users & profiles, Restore account, which leaves its moderation state as it is.",
       "The game stays hidden: its host hid it as well, and only the host can show it again.",
     ]);
   });
@@ -638,6 +669,7 @@ it("reads an audit row as a report's action", () => {
     action: "content.remove",
     hiddenAt: T_MINE,
     suspendedAt: null,
+    summary: "x",
     createdAt: T_MINE,
   });
   // a superadmin's entry names no report
@@ -648,6 +680,7 @@ it("reads an audit row as a report's action", () => {
     action: "user.suspend",
     hiddenAt: null,
     suspendedAt: null,
+    summary: null,
     createdAt: null,
   });
   expect(
@@ -667,8 +700,22 @@ it("says notThisReport only in words that are true for a report acted on before 
 
 describe("restoreSummary, refusals and sentences", () => {
   const steps: RestoreStep[] = [
-    { target: "account", state: "banned", changedAt: T_MINE, reason: null, to: "active" },
-    { target: "account", state: "suspended", changedAt: T_MINE, reason: null, to: "active" },
+    {
+      target: "account",
+      state: "banned",
+      changedAt: T_MINE,
+      reason: null,
+      to: "active",
+      since: null,
+    },
+    {
+      target: "account",
+      state: "suspended",
+      changedAt: T_MINE,
+      reason: null,
+      to: "active",
+      since: null,
+    },
     { target: "warning" },
     { target: "game", changedAt: T_MINE, hostHidden: false },
     { target: "reel", changedAt: T_MINE, hostHidden: false },
@@ -688,10 +735,14 @@ describe("restoreSummary, refusals and sentences", () => {
       "reel unhidden",
       "post unhidden",
     ]);
+    // a game its host hid too stays hidden: only the moderators' hide is lifted
+    expect(undoneLabel({ target: "game", changedAt: T_MINE, hostHidden: true })).toBe(
+      "moderators' hide on the game lifted",
+    );
     expect(restoreSummary(["ban lifted", "post unhidden"], [])).toBe("Ban lifted, post unhidden.");
     expect(restoreSummary([], [])).toBe("Nothing to undo.");
     expect(restoreSummary([], keeps)).toBe(
-      "Nothing undone. The account stays banned: the suspension was changed, or this report was updated, after this report's action. A superadmin lifts the suspension on /superadmin, Users & profiles, Restore account. The game stays hidden: it was hidden again, or this report was updated, after this report hid it. A superadmin unhides it on /superadmin, Content, Games.",
+      "Nothing undone. The account stays banned: the suspension was changed, or this report was updated, after this report's action. A superadmin lifts the suspension on /superadmin, Users & profiles, Restore account, which leaves its moderation state as it is. The game stays hidden: it was hidden again, or this report was updated, after this report hid it. A superadmin lifts the moderators' hide on /superadmin, Content, Games.",
     );
   });
 
@@ -722,7 +773,18 @@ describe("restoreSummary, refusals and sentences", () => {
       `${RESTORE_REFUSED_PREFIX} The post stays hidden: another report about this post was acted on. Dismiss that report first if its action no longer applies, then Restore this one again.`,
     );
     expect(restoreRefusal([keptAccount("banned", RESTORE_KEEPS.account.otherReport)])).toBe(
-      `${RESTORE_REFUSED_PREFIX} The account stays banned: another report about this account that is not dismissed suspended or banned it. Dismiss that report first if its action no longer applies, then Restore this one again.`,
+      `${RESTORE_REFUSED_PREFIX} The account stays banned: another report about this account that is not dismissed chose Suspend or Ban. Dismiss that report first if its action no longer applies, then Restore this one again.`,
+    );
+    // with the reports that keep it, by the reference every card shows
+    expect(
+      restoreRefusal([
+        {
+          ...keptAccount("banned", RESTORE_KEEPS.account.otherReport),
+          by: [OTHER_ID, MINE_ID],
+        },
+      ]),
+    ).toBe(
+      `${RESTORE_REFUSED_PREFIX} The account stays banned: another report about this account that is not dismissed chose Suspend or Ban (reports 22222222, 11111111). Dismiss that report first if its action no longer applies, then Restore this one again.`,
     );
   });
 
@@ -765,4 +827,179 @@ it("lets the queue show Restore's own error sentences as they are, and nothing e
   expect(restoreMessageShownAsIs('duplicate key value violates unique constraint "x"')).toBe(false);
   expect(restoreMessageShownAsIs(`${RESTORE_READ_FAILED} extra`)).toBe(false);
   expect(restoreMessageShownAsIs(RESTORE_CHECK_FAILED)).toBe(false);
+});
+
+describe("blockers by report, and what Restore puts back after it wrote", () => {
+  const f = (over: Partial<RestoreFacts> = {}): RestoreFacts => facts(over);
+  const acct: RestoreStep = {
+    target: "account",
+    state: "banned",
+    changedAt: T_MINE,
+    reason: "abuse",
+    to: "active",
+    since: T_MINE,
+  };
+  const post: RestoreStep = { target: "post", changedAt: T_MINE, hostHidden: false };
+
+  it("names each other report that keeps a change, once", () => {
+    const rows = [
+      {
+        id: OTHER_ID,
+        status: "resolved",
+        resolution_notes: "Account banned — x",
+        reviewed_at: T_LATER,
+      },
+      {
+        id: OTHER_ID,
+        status: "resolved",
+        resolution_notes: "Account banned — x",
+        reviewed_at: T_LATER,
+      },
+      { id: MINE_ID, status: "resolved", resolution_notes: "Account banned", reviewed_at: T_MINE },
+    ];
+    expect(accountBlockers(rows, [], MINE_ID, null)).toEqual([OTHER_ID]);
+    expect(contentBlockers("post", rows, [], MINE_ID)).toEqual([OTHER_ID]);
+    expect(warningBlockers(rows, [act(OTHER_ID, "user.warn")], MINE_ID)).toEqual([OTHER_ID]);
+  });
+
+  it("puts back only what another report now keeps", () => {
+    expect(stepsToPutBack([acct, post], f())).toEqual([]);
+    const banning = f({
+      accountReports: [
+        {
+          id: OTHER_ID,
+          status: "new",
+          resolution_notes: "Account banned (it was already restricted)",
+          reviewed_at: T_LATER,
+        },
+      ],
+    });
+    expect(stepsToPutBack([acct, post], banning)).toEqual([
+      { step: acct, put: "change", by: [OTHER_ID] },
+    ]);
+    // a report whose last change was before this report's own new suspension is not one (accountBlockers' since)
+    const stale = f({
+      accountReports: [
+        {
+          id: OTHER_ID,
+          status: "resolved",
+          resolution_notes: "Account banned",
+          reviewed_at: T_EARLIER,
+        },
+      ],
+    });
+    expect(stepsToPutBack([acct], stale)).toEqual([]);
+    const resolved = f({
+      content: [
+        {
+          target: "post",
+          hiddenAt: null,
+          reports: [{ id: OTHER_ID, status: "resolved", resolution_notes: null }],
+        },
+      ],
+    });
+    expect(stepsToPutBack([acct, post], resolved)).toEqual([
+      { step: post, put: "change", by: [OTHER_ID] },
+    ]);
+    // content that is gone has nothing to put back
+    expect(stepsToPutBack([post], f())).toEqual([]);
+  });
+
+  it("puts a lifted account back to 'warned' for another report's new warning, and a cleared warning back", () => {
+    const warned = f({
+      accountReports: [{ id: OTHER_ID, status: "new", resolution_notes: "Warning issued" }],
+    });
+    expect(stepsToPutBack([acct], warned)).toEqual([
+      { step: acct, put: "warning", by: [OTHER_ID] },
+    ]);
+    // a lift that already went back to 'warned' needs nothing more
+    expect(stepsToPutBack([{ ...acct, to: "warned" }], warned)).toEqual([]);
+    expect(stepsToPutBack([{ target: "warning" }], warned)).toEqual([
+      { step: { target: "warning" }, put: "change", by: [OTHER_ID] },
+    ]);
+  });
+
+  it("keeps what it put back as this report's own, held, naming the other report", () => {
+    expect(keptPutBack({ step: post, put: "change", by: [OTHER_ID] })).toEqual({
+      target: "post",
+      state: "hidden",
+      why: RESTORE_KEEPS.post.otherReport,
+      by: [OTHER_ID],
+      held: true,
+    });
+    expect(keptPutBack({ step: acct, put: "change", by: [] }, RESTORE_RECHECK_FAILED)).toEqual({
+      ...keptAccount("banned", RESTORE_RECHECK_FAILED),
+      screen: false,
+      held: true,
+    });
+    // the warning a lift went back to is the other report's, not held
+    expect(keptPutBack({ step: acct, put: "warning", by: [OTHER_ID] })).toEqual({
+      ...keptWarning(RESTORE_KEEPS_WARNING.otherReport),
+      by: [OTHER_ID],
+    });
+    // and every kept sentence names those reports by the reference on their cards
+    expect(keptSentence(keptPutBack({ step: acct, put: "warning", by: [OTHER_ID] }))).toBe(
+      "The warning stays: another report about this account that is not dismissed issued a warning (report 22222222).",
+    );
+    expect(keptSentence(keptPutBack({ step: post, put: "change", by: [OTHER_ID, MINE_ID] }))).toBe(
+      "The post stays hidden: another report about this post was acted on (reports 22222222, 11111111). A superadmin unhides it on /superadmin, Content, Network posts.",
+    );
+  });
+
+  it("holds a reel this report hid while its owner's parental consent is not approved", () => {
+    const plan = planRestore(
+      f({
+        subjectType: "reel",
+        resolutionNotes: "Reel hidden",
+        content: [{ target: "reel", hiddenAt: T_MINE, reports: [], consentNotApproved: true }],
+      }),
+    );
+    expect(plan.steps).toEqual([]);
+    expect(plan.keeps).toEqual([
+      { target: "reel", state: "hidden", why: CONSENT_NOT_APPROVED, screen: false, held: true },
+    ]);
+  });
+
+  it("says a game its host hid too stays hidden when Restore keeps the moderators' hide", () => {
+    const plan = planRestore(
+      f({
+        subjectType: "game",
+        resolutionNotes: "Game hidden",
+        content: [{ target: "game", hiddenAt: T_LATER, reports: [], hostHidden: true }],
+      }),
+    );
+    expect(plan.keeps).toEqual([
+      { target: "game", state: "hidden", why: RESTORE_KEEPS.game.changedSince },
+      { target: "game", state: "hidden", why: HOST_HIDE_STAYS, screen: false },
+    ]);
+  });
+
+  it("gives the reason its own audit entries support when it does not own the change", () => {
+    const own = (summary: string, action = "content.remove") => [act(MINE_ID, action, { summary })];
+    const content = (actions: ReportAction[]) =>
+      planRestore(
+        f({
+          subjectType: "post",
+          resolutionNotes: "Warning issued",
+          actions,
+          content: [{ target: "post", hiddenAt: T_MINE, reports: [] }],
+        }),
+      ).keeps[0].why;
+    expect(content([])).toBe(RESTORE_KEEPS.post.notThisReport);
+    expect(content(own("Post hidden"))).toBe(RESTORE_KEEPS.post.changedSince);
+    expect(content(own("Post already hidden"))).toBe(RESTORE_KEEPS.post.already);
+    const account = (actions: ReportAction[]) =>
+      planRestore(
+        f({
+          resolutionNotes: "Warning issued",
+          actions,
+          account: { suspendedAt: T_MINE, moderationState: "banned" },
+        }),
+      ).keeps[0].why;
+    expect(account([])).toBe(RESTORE_KEEPS.account.notThisReport);
+    expect(account(own("Account banned", "user.ban"))).toBe(RESTORE_KEEPS.account.changedSince);
+    expect(account(own("Account suspended (it was already restricted)", "user.suspend"))).toBe(
+      RESTORE_KEEPS.account.already,
+    );
+  });
 });

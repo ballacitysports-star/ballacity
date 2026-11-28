@@ -101,6 +101,7 @@ import {
   RESTORE_CHECK_FAILED,
   RESTORE_KEEPS,
   RESTORE_KEEPS_WARNING,
+  RESTORE_LEFT_AS_IS,
   RESTORE_LEFT_REPORT,
   RESTORE_READ_FAILED,
   RESTORE_REFUSED_PREFIX,
@@ -123,7 +124,7 @@ const keptStateSentence = (state: string) => keptSentence(keptState(state));
 const keptWarningSentence = (why: string) => keptSentence(keptWarning(why));
 /** What the card says while another report keeps this report's own hide: Restore would change nothing. */
 const REFUSED_ON_CARD =
-  "Restore changes nothing while another report about this post was acted on: this report's own hide stays, and so does the report. Dismiss that report first if its action no longer applies.";
+  "Restore changes nothing while another report about this post was acted on (report 22222222): this report's own hide stays, and so does the report. Dismiss that report first if its action no longer applies.";
 
 const md5 = (s: string) => createHash("md5").update(s, "utf8").digest("hex");
 
@@ -624,10 +625,13 @@ describe("applyModerationAction on a post report", () => {
     it("Ban on an author already suspended keeps that suspension, raises it to a ban, and claims no suspension", async () => {
       // e.g. a superadmin's suspension for an abusive image upload
       h.answers.user_reports = [{ data: [report()], error: null }];
-      h.answers.profiles = [NONE, NONE, ok()];
+      // its own three writes, then the same check again once the report is resolved (still restricted: nothing more)
+      h.answers.profiles = [NONE, NONE, ok(), NONE];
       const out = await act("ban");
       expect(out.summary).toBe("Account banned (it was already restricted)");
-      const [fresh, fill, raise] = writesTo("profiles").map((c) => c.ops);
+      const [fresh, fill, raise, again] = writesTo("profiles").map((c) => c.ops);
+      expect(again).toEqual(fresh);
+      expect(writesTo("profiles")).toHaveLength(6);
       expect(fresh.slice(1, 3)).toEqual([
         ["eq", "id", "author"],
         ["is", "suspended_at", null],
@@ -738,9 +742,20 @@ describe("applyModerationAction on a post report", () => {
       postRows: unknown[] = [],
       accountRows: unknown[] = [],
       update: Result = ok([{ id: r.id }]),
-    ) => [ok([r]), ok(postRows), ok(accountRows), update];
+      // what Restore reads again once it has undone something (the same, unless another report acted meanwhile)
+      again: { postRows?: unknown[]; accountRows?: unknown[] } = {},
+    ) => [
+      ok([r]),
+      ok(postRows),
+      ok(accountRows),
+      ok(again.postRows ?? postRows),
+      ok(again.accountRows ?? accountRows),
+      update,
+    ];
     const hiddenAt = (at: string | null) => ok([{ id: "post-1", hidden_at: at }]);
     const nothingUndone = (...kept: string[]) => ["Nothing undone.", ...kept].join(" ");
+    /** A Restore that undid nothing leaves the report as it is, and says so. */
+    const noOp = (...kept: string[]) => `${nothingUndone(...kept)} ${RESTORE_LEFT_AS_IS}`;
     const reportUpdate = () => writesTo("user_reports").at(-1);
 
     it("unhides the post when this report's own Remove content hid it, then dismisses the report while it is as read", async () => {
@@ -818,10 +833,14 @@ describe("applyModerationAction on a post report", () => {
       h.answers.posts = [hiddenAt(T_LATER)];
       const out = await act("restore");
       expect(postWrites()).toEqual([]);
-      const summary = nothingUndone(keptPostSentence(HIDDEN.changedSince));
+      const summary = noOp(keptPostSentence(HIDDEN.changedSince));
       expect(out.summary).toBe(summary);
-      expect(auditCall()).toMatchObject({ after: { summary } });
-      expect(reportUpdate()?.ops[0][1]).toMatchObject({ status: "dismissed" });
+      expect(auditCall()).toMatchObject({
+        after: { summary },
+        metadata: { restore: { lifted: [], reportUpdated: false } },
+      });
+      // it undid nothing: the report keeps its status, notes and reviewed_at
+      expect(writesTo("user_reports")).toEqual([]);
     });
 
     it("leaves a hide that was there before this report's Remove content (superadmin at T0, Remove content at T1)", async () => {
@@ -832,18 +851,18 @@ describe("applyModerationAction on a post report", () => {
       h.answers.admin_audit_log = [ok([auditRow(r.id, "content.remove")])];
       const out = await act("restore");
       expect(postWrites()).toEqual([]);
-      expect(out.summary).toBe(nothingUndone(keptPostSentence(HIDDEN.already)));
+      expect(out.summary).toBe(noOp(keptPostSentence(HIDDEN.already)));
     });
 
-    it("leaves a post hidden that this report's latest action did not hide, and dismisses the report", async () => {
+    it("leaves a post hidden that this report's latest action did not hide, and the report as it is", async () => {
       for (const notes of [null, "Warning issued — abuse", "Post unhidden."]) {
         h.calls = [];
         h.answers.user_reports = reports(mine({ resolution_notes: notes }));
         h.answers.posts = [hiddenAt(T_MINE)];
         const out = await act("restore");
         expect(postWrites()).toEqual([]);
-        expect(out.summary).toBe(nothingUndone(keptPostSentence(HIDDEN.notThisReport)));
-        expect(reportUpdate()?.ops[0][1]).toMatchObject({ status: "dismissed" });
+        expect(out.summary).toBe(noOp(keptPostSentence(HIDDEN.notThisReport)));
+        expect(writesTo("user_reports")).toEqual([]);
       }
     });
 
@@ -852,7 +871,7 @@ describe("applyModerationAction on a post report", () => {
       h.answers.posts = [hiddenAt(T_MINE)];
       const out = await act("restore");
       expect(postWrites()).toEqual([]);
-      expect(out.summary).toBe(nothingUndone(keptPostSentence(HIDDEN.changedSince)));
+      expect(out.summary).toBe(noOp(keptPostSentence(HIDDEN.changedSince)));
     });
 
     describe("refused while another report keeps this report's own action (nothing changes)", () => {
@@ -870,7 +889,9 @@ describe("applyModerationAction on a post report", () => {
         h.answers.profiles = [ACTIVE];
         h.answers.posts = [hiddenAt(T_MINE)];
         await expect(act("restore")).rejects.toThrow(
-          restoreRefusal([{ target: "post", state: "hidden", why: HIDDEN.otherReport }]),
+          restoreRefusal([
+            { target: "post", state: "hidden", why: HIDDEN.otherReport, by: [OTHER_ID] },
+          ]),
         );
         expectNothingChanged();
 
@@ -912,7 +933,7 @@ describe("applyModerationAction on a post report", () => {
         h.answers.profiles = [author(T_MINE, "banned")];
         h.answers.admin_audit_log = [ok([auditRow(r.id, "user.ban", { suspendedAt: T_MINE })])];
         await expect(act("restore")).rejects.toThrow(
-          restoreRefusal([keptAccount("banned", ACCOUNT.otherReport)]),
+          restoreRefusal([{ ...keptAccount("banned", ACCOUNT.otherReport), by: [OTHER_ID] }]),
         );
         expectNothingChanged();
       });
@@ -922,11 +943,9 @@ describe("applyModerationAction on a post report", () => {
         h.answers.user_reports = reports(r, [], [row(OTHER_ID, "resolved", "Account banned — x")]);
         h.answers.profiles = [author(T_LATER, "banned")];
         const out = await act("restore");
-        expect(out.summary).toBe(
-          nothingUndone(keptAccountSentence("banned", ACCOUNT.notThisReport)),
-        );
+        expect(out.summary).toBe(noOp(keptAccountSentence("banned", ACCOUNT.notThisReport)));
         expect(writesTo("profiles")).toEqual([]);
-        expect(reportUpdate()?.ops[0][1]).toMatchObject({ status: "dismissed" });
+        expect(writesTo("user_reports")).toEqual([]);
       });
 
       it("refuses by another report's audit entry when a later action replaced its notes", async () => {
@@ -948,7 +967,8 @@ describe("applyModerationAction on a post report", () => {
       });
 
       it("undoes nothing of a stacked pair until the other is dismissed, in either order", async () => {
-        // ME hid the post at T_MINE; OTHER's later Remove content found it hidden. Restore OTHER first, then ME.
+        // ME hid the post at T_MINE; OTHER's later Remove content found it hidden. Restore OTHER first: it owns
+        // nothing, so it changes nothing and leaves OTHER as it is; ME lifts once OTHER is dismissed.
         const me = mine();
         const other = mine({
           id: OTHER_ID,
@@ -962,10 +982,19 @@ describe("applyModerationAction on a post report", () => {
         h.answers.user_reports = reports(other, both);
         h.answers.posts = [hiddenAt(T_MINE)];
         const first = await act("restore", OTHER_ID);
-        expect(first.summary).toBe(nothingUndone(keptPostSentence(HIDDEN.already)));
-        expect(postWrites()).toEqual([]);
-        expect(reportUpdate()?.ops).toContainEqual(["eq", "id", OTHER_ID]);
+        expect(first.summary).toBe(noOp(keptPostSentence(HIDDEN.already)));
+        expect(anyWrites()).toEqual([]);
 
+        h.calls = [];
+        h.answers.user_reports = reports(me, both);
+        h.answers.posts = [hiddenAt(T_MINE)];
+        await expect(act("restore")).rejects.toThrow(
+          restoreRefusal([
+            { target: "post", state: "hidden", why: HIDDEN.otherReport, by: [OTHER_ID] },
+          ]),
+        );
+
+        // OTHER dismissed (it is no longer read): ME undoes its own hide
         h.calls = [];
         h.answers.user_reports = reports(me, [both[0]]);
         h.answers.posts = [hiddenAt(T_MINE), ok()];
@@ -1046,7 +1075,7 @@ describe("applyModerationAction on a post report", () => {
         h.answers.posts = [hiddenAt(T_MINE), NONE];
         const out = await act("restore");
         expect(postWrites()).toHaveLength(1);
-        expect(out.summary).toBe(nothingUndone(keptPostSentence(HIDDEN.changedSince)));
+        expect(out.summary).toBe(noOp(keptPostSentence(HIDDEN.changedSince)));
       });
 
       it("leaves the report as it was when unhiding failed, so Restore can run again", async () => {
@@ -1083,10 +1112,13 @@ describe("applyModerationAction on a post report", () => {
       });
 
       it("guards a report never reviewed on reviewed_at being empty", async () => {
-        h.answers.user_reports = reports(report());
-        h.answers.posts = [hiddenAt(null)];
+        // a report whose own Remove content is on record, with no reviewed_at
+        const r = report();
+        h.answers.user_reports = reports(r);
+        h.answers.posts = [hiddenAt(T_MINE), ok()];
+        h.answers.admin_audit_log = [ok([auditRow(r.id, "content.remove", { hiddenAt: T_MINE })])];
         const out = await act("restore");
-        expect(out.summary).toBe("Nothing to undo.");
+        expect(out.summary).toBe("Post unhidden.");
         expect(reportUpdate()?.ops).toContainEqual(["is", "reviewed_at", null]);
       });
 
@@ -1095,7 +1127,7 @@ describe("applyModerationAction on a post report", () => {
         h.answers.profiles = [ACTIVE];
         h.answers.posts = [hiddenAt(null)];
         const out = await act("restore");
-        expect(out.summary).toBe("Nothing to undo.");
+        expect(out.summary).toBe(`Nothing to undo. ${RESTORE_LEFT_AS_IS}`);
         expect(postWrites()).toEqual([]);
         expect(writesTo("profiles")).toEqual([]);
       });
@@ -1178,7 +1210,7 @@ describe("applyModerationAction on a post report", () => {
         h.answers.admin_audit_log = [ok([auditRow(MINE_ID, "user.ban")])];
         const out = await act("restore");
         expect(writesTo("profiles")).toEqual([]);
-        expect(out.summary).toBe(nothingUndone(keptBan(ACCOUNT.already)));
+        expect(out.summary).toBe(noOp(keptBan(ACCOUNT.already)));
       });
 
       it("never lifts a ban whose suspended_at this report filled in on an account already banned", async () => {
@@ -1189,7 +1221,7 @@ describe("applyModerationAction on a post report", () => {
         h.answers.profiles = [author(T_MINE, "banned")];
         const out = await act("restore");
         expect(writesTo("profiles")).toEqual([]);
-        expect(out.summary).toBe(nothingUndone(keptBan(ACCOUNT.already)));
+        expect(out.summary).toBe(noOp(keptBan(ACCOUNT.already)));
       });
 
       it("leaves out another report whose ban was lifted before this report's own new ban", async () => {
@@ -1238,7 +1270,7 @@ describe("applyModerationAction on a post report", () => {
           h.answers.profiles = [author(suspendedAt, "banned")];
           const out = await act("restore");
           expect(writesTo("profiles")).toEqual([]);
-          expect(out.summary).toBe(nothingUndone(keptBan(ACCOUNT.changedSince)));
+          expect(out.summary).toBe(noOp(keptBan(ACCOUNT.changedSince)));
         }
       });
 
@@ -1247,7 +1279,7 @@ describe("applyModerationAction on a post report", () => {
         h.answers.profiles = [author(null, "banned")];
         const out = await act("restore");
         expect(writesTo("profiles")).toEqual([]);
-        expect(out.summary).toBe(nothingUndone(keptStateSentence("banned")));
+        expect(out.summary).toBe(noOp(keptStateSentence("banned")));
       });
 
       it("keeps a ban or lift made between its read and its write", async () => {
@@ -1255,7 +1287,7 @@ describe("applyModerationAction on a post report", () => {
         h.answers.profiles = [author(T_MINE, "banned"), NONE];
         const out = await act("restore");
         expect(writesTo("profiles")).toHaveLength(1);
-        expect(out.summary).toBe(nothingUndone(keptBan(ACCOUNT.changedSince)));
+        expect(out.summary).toBe(noOp(keptBan(ACCOUNT.changedSince)));
         expect(h.audit).toHaveBeenCalledTimes(1);
       });
 
@@ -1291,7 +1323,7 @@ describe("applyModerationAction on a post report", () => {
         const notMine = await act("restore");
         expect(writesTo("profiles")).toEqual([]);
         expect(notMine.summary).toBe(
-          nothingUndone(keptWarningSentence(RESTORE_KEEPS_WARNING.notThisReport)),
+          noOp(keptWarningSentence(RESTORE_KEEPS_WARNING.notThisReport)),
         );
 
         h.calls = [];
@@ -1303,9 +1335,7 @@ describe("applyModerationAction on a post report", () => {
         h.answers.profiles = [author(null, "warned")];
         const shared = await act("restore");
         expect(writesTo("profiles")).toEqual([]);
-        expect(shared.summary).toBe(
-          nothingUndone(keptWarningSentence(RESTORE_KEEPS_WARNING.otherReport)),
-        );
+        expect(shared.summary).toBe(noOp(keptWarningSentence(RESTORE_KEEPS_WARNING.otherReport)));
       });
 
       it("leaves the report as it was when clearing the warning failed", async () => {
@@ -1326,8 +1356,8 @@ describe("applyModerationAction on a post report", () => {
         const out = await act("restore");
         expect(h.calls.some((c) => c.table === "posts")).toBe(false);
         expect(writesTo("profiles")).toEqual([]);
-        expect(out.summary).toBe(nothingUndone(keptBan(ACCOUNT.notThisReport)));
-        expect(reportUpdate()?.ops[0][1]).toMatchObject({ status: "dismissed" });
+        expect(out.summary).toBe(noOp(keptBan(ACCOUNT.notThisReport)));
+        expect(writesTo("user_reports")).toEqual([]);
       });
     });
 

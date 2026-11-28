@@ -11,12 +11,16 @@ import {
   REPORT_ACTION_AUDITS,
   RESTORE_CHECK_FAILED,
   RESTORE_KEEPS,
+  RESTORE_LEFT_AS_IS,
   RESTORE_LEFT_REPORT,
+  RESTORE_PUT_BACK_FAILED,
   RESTORE_READ_FAILED,
+  RESTORE_RECHECK_FAILED,
   RESTORE_REPORT_CHANGED,
   RESTORE_REPORT_UPDATE_FAILED,
   keptAccount,
   keptAfter,
+  keptPutBack,
   keptWarning,
   planRestore,
   reportActionFromAudit,
@@ -24,12 +28,15 @@ import {
   restoreRefusal,
   restoreSummary,
   restoreTouches,
+  stepsToPutBack,
   undoneLabel,
   type ContentFacts,
   type ContentTarget,
   type OtherReport,
+  type PutBack,
   type RestoreFacts,
   type RestoreKept,
+  type RestoreStep,
 } from "@/lib/moderation-restore";
 import { reportStatusesFor } from "@/lib/report-status";
 
@@ -371,18 +378,30 @@ export const listReports = createServerFn({ method: "GET" })
     const postMap = byId(posts) as Map<string, PostRow>;
 
     // A reel's guardian hide keeps the reel's earlier hidden_at, so the card reads whether the guardian made its owner's
-    // media private (child_controls), for every hidden reel.
+    // media private (child_controls) and whether a parental consent of theirs is not approved, for every hidden reel.
     const reelOwners = unique(
       (rowsOf(reels) as Row[]).filter((x) => x.hidden_at).map((x) => x.user_id),
     );
-    const controls = await when(reelOwners.length, () =>
-      looseFrom(supabaseAdmin, "child_controls")
-        .select("child_user_id, media_visibility")
-        .in("child_user_id", reelOwners),
-    );
+    const [controls, consents] = await Promise.all([
+      when(reelOwners.length, () =>
+        looseFrom(supabaseAdmin, "child_controls")
+          .select("child_user_id, media_visibility")
+          .in("child_user_id", reelOwners),
+      ),
+      when(reelOwners.length, () =>
+        looseFrom(supabaseAdmin, "parental_consents")
+          .select("child_user_id, status")
+          .in("child_user_id", reelOwners),
+      ),
+    ]);
     const privateMedia = new Set(
       (rowsOf(controls) as Row[])
         .filter((x) => x.media_visibility === "private")
+        .map((x) => x.child_user_id as string),
+    );
+    const unapprovedConsent = new Set(
+      (rowsOf(consents) as Row[])
+        .filter((x) => x.status !== "approved")
         .map((x) => x.child_user_id as string),
     );
 
@@ -397,7 +416,7 @@ export const listReports = createServerFn({ method: "GET" })
     const unread: Record<ContentTarget, boolean> = {
       post: failed(posts, postReports, postAudit),
       game: failed(games, gameReports, gameAudit),
-      reel: failed(reels, reelReports, reelAudit, controls),
+      reel: failed(reels, reelReports, reelAudit, controls, consents),
     };
 
     const reports: ModerationReport[] = list.map((r) => {
@@ -434,6 +453,7 @@ export const listReports = createServerFn({ method: "GET" })
                 hiddenAt: reel.hidden_at ?? null,
                 reports: about(reelReports, "reel_id", r.reel_id),
                 guardianPrivate: !reel.user_id || privateMedia.has(reel.user_id),
+                consentNotApproved: !!reel.user_id && unapprovedConsent.has(reel.user_id),
               },
             ]
           : []),
@@ -581,23 +601,26 @@ type RestoreOutcome = {
   lifted: Record<string, unknown>[];
   /** Each thing Restore left in place, and why, for the audit entry. */
   kept: { what: string; state: string; why: string }[];
+  /** Each change Restore undid and then put back, because another report acted while it ran. */
+  putBack: Record<string, unknown>[];
   /** The account lift (the values it cleared), for an audit entry on the user; null when none. */
   accountLift: Record<string, unknown> | null;
-  /** A write failed: the report keeps its status and notes, so Restore can run again. */
-  keepReport: boolean;
+  /**
+   * Whether Restore marks the report dismissed and writes its summary into the notes: only when it undid something and
+   * holds nothing this report owns, and no write failed. Otherwise the report keeps its status, notes and reviewed_at,
+   * so a later Restore can still undo this report's own action.
+   */
+  updateReport: boolean;
 };
 
 /**
- * Restore, for every report type (owner decisions 2026-11-28 a and b): undoes only this report's own actions, never what
- * anyone else did (moderation-restore.ts planRestore). It reads everything first, and a failed read changes nothing
- * (RESTORE_READ_FAILED): the report's post, game or reel and every report about it that is not dismissed, the reported
- * user's profile and every report about them that is not dismissed, the audit entries of every moderation action about
- * them (and, for a game or reel, about it), the reported message, and for a hidden reel its owner's guardian controls.
- * When this report owns a hide or suspension that another report keeps, Restore is refused: it throws restoreRefusal,
- * writes nothing, and leaves the report as it is, so it can undo its own action once that report is dismissed. Each
- * write applies only while the row still holds the value read, so a change made in between is kept.
+ * Everything Restore reads before it writes (and again after it wrote), as the rule takes it: the report's post, game or
+ * reel and every report about it that is not dismissed, the reported user's profile and every report about them that is
+ * not dismissed, the audit entries of every moderation action about them (and, for a game or reel, about it), the
+ * reported message, and for a hidden reel its owner's guardian controls and parental consent. Any failed read throws
+ * RESTORE_READ_FAILED: without every read, Restore cannot tell whose change it would undo.
  */
-async function restoreOwnAction(admin: unknown, report: ActionReport): Promise<RestoreOutcome> {
+async function readRestoreFacts(admin: unknown, report: ActionReport): Promise<RestoreFacts> {
   const none = Promise.resolve<QueryResult>({ data: null, error: null });
   const targets = CONTENT_ORDER.filter((t) => report[CONTENT_ROW[t].idColumn]);
   const idOf = (t: ContentTarget) => report[CONTENT_ROW[t].idColumn] as string;
@@ -646,19 +669,27 @@ async function restoreOwnAction(admin: unknown, report: ActionReport): Promise<R
   type Row = Record<string, any>;
   const rowOf = (i: number) => content[i][0].data as Row | null;
 
-  // A guardian's hide on a reel keeps the reel's earlier hidden_at: read whether its owner's media is private.
+  // A guardian's hide on a reel (media made private, or consent revoked) keeps the reel's earlier hidden_at: read
+  // whether its owner's media is private and whether a parental consent of theirs is not approved.
   const reelAt = targets.indexOf("reel");
   const reel = reelAt >= 0 ? rowOf(reelAt) : null;
   let guardianPrivate = false;
+  let consentNotApproved = false;
   if (reel?.hidden_at) {
     if (!reel.user_id) guardianPrivate = true;
     else {
-      const controls = await looseFrom(admin, "child_controls")
-        .select("child_user_id, media_visibility")
-        .eq("child_user_id", reel.user_id)
-        .maybeSingle();
-      if (controls.error) throw new Error(RESTORE_READ_FAILED);
+      const [controls, consents] = await Promise.all([
+        looseFrom(admin, "child_controls")
+          .select("child_user_id, media_visibility")
+          .eq("child_user_id", reel.user_id)
+          .maybeSingle(),
+        looseFrom(admin, "parental_consents")
+          .select("child_user_id, status")
+          .eq("child_user_id", reel.user_id),
+      ]);
+      if (controls.error || consents.error) throw new Error(RESTORE_READ_FAILED);
       guardianPrivate = (controls.data as Row | null)?.media_visibility === "private";
+      consentNotApproved = (rowsOf(consents) as Row[]).some((c) => c.status !== "approved");
     }
   }
 
@@ -667,7 +698,7 @@ async function restoreOwnAction(admin: unknown, report: ActionReport): Promise<R
     suspended_reason: string | null;
     moderation_state: string | null;
   } | null;
-  const facts: RestoreFacts = {
+  return {
     reportId: report.id,
     subjectType: report.subject_type,
     resolutionNotes: report.resolution_notes,
@@ -693,22 +724,33 @@ async function restoreOwnAction(admin: unknown, report: ActionReport): Promise<R
               reports: rowsOf(content[i][1]) as OtherReport[],
               hostHidden: target === "game" && !!row.owner_hidden_at,
               guardianPrivate: target === "reel" && guardianPrivate,
+              consentNotApproved: target === "reel" && consentNotApproved,
             },
           ]
         : [];
     }),
     messageRemoved: !!(message.data as { deleted_at: string | null } | null)?.deleted_at,
   };
+}
 
-  const plan = planRestore(facts);
+/**
+ * Restore, for every report type (owner decisions 2026-11-28 a and b): undoes only this report's own actions, never what
+ * anyone else did (moderation-restore.ts planRestore). It reads everything first (readRestoreFacts), and a failed read
+ * changes nothing. When this report owns a hide or suspension that another report keeps, Restore is refused: it throws
+ * restoreRefusal, which names that report, writes nothing, and leaves the report as it is, so it can undo its own action
+ * once that report is dismissed. Each write applies only while the row still holds the value read, so a change made in
+ * between is kept. Once it has written, it reads everything again and puts back any change it undid that another report
+ * now keeps (stepsToPutBack): one acted on while Restore ran. If that read fails, it puts back everything it undid.
+ */
+async function restoreOwnAction(admin: unknown, report: ActionReport): Promise<RestoreOutcome> {
+  const idOf = (t: ContentTarget) => report[CONTENT_ROW[t].idColumn] as string;
+  const plan = planRestore(await readRestoreFacts(admin, report));
   // This report's own action is in force, but another report keeps it: change nothing, keep the report as it is.
   if (plan.refusals.length) throw new Error(restoreRefusal(plan.refusals));
 
-  const undone: string[] = [];
-  const lifted: Record<string, unknown>[] = [];
+  const done: { step: RestoreStep; lifted: Record<string, unknown> }[] = [];
   const keeps: RestoreKept[] = [...plan.keeps];
-  let accountLift: Record<string, unknown> | null = null;
-  let keepReport = false;
+  let failed = false;
   for (const step of plan.steps) {
     if (step.target === "account") {
       // Only while suspended_at and moderation_state still hold what was read: a suspension, ban or lift made since is
@@ -720,20 +762,21 @@ async function restoreOwnAction(admin: unknown, report: ActionReport): Promise<R
         .eq("moderation_state", step.state)
         .select("id");
       if (res.error) {
-        keepReport = true;
+        failed = true;
         keeps.push(keptAccount(step.state, "lifting it failed"));
       } else if (!rowsOf(res).length) {
         keeps.push(keptAccount(step.state, RESTORE_KEEPS.account.changedSince));
       } else {
-        undone.push(undoneLabel(step));
-        keeps.push(...keptAfter(step));
-        accountLift = {
-          suspended_at: step.changedAt,
-          suspended_reason: step.reason,
-          moderation_state: step.state,
-          moderation_state_after: step.to,
-        };
-        lifted.push({ what: "account", ...accountLift });
+        done.push({
+          step,
+          lifted: {
+            what: "account",
+            suspended_at: step.changedAt,
+            suspended_reason: step.reason,
+            moderation_state: step.state,
+            moderation_state_after: step.to,
+          },
+        });
       }
     } else if (step.target === "warning") {
       // Only while the account is still just warned: a suspension or ban that lands meanwhile is never overwritten.
@@ -743,11 +786,10 @@ async function restoreOwnAction(admin: unknown, report: ActionReport): Promise<R
         .eq("moderation_state", "warned")
         .select("id");
       if (res.error) {
-        keepReport = true;
+        failed = true;
         keeps.push(keptWarning("clearing it failed"));
       } else if (rowsOf(res).length) {
-        undone.push(undoneLabel(step));
-        lifted.push({ what: "warning", moderation_state: "warned" });
+        done.push({ step, lifted: { what: "warning", moderation_state: "warned" } });
       }
     } else {
       // Only while the hide still holds what was read: a hide made since then is kept. On a game this clears the
@@ -760,24 +802,103 @@ async function restoreOwnAction(admin: unknown, report: ActionReport): Promise<R
         .select("id");
       const kept = (why: string): RestoreKept => ({ target: step.target, state: "hidden", why });
       if (res.error) {
-        keepReport = true;
+        failed = true;
         keeps.push(kept("unhiding it failed"));
       } else if (!rowsOf(res).length) {
         keeps.push(kept(RESTORE_KEEPS[step.target].changedSince));
       } else {
-        undone.push(undoneLabel(step));
-        keeps.push(...keptAfter(step));
-        lifted.push({ what: step.target, [hideColumn]: step.changedAt });
+        done.push({ step, lifted: { what: step.target, [hideColumn]: step.changedAt } });
       }
     }
   }
+
+  // Check again now that it has written: another report acted on while Restore ran keeps the change, so it goes back.
+  // Each put-back applies only while the row still holds what Restore wrote.
+  const putBack: Record<string, unknown>[] = [];
+  let putBackFailed = false;
+  if (done.length) {
+    let again: RestoreFacts | null = null;
+    try {
+      again = await readRestoreFacts(admin, report);
+    } catch {
+      again = null;
+    }
+    const backs: PutBack[] = again
+      ? stepsToPutBack(
+          done.map((d) => d.step),
+          again,
+        )
+      : done.map((d) => ({ step: d.step, put: "change" as const, by: [] }));
+    for (const b of backs) {
+      const { step } = b;
+      let q: LooseQuery;
+      if (step.target === "account" && b.put === "change") {
+        q = looseFrom(admin, "profiles")
+          .update({
+            suspended_at: step.changedAt,
+            suspended_reason: step.reason,
+            moderation_state: step.state,
+          })
+          .eq("id", report.reported_id)
+          .is("suspended_at", null)
+          .eq("moderation_state", step.to);
+      } else if (step.target === "account" || step.target === "warning") {
+        q = looseFrom(admin, "profiles")
+          .update({ moderation_state: "warned" })
+          .eq("id", report.reported_id)
+          .is("suspended_at", null)
+          .eq("moderation_state", "active");
+      } else {
+        const { table, hideColumn } = CONTENT_ROW[step.target];
+        q = looseFrom(admin, table)
+          .update({ [hideColumn]: step.changedAt })
+          .eq("id", idOf(step.target))
+          .is(hideColumn, null);
+      }
+      const res = await q.select("id");
+      const back = !res.error && rowsOf(res).length > 0;
+      putBack.push({ what: step.target, put: b.put, by: b.by, putBack: back, failed: !!res.error });
+      if (res.error) putBackFailed = true;
+      // Not put back (the row changed again since Restore wrote, or the write failed): Restore did undo it.
+      if (!back) continue;
+      const i = done.findIndex((d) => d.step === step);
+      if (b.put === "warning") {
+        // The lift stands, back to 'warned' for that other report's warning.
+        done[i].lifted.moderation_state_after = "warned";
+        keeps.push(keptPutBack(b));
+      } else {
+        done.splice(i, 1);
+        keeps.push(keptPutBack(b, again ? undefined : RESTORE_RECHECK_FAILED));
+      }
+    }
+  }
+
+  const undone = done.map((d) => undoneLabel(d.step));
+  // What else stays: another report's warning after a lift back to 'warned', the host's own hide on a game.
+  for (const d of done) keeps.push(...keptAfter(d.step));
+  const accountDone = done.find((d) => d.step.target === "account");
+  const updateReport =
+    done.length > 0 &&
+    !failed &&
+    !putBackFailed &&
+    !putBack.some((b) => b.put === "change") &&
+    !keeps.some((k) => k.held);
   const summary = restoreSummary(undone, keeps);
   return {
-    summary: keepReport ? `${summary} ${RESTORE_LEFT_REPORT}` : summary,
-    lifted,
+    summary: failed
+      ? `${summary} ${RESTORE_LEFT_REPORT}`
+      : putBackFailed
+        ? `${summary} ${RESTORE_PUT_BACK_FAILED}`
+        : updateReport
+          ? summary
+          : `${summary} ${RESTORE_LEFT_AS_IS}`,
+    lifted: done.map((d) => d.lifted),
     kept: keeps.map((k) => ({ what: k.target, state: k.state, why: k.why })),
-    accountLift,
-    keepReport,
+    putBack,
+    accountLift: accountDone
+      ? (({ what: _what, ...cleared }) => cleared)(accountDone.lifted)
+      : null,
+    updateReport,
   };
 }
 
@@ -899,7 +1020,7 @@ export const applyModerationAction = createServerFn({ method: "POST" })
       const out = await restoreOwnAction(supabaseAdmin, report);
       summary = out.summary;
       let reportUpdated = false;
-      if (!out.keepReport) {
+      if (out.updateReport) {
         // Only while the report is as Restore read it: an action another moderator took on it meanwhile stays its own.
         let q = looseFrom(supabaseAdmin, "user_reports")
           .update({
@@ -925,7 +1046,14 @@ export const applyModerationAction = createServerFn({ method: "POST" })
         reason,
         before: { reportId: report.id, reportReason: report.reason },
         after: { summary, reportedUserId: report.reported_id },
-        metadata: { restore: { lifted: out.lifted, kept: out.kept, reportUpdated } },
+        metadata: {
+          restore: {
+            lifted: out.lifted,
+            kept: out.kept,
+            ...(out.putBack.length ? { putBack: out.putBack } : {}),
+            reportUpdated,
+          },
+        },
       });
       if (out.accountLift) {
         // The account lift on the user too, with what it cleared, so it is found under the user and not the content.
@@ -941,12 +1069,14 @@ export const applyModerationAction = createServerFn({ method: "POST" })
       return { ok: true, summary };
     }
 
-    if (data.action === "warn") {
-      // Warn never lowers a suspension or ban to a warning.
-      const res = await looseFrom(supabaseAdmin, "profiles")
+    // Warn never lowers a suspension or ban to a warning.
+    const warnAccount = () =>
+      looseFrom(supabaseAdmin, "profiles")
         .update({ moderation_state: "warned" })
         .eq("id", report.reported_id)
         .in("moderation_state", ["active", "warned"]);
+    if (data.action === "warn") {
+      const res = await warnAccount();
       if (res.error) throw new Error(res.error.message);
       await supabaseAdmin.from("notifications").insert({
         user_id: report.reported_id,
@@ -960,10 +1090,10 @@ export const applyModerationAction = createServerFn({ method: "POST" })
       summary = ACTION_SUMMARY.warn;
     }
 
+    const target = (["game", "reel", "post"] as const).find(
+      (t) => report.subject_type === t && report[CONTENT_ROW[t].idColumn],
+    );
     if (data.action === "remove_content") {
-      const target = (["game", "reel", "post"] as const).find(
-        (t) => report.subject_type === t && report[CONTENT_ROW[t].idColumn],
-      );
       if (target) {
         const hiddenAt = await hideContent(
           supabaseAdmin,
@@ -997,15 +1127,56 @@ export const applyModerationAction = createServerFn({ method: "POST" })
       summary = fresh ? own : `${own}${ALREADY_RESTRICTED_NOTE}`;
     }
 
-    await supabaseAdmin
-      .from("user_reports")
-      .update({
-        status: "resolved",
-        reviewed_by: context.userId,
-        reviewed_at: now,
-        resolution_notes: [summary, reason].filter(Boolean).join(" — "),
-      })
-      .eq("id", data.reportId);
+    const resolve = () =>
+      supabaseAdmin
+        .from("user_reports")
+        .update({
+          status: "resolved",
+          reviewed_by: context.userId,
+          reviewed_at: now,
+          resolution_notes: [summary, reason].filter(Boolean).join(" — "),
+        })
+        .eq("id", data.reportId);
+    await resolve();
+
+    // Once the report is resolved, check again what the action found in place: a Restore of another report that read
+    // before this report was resolved may have undone it since. Restore reads again after its own write too
+    // (moderation-restore.ts stepsToPutBack): each side writes first and checks after, so whichever checks last sees the
+    // other's write. Each check is the action's own guarded write again; a change it then makes is this report's own.
+    let recheckFailed = false;
+    try {
+      if (data.action === "warn") {
+        const res = await warnAccount();
+        if (res.error) recheckFailed = true;
+      } else if (data.action === "remove_content" && target && !wrote.hiddenAt) {
+        const hiddenAt = await hideContent(
+          supabaseAdmin,
+          target,
+          report[CONTENT_ROW[target].idColumn] as string,
+          now,
+        );
+        if (hiddenAt) {
+          wrote.hiddenAt = hiddenAt;
+          summary = ACTION_SUMMARY[target];
+          await resolve();
+        }
+      } else if ((data.action === "suspend" || data.action === "ban") && !wrote.suspendedAt) {
+        const fresh = await restrictAccount(
+          supabaseAdmin,
+          report.reported_id,
+          data.action,
+          now,
+          reason ?? `Moderation action: ${data.action}`,
+        );
+        if (fresh) {
+          wrote.suspendedAt = now;
+          summary = data.action === "ban" ? ACTION_SUMMARY.ban : ACTION_SUMMARY.suspend;
+          await resolve();
+        }
+      }
+    } catch {
+      recheckFailed = true;
+    }
 
     await audit(supabaseAdmin, context.userId, {
       action: MODERATION_AUDIT_ACTION[data.action],
@@ -1014,6 +1185,7 @@ export const applyModerationAction = createServerFn({ method: "POST" })
       reason,
       before: { reportId: report.id, reportReason: report.reason },
       after: { summary, reportedUserId: report.reported_id, ...wrote },
+      ...(recheckFailed ? { metadata: { recheckFailed: true } } : {}),
     });
 
     return { ok: true, summary };

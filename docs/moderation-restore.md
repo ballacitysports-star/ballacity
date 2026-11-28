@@ -8,7 +8,8 @@ it, and the queue card (`/admin/moderation`) runs the same rule. Post reports ar
 ## The rule
 
 **Restore undoes only what this report's own action did, and only while nobody has changed it since.** A suspension,
-ban, warning or hide that another report, a superadmin or anything else made stays as it is.
+ban, warning or hide that another report (not dismissed), a superadmin or anything else made stays as it is. The one
+exception is an action taken before this change, which could overwrite an earlier hide or suspension; see "Known gaps".
 
 A report **owns** a change when its own action made it and the row still holds exactly that value:
 
@@ -27,21 +28,45 @@ Content counts only for the report's own subject. A user report that carries a `
 Restore may undo a change only when this report owns it **and no other report keeps it**. Ownership is checked first.
 Other reports are read in any status but dismissed:
 
-- **Account:** another report about the same user that suspended or banned them, or chose to. That can show in its
-  notes ("Account suspended" or "Account banned", with or without "(it was already restricted)") or in its audit
-  entry. When this report owns the suspension by its audit entry, its Suspend or Ban found the account unrestricted. So
-  another report whose last change came before that is left out: what it did had been lifted by then. An older report
-  that owns by its notes counts every such report, however old.
+- **Account:** another report about the same user that chose Suspend or Ban. That can show in its notes ("Account
+  suspended" or "Account banned", with or without "(it was already restricted)") or in its audit entry. When this
+  report owns the suspension by its audit entry, its Suspend or Ban found the account unrestricted. So another report
+  whose last change came before that is left out: what it did had been lifted by then. An older report that owns by
+  its notes counts every such report, however old, because its Suspend or Ban may have overwritten theirs.
 - **Game, reel or post:** another report about it (of that subject) that is resolved or actioned, or that chose Remove
-  content (its notes, including "… already hidden", or its audit entry). For games and reels, Restore also reads every
-  Remove content audit entry on the content itself. That is because a game or reel report names the user the reporter
-  chose.
+  content (its notes, including "… already hidden", or its audit entry). A resolved report counts even if its action
+  was only Warn, or none: a moderator closed it while the content was hidden (fail safe). For games and reels, Restore
+  also reads every Remove content audit entry on the content itself. That is because a game or reel report names the
+  user the reporter chose.
 - **Warning:** another report about the same user that issued a warning (its notes or its audit entry).
 
-When this report owns a hide or suspension that another report keeps, **Restore is refused**. It writes nothing, adds
-no audit entry, leaves the report as it is, and says: "Restore changed nothing and left this report as it is. … Dismiss
-that report first if its action no longer applies, then Restore this one again." The report keeps its undo, so stacked
-reports can be restored in either order.
+### When another report keeps this report's own change
+
+**Restore is refused.** It writes nothing, adds no audit entry, leaves the report as it is, and names the other reports
+by the reference every queue card shows ("Report 22222222"): "Restore changed nothing and left this report as it is.
+The post stays hidden: another report about this post was acted on (report 22222222). Dismiss that report first if
+its action no longer applies, then Restore this one again."
+
+Stacked actions can be undone in either order. Restoring the report that owns the change is refused while the other
+stands. Restoring the other report, which owns nothing, changes nothing and leaves it as it is. Either way the
+moderator dismisses the report the refusal names (Dismiss), then Restores the owner, which still owns its change.
+
+Dismiss writes the dismissed report's `reviewed_at`. A report acted on before actions were recorded owns its change by
+`reviewed_at`, so dismissing that report loses its own undo. Its change then stays in place, and a superadmin can
+undo it.
+
+### When Restore undoes nothing
+
+**Restore changes the report only when it undid something and holds nothing this report owns.** Otherwise it leaves
+the report's status, notes and `reviewed_at` as they are and ends its summary with "Restore left this report as it
+is." It still writes its audit entry (`reportUpdated: false`). Three cases:
+
+- it undid nothing ("Nothing undone." or "Nothing to undo.");
+- it keeps one of this report's own changes for now, while a reel's owner's guardian holds it (below);
+- it put a change back, because another report acted while it ran (below).
+
+A later Restore of the same report can then still undo this report's own action. Use Dismiss to close a report whose
+Restore had nothing to undo.
 
 ## What the actions write (every report type)
 
@@ -55,7 +80,13 @@ reports can be restored in either order.
   with "(it was already restricted)".
 - **Warn** never lowers a suspension or ban to a warning.
 
-A failed write fails the action, and the report is not resolved.
+If the action's write fails, the action fails and the report is not resolved.
+
+Once the report is resolved, the action **checks again** by repeating its own guarded write: Remove content hides
+again if the content is not hidden, Suspend or Ban restrict again if nobody has, and Warn warns again. That catches a
+Restore of another report that read before this report was resolved and then undid what this action found in place.
+A change made then is this report's own: it is recorded in the audit entry, and the notes become the action's own
+summary. If that check fails, the action still stands and its audit entry says `metadata.recheckFailed: true`.
 
 ## What Restore does
 
@@ -65,7 +96,7 @@ Restore reads everything first:
 - the reported user's profile, and every report about them that is not dismissed;
 - the audit entries of every moderation action about the user, and, for a game or reel, about the content;
 - the reported message;
-- for a hidden reel, its owner's guardian controls.
+- for a hidden reel, its owner's guardian controls (`child_controls`) and parental consent (`parental_consents`).
 
 **If any read fails, Restore changes nothing**, leaves the report as it was, and says "Couldn't read what this report
 changed, so Restore changed nothing. Please try again."
@@ -82,32 +113,50 @@ Then, by the rule:
 - **Game, reel, post.** Each is unhidden only while its hide still holds what Restore read. Nothing is written to
   content that is not hidden.
   - On a game, Restore clears only the moderators' hide (`moderator_hidden_at`). The trigger `sync_listing_hidden`
-    keeps the host's own hide, and the summary says so ("its host hid it as well, and only the host can show it
-    again").
-  - A reel stays hidden while its owner's guardian has made their media private (`child_controls.media_visibility`
-    'private'). Setting media to private and revoking consent both hide reels with `COALESCE(hidden_at, now())`. That
-    keeps the earlier `hidden_at`, so the timestamp alone cannot tell the guardian's hide from this report's.
+    keeps the host's own hide. The summary then says "Moderators' hide on the game lifted." and "The game stays
+    hidden: its host hid it as well, and only the host can show it again."
+  - A reel this report hid stays hidden while its owner's guardian has made their media private
+    (`child_controls.media_visibility` 'private'), or while a parental consent of theirs is not approved
+    (`parental_consents.status` other than 'approved'). Setting media to private and revoking consent both hide reels
+    with `COALESCE(hidden_at, now())`. That keeps the earlier `hidden_at`, so the timestamp alone cannot tell the
+    guardian's hide from this report's. Revoking consent sets media to private only where a `child_controls` row
+    exists, so Restore reads the consent too. A reel whose owner is unknown stays hidden too. This is a hold on this
+    report's own hide: the report is left as it is, and Restore unhides the reel once the hold ends.
 - **Message.** Restore never brings a removed message back.
 
-Restore then marks the report dismissed and writes its summary into the notes, but only while the report's
-`reviewed_at` is still what Restore read. If another moderator acted on it meanwhile, its status and notes stay, and
-the summary says so. If a write fails, the report keeps its status and notes so Restore can run again.
+### Restore checks again after it writes
 
-One window remains: a report resolved between Restore's read and its write, a matter of milliseconds, is not seen. The
-guarded writes do not cover a status-only change.
+Once it has written, Restore reads everything again. A change it undid that another report now keeps goes back, only
+while the row still holds what Restore wrote. That other report acted while Restore ran: a status change, or an action
+that found the change still in place. A lift whose only new blocker is another report's warning goes back to 'warned'
+instead. If this second read fails, Restore puts back everything it undid ("Restore could not check it again after
+undoing it, so it put it back").
+
+Between them, the action's check and Restore's check cover each other. Each side writes first and checks after, so
+whichever checks last sees the other's write. A status-only change (Resolve, Escalate) of another report that lands after Restore's second read
+has the same effect as one made just after Restore. If a put-back write fails, the change stays undone and the summary
+ends "Putting back what Restore undid failed; please check this report."
+
+### The report
+
+When Restore undid something and holds nothing this report owns, it marks the report dismissed and writes its summary
+into the notes, but only while the report's `reviewed_at` is still what Restore read. If another moderator acted on it
+meanwhile, its status and notes stay, and the summary says so. If a write fails, the report keeps its status and notes
+so Restore can run again.
 
 ## What the moderator sees
 
-Before Restore runs, every queue card lists under "Restore keeps in place" what Restore would leave hidden, restricted
-or warned, with the reason. Where a screen exists, it also says where a superadmin undoes it. When another report keeps
-this report's own action, the card instead says that Restore changes nothing while it does. If the card cannot read
-what it needs, it says "Couldn't check what Restore would leave in place. Restore checks again, and changes nothing it
-cannot account for."
+Every queue card shows its reference ("Report 22222222") next to its date. Before Restore runs, every card lists under
+"Restore keeps in place" what Restore would leave hidden, restricted or warned, with the reason. Where a screen exists,
+it also says where a superadmin undoes it. When another report keeps this report's own action, the card instead says
+that Restore changes nothing while it does, and names that report. If the card cannot read what it needs, it says
+"Couldn't check what Restore would leave in place. Restore checks again, and changes nothing it cannot account for."
 
 The reasons:
 
 - **Account:**
-  - "another report about this account that is not dismissed suspended or banned it" (Restore is refused)
+  - "another report about this account that is not dismissed chose Suspend or Ban" (Restore is refused, or the lift
+    was put back)
   - "this report's latest action did not suspend or ban it"
   - "it was already suspended or banned when this report's action ran"
   - "the suspension was changed, or this report was updated, after this report's action"
@@ -115,22 +164,38 @@ The reasons:
   - "another report about this account that is not dismissed issued a warning"
   - "this report's latest action did not issue it"
 - **Game, reel or post:**
-  - "another report about this game was acted on" (or reel, or post; Restore is refused)
+  - "another report about this game was acted on" (or reel, or post; Restore is refused, or the hide was put back)
   - "this report's latest action did not hide it"
   - "it was already hidden when this report's Remove content ran"
   - "it was hidden again, or this report was updated, after this report hid it"
-  - for a reel, "the player's guardian has made their media private"
+  - for a game its host hid too, "its host hid it as well, and only the host can show it again"
+  - for a reel, "the player's guardian has made their media private" or "the player's parental consent is not
+    approved"
 - **Message:** "Restore never brings a message back"
 - **A guarded write that failed:** "lifting it failed", "clearing it failed" or "unhiding it failed"
+- **A second read that failed:** "Restore could not check it again after undoing it, so it put it back"
 
-The "latest action" wording is deliberate. For a report acted on before its actions were recorded, the rule can read
-only its notes, and only its latest action wrote them.
+When this report does not own a change, its notes and its own audit entries decide the reason. Notes or an entry
+saying it found the change already there mean "already". Notes of the action itself, or an entry that hid the content
+or restricted the account (including one written before hides and suspensions were recorded), mean it changed since. The "latest action" wording is
+deliberate: for a report with no audit entry of that action, the rule can read only its notes, and only its latest
+action wrote them.
 
-Restore's summary (the toast, the report's notes, the audit entry's `after.summary`) has two parts. It starts with what
-Restore undid: "Ban lifted.", "Suspension lifted.", "Warning cleared, post unhidden.", "Nothing undone." or "Nothing to
-undo.". Then it gives each kept item as the card words it. A summary never starts with an action's summary.
+The superadmin hints:
 
-The audit entry's metadata records what Restore cleared and what it kept:
+- **Account:** "A superadmin lifts the suspension on /superadmin, Users & profiles, Restore account, which leaves its
+  moderation state as it is." (`superadminSuspendUser` clears `suspended_at` and `suspended_reason` only.)
+- **Game:** "A superadmin lifts the moderators' hide on /superadmin, Content, Games." (Unhide there clears
+  `moderator_hidden_at` only.)
+- **Post:** "A superadmin unhides it on /superadmin, Content, Network posts."
+- **Reel:** none. No superadmin screen unhides a reel.
+
+Restore's summary (the toast, the report's notes, the audit entry's `after.summary`) has up to three parts. It starts
+with what Restore undid: "Ban lifted.", "Suspension lifted.", "Warning cleared, post unhidden.", "Nothing undone." or
+"Nothing to undo.". Then it gives each kept item as the card words it. When the report was left as it is, it ends with
+that. A summary never starts with an action's summary.
+
+The audit entry's metadata records what Restore cleared, what it kept and what it put back:
 
 ```json
 {
@@ -149,7 +214,8 @@ The audit entry's metadata records what Restore cleared and what it kept:
 ```
 
 An account lift records `suspended_at`, `suspended_reason`, `moderation_state` and `moderation_state_after`. It also
-gets a second audit entry on the user.
+gets a second audit entry on the user. `putBack` appears only when Restore put something back. Each entry there lists
+`what`, `put` ('change' or 'warning'), `by` (the other reports), `putBack` and `failed`.
 
 ## What else writes these fields (checked 2026-11-28)
 
@@ -162,7 +228,7 @@ gets a second audit entry on the user.
   - `superadminSuspendUser`;
   - the superadmin image moderation "remove and suspend owner" action (`superadmin-images.functions.ts`).
 
-  The last two do not touch `moderation_state`.
+  The last two do not touch `moderation_state`. Suspend and Ban never overwrite what they write.
 
 - **`hidden_at` on `hosted_games`:**
   - Remove content, through `moderator_hidden_at`;
@@ -175,10 +241,23 @@ gets a second audit entry on the user.
   - the reel pipeline's screening, and the text screen holding a reel's copy (`applyReelCopy`, `postReel`);
   - the owner's own hide and show (`setReelHidden`, `setReelsHidden`);
   - the guardian controls: `revoke_parental_consent`, and setting media to private. Both use
-    `COALESCE(hidden_at, now())`, which is why Restore reads the guardian controls.
+    `COALESCE(hidden_at, now())`, which is why Restore reads the guardian controls and the consent.
 
-  Remove content never overwrites any of these, so a report never owns them.
+  Remove content never overwrites any of these, so a report never owns them. Each of the others writes a new
+  timestamp, or clears the hide, so a hide this report owns stops being its own once any of them writes.
 
 - **`hidden_at` on `posts`:**
   - Remove content;
   - the superadmin content queue's Hide and Unhide.
+
+## Known gaps (for the owner)
+
+- **Actions taken before this change.** Remove content, Suspend and Ban used to overwrite an existing hide or
+  suspension. A report acted on then owns the value it wrote, by its notes and `reviewed_at`. If it overwrote an
+  earlier hide or suspension (a superadmin's, an image-upload suspension, or another report's that was later dismissed
+  or reworded), Restore on it undoes that too. Main does the same today for every report, so this is never more than
+  main.
+- **Old other reports, for an older report.** An older report that owns by its notes counts every other report that
+  chose Suspend or Ban, however old, so its Restore is refused until those are dismissed.
+- **Performance.** `listReports` reads the audit log by `after->>reportedUserId` for every user on the page, and
+  Restore reads it again after it writes. That JSON path is not indexed.
