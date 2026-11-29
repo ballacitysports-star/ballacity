@@ -10,11 +10,18 @@
 -- 5. The key refuses a request for an id with no account (with the row triggers set aside to reach it).
 -- 6. The migration file itself, run (\ir) inside this transaction on a copy with the key dropped and accounts deleted
 --    the old way: it deletes exactly the requests whose account is gone, leaves every other row as it was, writes no
---    late cancellation or notice, unlinks an invitation that pointed at one, and the paid place it held frees.
--- 7. Its guard: a second run, more than 200 rows, more than 20 that are over half of all requests, an extra or disabled
---    DELETE trigger, a rule, another key on player_id or a changed trigger function each make the file fail, so nothing
---    is changed; the boundaries (200, 20, exactly half) apply.
--- 8. The definitions its guard relies on are pinned.
+--    late cancellation or notice, unlinks an invitation that pointed at one, and the paid place it held frees. The
+--    counts it reports for the release record (its NOTICE, also in ballacity.m20261206100000_cleanup) are right,
+--    including which approved requests held a place: upcoming, not cancelled, paid by the join gate's fee rule.
+-- 7. Its guard. Each case changes one thing on a copy the file otherwise applies to (the last case), so each failure
+--    is the guard's: a second run; more than 200 rows; more than 20 that are over half of all requests; an extra,
+--    disabled or changed DELETE trigger; a rule; another key on player_id; player_id that may be null; auth.users
+--    without its primary key; a changed track_late_game_cancel, settle_on_player_leave (the DELETE triggers'
+--    functions) or is_self_or_guardian (their test for a signed-in player); a changed or extra key pointing at
+--    join_requests; an UPDATE trigger or a rule on game_invites. Each makes the file fail, so nothing is changed; the
+--    boundaries (200, 20, exactly half) apply.
+-- 8. What the guard relies on stays pinned for every later migration: the DELETE triggers and their functions, no rule,
+--    join_requests' keys, the one key pointing at a request, and nothing on game_invites that an UPDATE fires.
 -- On a database without the migration (its rollback applied) it runs to the end and 18 of its 60 assertions fail: the
 -- KEY, CASCADE and PLACE ones, a KEPT, STALE and PINNED one each, a fixture and the second-run GUARD line.
 BEGIN;
@@ -226,7 +233,55 @@ SELECT t.eq((SELECT status || '/' || coalesce(join_request_id::text, 'none') FRO
 SELECT t.eq(pg_temp.held('gpaid2'), 0, 'STALE: old''s leftover approval no longer holds the place');
 SELECT t.eq(pg_temp.answer('inv-uma', 'uma'), '{"status": "accepted", "on_roster": false}'::jsonb,
   'STALE: and uma''s accept goes through');
+SELECT t.eq(current_setting('ballacity.m20261206100000_cleanup', true),
+  format('20261206100000: deleted 5 of %s join requests, left by deleted accounts (pending 1, approved 3, declined 1); '
+         '1 of the approved held a place on an upcoming paid game; 1 invitations lost their link to one', :kept_count + 5),
+  'STALE: it reports them for the release record: by status (ola pending; old, olb, olk approved; old declined), the '
+  'one place held (old''s on gpaid2; olb''s and olk''s games are free) and inv-kim''s link');
 ROLLBACK TO SAVEPOINT cleanup;
+
+-- The places it reports, on a copy built for them: an approved request of a deleted account held a place when the game
+-- is upcoming, not cancelled and paid by the join gate's fee rule (the payee's newest settings row, else the price).
+SAVEPOINT counts;
+SELECT pg_temp.seed(0, 0);
+SET LOCAL session_replication_role = replica;
+INSERT INTO public.hosted_games (id, host_id, sport, title, date, max_players, price, cancelled_at) VALUES
+  ('cprice', t.id('host'), 'basketball', 'Paid by its price',    now() + interval '3 days', 6, 5, NULL),
+  ('cfee',   t.id('host'), 'basketball', 'Paid by its settings', now() + interval '3 days', 6, 0, NULL),
+  ('czero',  t.id('host'), 'basketball', 'Settings say free',    now() + interval '3 days', 6, 5, NULL),
+  ('cpast',  t.id('host'), 'basketball', 'Paid, last week',      now() - interval '7 days', 6, 5, NULL),
+  ('cgone',  t.id('host'), 'basketball', 'Paid, cancelled',      now() + interval '3 days', 6, 5, now());
+INSERT INTO public.game_payment_settings (game_id, host_id, entry_fee, requires_approval) VALUES
+  ('cfee', t.id('host'), 10, true), ('czero', t.id('host'), 0, true);
+INSERT INTO public.join_requests (id, game_id, host_id, player_id, status, idempotency_key) VALUES
+  (t.id('c1'), 'cprice', t.id('host'), t.id('gone-1'), 'approved', 'c'),
+  (t.id('c2'), 'cfee',   t.id('host'), t.id('gone-2'), 'approved', 'c'),
+  (t.id('c3'), 'cfee',   t.id('host'), t.id('gone-3'), 'approved', 'c'),
+  (t.id('c4'), 'czero',  t.id('host'), t.id('gone-4'), 'approved', 'c'),
+  (t.id('c5'), 'cpast',  t.id('host'), t.id('gone-5'), 'approved', 'c'),
+  (t.id('c6'), 'cgone',  t.id('host'), t.id('gone-6'), 'approved', 'c'),
+  (t.id('c7'), 'cprice', t.id('host'), t.id('gone-7'), 'rejected', 'c'),
+  (t.id('c8'), 'gbulk',  t.id('host'), t.id('gone-8'), 'pending',  'c'),
+  (t.id('c9'), 'cprice', t.id('host'), t.id('ivy'),    'approved', 'c');
+INSERT INTO public.game_invites (id, game_id, host_id, invitee_id, status, join_request_id) VALUES
+  (t.id('ci1'), 'cprice', t.id('host'), t.id('uma'), 'accepted', t.id('c1')),
+  (t.id('ci2'), 'cprice', t.id('host'), t.id('ivy'), 'accepted', t.id('c9'));
+SET LOCAL session_replication_role = origin;
+\set ON_ERROR_STOP 0
+\ir ../migrations/20261206100000_deleted_account_join_requests.sql
+\set ON_ERROR_STOP 1
+\set failed :ERROR
+\if :failed
+ROLLBACK TO SAVEPOINT counts;
+\endif
+SELECT t.eq(:'failed'::text || '/' || coalesce(current_setting('ballacity.m20261206100000_cleanup', true), 'none'),
+  'false/20261206100000: deleted 8 of 9 join requests, left by deleted accounts (pending 1, approved 6, declined 1); '
+  '3 of the approved held a place on an upcoming paid game; 1 invitations lost their link to one',
+  'STALE: of six approved, the places held are the three on upcoming paid games (by price, by settings), not the free '
+  'by its settings, past or cancelled one; ivy''s live request is not counted, and one invitation loses its link');
+SELECT t.eq((SELECT string_agg(id::text, ',' ORDER BY id) FROM public.join_requests), t.id('c9')::text,
+  'STALE: and the one left is ivy''s');
+ROLLBACK TO SAVEPOINT counts;
 
 -- ================= 7. the guard: each refusal changes nothing (the file stops on its first error) =================
 SAVEPOINT g;
@@ -338,6 +393,100 @@ ROLLBACK TO SAVEPOINT g;
 SELECT t.eq(:'failed'::text, 'true', 'GUARD: a changed is_self_or_guardian (the DELETE triggers'' test for a signed-in player) is refused');
 SAVEPOINT g;
 SELECT pg_temp.seed(1, 1);
+DO $$ BEGIN
+  EXECUTE replace(pg_get_functiondef('public.track_late_game_cancel()'::regprocedure),
+                  'IF NOT public.is_self_or_guardian(_uid)', 'IF /* changed */ NOT public.is_self_or_guardian(_uid)');
+END $$;
+\set ON_ERROR_STOP 0
+\ir ../migrations/20261206100000_deleted_account_join_requests.sql
+\set ON_ERROR_STOP 1
+\set failed :ERROR
+ROLLBACK TO SAVEPOINT g;
+SELECT t.eq(:'failed'::text, 'true', 'GUARD: a changed track_late_game_cancel (a DELETE trigger''s function) is refused');
+SAVEPOINT g;
+SELECT pg_temp.seed(1, 1);
+DO $$ BEGIN
+  EXECUTE replace(pg_get_functiondef('public.settle_on_player_leave()'::regprocedure),
+                  'IF NOT public.is_self_or_guardian(_uid)', 'IF /* changed */ NOT public.is_self_or_guardian(_uid)');
+END $$;
+\set ON_ERROR_STOP 0
+\ir ../migrations/20261206100000_deleted_account_join_requests.sql
+\set ON_ERROR_STOP 1
+\set failed :ERROR
+ROLLBACK TO SAVEPOINT g;
+SELECT t.eq(:'failed'::text, 'true', 'GUARD: a changed settle_on_player_leave (a DELETE trigger''s function) is refused');
+SAVEPOINT g;
+SELECT pg_temp.seed(1, 1);
+DROP TRIGGER join_requests_late_cancel ON public.join_requests;
+CREATE TRIGGER join_requests_late_cancel AFTER DELETE ON public.join_requests FOR EACH ROW
+  WHEN (OLD.status = 'approved') EXECUTE FUNCTION public.track_late_game_cancel();
+\set ON_ERROR_STOP 0
+\ir ../migrations/20261206100000_deleted_account_join_requests.sql
+\set ON_ERROR_STOP 1
+\set failed :ERROR
+ROLLBACK TO SAVEPOINT g;
+SELECT t.eq(:'failed'::text, 'true', 'GUARD: a DELETE trigger redefined under the same name (here with a WHEN clause) is refused');
+SAVEPOINT g;
+SELECT pg_temp.seed(1, 1);
+ALTER TABLE public.join_requests ALTER COLUMN player_id DROP NOT NULL;
+\set ON_ERROR_STOP 0
+\ir ../migrations/20261206100000_deleted_account_join_requests.sql
+\set ON_ERROR_STOP 1
+\set failed :ERROR
+ROLLBACK TO SAVEPOINT g;
+SELECT t.eq(:'failed'::text, 'true', 'GUARD: a player_id that may be null is refused (the key would not tie such a request to an account)');
+SAVEPOINT g;
+SELECT pg_temp.seed(1, 1);
+SET LOCAL client_min_messages = warning;
+ALTER TABLE auth.users DROP CONSTRAINT users_pkey CASCADE;
+RESET client_min_messages;
+ALTER TABLE auth.users ADD CONSTRAINT zz_users_id_key UNIQUE (id);
+\set ON_ERROR_STOP 0
+\ir ../migrations/20261206100000_deleted_account_join_requests.sql
+\set ON_ERROR_STOP 1
+\set failed :ERROR
+ROLLBACK TO SAVEPOINT g;
+SELECT t.eq(:'failed'::text, 'true', 'GUARD: auth.users with no primary key on id (here a unique key, which a foreign key accepts) is refused');
+SAVEPOINT g;
+SELECT pg_temp.seed(1, 1);
+ALTER TABLE public.game_invites DROP CONSTRAINT game_invites_join_request_id_fkey,
+  ADD CONSTRAINT game_invites_join_request_id_fkey FOREIGN KEY (join_request_id) REFERENCES public.join_requests (id) ON DELETE CASCADE;
+\set ON_ERROR_STOP 0
+\ir ../migrations/20261206100000_deleted_account_join_requests.sql
+\set ON_ERROR_STOP 1
+\set failed :ERROR
+ROLLBACK TO SAVEPOINT g;
+SELECT t.eq(:'failed'::text, 'true', 'GUARD: the invitations'' key to a request changed (here to delete them with it) is refused');
+SAVEPOINT g;
+SELECT pg_temp.seed(1, 1);
+CREATE TABLE public.zz_request_ref (request_id uuid REFERENCES public.join_requests (id) ON DELETE SET NULL);
+\set ON_ERROR_STOP 0
+\ir ../migrations/20261206100000_deleted_account_join_requests.sql
+\set ON_ERROR_STOP 1
+\set failed :ERROR
+ROLLBACK TO SAVEPOINT g;
+SELECT t.eq(:'failed'::text, 'true', 'GUARD: another key pointing at join_requests (it would act in every account deletion) is refused');
+SAVEPOINT g;
+SELECT pg_temp.seed(1, 1);
+CREATE TRIGGER zz_invite_update BEFORE UPDATE ON public.game_invites FOR EACH ROW
+  EXECUTE FUNCTION suppress_redundant_updates_trigger();
+\set ON_ERROR_STOP 0
+\ir ../migrations/20261206100000_deleted_account_join_requests.sql
+\set ON_ERROR_STOP 1
+\set failed :ERROR
+ROLLBACK TO SAVEPOINT g;
+SELECT t.eq(:'failed'::text, 'true', 'GUARD: an UPDATE trigger on game_invites (it would run in every account deletion that unlinks an invitation) is refused');
+SAVEPOINT g;
+SELECT pg_temp.seed(1, 1);
+CREATE RULE zz_invite_rule AS ON UPDATE TO public.game_invites DO ALSO NOTHING;
+\set ON_ERROR_STOP 0
+\ir ../migrations/20261206100000_deleted_account_join_requests.sql
+\set ON_ERROR_STOP 1
+\set failed :ERROR
+ROLLBACK TO SAVEPOINT g;
+SELECT t.eq(:'failed'::text, 'true', 'GUARD: a rule on game_invites is refused');
+SAVEPOINT g;
+SELECT pg_temp.seed(1, 1);
 \set ON_ERROR_STOP 0
 \ir ../migrations/20261206100000_deleted_account_join_requests.sql
 \set ON_ERROR_STOP 1
@@ -369,4 +518,14 @@ SELECT t.eq((SELECT string_agg(c.conname || ': ' || pg_get_constraintdef(c.oid),
   || 'join_requests_guardian_approved_by_fkey: FOREIGN KEY (guardian_approved_by) REFERENCES auth.users(id) ON DELETE SET NULL; '
   || 'join_requests_player_id_fkey: FOREIGN KEY (player_id) REFERENCES auth.users(id) ON DELETE CASCADE',
   'PINNED: join_requests'' keys: the game, the guardian who approved (set null), and the player (the rollback guard expects them)');
+SELECT t.eq((SELECT string_agg(c.conrelid::regclass::text || '.' || c.conname || ': ' || pg_get_constraintdef(c.oid), '; '
+                               ORDER BY c.conrelid::regclass::text, c.conname)
+               FROM pg_constraint c WHERE c.confrelid = 'public.join_requests'::regclass AND c.contype = 'f'),
+  'game_invites.game_invites_join_request_id_fkey: FOREIGN KEY (join_request_id) REFERENCES join_requests(id) ON DELETE SET NULL',
+  'PINNED: the one key pointing at a request: an invitation keeps its status and loses the link, in every account deletion');
+SELECT t.eq((SELECT count(*)::int FROM pg_trigger t
+              WHERE t.tgrelid = 'public.game_invites'::regclass AND NOT t.tgisinternal AND (t.tgtype & 16) = 16), 0,
+  'PINNED: nothing on game_invites fires on an UPDATE (that unlink runs with no signed-in user)');
+SELECT t.eq((SELECT count(*)::int FROM pg_rewrite r WHERE r.ev_class = 'public.game_invites'::regclass), 0,
+  'PINNED: no rule on game_invites');
 ROLLBACK;
