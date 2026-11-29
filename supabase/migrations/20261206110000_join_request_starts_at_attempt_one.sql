@@ -10,8 +10,9 @@
 -- writes the insert themselves through the API could start a request below 1. The app never sends the column
 -- (src/lib/payments.ts). At 0 they get three resends instead of two, at -100 a hundred and three, and each resend puts a
 -- notice in front of the host. A removed player is also limited on the removal record (20261204100000), which this
--- does not change. For everyone else the request row is the only limit, and this was the hole in it
--- (20261204100000:86-88, "a player may INSERT their own request with any attempt_count").
+-- does not change. For everyone else the request row is the only limit, and this closes one of its two holes
+-- (20261204100000:86-88, "a player may INSERT their own request with any attempt_count"). The other, that a deleted
+-- request starts over, stays open (below).
 --
 -- WHAT. One function and one trigger. No existing function, policy, grant or trigger changes, and no stored row is
 -- rewritten.
@@ -29,7 +30,7 @@
 --   column still succeeds. An explicit NULL, refused by NOT NULL before, now starts at 1 too.
 --
 -- THE OTHER WAYS A PLAYER COULD SET OR RESET attempt_count. Checked on the local replay of main;
--- supabase/tests/985_join_request_starts_at_attempt_one.test.sql asserts each.
+-- supabase/tests/983_join_request_starts_at_attempt_one.test.sql asserts each.
 --   - UPDATE. The player's only update rule is "Players resubmit rejected requests" (USING status = 'rejected', WITH
 --     CHECK status = 'pending'). On that move enforce_join_request_resubmit_rules writes OLD.attempt_count + 1 over
 --     whatever was sent. Any other update of the player's own row changes nothing (pending, approved) or is refused (a
@@ -37,10 +38,21 @@
 --   - INSERT ... ON CONFLICT DO UPDATE (PostgREST's upsert). The insert half passes through the new trigger. The update
 --     half meets the same update rule and the same resend trigger. Unchanged.
 --   - DELETE, then INSERT again. "Players withdraw own join requests" lets a player delete their own request in any
---     status, declined included. The new request then starts over, from now on always at 1, with no cooldown (a new
---     row has no last_rejected_at). That is the register's alternative ("also stops players deleting a declined
---     request"; the app never does that), and it is NOT closed here: it is an owner decision. A removed player's new
---     request is still counted on the removal record (20261204100000).
+--     status, and the app does so itself: Cancel deletes a pending request (cancelMyJoinRequest in src/lib/payments.ts,
+--     from the game page, the profile list and LeaveFlowButton) and Leave deletes an approved one
+--     (withdrawMyApprovedJoinRequest). A guardian's cancel for their child deletes a pending or approved one too
+--     (20261130110000 keeps a declined one). Of the player's own writes, only a direct API call deletes a declined one.
+--     The next request is a new row, so it starts over: from now on always at 1, with no cooldown, and a deleted
+--     declined row takes the host's decline (last_rejected_at, reviewer_notes) with it. So the cap of 3 and the
+--     15-minute cooldown limit one request, not a player. With the app alone a player can ask, resend twice, tap
+--     Cancel and ask again, as often as they like; through the API they can also delete a declined request and ask
+--     again at once, inside the cooldown. 983 records both as OPEN. Both were so before this migration, and neither is
+--     closed here. The register's alternative (stop players deleting a declined request) would end only the second
+--     (the cooldown skip and the lost decline), not the reset through Cancel. For the cap to hold for a player, the
+--     count has to outlive the row, for example in a record per game and player that the player cannot delete, as
+--     game_removals is for removed players (20261204100000). That is an owner decision. Until then the release record
+--     should call the cap and the cooldown advisory: they limit one request, not how often a player can ask. A removed
+--     player's new request is still counted on the removal record (20261204100000).
 --   - last_rejected_at sent on insert cannot shorten a cooldown. A request becomes declined only through an update,
 --     and every move to declined stamps last_rejected_at := now() (enforce_join_request_resubmit_rules).
 --
@@ -51,7 +63,8 @@
 --     Whether to raise any such row to 1 is an owner decision;
 --   - the host's update rule ("Hosts review join requests") still lets a host write attempt_count on their own games'
 --     requests, as before (the app never does). A host can only widen or end a budget on their own game. Owner item;
---   - delete-and-ask-again starts over (above). Owner item;
+--   - deleting a request and asking again starts over (above), through the app's Cancel as well as through the API.
+--     Owner decision;
 --   - no CHECK constraint, so server and definer paths may still set any value on purpose.
 --
 -- HASHES THAT CHANGE. None. No function or trigger that a test or rollback pins is replaced. 998's pin on the BEFORE
@@ -59,18 +72,29 @@
 -- 20261202100000 and 20261204100000 still pass their guards: this function's source names neither game_removals nor
 -- its columns, and it runs on no trigger of theirs.
 --
--- PREREQUISITE (enforced). The guard below stops, changing nothing, unless: the column is integer NOT NULL DEFAULT 1;
--- enforce_join_request_resubmit_rules and validate_join_request have the md5 recorded here (the resend's increment and
--- the own-request check this relies on); their triggers trg_enforce_join_request_resubmit_rules and
--- trg_validate_join_request_ins are the ones on main, enabled; row level security is on for the table; and the
--- table's write rules are the four on main (the update and delete paths above depend on them).
+-- PREREQUISITE (enforced). The guard below stops, changing nothing, unless: neither the trigger nor the function exists
+-- yet (the trigger is "already applied"; the function alone is "half applied", below); the column is integer NOT NULL
+-- DEFAULT 1; enforce_join_request_resubmit_rules and validate_join_request have the md5 recorded here (the resend's
+-- increment and the own-request check this relies on); their triggers trg_enforce_join_request_resubmit_rules and
+-- trg_validate_join_request_ins are the ones on main, enabled; no BEFORE INSERT row trigger on the table has a name
+-- that sorts after zz_join_request_starts_at_attempt_one (it would fire after this one and could change the count
+-- again); row level security is on for the table; and the table's write rules are the four on main (the update and
+-- delete paths above depend on them). 983 runs this file (\ir) on main's state, where it applies, and on copies with
+-- each of these changed, where it is refused.
+--
+-- APPLY IT AS ONE TRANSACTION (Lovable's tool and the Management API do; by hand, psql -X -v ON_ERROR_STOP=1
+-- --single-transaction), as 20261204100000 does. Then a refusal or a lock timeout leaves nothing behind and the file can
+-- be run again. Run outside one transaction, a lock timeout on CREATE TRIGGER leaves the function without its trigger.
+-- It does nothing alone, but the guard then refuses ("half applied") and so does the rollback. Drop it by hand
+-- (DROP FUNCTION private_sec.join_request_starts_at_attempt_one();) and run the file again as one transaction.
 --
 -- LOCKS. CREATE TRIGGER takes SHARE ROW EXCLUSIVE on public.join_requests until the commit. Requests sent, decided or
 -- withdrawn wait for that long (milliseconds); reads do not wait. lock_timeout is 5 s, so a busy table makes the apply
--- fail, leaving nothing behind, instead of queueing every writer behind it. Run it again.
+-- fail instead of queueing every writer behind it. As one transaction that leaves nothing behind; run it again.
 --
 -- Release order: independent of 20261204110000 and of the open 20261205100000 and 20261205110000 (none pins the
--- others' definitions). No app change is needed: the app never sends attempt_count.
+-- others' definitions), and of 20261206100000 (built on another branch; with both applied locally, 983, its 985, 996,
+-- 998 and 989 pass). No app change is needed: the app never sends attempt_count.
 --
 -- Rollback: docs/rollbacks/20261206110000_join_request_starts_at_attempt_one.down.sql (guarded; drops the trigger and
 -- the function, and a player's own insert can again set attempt_count).
@@ -85,11 +109,14 @@ DECLARE
   _got text;
 BEGIN
   -- A second run is the ledger's to stop; a hand replay over a database that has it stops here, changing nothing.
-  IF to_regprocedure('private_sec.join_request_starts_at_attempt_one()') IS NOT NULL
-     OR EXISTS (SELECT 1 FROM pg_trigger t
-                 WHERE t.tgrelid = 'public.join_requests'::regclass
-                   AND t.tgname = 'zz_join_request_starts_at_attempt_one') THEN
-    RAISE EXCEPTION '20261206110000: already applied (private_sec.join_request_starts_at_attempt_one() or its trigger exists); nothing changed';
+  IF EXISTS (SELECT 1 FROM pg_trigger t
+              WHERE (t.tgrelid = 'public.join_requests'::regclass AND t.tgname = 'zz_join_request_starts_at_attempt_one')
+                 OR t.tgfoid = to_regprocedure('private_sec.join_request_starts_at_attempt_one()')) THEN
+    RAISE EXCEPTION '20261206110000: already applied (the trigger zz_join_request_starts_at_attempt_one, or a trigger that runs its function, exists); nothing changed';
+  END IF;
+  -- The function without its trigger: an apply outside one transaction that stopped after the function (see APPLY).
+  IF to_regprocedure('private_sec.join_request_starts_at_attempt_one()') IS NOT NULL THEN
+    RAISE EXCEPTION '20261206110000: half applied: private_sec.join_request_starts_at_attempt_one() exists without its trigger (an apply outside one transaction that stopped after the function); nothing changed. It does nothing alone: drop it by hand (DROP FUNCTION private_sec.join_request_starts_at_attempt_one();) and run this file again as one transaction.';
   END IF;
   SELECT format_type(a.atttypid, a.atttypmod) || ':' || a.attnotnull::text || ':' || coalesce(pg_get_expr(d.adbin, d.adrelid), '')
     INTO _got
@@ -114,6 +141,15 @@ BEGIN
                            'trg_validate_join_request_ins=6f84bd37a5a0478cf589a1de8266e583/O' THEN
     RAISE EXCEPTION '20261206110000: the resend and insert checks on public.join_requests are missing, changed or disabled (%). A later change needs a person to look first.',
       coalesce(_got, 'missing');
+  END IF;
+  -- BEFORE INSERT row triggers fire in name order (byte order); one named after this one could change the count again.
+  SELECT string_agg(t.tgname, ', ' ORDER BY t.tgname) INTO _got FROM pg_trigger t
+   WHERE t.tgrelid = 'public.join_requests'::regclass AND NOT t.tgisinternal
+     AND (t.tgtype & 7) = 7  -- row, before, insert
+     AND t.tgname::text COLLATE "C" > 'zz_join_request_starts_at_attempt_one';
+  IF _got IS NOT NULL THEN
+    RAISE EXCEPTION '20261206110000: a BEFORE INSERT row trigger on public.join_requests fires after zz_join_request_starts_at_attempt_one (%) and could change the count again. A later change needs a person to look first.',
+      _got;
   END IF;
   IF NOT (SELECT c.relrowsecurity FROM pg_class c WHERE c.oid = 'public.join_requests'::regclass) THEN
     RAISE EXCEPTION '20261206110000: row level security is off on public.join_requests. A person needs to look first.';

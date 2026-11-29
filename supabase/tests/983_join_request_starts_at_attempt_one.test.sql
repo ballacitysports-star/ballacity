@@ -6,19 +6,26 @@
 --    expects.
 -- 3. The player's other ways to set the count are as before: an update of their own row changes nothing or is refused,
 --    except the resend, where the resend trigger writes the count; an upsert is an insert or a resend.
--- 4. Deleting a declined request and asking again is still allowed (the register's alternative is not taken): the new
---    request starts over, now always at 1, with no cooldown (OPEN, an owner item). A removed player's new request is
---    still counted on the removal record.
+-- 4. A deleted request still starts over, now always at 1 (OPEN, owner decisions; not closed by this migration): with
+--    the app alone a player can resend twice, tap Cancel (a pending request's delete) and ask again with the full
+--    budget, so the cap of 3 never binds; through the API a player can delete a declined request, even one at the cap
+--    or inside its cooldown, and ask again at once, and the host's decline goes with the deleted row. The register's
+--    alternative (no deleting a declined request) is not taken. A removed player's new request is still counted on the
+--    removal record.
 -- 5. The host, a guardian, an accepted invitation, other SECURITY DEFINER code, the service role and the table owner
 --    work as before; the last four keep a count they set on purpose. Anonymous visitors still write nothing.
 -- 6. The definitions are pinned.
+-- 7. The migration file itself (\ir) on main's state: it applies; and its guard refuses a second run, a half apply, and
+--    copies with the column, the two definitions it relies on, their triggers, the trigger order, row level security or
+--    the write rules changed.
 -- On a database without 20261206110000 the file still runs to the end (every write goes through a helper that answers
--- the error's text), and 26 of its 75 assertions fail, among them the FORCED, BUDGET, YOUTH, REMOVED and PINNED ones.
+-- the error's text), and 26 of its 101 assertions fail, among them the FORCED, BUDGET, YOUTH, REMOVED and PINNED
+-- ones.
 BEGIN;
 SELECT t.person('host', 35), t.person('ana', 28), t.person('bob', 29), t.person('cal', 30), t.person('dee', 31),
        t.person('eve', 32), t.person('fay', 33), t.person('gus', 34), t.person('hal', 27), t.person('ivy', 26),
        t.person('jon', 25), t.person('kim', 24), t.person('lee', 23), t.person('max', 22), t.person('kid', 16),
-       t.person('mom', 42);
+       t.person('mom', 42), t.person('nia', 21);
 SELECT t.guardian('mom', 'kid');
 SET LOCAL session_replication_role = replica;
 INSERT INTO public.hosted_games (id, host_id, sport, title, date, max_players, price) VALUES
@@ -118,6 +125,16 @@ BEGIN
   END LOOP;
   RETURN n;
 END $$;
+-- The host says no and the player sends it again after the cooldown, twice; then the request's status and count.
+CREATE FUNCTION pg_temp.two_resends(game text, who text) RETURNS text LANGUAGE plpgsql AS $$
+BEGIN
+  FOR i IN 1 .. 2 LOOP
+    PERFORM pg_temp.decide(game, who, 'rejected');
+    PERFORM pg_temp.past_cooldown(game, who);
+    PERFORM pg_temp.resend(game, who);
+  END LOOP;
+  RETURN pg_temp.att(game, who);
+END $$;
 -- The removed player's asks on the removal record (20261204100000), read as the table owner; -1 with no record.
 CREATE FUNCTION pg_temp.asks(game text, who text) RETURNS int LANGUAGE sql AS $$
   SELECT coalesce((SELECT asks FROM public.game_removals WHERE game_id = game AND user_id = t.id(who)), -1) $$;
@@ -129,7 +146,7 @@ BEGIN
   EXECUTE 'SET LOCAL ROLE service_role';
 END $$;
 -- SECURITY DEFINER code that writes the signed-in player's request with a count it chose. Rolled back with the test.
-CREATE FUNCTION t.ask_as_definer_985(game text, n int) RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path TO '' AS $$
+CREATE FUNCTION t.ask_as_definer_983(game text, n int) RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path TO '' AS $$
 BEGIN
   INSERT INTO public.join_requests (game_id, host_id, player_id, idempotency_key, attempt_count)
   SELECT g.id, g.host_id, auth.uid(), 'definer:' || g.id, n FROM public.hosted_games g WHERE g.id = game;
@@ -214,16 +231,44 @@ SELECT t.ok(pg_temp.player_runs('gus', $q$INSERT INTO public.join_requests (game
   'UPSERT: an upsert that sets the count on his pending request is refused by the update rule, as before');
 SELECT t.eq(pg_temp.att('gappr', 'gus'), 'pending/2', 'UPSERT: the count stays 2');
 
--- ================= 4. delete and ask again: still allowed, now always at 1 =================
+-- ================= 4. delete and ask again: still allowed, now always at 1 (OPEN, owner decisions) =================
+-- Through the app alone: createJoinRequest's insert, its status-only resend, and cancelMyJoinRequest's delete of a
+-- pending request (the Cancel on the game page, the profile list and LeaveFlowButton).
+SELECT t.eq(pg_temp.send_default('gappr', 'nia'), 'sent', 'nia asks, as the app does');
+SELECT t.eq(pg_temp.two_resends('gappr', 'nia'), 'pending/3',
+  'the host says no twice and she sends it again twice: her request is pending at attempt 3, the last the cap allows');
+SELECT t.eq(pg_temp.player_changed('nia', $q$DELETE FROM public.join_requests
+                                             WHERE game_id = 'gappr' AND player_id = t.id('nia') AND status = 'pending'$q$), 1,
+  'CANCEL: she taps Cancel, which deletes her pending request, as the app allows');
+SELECT t.eq(pg_temp.send_default('gappr', 'nia'), 'sent', 'OPEN (owner decision): she asks again at once, through the app');
+SELECT t.eq(pg_temp.att('gappr', 'nia'), 'pending/1',
+  'OPEN (owner decision): the new request starts over at 1, so with the app alone the cap of 3 never binds');
+SELECT t.eq(pg_temp.budget('gappr', 'nia'), 2,
+  'OPEN (owner decision): with two resends again: six asks have reached the host, past the cap of 3, and she can repeat it');
+-- Through the API: a declined request deleted inside its cooldown.
 SELECT t.eq(pg_temp.send('gappr', 'hal', 0), 'sent', 'hal asks');
-SELECT t.eq(pg_temp.decide('gappr', 'hal', 'rejected'), 1, 'the host says no');
+SELECT t.as_user(t.id('host'));
+SELECT t.eq(t.changed($q$UPDATE public.join_requests SET status = 'rejected', reviewed_at = now(), reviewer_notes = 'Full, sorry'
+                         WHERE game_id = 'gappr' AND player_id = t.id('hal')$q$), 1, 'the host says no, with a note');
+SELECT t.reset();
+SELECT t.ok(pg_temp.resend('gappr', 'hal') LIKE 'Please wait % before resubmitting this request.',
+  'COOLDOWN: his resend straight after is refused by the cooldown, as before');
 SELECT t.eq(pg_temp.player_changed('hal', $q$DELETE FROM public.join_requests WHERE game_id = 'gappr' AND player_id = t.id('hal')$q$), 1,
-  'DELETE: he may delete his declined request, as before (the register''s alternative is not taken)');
+  'DELETE: he may delete his declined request through the API, as before (the register''s alternative is not taken)');
 SELECT t.eq(pg_temp.send('gappr', 'hal', -3), 'sent',
-  'OPEN (owner item): and send a new one at once, inside the cooldown of the decline he deleted');
+  'OPEN (owner decision): and send a new one at once, inside the cooldown of the decline he deleted');
 SELECT t.eq(pg_temp.att('gappr', 'hal'), 'pending/1', 'FORCED: the new request starts at 1, not at the -3 he sent');
-SELECT t.ok((SELECT last_rejected_at IS NULL FROM public.join_requests WHERE game_id = 'gappr' AND player_id = t.id('hal')),
-  'OPEN (owner item): the new request carries no cooldown, as before');
+SELECT t.eq((SELECT count(*)::int FROM public.join_requests
+              WHERE game_id = 'gappr' AND player_id = t.id('hal')
+                AND (last_rejected_at IS NOT NULL OR reviewer_notes IS NOT NULL OR status = 'rejected')), 0,
+  'OPEN (owner decision): no cooldown is left, and the host''s decline (last_rejected_at, the note) went with the deleted row');
+-- Through the API: a declined request at the cap. ana's (section 2) is declined at attempt 3.
+SELECT t.eq(pg_temp.player_changed('ana', $q$DELETE FROM public.join_requests WHERE game_id = 'gappr' AND player_id = t.id('ana')$q$), 1,
+  'DELETE: ana deletes her declined request, which reached the cap');
+SELECT t.eq(pg_temp.send_default('gappr', 'ana'), 'sent', 'OPEN (owner decision): she asks again');
+SELECT t.eq(pg_temp.att('gappr', 'ana'), 'pending/1', 'OPEN (owner decision): the new request starts over at 1');
+SELECT t.eq(pg_temp.budget('gappr', 'ana'), 2,
+  'OPEN (owner decision): with the full budget again: the cap of 3 limits one request, not a player');
 -- A removed player: the removal record still counts the ask (20261204100000, unchanged).
 CREATE FUNCTION pg_temp.remove(game text, who text) RETURNS jsonb LANGUAGE plpgsql AS $$
 DECLARE r jsonb;
@@ -270,7 +315,7 @@ SELECT t.eq(pg_temp.accept(pg_temp.invite('gappr', 'jon'), 'jon') ->> 'status', 
 SELECT t.eq(pg_temp.att('gappr', 'jon'), 'approved/1', 'INVITE: the request it writes is approved at 1, as before');
 -- Code that sets the count on purpose keeps it.
 SELECT t.as_user(t.id('kim'));
-SELECT t.lives($q$SELECT t.ask_as_definer_985('gappr', 2)$q$,
+SELECT t.lives($q$SELECT t.ask_as_definer_983('gappr', 2)$q$,
   'DEFINER: SECURITY DEFINER code writes kim''s request with attempt_count 2');
 SELECT t.reset();
 SELECT t.eq(pg_temp.att('gappr', 'kim'), 'pending/2', 'DEFINER: it keeps the 2 (CURRENT_USER is its owner, so the trigger skips it)');
@@ -335,4 +380,146 @@ SELECT t.eq((SELECT format_type(a.atttypid, a.atttypmod) || ':' || a.attnotnull:
                FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
               WHERE a.attrelid = 'public.join_requests'::regclass AND a.attname = 'attempt_count'),
   'integer:true:1', 'PINNED: the column is unchanged: integer, not null, default 1');
+
+-- ================= 7. the migration file itself, on main's state, and its guard =================
+-- Each case starts from main's state (this migration's function dropped, with its trigger), makes at most one change
+-- and runs the file itself (\ir). A refused run stops at its first error, the guard, before it creates anything, and is
+-- rolled back to the savepoint; applied as one transaction (its APPLY note) a refusal changes nothing. Without the
+-- guard every changed copy below would apply, except the second run and the half apply (CREATE FUNCTION would fail on
+-- the existing function), so a refusal there is the guard's.
+-- This migration's function and trigger, as md5s: 'function/trigger/enabled', or 'none'.
+CREATE FUNCTION pg_temp.ours() RETURNS text LANGUAGE sql AS $$
+  SELECT coalesce((SELECT md5(pg_get_functiondef(p.oid)) FROM pg_proc p
+                    WHERE p.oid = to_regprocedure('private_sec.join_request_starts_at_attempt_one()')), 'none') || '/'
+         || coalesce((SELECT string_agg(md5(pg_get_triggerdef(t.oid)) || '/' || t.tgenabled::text, ',') FROM pg_trigger t
+                       WHERE t.tgrelid = 'public.join_requests'::regclass AND NOT t.tgisinternal
+                         AND (t.tgname = 'zz_join_request_starts_at_attempt_one'
+                              OR t.tgfoid = to_regprocedure('private_sec.join_request_starts_at_attempt_one()'))), 'none') $$;
+SAVEPOINT g;
+DROP FUNCTION IF EXISTS private_sec.join_request_starts_at_attempt_one() CASCADE;
+SELECT t.eq(pg_temp.ours(), 'none/none', 'fixture: main''s state has neither the function nor the trigger');
+\set ON_ERROR_STOP 0
+\ir ../migrations/20261206110000_join_request_starts_at_attempt_one.sql
+\set ON_ERROR_STOP 1
+\set failed :ERROR
+\if :failed
+ROLLBACK TO SAVEPOINT g;
+\endif
+SELECT t.eq(:'failed'::text || '/' || pg_temp.ours(), 'false/6e8e1c9e5f812139b926f16d4bb99892/bad98d65428769178c0364257842c9a1/O',
+  'APPLY: on main''s state the file applies and creates the pinned function and trigger, enabled');
+SAVEPOINT again;
+\set ON_ERROR_STOP 0
+\ir ../migrations/20261206110000_join_request_starts_at_attempt_one.sql
+\set ON_ERROR_STOP 1
+\set failed :ERROR
+ROLLBACK TO SAVEPOINT again;
+SELECT t.eq(:'failed'::text, 'true', 'GUARD: a second run is refused');
+DROP TRIGGER IF EXISTS zz_join_request_starts_at_attempt_one ON public.join_requests;
+\set ON_ERROR_STOP 0
+\ir ../migrations/20261206110000_join_request_starts_at_attempt_one.sql
+\set ON_ERROR_STOP 1
+\set failed :ERROR
+ROLLBACK TO SAVEPOINT g;
+SELECT t.eq(:'failed'::text, 'true', 'GUARD: a half apply (the function without its trigger) is refused');
+SAVEPOINT g;
+DROP FUNCTION IF EXISTS private_sec.join_request_starts_at_attempt_one() CASCADE;
+ALTER TABLE public.join_requests ALTER COLUMN attempt_count SET DEFAULT 0;
+\set ON_ERROR_STOP 0
+\ir ../migrations/20261206110000_join_request_starts_at_attempt_one.sql
+\set ON_ERROR_STOP 1
+\set failed :ERROR
+ROLLBACK TO SAVEPOINT g;
+SELECT t.eq(:'failed'::text, 'true', 'GUARD: refused when the column''s default is no longer 1 (the app''s inserts would start there)');
+SAVEPOINT g;
+DROP FUNCTION IF EXISTS private_sec.join_request_starts_at_attempt_one() CASCADE;
+ALTER TABLE public.join_requests ALTER COLUMN attempt_count DROP NOT NULL;
+\set ON_ERROR_STOP 0
+\ir ../migrations/20261206110000_join_request_starts_at_attempt_one.sql
+\set ON_ERROR_STOP 1
+\set failed :ERROR
+ROLLBACK TO SAVEPOINT g;
+SELECT t.eq(:'failed'::text, 'true', 'GUARD: refused when the column takes NULL');
+SAVEPOINT g;
+DROP FUNCTION IF EXISTS private_sec.join_request_starts_at_attempt_one() CASCADE;
+ALTER FUNCTION public.enforce_join_request_resubmit_rules() SET work_mem = '64kB';
+\set ON_ERROR_STOP 0
+\ir ../migrations/20261206110000_join_request_starts_at_attempt_one.sql
+\set ON_ERROR_STOP 1
+\set failed :ERROR
+ROLLBACK TO SAVEPOINT g;
+SELECT t.eq(:'failed'::text, 'true', 'GUARD: refused when the resend''s count and cap (enforce_join_request_resubmit_rules) changed');
+SAVEPOINT g;
+DROP FUNCTION IF EXISTS private_sec.join_request_starts_at_attempt_one() CASCADE;
+ALTER FUNCTION public.validate_join_request() SET work_mem = '64kB';
+\set ON_ERROR_STOP 0
+\ir ../migrations/20261206110000_join_request_starts_at_attempt_one.sql
+\set ON_ERROR_STOP 1
+\set failed :ERROR
+ROLLBACK TO SAVEPOINT g;
+SELECT t.eq(:'failed'::text, 'true', 'GUARD: refused when the insert''s own-request check (validate_join_request) changed');
+SAVEPOINT g;
+DROP FUNCTION IF EXISTS private_sec.join_request_starts_at_attempt_one() CASCADE;
+ALTER TABLE public.join_requests DISABLE TRIGGER trg_validate_join_request_ins;
+\set ON_ERROR_STOP 0
+\ir ../migrations/20261206110000_join_request_starts_at_attempt_one.sql
+\set ON_ERROR_STOP 1
+\set failed :ERROR
+ROLLBACK TO SAVEPOINT g;
+SELECT t.eq(:'failed'::text, 'true', 'GUARD: refused when the insert''s own-request check is disabled');
+SAVEPOINT g;
+DROP FUNCTION IF EXISTS private_sec.join_request_starts_at_attempt_one() CASCADE;
+DROP TRIGGER trg_enforce_join_request_resubmit_rules ON public.join_requests;
+\set ON_ERROR_STOP 0
+\ir ../migrations/20261206110000_join_request_starts_at_attempt_one.sql
+\set ON_ERROR_STOP 1
+\set failed :ERROR
+ROLLBACK TO SAVEPOINT g;
+SELECT t.eq(:'failed'::text, 'true', 'GUARD: refused when the resend''s trigger is gone');
+SAVEPOINT g;
+DROP FUNCTION IF EXISTS private_sec.join_request_starts_at_attempt_one() CASCADE;
+CREATE TRIGGER zzz_probe BEFORE INSERT ON public.join_requests FOR EACH ROW EXECUTE FUNCTION public.validate_join_request();
+\set ON_ERROR_STOP 0
+\ir ../migrations/20261206110000_join_request_starts_at_attempt_one.sql
+\set ON_ERROR_STOP 1
+\set failed :ERROR
+ROLLBACK TO SAVEPOINT g;
+SELECT t.eq(:'failed'::text, 'true', 'GUARD: refused when a BEFORE INSERT row trigger would fire after it (zzz_probe) and could change the count again');
+SAVEPOINT g;
+DROP FUNCTION IF EXISTS private_sec.join_request_starts_at_attempt_one() CASCADE;
+CREATE TRIGGER yy_probe BEFORE INSERT ON public.join_requests FOR EACH ROW EXECUTE FUNCTION public.validate_join_request();
+\set ON_ERROR_STOP 0
+\ir ../migrations/20261206110000_join_request_starts_at_attempt_one.sql
+\set ON_ERROR_STOP 1
+\set failed :ERROR
+ROLLBACK TO SAVEPOINT g;
+SELECT t.eq(:'failed'::text, 'false', 'GUARD: a BEFORE INSERT trigger that fires before it (yy_probe) does not stop the apply');
+SAVEPOINT g;
+DROP FUNCTION IF EXISTS private_sec.join_request_starts_at_attempt_one() CASCADE;
+ALTER TABLE public.join_requests DISABLE ROW LEVEL SECURITY;
+\set ON_ERROR_STOP 0
+\ir ../migrations/20261206110000_join_request_starts_at_attempt_one.sql
+\set ON_ERROR_STOP 1
+\set failed :ERROR
+ROLLBACK TO SAVEPOINT g;
+SELECT t.eq(:'failed'::text, 'true', 'GUARD: refused when row level security is off');
+SAVEPOINT g;
+DROP FUNCTION IF EXISTS private_sec.join_request_starts_at_attempt_one() CASCADE;
+CREATE POLICY zz_probe ON public.join_requests FOR INSERT TO authenticated WITH CHECK (true);
+\set ON_ERROR_STOP 0
+\ir ../migrations/20261206110000_join_request_starts_at_attempt_one.sql
+\set ON_ERROR_STOP 1
+\set failed :ERROR
+ROLLBACK TO SAVEPOINT g;
+SELECT t.eq(:'failed'::text, 'true', 'GUARD: refused when the table has another write rule');
+SAVEPOINT g;
+DROP FUNCTION IF EXISTS private_sec.join_request_starts_at_attempt_one() CASCADE;
+ALTER POLICY "Players withdraw own join requests" ON public.join_requests
+  USING (player_id = auth.uid() AND status <> 'rejected');
+\set ON_ERROR_STOP 0
+\ir ../migrations/20261206110000_join_request_starts_at_attempt_one.sql
+\set ON_ERROR_STOP 1
+\set failed :ERROR
+ROLLBACK TO SAVEPOINT g;
+SELECT t.eq(:'failed'::text, 'true', 'GUARD: refused when the player''s delete rule changed (the header''s delete paths depend on it)');
+
 ROLLBACK;

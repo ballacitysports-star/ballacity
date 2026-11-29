@@ -6,9 +6,11 @@
 --
 -- WHAT IT CANNOT UNDO: nothing is lost, because the migration stored nothing. After the rollback, a player who writes
 -- their own insert through the API can again start a request at any attempt_count, and a count below 1 widens their
--- resend budget. The register line "Request caps for players not removed" is then open again, and 985's FORCED,
+-- resend budget. The register line "Request caps for players not removed" is then open again, and 983's FORCED,
 -- BUDGET, YOUTH and REMOVED lines fail. Requests already sent keep their count. Say so in the release record. The
--- app copes with either version, because it never sends the column.
+-- app copes with either version, because it never sends the column. What the migration left open stays open either
+-- way: a deleted request starts over (the app's Cancel, or a declined request deleted through the API), so the cap and
+-- the cooldown limit one request, not a player (983's OPEN lines; an owner decision).
 --
 -- It stops, changing nothing, unless all of these hold:
 --   - the function is exactly what 20261206110000 created (md5 below): owned by postgres, not SECURITY DEFINER, with
@@ -17,9 +19,16 @@
 --     does not show), and no other trigger runs the function;
 --   - nothing else depends on the function (pg_depend), and no other function's source names it;
 --   - enforce_join_request_resubmit_rules and validate_join_request are still the definitions the migration checked.
---     A later change to either may count on requests starting at 1.
+--     A later change to either may count on requests starting at 1;
+--   - public.join_requests.attempt_count is still integer NOT NULL DEFAULT 1, as the migration's guard required. A
+--     later change that moved the default (say to 0) may count on this trigger to start API inserts at 1; dropping it
+--     then would start every ordinary app insert (the app never sends the column) at that default.
 -- A later change to any of them needs a person to look first. After dropping, it checks that the trigger and the
--- function are gone and that those two definitions are unchanged, and if not, undoes itself.
+-- function are gone and that those two definitions and the column are unchanged, and if not, undoes itself.
+-- HALF APPLIED. The migration run outside one transaction can stop after the function, without the trigger (its APPLY
+-- note). This rollback refuses that state too, saying so, since it cannot tell it from a later change that dropped the
+-- trigger. If it is the half apply, the function does nothing alone: drop it by hand
+-- (DROP FUNCTION private_sec.join_request_starts_at_attempt_one();). A failed apply leaves no ledger row to delete.
 -- It refuses to run unless the session sets the confirmation first:
 --     SET app.confirm_join_request_attempt_one_rollback = 'yes';
 --     (or PGOPTIONS="-c app.confirm_join_request_attempt_one_rollback=yes")
@@ -72,6 +81,9 @@ BEGIN
     FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace
    WHERE (t.tgname = 'zz_join_request_starts_at_attempt_one' OR t.tgfoid = to_regprocedure(_fn))
      AND NOT t.tgisinternal;
+  IF _got IS NULL THEN
+    RAISE EXCEPTION 'Refusing to run: % exists without the trigger 20261206110000 created (half applied: an apply outside one transaction that stopped after the function, or a later change dropped the trigger). A person needs to look first; for the half apply, drop the function by hand (DROP FUNCTION %;).', _fn, _fn;
+  END IF;
   IF _got IS DISTINCT FROM 'public.join_requests.zz_join_request_starts_at_attempt_one=bad98d65428769178c0364257842c9a1/O' THEN
     RAISE EXCEPTION 'Refusing to run: the trigger 20261206110000 created is not as it left it, enabled, or another trigger runs its function (%). A later change needs a person to look first.', coalesce(_got, 'none');
   END IF;
@@ -99,6 +111,15 @@ BEGIN
     RAISE EXCEPTION 'Refusing to run: public.enforce_join_request_resubmit_rules() or public.validate_join_request() is not the definition 20261206110000 checked (%, expected fdb952aee7902dcfc719ff3728914839,360371fe6b5b898d64af524f45ca563c). A later change may count on requests starting at 1; a person needs to look first.',
       coalesce(_got, 'missing');
   END IF;
+  -- The column the migration's guard required. A moved default may count on the trigger to start API inserts at 1.
+  SELECT format_type(a.atttypid, a.atttypmod) || ':' || a.attnotnull::text || ':' || coalesce(pg_get_expr(d.adbin, d.adrelid), '')
+    INTO _got
+    FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+   WHERE a.attrelid = 'public.join_requests'::regclass AND a.attname = 'attempt_count' AND NOT a.attisdropped;
+  IF _got IS DISTINCT FROM 'integer:true:1' THEN
+    RAISE EXCEPTION 'Refusing to run: public.join_requests.attempt_count is not integer NOT NULL DEFAULT 1 (%), as 20261206110000 required. A later change may count on this trigger to start API inserts at 1; a later change needs a person to look first.',
+      coalesce(_got, 'missing');
+  END IF;
 END
 $guard$;
 
@@ -120,6 +141,13 @@ BEGIN
    WHERE p.oid IN (to_regprocedure('public.enforce_join_request_resubmit_rules()'), to_regprocedure('public.validate_join_request()'));
   IF _got IS DISTINCT FROM 'fdb952aee7902dcfc719ff3728914839,360371fe6b5b898d64af524f45ca563c' THEN
     RAISE EXCEPTION 'Rolled back nothing: the resend and insert checks (kept) changed (%).', coalesce(_got, 'missing');
+  END IF;
+  SELECT format_type(a.atttypid, a.atttypmod) || ':' || a.attnotnull::text || ':' || coalesce(pg_get_expr(d.adbin, d.adrelid), '')
+    INTO _got
+    FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+   WHERE a.attrelid = 'public.join_requests'::regclass AND a.attname = 'attempt_count' AND NOT a.attisdropped;
+  IF _got IS DISTINCT FROM 'integer:true:1' THEN
+    RAISE EXCEPTION 'Rolled back nothing: public.join_requests.attempt_count (kept) is not integer NOT NULL DEFAULT 1 (%).', coalesce(_got, 'missing');
   END IF;
 END
 $check$;
