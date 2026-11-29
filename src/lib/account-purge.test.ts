@@ -79,6 +79,15 @@ describe("purgeUserAccount", () => {
     }
   });
 
+  it("removes the account's own join requests (by player) before it deletes the auth user", async () => {
+    await purgeUserAccount(USER);
+    const requests = log.indexOf(`delete join_requests.player_id=${USER}`);
+    expect(requests).toBeGreaterThanOrEqual(0);
+    expect(requests).toBeLessThan(log.indexOf(`auth.deleteUser ${USER}`));
+    // Only the account's own: never the requests to games it hosts.
+    expect(log).not.toContain(`delete join_requests.host_id=${USER}`);
+  });
+
   it("only ever erases rows belonging to the account it was given", async () => {
     await purgeUserAccount(USER);
     const erasing = log.filter((entry) => entry.startsWith("delete ") || entry.startsWith("auth."));

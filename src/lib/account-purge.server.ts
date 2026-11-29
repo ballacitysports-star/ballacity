@@ -128,6 +128,11 @@ export async function purgeUserAccount(userId: string): Promise<void> {
   await supabaseAdmin.from("notifications").delete().eq("user_id", userId);
   await supabaseAdmin.from("scheduled_notifications").delete().eq("user_id", userId);
   await supabaseAdmin.from("session_activity").delete().eq("user_id", userId);
+  // The account's own join requests. Left behind, an approved one holds a paid
+  // game's place and the host still sees it, with no one to remove. Migration
+  // 20261206100000 makes the step 3 delete cascade to them as well; this covers
+  // a database it has not reached. The host's and guardian's notices stay.
+  await supabaseAdmin.from("join_requests").delete().eq("player_id", userId);
 
   // 2. Delete uploaded media owned by this user.
   for (const bucket of MEDIA_BUCKETS) {
