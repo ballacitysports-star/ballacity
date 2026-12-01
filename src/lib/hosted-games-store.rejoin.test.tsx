@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, renderHook, waitFor } from "@testing-library/react";
 
 /**
@@ -9,12 +9,17 @@ import { act, renderHook, waitFor } from "@testing-library/react";
  * whatever still arrives on the dropped channel: the server sent that under the previous identity's token, so a change
  * to the previous person's private game never reaches the cache, the feed or this browser's saved copy.
  *
- * The realtime client here does what @supabase/realtime-js 2.116 does with tokens (RealtimeClient.setAuth and
- * _performAuth, RealtimeChannel.subscribe): a channel joins with the token the client holds when it subscribes;
- * setAuth(token) applies that token at once; setAuth() reads the token callback and applies the answer only if no
- * setAuth started after it. supabase-js 2.116 hands it the session's token on its own auth listener, which runs before
- * the store's (SupabaseClient._handleTokenChanged): at once on a sign-in, through a read after a sign-out. Its token
- * callback (SupabaseClient._getAccessToken) answers the session's access token, or the publishable key when signed out.
+ * The realtime client here follows what @supabase/realtime-js 2.116 does with tokens (RealtimeClient.setAuth and
+ * _performAuth): setAuth(token) applies that token at once; setAuth() reads the token callback and applies the answer
+ * only if no setAuth started after it, and keeps the token it holds when the read fails. A channel here records the
+ * token the client holds when it subscribes. realtime-js builds the join when it is sent and rewrites an unsent join
+ * with each later token, so a join there can carry a newer token than the one recorded here, never an older one.
+ * removeChannel here takes a channel out of the client's list a microtask later; realtime-js takes an unjoined one out
+ * at once, and a joined one once the server acknowledges its leave (or that times out). The store relies on neither.
+ * supabase-js 2.116 hands the client the session's token on its own auth listener, which runs before the store's
+ * (SupabaseClient._handleTokenChanged): at once on SIGNED_IN, TOKEN_REFRESHED and INITIAL_SESSION, through a read after
+ * SIGNED_OUT, and not on any other event. Its token callback (SupabaseClient._getAccessToken) answers the access token
+ * of the session in storage, or the publishable key when there is none.
  */
 
 type Row = Record<string, unknown>;
@@ -52,11 +57,14 @@ const h = vi.hoisted(() => {
     setAuthArgs: [] as unknown[][],
     holdTokenReads: false,
     heldTokenReads: [] as Held[],
+    /** The next setAuth handed a token throws before taking it. */
+    refuseNextToken: false,
     onAuth: null as null | ((event: string, session: unknown) => void),
     realtime: null as unknown as {
-      accessToken: () => Promise<string | null>;
+      accessToken: (() => Promise<string | null>) | undefined;
       setAuth: (token?: string | null) => Promise<void>;
     },
+    tokenCallback: null as unknown as () => Promise<string | null>,
   };
   // The token callback answers with the session as it stood when the read was made (getSession), whenever it lands.
   const accessToken = () => {
@@ -83,7 +91,16 @@ const h = vi.hoisted(() => {
     if (generation !== state.authGeneration) return;
     state.realtimeToken = next;
   };
-  state.realtime = { accessToken, setAuth };
+  const realtimeSetAuth = (token: string | null = null) => {
+    if (token && state.refuseNextToken) {
+      state.refuseNextToken = false;
+      state.setAuthArgs.push([`refused ${token}`]);
+      throw new Error("setAuth refused the token");
+    }
+    return setAuth(token);
+  };
+  state.realtime = { accessToken, setAuth: realtimeSetAuth };
+  state.tokenCallback = accessToken;
   return state;
 });
 
@@ -160,14 +177,20 @@ vi.mock("@/integrations/supabase/client", () => {
 const KEY = "openrun.hostedGames.v1";
 
 /**
- * An auth event for `userId` (null: signed out). The session changes first; supabase-js's own listener hands the
- * realtime client the new token (at once on a sign-in, through a read on a sign-out), then the store's listener runs.
+ * An auth event for `userId` (null: signed out). The session in storage changes first, unless `stored` is false
+ * (another tab's event, which auth-js's BroadcastChannel handler passes on without storing it); supabase-js's own
+ * listener hands the realtime client the event's token (at once on SIGNED_IN, TOKEN_REFRESHED and INITIAL_SESSION,
+ * through a read on SIGNED_OUT), then the store's listener runs.
  */
-function authEvent(event: string, userId: string | null) {
-  h.session = userId ? `token-${userId}` : null;
+function authEvent(event: string, userId: string | null, stored = true) {
+  if (stored) h.session = userId ? `token-${userId}` : null;
   const session = userId ? { user: { id: userId }, access_token: `token-${userId}` } : null;
   if (event === "SIGNED_OUT") void h.realtime.setAuth();
-  else if (session && h.realtimeToken !== session.access_token)
+  else if (
+    ["SIGNED_IN", "TOKEN_REFRESHED", "INITIAL_SESSION"].includes(event) &&
+    session &&
+    h.realtimeToken !== session.access_token
+  )
     void h.realtime.setAuth(session.access_token);
   h.onAuth!(event, session);
 }
@@ -276,8 +299,14 @@ beforeEach(() => {
   h.setAuthArgs = [];
   h.holdTokenReads = false;
   h.heldTokenReads = [];
+  h.refuseNextToken = false;
   h.onAuth = null;
+  h.realtime.accessToken = h.tokenCallback;
   localStorage.clear();
+});
+
+afterEach(() => {
+  vi.useRealTimers();
 });
 
 describe("hosted games store: a change of identity drops the realtime channel", () => {
@@ -427,16 +456,105 @@ describe("hosted games store: a change of identity drops the realtime channel", 
     expect(h.setAuthArgs).not.toContainEqual([KEY_ANON]);
   });
 
-  it("still joins the fresh channel when reading the token fails", async () => {
+  it("does not join while reading the token fails, also when the client still holds user-a's token", async () => {
     await signedInAsA();
     h.holdTokenReads = true;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    act(() => authEvent("SIGNED_OUT", null));
+    const next = h.channels[1]!;
+    // Both reads fail: supabase-js's own (realtime-js keeps user-a's token) and the store's.
+    await act(async () => {
+      h.heldTokenReads[0]!.reject(new Error("storage"));
+      h.heldTokenReads[1]!.reject(new Error("storage"));
+    });
+    expect(h.realtimeToken).toBe("token-user-a");
+    expect(next.subscribed).toBe(0);
+    // It reads again after a second, then after two more, and joins once a read answers: with the publishable key.
+    await act(async () => vi.advanceTimersByTimeAsync(999));
+    expect(h.heldTokenReads).toHaveLength(2);
+    await act(async () => vi.advanceTimersByTimeAsync(1));
+    expect(h.heldTokenReads).toHaveLength(3);
+    await act(async () => h.heldTokenReads[2]!.reject(new Error("storage")));
+    await act(async () => vi.advanceTimersByTimeAsync(1_999));
+    expect(h.heldTokenReads).toHaveLength(3);
+    expect(next.subscribed).toBe(0);
+    await act(async () => vi.advanceTimersByTimeAsync(1));
+    expect(h.heldTokenReads).toHaveLength(4);
+    await act(async () => h.heldTokenReads[3]!.resolve());
+    expect(next).toMatchObject({ subscribed: 1, joinedWith: KEY_ANON, removed: 0 });
+    // supabase-js's sign-out read, then the one the store handed over; the store hands nothing over on a failed read.
+    expect(h.setAuthArgs).toEqual([["token-user-a"], [], [KEY_ANON]]);
+    expect(h.log.filter((l) => l.startsWith("subscribe"))).toEqual([
+      "subscribe hosted_games:all",
+      "subscribe hosted_games:all:2",
+    ]);
+  });
+
+  it("does not join when handing the token to the client throws; it reads again and joins", async () => {
+    await signedInAsA();
+    h.holdTokenReads = true;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    act(() => authEvent("SIGNED_OUT", null));
+    await act(async () => h.heldTokenReads[0]!.resolve());
+    h.refuseNextToken = true;
+    await act(async () => h.heldTokenReads[1]!.resolve());
+    const next = h.channels[1]!;
+    expect(next.subscribed).toBe(0);
+    await act(async () => vi.advanceTimersByTimeAsync(1_000));
+    expect(h.heldTokenReads).toHaveLength(3);
+    await act(async () => h.heldTokenReads[2]!.resolve());
+    expect(next).toMatchObject({ subscribed: 1, joinedWith: KEY_ANON });
+    expect(h.setAuthArgs).toEqual([["token-user-a"], [], [`refused ${KEY_ANON}`], [KEY_ANON]]);
+  });
+
+  it("waits at most 30 seconds between reads of the token", async () => {
+    await signedInAsA();
+    h.holdTokenReads = true;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    act(() => authEvent("SIGNED_OUT", null));
+    await act(async () => h.heldTokenReads[0]!.resolve());
+    // Reads at 1, 2, 4, 8 and 16 seconds after each failure, then every 30.
+    for (const wait of [1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000]) {
+      const reads = h.heldTokenReads.length;
+      await act(async () => h.heldTokenReads.at(-1)!.reject(new Error("storage")));
+      await act(async () => vi.advanceTimersByTimeAsync(wait - 1));
+      expect(h.heldTokenReads).toHaveLength(reads);
+      await act(async () => vi.advanceTimersByTimeAsync(1));
+      expect(h.heldTokenReads).toHaveLength(reads + 1);
+    }
+    expect(h.channels[1]!.subscribed).toBe(0);
+  });
+
+  it.each([
+    ["the page unloads", () => window.dispatchEvent(new Event("beforeunload")), 2],
+    // user-b's sign-in: the client takes user-b's token at once, and the store's read for the fresh channel answers.
+    ["a later change of identity drops the channel", () => authEvent("SIGNED_IN", "user-b"), 3],
+  ])("stops reading the token for a channel once %s", async (_kind, drop, reads) => {
+    await signedInAsA();
+    h.holdTokenReads = true;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     act(() => authEvent("SIGNED_OUT", null));
     await act(async () => {
       h.heldTokenReads[0]!.resolve();
-      h.heldTokenReads[1]!.reject(new Error("offline"));
+      h.heldTokenReads[1]!.reject(new Error("storage"));
     });
-    // It joins with what the client holds: supabase-js's own read has put the publishable key there.
-    expect(h.channels[1]).toMatchObject({ subscribed: 1, joinedWith: KEY_ANON });
+    act(() => {
+      drop();
+    });
+    await act(async () => h.heldTokenReads.slice(2).forEach((held) => held.resolve()));
+    await act(async () => vi.advanceTimersByTimeAsync(60_000));
+    expect(h.heldTokenReads).toHaveLength(reads);
+    expect(h.channels[1]).toMatchObject({ subscribed: 0, removed: 1 });
+    expect(h.setAuthArgs.filter((args) => args[0] === KEY_ANON)).toEqual([]);
+  });
+
+  it("a client with no token callback joins with the token it holds, and the store hands it none", async () => {
+    await signedInAsA();
+    h.realtime.accessToken = undefined;
+    act(() => authEvent("SIGNED_IN", "user-b"));
+    const next = await joinedChannel(2);
+    expect(next.joinedWith).toBe("token-user-b");
+    expect(h.setAuthArgs).toEqual([["token-user-a"], ["token-user-b"]]);
   });
 
   it("leaks no channel across repeated switches, also while a join waits for the token", async () => {
@@ -600,15 +718,118 @@ describe("hosted games store: a change of identity drops the realtime channel", 
 
   it("keeps the channel when the identity did not change", async () => {
     await mount();
-    // The first event, a SIGNED_IN re-emitted for the same user, a token refresh and a USER_UPDATED are no change.
+    // The first events (nothing seen yet), a SIGNED_IN re-emitted for the same user, a token refresh, a password
+    // recovery and a USER_UPDATED for the same user are no change.
+    act(() => authEvent("TOKEN_REFRESHED", "user-a"));
     act(() => authEvent("SIGNED_IN", "user-a"));
     act(() => authEvent("SIGNED_IN", "user-a"));
     act(() => authEvent("TOKEN_REFRESHED", "user-a"));
+    act(() => authEvent("PASSWORD_RECOVERY", "user-a"));
     act(() => authEvent("USER_UPDATED", "user-a"));
     await act(async () => undefined);
     expect(h.channels).toHaveLength(1);
     expect(h.channels[0]).toMatchObject({ subscribed: 1, removed: 0 });
     expect(h.setAuthArgs).toEqual([["token-user-a"]]);
     expect(h.log).toEqual(["subscribe hosted_games:all"]);
+    // The first load, the reload on the first SIGNED_IN (nothing seen before it) and the one on USER_UPDATED.
+    expect(h.listReads).toHaveLength(3);
+  });
+});
+
+/** Signed out, the first load answered with a public game, the channel joined with the publishable key. */
+async function signedOut() {
+  const mounted = await mount();
+  act(() => authEvent("INITIAL_SESSION", null));
+  // realtime-js reads the token when its socket opens: the publishable key.
+  await act(async () => h.realtime.setAuth());
+  await answerList(0, [row("g2", 1)]);
+  const first = h.channels[0]!;
+  act(() => first.onStatus!("SUBSCRIBED"));
+  await waitFor(() => expect(h.listReads).toHaveLength(2));
+  await answerList(1, [row("g2", 1)]);
+  expect(mounted.ids()).toEqual(["g2"]);
+  expect(h.realtimeToken).toBe(KEY_ANON);
+  return { ...mounted, first };
+}
+
+// The guardian hosts it: only the guardian's token can read it, and only that token gets its changes.
+const guardianGame = (id: string, joined: number) =>
+  row(id, joined, { is_private: true, host_id: "guardian-g" });
+
+describe("hosted games store: an event naming another user is a change of identity, whatever the event", () => {
+  it("from signed out, a TOKEN_REFRESHED for a guardian (setSession with an expired token) never lands their games after the sign-out", async () => {
+    // use-auth's signOut revokes a parked guardian session: setSession with it, then signOut. An expired access token
+    // is refreshed first, so supabase-js emits TOKEN_REFRESHED and no SIGNED_IN, and moves the channel to that token.
+    const { ids, first } = await signedOut();
+    act(() => authEvent("TOKEN_REFRESHED", "guardian-g"));
+    // The server sends the old channel the guardian's change under the token supabase-js moved it to: dropped.
+    act(() => first.onChange!(update(guardianGame("gG", 2))));
+    expect(ids()).toEqual(["g2"]);
+    expect(savedIds()).toEqual(["g2"]);
+    expect(first.removed).toBe(1);
+    const next = await joinedChannel(2);
+    expect(next).toMatchObject({ topic: "hosted_games:all:2", joinedWith: "token-guardian-g" });
+    // While the guardian's session is the one this tab holds, the store reads as the guardian.
+    await answerList(h.listReads.length - 1, [guardianGame("gG", 2), row("g2", 1)]);
+    expect(ids()).toEqual(["gG", "g2"]);
+    // The sign-out forgets the guardian's games at once, a change still sent under the guardian's token lands
+    // nowhere, and a failed signed-out read leaves none of them.
+    act(() => authEvent("SIGNED_OUT", null));
+    expect(ids()).toEqual([]);
+    expect(savedIds()).toEqual([]);
+    act(() => next.onChange!(update(guardianGame("gG", 3))));
+    await act(async () =>
+      h.listReads.at(-1)!.resolve({ data: null, error: { message: "offline" } }),
+    );
+    expect(ids()).toEqual([]);
+    expect(savedIds()).toEqual([]);
+    expect(localStorage.getItem(KEY) ?? "").not.toContain("gG");
+    expect(await joinedChannel(3)).toMatchObject({ joinedWith: KEY_ANON, removed: 0 });
+  });
+
+  it.each(["TOKEN_REFRESHED", "PASSWORD_RECOVERY", "MFA_CHALLENGE_VERIFIED"])(
+    "a %s for another user forgets user-a's games and joins a fresh channel as that user",
+    async (event) => {
+      const { ids, hook, first } = await signedInAsA();
+      act(() => authEvent(event, "user-b"));
+      expect(ids()).toEqual([]);
+      expect(savedIds()).toEqual([]);
+      expect(hook.result.current.g1).toBeUndefined();
+      expect(first.removed).toBe(1);
+      // Nothing on the old channel applies, sent under user-a's token or under user-b's.
+      act(() => first.onChange!(update(privateGame("g1", 3))));
+      act(() => first.onChange!(insert(row("gB", 0, { is_private: true, host_id: "user-b" }))));
+      expect(ids()).toEqual([]);
+      expect(savedIds()).toEqual([]);
+      // The store hands the client user-b's session token, also where supabase-js did not move it.
+      const next = await joinedChannel(2);
+      expect(next.joinedWith).toBe("token-user-b");
+      expect(h.realtimeToken).toBe("token-user-b");
+      await answerList(h.listReads.length - 1, [row("g2", 1)]);
+      expect(ids()).toEqual(["g2"]);
+    },
+  );
+
+  it("another tab's TOKEN_REFRESHED for user-a arriving after this tab signed out never lands user-a's games", async () => {
+    const { ids } = await signedInAsA();
+    act(() => authEvent("SIGNED_OUT", null));
+    const signedOutChannel = await joinedChannel(2);
+    expect(signedOutChannel.joinedWith).toBe(KEY_ANON);
+    await answerList(h.listReads.length - 1, [row("g2", 1)]);
+    expect(ids()).toEqual(["g2"]);
+    // auth-js passes another tab's event on unchanged and without storing it; supabase-js moves the channel to its token.
+    act(() => authEvent("TOKEN_REFRESHED", "user-a", false));
+    act(() => signedOutChannel.onChange!(update(privateGame("g1", 9))));
+    expect(ids()).toEqual(["g2"]);
+    expect(savedIds()).toEqual(["g2"]);
+    expect(signedOutChannel.removed).toBe(1);
+    // The fresh channel joins as the session this tab holds, signed out: the store puts the publishable key back at
+    // once instead of leaving user-a's token on the client until realtime-js's heartbeat reads the session again.
+    const next = await joinedChannel(3);
+    expect(next.joinedWith).toBe(KEY_ANON);
+    expect(h.realtimeToken).toBe(KEY_ANON);
+    await answerList(h.listReads.length - 1, [row("g2", 1)]);
+    expect(ids()).toEqual(["g2"]);
+    expect(savedIds()).toEqual(["g2"]);
   });
 });

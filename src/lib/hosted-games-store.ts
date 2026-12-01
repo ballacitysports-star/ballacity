@@ -527,12 +527,18 @@ function ensureRealtime() {
 /**
  * The token the realtime client is to carry for the session supabase-js holds now: the signed-in user's access token,
  * or the project's publishable key when signed out. It is what supabase-js's own token callback for realtime answers
- * (`accessToken`, which realtime-js also reads on its heartbeat); null when the client has none.
+ * (`accessToken`, which realtime-js also reads on its heartbeat); null when the client has no such callback, so the
+ * token it holds is all there is. supabase-js 2.116 always sets one.
  */
 async function realtimeTokenNow(): Promise<string | null> {
-  const read = supabase.realtime.accessToken;
+  const read = supabase.realtime?.accessToken;
   return read ? await read() : null;
 }
+
+// After a failed read of the session's token, the fresh channel tries again after this long, doubling on each failure
+// up to TOKEN_RETRY_MAX_MS, for as long as it is still the store's channel (joinAsCurrentSession).
+const TOKEN_RETRY_MS = 1_000;
+const TOKEN_RETRY_MAX_MS = 30_000;
 
 /**
  * On a change of identity (startNewIdentity), drop the channel joined as the previous identity and join a fresh one as
@@ -557,28 +563,32 @@ function rejoinChannel() {
  * the token itself and hands it to the client (setAuth with a token, applied at once), then joins. A read that answers
  * once a later change of identity, or the page unloading, has dropped the channel hands nothing over and joins nothing:
  * that change's own read does. The join's SUBSCRIBED catches up with a full read as the new identity (resync).
+ *
+ * It fails closed: when the read fails (or handing the token over throws), the channel does not join, since the client
+ * may still hold the previous identity's token (realtime-js keeps the token it holds when its own read fails, and
+ * supabase-js's read after a sign-out is the same read). It reads again after TOKEN_RETRY_MS, doubling up to
+ * TOKEN_RETRY_MAX_MS, and joins once a read answers, for as long as the channel is still the store's.
  */
 function joinAsCurrentSession() {
   const join = openChannel();
   const channel = realtimeChannel;
-  void (async () => {
-    let token: string | null = null;
-    try {
-      token = await realtimeTokenNow();
-    } catch {
-      /* join with the token the client holds: its heartbeat reads the session again and sends its channels a newer one */
-    }
+  let failures = 0;
+  const attempt = async () => {
     // A later change of identity, or the page unloading, dropped this channel before it joined.
     if (realtimeChannel !== channel) return;
-    if (token) {
-      try {
-        void Promise.resolve(supabase.realtime.setAuth(token)).catch(() => undefined);
-      } catch {
-        /* join with the token the client holds, as above */
-      }
+    try {
+      const token = await realtimeTokenNow();
+      if (realtimeChannel !== channel) return;
+      if (token) void Promise.resolve(supabase.realtime.setAuth(token)).catch(() => undefined);
+    } catch {
+      const wait = Math.min(TOKEN_RETRY_MAX_MS, TOKEN_RETRY_MS * 2 ** failures);
+      failures += 1;
+      setTimeout(() => void attempt(), wait);
+      return;
     }
     join();
-  })();
+  };
+  void attempt();
 }
 
 /**
@@ -623,7 +633,17 @@ if (typeof window !== "undefined") {
   let seenIdentity: SeenIdentity = undefined;
   supabase.auth.onAuthStateChange((event, session) => {
     const before = seenIdentity;
-    const step = trackIdentity(seenIdentity, event, session);
+    let step = trackIdentity(seenIdentity, event, session);
+    // An event whose session names another user than the one seen is a change of identity here, whatever the event.
+    // trackIdentity counts only SIGNED_IN, USER_UPDATED and SIGNED_OUT, but supabase-js moves the realtime client to
+    // the token of a TOKEN_REFRESHED too (SupabaseClient._handleTokenChanged), and reads go out as the session it
+    // holds: setSession with an expired token (a parked guardian session restored to revoke it, or to switch back)
+    // emits only TOKEN_REFRESHED, and another tab's TOKEN_REFRESHED reaches this one also after it signed out. Without
+    // this the channel would stay joined and carry that user's changes into this identity's cache (rejoinChannel).
+    const named = session?.user?.id;
+    if (before !== undefined && named !== undefined && named !== before) {
+      step = { changed: true, seen: named };
+    }
     seenIdentity = step.seen;
     if (!step.changed) return;
     // Another user id, or signed in to signed out or back. Not the first event this listener sees (nothing seen yet):
