@@ -51,6 +51,10 @@ function byIdRowSentAfter(id: string, sentAt: number): boolean {
 // sent as, so a read sent before a change never applies after it (startNewIdentity). The realtime channel is joined as
 // one identity too: a change or a status on a channel opened before a change never applies after it (rejoinChannel).
 let identity = 0;
+// While the store reads which session this tab holds for the identity it reads as now (after an auth event naming a
+// user it may not hold: the auth handler below), that read's answer, failed or not; null otherwise. Every change of
+// identity clears it (startNewIdentity). The identity's full read and its channel's token read wait for it.
+let heldSessionRead: Promise<void> | null = null;
 
 /** Where the first load from the database stands, so a screen can say so. */
 export type HostedGamesLoad = "loading" | "ready" | "error";
@@ -394,6 +398,9 @@ function ensureDbHydrated() {
   if (dbHydrated || typeof window === "undefined") return;
   if (dbHydratePromise) return;
   if (Date.now() < retryNotBefore) return;
+  // While the store reads which session this tab holds, the full read waits for it and then goes as that session
+  // (startNewIdentity's `heldSession`).
+  if (heldSessionRead) return;
   // An earlier load can still be out (an auth change, or retryHostedGames, sends another without waiting for it). Its
   // answer, if it comes, is used like any other; its failure says nothing about the newer load, so only the newest one
   // reports one, and not once an earlier one has loaded the store. A load sent as an identity the store has since left
@@ -576,6 +583,13 @@ function joinAsCurrentSession() {
   const attempt = async () => {
     // A later change of identity, or the page unloading, dropped this channel before it joined.
     if (realtimeChannel !== channel) return;
+    // While the store reads which session this tab holds, the token is read once that read has answered, so the join
+    // goes out as that session or a later one (startNewIdentity's `heldSession`).
+    const heldSession = heldSessionRead;
+    if (heldSession) {
+      await heldSession;
+      if (realtimeChannel !== channel) return;
+    }
     try {
       const token = await realtimeTokenNow();
       if (realtimeChannel !== channel) return;
@@ -600,14 +614,35 @@ function joinAsCurrentSession() {
  * at once, and none counts as read by id any more (useHostedGameJoined); only games hosted on this device that no
  * account holds yet stay, as a full read keeps them. Nothing else can then write that identity's games back into the
  * saved copy, also from another tab that a reset in this one cleared it for, nor leave them there if the new read
- * fails. The store reports loading until the new identity's full read, sent at once, answers. From signed out nothing
- * is dropped: those reads only ever showed the games anyone may list. The send numbers of rows read by id stay: every
- * read sent from now on is newer than all of them. The realtime channel is dropped and a fresh one joined as the new
- * session (rejoinChannel): a change that arrives on the old one, also one the server sent before the change, is
- * ignored, from signed out too.
+ * fails. The store reports loading until the new identity's full read answers (sent at once, or with `heldSession` once
+ * that read has answered). From signed out nothing is dropped: those reads only ever showed the games anyone may list.
+ * The send numbers of rows read by id stay: every read sent from now on is newer than all of them. The realtime channel
+ * is dropped and a fresh one joined as the new session (rejoinChannel): a change that arrives on the old one, also one
+ * the server sent before the change, is ignored, from signed out too.
+ *
+ * With `heldSession` (an auth event named a user this tab may not hold: the auth handler below), the new identity's
+ * full read and the fresh channel's token read wait until that read of the session this tab holds has answered or
+ * failed, so both go out as the session it saw or a later one (whose own auth event the store then sees as a change).
+ * The fresh channel is opened at once, so the page unloading or a later change still drops it before it joins.
+ * Returns the new identity's number.
  */
-function startNewIdentity(forgetGames: boolean) {
+function startNewIdentity(forgetGames: boolean, heldSession?: Promise<unknown>): number {
   identity += 1;
+  const now = identity;
+  heldSessionRead = null;
+  if (heldSession) {
+    const answered = heldSession.then(
+      () => undefined,
+      () => undefined,
+    );
+    heldSessionRead = answered;
+    // A read that answers after a later change of identity lets nothing go: that change cleared it, or set its own.
+    void answered.then(() => {
+      if (identity !== now) return;
+      heldSessionRead = null;
+      ensureDbHydrated();
+    });
+  }
   // The previous identity's failed load says nothing about this one's: its pause does not hold this load back.
   retryNotBefore = 0;
   dbHydrated = false;
@@ -624,7 +659,21 @@ function startNewIdentity(forgetGames: boolean) {
   }
   rejoinChannel();
   ensureDbHydrated();
+  return now;
 }
+
+/** The user whose session this tab holds now (auth-js reads it from storage), or null when it holds none. */
+async function readHeldUser(): Promise<string | null> {
+  const { data, error } = await supabase.auth.getSession();
+  if (error) throw error;
+  return data.session?.user?.id ?? null;
+}
+
+// What the auth handler below has seen while it does not know whose session this tab holds: after an event naming a
+// user it may not hold, until its read of the session answers, and for good when that read fails. It is no user id
+// (Supabase's are UUIDs) and not null (signed out), so the next event naming any user, or a sign-out, is a change from
+// it (trackIdentity), and that change forgets the games read meanwhile.
+const HELD_SESSION_UNKNOWN = "held-session-unknown";
 
 // Re-hydrate when auth state changes so newly signed-in users pull DB rows.
 // A SIGNED_IN for the user already loaded (re-emitted whenever any tab opens
@@ -633,16 +682,30 @@ if (typeof window !== "undefined") {
   let seenIdentity: SeenIdentity = undefined;
   supabase.auth.onAuthStateChange((event, session) => {
     const before = seenIdentity;
-    let step = trackIdentity(seenIdentity, event, session);
+    const step = trackIdentity(seenIdentity, event, session);
     // An event whose session names another user than the one seen is a change of identity here, whatever the event.
     // trackIdentity counts only SIGNED_IN, USER_UPDATED and SIGNED_OUT, but supabase-js moves the realtime client to
     // the token of a TOKEN_REFRESHED too (SupabaseClient._handleTokenChanged), and reads go out as the session it
     // holds: setSession with an expired token (a parked guardian session restored to revoke it, or to switch back)
     // emits only TOKEN_REFRESHED, and another tab's TOKEN_REFRESHED reaches this one also after it signed out. Without
     // this the channel would stay joined and carry that user's changes into this identity's cache (rejoinChannel).
+    // Such an event does not say that this tab holds that user's session: auth-js passes another tab's events on
+    // without storing them, so one that tab stored before this one signed out (or switched) arrives naming a session
+    // this tab no longer holds. So the store does not take the event's user as the one it reads as: it reads the
+    // session this tab holds first, and remembers that user (or signed out) once the read answers. The new identity's
+    // full read and the fresh channel's join go out after that read (startNewIdentity). Until then, and for good if it
+    // fails, it has seen no one (HELD_SESSION_UNKNOWN). Taking the event's user instead made a later real change to
+    // that user no change: no reload and no rejoin on a sign-in, and the games read meanwhile, another user's
+    // private ones included, kept in the cache, the feed and the saved copy.
     const named = session?.user?.id;
-    if (before !== undefined && named !== undefined && named !== before) {
-      step = { changed: true, seen: named };
+    if (!step.changed && before !== undefined && named !== undefined && named !== before) {
+      seenIdentity = HELD_SESSION_UNKNOWN;
+      let readFor = 0;
+      const heldUser = readHeldUser().then((user) => {
+        if (identity === readFor) seenIdentity = user;
+      });
+      readFor = startNewIdentity(before !== null, heldUser);
+      return;
     }
     seenIdentity = step.seen;
     if (!step.changed) return;

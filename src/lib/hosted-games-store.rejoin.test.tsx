@@ -19,7 +19,8 @@ import { act, renderHook, waitFor } from "@testing-library/react";
  * supabase-js 2.116 hands the client the session's token on its own auth listener, which runs before the store's
  * (SupabaseClient._handleTokenChanged): at once on SIGNED_IN, TOKEN_REFRESHED and INITIAL_SESSION, through a read after
  * SIGNED_OUT, and not on any other event. Its token callback (SupabaseClient._getAccessToken) answers the access token
- * of the session in storage, or the publishable key when there is none.
+ * of the session in storage, or the publishable key when there is none. auth-js's getSession answers the session in
+ * storage too (it reads storage on every call): here, as it stood when the read was made, whenever it lands.
  */
 
 type Row = Record<string, unknown>;
@@ -39,6 +40,8 @@ type Channel = {
   gone: boolean;
 };
 type Held = { resolve: () => void; reject: (e: unknown) => void };
+/** A held getSession: `answerError` answers as auth-js does when refreshing the stored session failed. */
+type HeldSession = Held & { answerError: () => void };
 
 const KEY_ANON = "publishable-key";
 
@@ -59,6 +62,8 @@ const h = vi.hoisted(() => {
     heldTokenReads: [] as Held[],
     /** The next setAuth handed a token throws before taking it. */
     refuseNextToken: false,
+    holdSessionReads: false,
+    heldSessionReads: [] as HeldSession[],
     onAuth: null as null | ((event: string, session: unknown) => void),
     realtime: null as unknown as {
       accessToken: (() => Promise<string | null>) | undefined;
@@ -168,6 +173,24 @@ vi.mock("@/integrations/supabase/client", () => {
         onAuthStateChange: (cb: (event: string, session: unknown) => void) => {
           h.onAuth = cb;
           return { data: { subscription: { unsubscribe() {} } } };
+        },
+        getSession: () => {
+          const token = h.session;
+          h.log.push("read session");
+          const held = token
+            ? { user: { id: token.slice("token-".length) }, access_token: token }
+            : null;
+          const answer = { data: { session: held }, error: null };
+          const failed = { data: { session: null }, error: { message: "refresh failed" } };
+          return new Promise((resolve, reject) => {
+            if (h.holdSessionReads)
+              h.heldSessionReads.push({
+                resolve: () => resolve(answer),
+                reject,
+                answerError: () => resolve(failed),
+              });
+            else resolve(answer);
+          });
         },
       },
     },
@@ -300,6 +323,8 @@ beforeEach(() => {
   h.holdTokenReads = false;
   h.heldTokenReads = [];
   h.refuseNextToken = false;
+  h.holdSessionReads = false;
+  h.heldSessionReads = [];
   h.onAuth = null;
   h.realtime.accessToken = h.tokenCallback;
   localStorage.clear();
@@ -831,5 +856,253 @@ describe("hosted games store: an event naming another user is a change of identi
     await answerList(h.listReads.length - 1, [row("g2", 1)]);
     expect(ids()).toEqual(["g2"]);
     expect(savedIds()).toEqual(["g2"]);
+  });
+});
+
+// user-b hosts it: only user-b's token can read it, and only that token gets its changes.
+const userBGame = (id: string, joined: number) =>
+  row(id, joined, { is_private: true, host_id: "user-b" });
+
+/** user-a, then user-b signed in, user-b's load answered with user-b's private game and a public one. */
+async function switchedToB() {
+  const mounted = await signedInAsA();
+  act(() => authEvent("SIGNED_IN", "user-b"));
+  const channel = await joinedChannel(2);
+  await answerList(h.listReads.length - 1, [userBGame("gB", 1), row("g2", 1)]);
+  expect(mounted.ids()).toEqual(["gB", "g2"]);
+  return { ...mounted, channel };
+}
+
+/**
+ * user-b signed in, then another tab's TOKEN_REFRESHED for user-a that this tab does not hold (auth-js passes it on
+ * without storing it): the store rejoins and reloads as user-b, the session this tab holds.
+ */
+async function staleEventWhileHoldingB() {
+  const mounted = await switchedToB();
+  act(() => authEvent("TOKEN_REFRESHED", "user-a", false));
+  const channel = await joinedChannel(3);
+  expect(channel.joinedWith).toBe("token-user-b");
+  expect(h.realtimeToken).toBe("token-user-b");
+  await answerList(h.listReads.length - 1, [userBGame("gB", 1), row("g2", 1)]);
+  expect(mounted.ids()).toEqual(["gB", "g2"]);
+  return { ...mounted, channel };
+}
+
+describe("hosted games store: it reads as the session this tab holds, not as the user an event names", () => {
+  it("after a sign-out, a late TOKEN_REFRESHED for user-a this tab does not hold leaves a sign-in as user-a reloading and rejoining", async () => {
+    const { ids } = await signedInAsA();
+    act(() => authEvent("SIGNED_OUT", null));
+    await joinedChannel(2);
+    await answerList(h.listReads.length - 1, [row("g2", 1)]);
+    act(() => authEvent("TOKEN_REFRESHED", "user-a", false));
+    const signedOut = await joinedChannel(3);
+    expect(signedOut.joinedWith).toBe(KEY_ANON);
+    await answerList(h.listReads.length - 1, [row("g2", 1)]);
+    expect(ids()).toEqual(["g2"]);
+    // user-a signs in (in this tab, or in another one: both store the session this tab reads): a change of identity.
+    const sent = h.listReads.length;
+    act(() => authEvent("SIGNED_IN", "user-a"));
+    expect(h.listReads).toHaveLength(sent + 1);
+    expect(signedOut.removed).toBe(1);
+    expect(await joinedChannel(4)).toMatchObject({ joinedWith: "token-user-a", removed: 0 });
+    await answerList(sent, [privateGame("g1", 2), row("g2", 1)]);
+    expect(ids()).toEqual(["g1", "g2"]);
+  });
+
+  it("holding user-b, a TOKEN_REFRESHED for user-a this tab does not hold rejoins as user-b, and user-b's own next refresh changes nothing", async () => {
+    const { ids, channel } = await staleEventWhileHoldingB();
+    const sent = h.listReads.length;
+    act(() => authEvent("TOKEN_REFRESHED", "user-b"));
+    await act(async () => undefined);
+    expect(ids()).toEqual(["gB", "g2"]);
+    expect(h.listReads).toHaveLength(sent);
+    expect(h.channels).toHaveLength(3);
+    expect(channel.removed).toBe(0);
+  });
+
+  it("holding user-b, a TOKEN_REFRESHED for user-a this tab does not hold, then a sign-in as user-a: none of user-b's games stays", async () => {
+    const { ids, channel } = await staleEventWhileHoldingB();
+    act(() => authEvent("SIGNED_IN", "user-a"));
+    expect(ids()).toEqual([]);
+    expect(savedIds()).toEqual([]);
+    expect(channel.removed).toBe(1);
+    // user-b's change still arriving on the channel joined as user-b lands nowhere.
+    act(() => channel.onChange!(update(userBGame("gB", 2))));
+    expect(ids()).toEqual([]);
+    expect(await joinedChannel(4)).toMatchObject({ joinedWith: "token-user-a" });
+    await answerList(h.listReads.length - 1, [privateGame("g1", 2), row("g2", 1)]);
+    expect(ids()).toEqual(["g1", "g2"]);
+    expect(savedIds()).toEqual(["g1", "g2"]);
+    expect(localStorage.getItem(KEY) ?? "").not.toContain("gB");
+  });
+
+  it("the new identity's full read and the fresh channel's join wait for the read of the session this tab holds", async () => {
+    const { store, ids, first } = await signedInAsA();
+    h.holdSessionReads = true;
+    const sent = h.listReads.length;
+    act(() => authEvent("TOKEN_REFRESHED", "user-b"));
+    // user-a's games and channel go at once; nothing goes out as anyone until the store knows whose session it holds.
+    expect(ids()).toEqual([]);
+    expect(first.removed).toBe(1);
+    expect(h.heldSessionReads).toHaveLength(1);
+    act(() => store.retryHostedGames());
+    await act(async () => undefined);
+    expect(h.listReads).toHaveLength(sent);
+    expect(h.channels).toHaveLength(2);
+    expect(h.channels[1]!.subscribed).toBe(0);
+    // The read of the session goes out first, before the old channel leaves.
+    expect(h.log).toEqual([
+      "subscribe hosted_games:all",
+      "read session",
+      "remove hosted_games:all",
+    ]);
+    await act(async () => h.heldSessionReads[0]!.resolve());
+    expect(h.listReads).toHaveLength(sent + 1);
+    expect(await joinedChannel(2)).toMatchObject({ joinedWith: "token-user-b", removed: 0 });
+    expect(h.log.slice(3)).toEqual(["read token", "subscribe hosted_games:all:2"]);
+    await answerList(sent, [userBGame("gB", 1), row("g2", 1)]);
+    expect(ids()).toEqual(["gB", "g2"]);
+  });
+
+  it("the page unloading while the read of the session is out leaves the fresh channel unjoined, and reads no token", async () => {
+    await signedInAsA();
+    h.holdSessionReads = true;
+    act(() => authEvent("TOKEN_REFRESHED", "user-b"));
+    act(() => {
+      window.dispatchEvent(new Event("beforeunload"));
+    });
+    expect(h.channels[1]!.removed).toBe(1);
+    await act(async () => h.heldSessionReads[0]!.resolve());
+    await act(async () => undefined);
+    expect(h.channels[1]!.subscribed).toBe(0);
+    expect(h.log).not.toContain("read token");
+    expect(h.setAuthArgs).toEqual([["token-user-a"], ["token-user-b"]]);
+  });
+
+  it("a second event naming a user while the first read of the session is out waits for its own read", async () => {
+    const { ids } = await signedInAsA();
+    h.holdSessionReads = true;
+    const sent = h.listReads.length;
+    act(() => authEvent("TOKEN_REFRESHED", "user-b"));
+    act(() => authEvent("TOKEN_REFRESHED", "user-c"));
+    expect(h.heldSessionReads).toHaveLength(2);
+    expect(h.channels[1]!.removed).toBe(1);
+    // The first read answers for an identity the store has left: nothing goes out yet.
+    await act(async () => h.heldSessionReads[0]!.resolve());
+    await act(async () => undefined);
+    expect(h.listReads).toHaveLength(sent);
+    expect(h.channels[2]!.subscribed).toBe(0);
+    await act(async () => h.heldSessionReads[1]!.resolve());
+    expect(h.listReads).toHaveLength(sent + 1);
+    expect(await joinedChannel(3)).toMatchObject({ joinedWith: "token-user-c" });
+    await answerList(sent, [row("g2", 1)]);
+    // The second read answered user-c, so user-c's next refresh is no change.
+    act(() => authEvent("TOKEN_REFRESHED", "user-c"));
+    await act(async () => undefined);
+    expect(h.channels).toHaveLength(3);
+    expect(ids()).toEqual(["g2"]);
+  });
+
+  it("a first channel opened while the read of the session is out waits for it too", async () => {
+    vi.resetModules();
+    const store = await import("./hosted-games-store");
+    act(() => authEvent("INITIAL_SESSION", "user-a"));
+    h.holdSessionReads = true;
+    act(() => authEvent("TOKEN_REFRESHED", "user-b"));
+    renderHook(() => store.useHostedGames());
+    await act(async () => undefined);
+    expect(h.channels.map((c) => [c.topic, c.subscribed])).toEqual([["hosted_games:all", 0]]);
+    expect(h.listReads).toHaveLength(0);
+    await act(async () => h.heldSessionReads[0]!.resolve());
+    await joinedChannel(1);
+    expect(h.channels.map((c) => [c.topic, c.subscribed, c.joinedWith])).toEqual([
+      ["hosted_games:all", 1, "token-user-b"],
+    ]);
+    expect(h.listReads).toHaveLength(1);
+  });
+
+  const failures: [string, (held: HeldSession) => void][] = [
+    ["fails", (held) => held.reject(new Error("storage"))],
+    ["answers an error", (held) => held.answerError()],
+  ];
+
+  it.each(failures)(
+    "when the read of the session %s, it still reads and joins, and a sign-in, also back as user-a, forgets what it read",
+    async (_kind, fail) => {
+      const { ids } = await signedInAsA();
+      h.holdSessionReads = true;
+      act(() => authEvent("TOKEN_REFRESHED", "user-b"));
+      await act(async () => fail(h.heldSessionReads[0]!));
+      expect(await joinedChannel(2)).toMatchObject({ joinedWith: "token-user-b" });
+      await answerList(h.listReads.length - 1, [userBGame("gB", 1), row("g2", 1)]);
+      expect(ids()).toEqual(["gB", "g2"]);
+      // It does not know whose games those are: it takes itself neither to be signed out nor to be user-a still, so
+      // user-a signing in again forgets them at once.
+      act(() => authEvent("SIGNED_IN", "user-a"));
+      expect(ids()).toEqual([]);
+      expect(savedIds()).toEqual([]);
+      expect(await joinedChannel(3)).toMatchObject({ joinedWith: "token-user-a" });
+    },
+  );
+
+  it.each(failures)(
+    "when the read of the session %s, the next event naming the held user is a change too",
+    async (_kind, fail) => {
+      const { ids } = await signedInAsA();
+      h.holdSessionReads = true;
+      act(() => authEvent("TOKEN_REFRESHED", "user-b"));
+      await act(async () => fail(h.heldSessionReads[0]!));
+      const next = await joinedChannel(2);
+      await answerList(h.listReads.length - 1, [userBGame("gB", 1), row("g2", 1)]);
+      act(() => authEvent("TOKEN_REFRESHED", "user-b"));
+      expect(ids()).toEqual([]);
+      expect(next.removed).toBe(1);
+      // This time the read answers: user-b, and user-b's next refresh is no change.
+      await act(async () => h.heldSessionReads[1]!.resolve());
+      expect(await joinedChannel(3)).toMatchObject({ joinedWith: "token-user-b" });
+      await answerList(h.listReads.length - 1, [userBGame("gB", 1), row("g2", 1)]);
+      act(() => authEvent("TOKEN_REFRESHED", "user-b"));
+      expect(ids()).toEqual(["gB", "g2"]);
+      expect(h.channels).toHaveLength(3);
+    },
+  );
+
+  it("a read of the session that answers after a later change of identity sets nothing and joins nothing", async () => {
+    await signedInAsA();
+    h.holdSessionReads = true;
+    act(() => authEvent("TOKEN_REFRESHED", "user-b"));
+    act(() => authEvent("SIGNED_OUT", null));
+    const signedOut = await joinedChannel(3);
+    expect(signedOut.joinedWith).toBe(KEY_ANON);
+    expect(h.channels[1]).toMatchObject({ subscribed: 0, removed: 1 });
+    const sent = h.listReads.length;
+    // It answers user-b, the session as it stood when the read was made.
+    await act(async () => h.heldSessionReads[0]!.resolve());
+    await act(async () => undefined);
+    expect(h.channels).toHaveLength(3);
+    expect(h.channels[1]!.subscribed).toBe(0);
+    expect(h.listReads).toHaveLength(sent);
+    expect(signedOut.removed).toBe(0);
+    // The store did not take user-b as the one it reads as: user-b signing in is a change.
+    act(() => authEvent("SIGNED_IN", "user-b"));
+    expect(await joinedChannel(4)).toMatchObject({ joinedWith: "token-user-b" });
+    expect(h.listReads).toHaveLength(sent + 1);
+  });
+
+  it("a reset while the read of the session is out leaves the store not knowing whose session it holds", async () => {
+    const mounted = await signedInAsA();
+    h.holdSessionReads = true;
+    act(() => authEvent("TOKEN_REFRESHED", "user-b"));
+    await resetPerUser(mounted);
+    const afterReset = await joinedChannel(3);
+    expect(afterReset.joinedWith).toBe("token-user-b");
+    await act(async () => h.heldSessionReads[0]!.resolve());
+    await act(async () => undefined);
+    expect(h.channels).toHaveLength(3);
+    await answerList(h.listReads.length - 1, [userBGame("gB", 1), row("g2", 1)]);
+    // The read answered for an identity the store has left, so user-b's next refresh still counts as a change.
+    act(() => authEvent("TOKEN_REFRESHED", "user-b"));
+    expect(mounted.ids()).toEqual([]);
+    expect(afterReset.removed).toBe(1);
   });
 });

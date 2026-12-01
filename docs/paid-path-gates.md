@@ -228,40 +228,61 @@ first: an answer never replaces what a read sent after it has already put in the
   only TOKEN_REFRESHED when `setSession` refreshes an expired token, as for a parked guardian session restored to
   revoke it on sign-out or to switch back, and passes on another tab's TOKEN_REFRESHED also after this tab signed out),
   a sign-out or a sign-in, or `resetPerUserClientState` runs (before a sign-out, on a switch into a managed child's
-  profile and back, after a handover). A read by id then answers no game and keeps nothing, a full read is dropped (and does not count as the new identity's load, nor does its failure), and a delete that
-  fails puts nothing back. When the identity left was signed in, its games also leave the cache, the feed and the saved
-  copy at once (games hosted on this device that no account holds yet stay, as a full read keeps them) and the store
-  reports loading until the new identity's full read, sent at once, answers: no later write, in this tab or in another
-  whose reset cleared the saved copy, puts them back, and a failed new read leaves none of them. From signed out
-  nothing is dropped, since those reads only ever showed games anyone may list. The first auth event the store sees is
-  not a change (supabase-js holds every request until it has restored its session, so the reads before it went out as
-  whoever it names), nor is a USER_UPDATED for the same user, which reloads as before.
+  profile and back, after a handover). A read by id then answers no game and keeps nothing, a full read is dropped
+  (and does not count as the new identity's load, nor does its failure), and a delete that fails puts nothing back.
+  When the identity left was signed in, its games also leave the cache, the feed and the saved copy at once (games
+  hosted on this device that no account holds yet stay, as a full read keeps them) and the store reports loading until
+  the new identity's full read answers: no later write, in this tab or in another whose reset cleared the saved copy,
+  puts them back, and a failed new read leaves none of them. From signed out nothing is dropped, since those reads only
+  ever showed games anyone may list. The first auth event the store sees is not a change (supabase-js holds every
+  request until it has restored its session, so the reads before it went out as whoever it names), nor is a
+  USER_UPDATED for the same user, which reloads as before.
+- An event naming another user that `trackIdentity` does not count (TOKEN_REFRESHED, PASSWORD_RECOVERY,
+  MFA_CHALLENGE_VERIFIED) does not say that this tab holds that user's session: auth-js passes another tab's events on
+  without storing them, so a TOKEN_REFRESHED that tab stored before this one signed out or switched arrives naming a
+  session this tab no longer holds. So on such an event the store does not take the event's user as the one it reads
+  as. It forgets the previous user's games and leaves the channel at once, as above, then reads the session this tab
+  holds (auth-js's `getSession`, which reads storage) before anything else goes out; the new identity's full read and
+  the fresh channel's token read wait until that read has answered, so both go out as that session (or a later one,
+  whose own auth event the store then sees as a change), and the store remembers that session's user, or signed out.
+  Until the read answers, and for good when it fails or answers an error, the store has seen no one: the next event
+  naming any user, or a sign-out, is a change, and it forgets what was read meanwhile. A read that answers after a
+  later change of identity (or a reset) sets nothing and lets nothing go. So after an event naming a session this tab
+  does not hold, the store shows loading (when a user was signed in) until its read as the session it holds answers,
+  and that session's own next refresh is no change; after a sign-out, a sign-in as the user such an event named
+  reloads and rejoins; and a later sign-in as that user leaves none of the previous user's private games.
 - The realtime channel is joined as one identity too (owner decision 2026-11-29, PR #494). On every change of identity
-  above, the store leaves its `hosted_games` channel and opens a fresh one under a new topic (`hosted_games:all:2`
-  and on: supabase-js hands back a channel still in its list for a topic until the server acknowledges the leave). It
-  joins the fresh one only once its own read of the session's token (the signed-in user's access token, or the
-  publishable key when signed out: supabase-js's token callback for realtime) has answered and it has handed that
-  token to the client. It fails closed: while that read fails, or handing the token over throws, the channel stays
-  unjoined, because the client may still hold the previous identity's token (realtime-js keeps the token it holds when
-  its own read fails, and supabase-js's read after a sign-out is the same read); it reads again after 1 s, doubling up
-  to 30 s, for as long as the channel is the store's. So the join carries the token of the session supabase-js held
+  above, the store leaves its `hosted_games` channel and opens a fresh one under a new topic (`hosted_games:all:2` and
+  on: supabase-js hands back a channel still in its list for a topic until the server acknowledges the leave). It joins
+  the fresh one only once its own read of the session's token (the signed-in user's access token, or the publishable key
+  when signed out: supabase-js's token callback for realtime) has answered and it has handed that token to the client;
+  after an event naming a user this tab may not hold, that token read goes out only once the read of the session this
+  tab holds has answered (above). It fails closed: while that read fails, or handing the token over throws, the channel
+  stays unjoined, because the client may still hold the previous identity's token (realtime-js keeps the token it holds
+  when its own read fails, and supabase-js's read after a sign-out is the same read); it reads again after 1 s, doubling
+  up to 30 s, for as long as the channel is the store's. So the join carries the token of the session supabase-js held
   when the read answered (realtime-js rewrites an unsent join with any newer token), never one left over from the
-  identity before the change. A change or a status that arrives on a dropped channel is ignored, however late,
-  including a change the server sent under the previous token before the switch, or under a token supabase-js moved
-  the old channel to: user A's private game never reaches the cache, the feed or the saved copy after A signs out, nor
-  does a guardian's private game after a sign-out that revoked their parked session. The fresh channel's SUBSCRIBED
-  catches up with a full read as the new identity, at once even while the old channel's catch-up is still out (that
-  one is dropped when it answers). A token read that answers after a later change, or after the page unloads, joins
-  nothing, and no further read is tried for that channel. Before this the channel stayed joined across identities and
-  supabase-js moved it to the new token on the auth event, so a change the server sent under the previous token just
-  before that was applied like any other.
+  identity before the change. A change or a status that arrives on a dropped channel is ignored, however late, including
+  a change the server sent under the previous token before the switch, or under a token supabase-js moved the old
+  channel to: user A's private game never reaches the cache, the feed or the saved copy after A signs out, nor does a
+  guardian's private game after a sign-out that revoked their parked session. The fresh channel's SUBSCRIBED catches up
+  with a full read as the new identity, at once even while the old channel's catch-up is still out (that one is dropped
+  when it answers). A token read that answers after a later change, or after the page unloads, joins nothing, and no
+  further read is tried for that channel; a page unloading, or a later change, while the read of the session this tab
+  holds is out leaves the fresh channel unjoined without reading a token for it. Before this the channel stayed joined
+  across identities and supabase-js moved it to the new token on the auth event, so a change the server sent under the
+  previous token just before that was applied like any other.
 - Not covered (low): realtime-js's heartbeat (every 25 s) also re-reads the session in storage and moves every joined
   channel to that token. If another tab has meanwhile put a different user's session there and this tab has not yet
   received that tab's auth event, the channel carries that session's token, and receives what it may see, until the
   event arrives and the store rejoins. auth-js posts the event to the other tabs right after storing the session, so
   the window is the gap between the two; the store's reads in that window go out as the stored session too (every
   read in the app does). `org-store` and the root query cache use the same `trackIdentity` rule, which does not count
-  a TOKEN_REFRESHED naming another user; the sign-out and switch-back paths that emit one end in a full page load.
+  a TOKEN_REFRESHED naming another user. The tab that runs the sign-out and switch-back paths that emit one ends in a
+  page load, but auth-js passes that TOKEN_REFRESHED on to every other open tab, and those do not reload: there
+  `org-store` and the root query cache keep the signed-out identity, while the tab holds the guardian's session, until
+  that tab's next SIGNED_IN or SIGNED_OUT (no leak found: a SIGNED_OUT always counts, and a SIGNED_IN later, such as the
+  one auth-js emits when the tab becomes visible again, resets them).
 
 **The viewer's flow state (round 4).** `holdsPlace` (useIsJoined), `paymentIn` (their submissions) and `approved`
 (their request) only ever lift a block (a unit test checks this over every join state, participation and guardian
@@ -1096,8 +1117,8 @@ Review round 1 (same branch, reviewer verdict "approve", three low findings, all
   the game page's cold "Loading…" before any pay-page code ran; it passed 3 of 3 on a re-run.
 - The realtime channel follows the identity (owner decision 2026-11-29, closing the gap "Not covered" listed here
   before; section 5a). App only. `src/lib/hosted-games-store.rejoin.test.tsx` (18 in the first commit, 28 after the
-  review round below): for a sign-out, a switch of account and `resetPerUserClientState`, an UPDATE to user A's
-  private game arriving on the old channel after the change never reaches the cache, the feed or
+  review round below, 41 after the second): for a sign-out, a switch of account and `resetPerUserClientState`, an
+  UPDATE to user A's private game arriving on the old channel after the change never reaches the cache, the feed or
   `openrun.hostedGames.v1`, and the fresh channel works for the new identity; signing out (the reset, then the
   sign-out) leaves one channel, joined with the publishable key; the join waits until the client carries the new
   session's token, also when a token read the client starts meanwhile would leave the old one, when a read answers
@@ -1148,3 +1169,41 @@ Review round 1 (same branch, reviewer verdict "approve", three low findings, all
   game-participants-store; 24 fail a named test. The one left reads `supabase.realtime.accessToken` without `?.`,
   which changes nothing with supabase-js (it always has a realtime client); it only keeps test doubles that have no
   realtime client joining after a change.
+- Review round 2 (on ef7ef4037). Fixed: (1, medium) the first round's rule took the event's user as the identity seen,
+  also when this tab does not hold that session (another tab's TOKEN_REFRESHED, which auth-js passes on without
+  storing it, arriving after this tab signed out or switched). A later real change to that user was then no change:
+  after a sign-out and such an event for A, a sign-in as A neither reloaded nor rejoined; holding B, such an event for
+  A and then a sign-in as A kept B's private game in the cache, the feed and the saved copy, with the channel still
+  joined as B; and holding B, B's own next TOKEN_REFRESHED counted as another change. The store now reads the session
+  this tab holds before the new identity's full read and token read go out, and remembers that session's user; until
+  that read answers, and for good if it fails, it has seen no one (section 5a). It still forgets the previous user's
+  games and leaves the channel at once on such an event, since supabase-js has moved the channel to the event's token,
+  so on an event this tab does not hold it shows loading until its read as the session it holds answers. (2, low) the
+  "Not covered" sentence on `org-store` and the root query cache said the sign-out and switch-back paths that emit a
+  TOKEN_REFRESHED naming another user end in a full page load; only the tab that runs them does, and other open tabs
+  keep the signed-out identity there until their next SIGNED_IN or SIGNED_OUT (reworded in 5a).
+- Tests for it, in the same file (the test double's auth client now has `getSession`, answering the session in storage
+  as it stood when the read was made): after a sign-out, another tab's TOKEN_REFRESHED for A that this tab does not
+  hold, then a sign-in as A, reloads and rejoins as A; holding B, such an event for A rejoins and reloads as B, and B's
+  own next refresh changes nothing; holding B, such an event and then a sign-in as A leaves none of B's games in the
+  cache, the feed or the saved copy; the new identity's full read (also on a Retry) and the fresh channel's token read
+  wait for the read of the session, which goes out first; the page unloading while it is out leaves the channel
+  unjoined and reads no token; a second such event while the first read is out waits for its own read; a first
+  channel opened while it is out waits too; when the read fails or answers an error, the store still reads and joins,
+  a sign-in (also back as A) forgets what was read, and the next event naming the held user is a change; a read that
+  answers after a later change, or after a reset, sets nothing and lets nothing go. Against ef7ef4037's store, all 13
+  new tests fail and the 28 earlier ones pass. The store against the real supabase-js, realtime-js and auth-js 2.116
+  (fake WebSocket and fetch, a probe kept out of the repo, the event passed on as auth-js's BroadcastChannel handler
+  does): after a sign-out and such an event for A, `setSession` as A joins a fresh channel as A and loads A's private
+  game (ef7ef4037: no join and no load); holding B, such an event for A joins as B, and B's `refreshSession` then joins
+  nothing (ef7ef4037: one more join); holding B, such an event and then `setSession` as A with A's read failing leaves
+  none of B's games (ef7ef4037: B's private game in the cache and the saved copy, the channel still joined as B). The
+  earlier probe scenarios (the app's `signOut()` as a child with an expired parked guardian session, `setSession` with
+  an expired guardian session then a sign-out, a late TOKEN_REFRESHED after a sign-out, a failing session read during
+  a sign-out, a switch of account, two switches while a token read is slow) still leave no other user's games.
+- Mutation checks for it: 20 app-code mutants of the new code (taking the event's user, on the read's answer or on its
+  failure; taking signed out or the user seen before on a failure; ignoring an error answer; the identity checks on
+  the read's answer and before the full read goes; the waits in the full read and the join, and the channel check
+  after the join's wait; setting, clearing and resetting the wait; the held path's conditions and what it forgets),
+  run in a copy of the tree against the 6 hosted-games-store test files and game-participants-store; all 20 fail a
+  named test.
