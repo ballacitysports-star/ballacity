@@ -30,6 +30,7 @@ import { applyModerationAction, listReports, setReportStatus } from "@/lib/moder
 import {
   ACTION_NOTES_NOT_UPDATED,
   ACTION_NOT_RESOLVED,
+  ACTION_REPORT_CHANGED,
   GUARDIAN_MADE_MEDIA_PRIVATE,
   HOST_HIDE_STAYS,
   MESSAGE_STAYS_REMOVED,
@@ -1277,13 +1278,14 @@ describe("an action whose write resolving the report fails (owner list, PR #491)
     }
   }
 
-  it("fails the same way when the write resolving the report matches no row (the report is gone)", async () => {
+  it("fails, saying the report changed while it ran, when the write resolving the report matches no row (the report is gone)", async () => {
     seed("user");
     at(T_MINE);
     h.beforeWrite = (table) => {
       if (table === "user_reports") h.db.user_reports.splice(0);
     };
-    await expect(act("ban")).rejects.toThrow(ACTION_NOT_RESOLVED);
+    // not "the report was left as it was": there is no report left
+    await expect(act("ban")).rejects.toThrow(ACTION_REPORT_CHANGED);
     expect(profileNow()).toMatchObject({ suspended_at: NOW, moderation_state: "banned" });
     expect(audits()).toEqual([
       expect.objectContaining({

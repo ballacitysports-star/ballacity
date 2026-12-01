@@ -25,10 +25,11 @@
  *
  * Suspend and Ban also record the moderation_state they wrote (after.moderationState) and the one it replaced
  * (after.previousState), whether they found the account unrestricted (after.fresh), and when they ran (after.actedAt). A
- * superadmin's lift clears suspended_at and leaves moderation_state, which the database's gates still read; Restore
- * resets that state only when this report's own action wrote it and nothing else may have written it since
- * (stateOwnership), and only back to the state that action replaced (stateBefore). Warn records the same way whether it
- * wrote the warning: one that found the account suspended or banned wrote nothing and owns no warning.
+ * superadmin's lift clears suspended_at and leaves moderation_state, which some of the database's checks still read
+ * (OLDER_STATE_CHECKS); Restore resets that state only when this report's own action wrote it and nothing else may have
+ * written it since (stateOwnership), and only back to the state that action replaced (stateBefore). Warn records the
+ * same way whether it wrote the warning: one that found the account suspended or banned wrote nothing and owns no
+ * warning.
  *
  * Restore records what it undid (after.undid). A report whose own Restore undid its warning or its suspension or ban,
  * and that has not changed since, no longer keeps one, even while it is left as it is (undoneByOwnRestore).
@@ -86,7 +87,7 @@ export const REPORT_ACTION_AUDITS = [
 /** Report statuses that mean a moderator acted on the report (report-status.ts: the Resolved queue). */
 export const ACTED_ON_STATUSES = ["resolved", "actioned"] as const;
 
-/** A profile in these states is restricted, as the database's own gates read it (with suspended_at set or not). */
+/** A profile in these states is restricted where a database check reads moderation_state (suspended_at set or not). */
 const RESTRICTED_STATES: readonly string[] = ["suspended", "banned"];
 
 /** moderation_state from least to most restrictive. */
@@ -251,15 +252,25 @@ export const RESTORE_CHECK_FAILED =
 
 /**
  * Warn, Remove content, Suspend or Ban ran, but its write that resolves the report failed (an error, a throw, or it
- * matched no row) and a read of the report then showed it is not resolved: the action fails visibly and the report is
- * left as it was (owner decision 2026-11-29, PR #491: that write is checked like the action's other writes). Its audit
- * entry is written first (metadata.reportResolved false) and the action then checks again, as it does once its report is
- * resolved, without rewriting the notes; what that writes gets a second entry. Whatever the action wrote stays in place
- * and its entries record it, so this report owns it as any action's: Restore can undo it. Resolve closes the report;
- * applying the action again would find its own change in place and say "already".
+ * matched no row) and a read of the report then showed it is not resolved, with the status and reviewed_at the action
+ * read at its start: the action fails visibly and the report is left as it was (owner decision 2026-11-29, PR #491: that
+ * write is checked like the action's other writes). Its audit entry is written first (metadata.reportResolved false) and
+ * the action then checks again, as it does once its report is resolved, without rewriting the notes; what that writes
+ * gets a second entry. Whatever the action wrote stays in place and its entries record it, so this report owns it as any
+ * action's: Restore can undo it. Resolve closes the report; applying the action again would find its own change in place
+ * and say "already".
  */
 export const ACTION_NOT_RESOLVED =
   "The action was applied, but this report could not be marked resolved, so the report was left as it was. Use Resolve to close it.";
+
+/**
+ * As ACTION_NOT_RESOLVED, but the read of the report showed a status or reviewed_at other than the action read at its
+ * start (or no report): it changed while the action ran (another action, Resolve, Dismiss, a status change, or its
+ * deletion), so it was not left as it was and may already be closed. The action leaves it as it is now
+ * (metadata.reportResolved false), as Restore does when its report changed (RESTORE_REPORT_CHANGED).
+ */
+export const ACTION_REPORT_CHANGED =
+  "The action was applied, but this report changed while it ran, so its status and notes were left as they are now. Check its status, and use Resolve to close it if it is still open.";
 
 /**
  * As ACTION_NOT_RESOLVED, but the read of the report after the failed write failed too, so whether the write reached the
@@ -270,9 +281,12 @@ export const ACTION_RESOLVE_UNKNOWN =
   "The action was applied, but it could not be confirmed that this report was marked resolved. Check its status, and use Resolve to close it if it is still open.";
 
 /**
- * The write resolving the report failed (ACTION_NOT_RESOLVED or ACTION_RESOLVE_UNKNOWN) and an audit entry of the action
- * could not be written either (logAdminAction returned logged false): no entry records what it wrote, so Restore on this
- * report cannot undo it. The message says so, rather than suggest Restore can.
+ * The write resolving the report failed (ACTION_NOT_RESOLVED, ACTION_REPORT_CHANGED or ACTION_RESOLVE_UNKNOWN) and an
+ * audit entry of the action that records a change could not be written (logAdminAction returned logged false): the first
+ * entry when the action's own write changed something, or the second when its check again did. No entry records that
+ * change, so Restore on this report cannot undo it. The message says so, rather than suggest Restore can. An entry that
+ * records no change (the action found its change already in place, or its check failed) owns nothing, so losing it
+ * leaves the message that applies without it.
  */
 export const ACTION_NOT_RECORDED =
   "The action was applied, but this report may not be marked resolved and its audit entry could not be written, so Restore on this report cannot undo any change it made. Check the report's status, the account and the content.";
@@ -292,6 +306,7 @@ export function restoreMessageShownAsIs(text: string): boolean {
   return (
     text === RESTORE_READ_FAILED ||
     text === ACTION_NOT_RESOLVED ||
+    text === ACTION_REPORT_CHANGED ||
     text === ACTION_RESOLVE_UNKNOWN ||
     text === ACTION_NOT_RECORDED ||
     text.startsWith(RESTORE_REFUSED_PREFIX)
@@ -1106,13 +1121,22 @@ export function keptOwnState(moderationState: string): RestoreKept {
 
 /**
  * What to do next for an older action's suspension (olderAction) whose moderation state is 'suspended' or 'banned': a
- * superadmin's Restore account clears suspended_at only, so the account stays restricted by that state, which the
- * database's checks read, and nothing in the app resets it (Restore on this report cannot tell its own action set it).
+ * superadmin's Restore account clears suspended_at only and leaves that state, and nothing in the app resets it (Restore
+ * on this report cannot tell its own action set it). Most of the database's gates read suspended_at alone, so the lift
+ * frees the account there; the few that read moderation_state too (OLDER_STATE_CHECKS) still treat it as restricted.
  */
 export function olderAccountNext(moderationState: string): string | undefined {
   if (!RESTRICTED_STATES.includes(moderationState)) return undefined;
-  return `A superadmin lifts the suspension on /superadmin, Users & profiles, Restore account, but that leaves its moderation state ${moderationState}, which keeps the account restricted, and nothing in the app resets that state.`;
+  return `A superadmin lifts the suspension on /superadmin, Users & profiles, Restore account, but that leaves its moderation state ${moderationState}, which some database checks still treat as restricted (${OLDER_STATE_CHECKS}), and nothing in the app resets that state.`;
 }
+
+/**
+ * The database checks that read moderation_state as well as suspended_at, so a state left 'suspended' or 'banned' after a
+ * superadmin's lift still restricts there: private_sec.series_host_still_eligible (20261122100000),
+ * private_sec.availability_post_visible (20261114100000), private_sec.regular_invitable (20261123100000) and
+ * public.invite_pushes_allowed (20261129100000). Every other gate reads suspended_at alone.
+ */
+const OLDER_STATE_CHECKS = "game series copies, availability posts, regular invites, invite pushes";
 
 /**
  * The account Restore keeps when only this report's notes and reviewed_at tie its suspension to this report's Suspend or

@@ -41,6 +41,8 @@ export const h = (() => {
     beforeWrite: null as null | ((table: string) => void),
     failWrite: null as null | ((table: string) => boolean),
     failRead: null as null | ((table: string) => boolean),
+    /** Runs just before a read: one that throws makes the read throw (a lost connection); failRead answers an error. */
+    beforeRead: null as null | ((table: string) => void),
     /** PostgREST's max-rows: a read sends at most this many rows (its exact count still says how many matched). */
     maxRows: null as null | number,
     /** logAdminAction's insert fails: it writes nothing and answers logged false, as the real one does. */
@@ -147,6 +149,7 @@ export const supabaseAdmin = {
       }
       if (op === "select") {
         h.reads.push({ table, filters: [...filters] });
+        h.beforeRead?.(table);
         if (h.failRead?.(table)) return { data: null, error: { message: "read failed" } };
         let found = rows.filter((r) => matches(r, filters)).map((r) => structuredClone(r));
         const count = found.length;
@@ -364,6 +367,7 @@ export function resetDb() {
   h.beforeWrite = null;
   h.failWrite = null;
   h.failRead = null;
+  h.beforeRead = null;
   h.maxRows = null;
   h.auditFails = false;
   h.reads = [];

@@ -8,6 +8,7 @@ import {
   ACTION_NOT_RECORDED,
   ACTION_NOT_RESOLVED,
   ACTION_NOTES_NOT_UPDATED,
+  ACTION_REPORT_CHANGED,
   ACTION_RESOLVE_UNKNOWN,
   ACTION_SUMMARY,
   ALREADY_HIDDEN_SUMMARY,
@@ -145,6 +146,13 @@ const looseFrom = (admin: unknown, table: string): LooseQuery =>
 
 /** The rows a read or a write's `.select("id")` returned. */
 const rowsOf = (res: QueryResult): unknown[] => (res.data ?? []) as unknown[];
+
+/** Two timestamptz values as Postgres compares them: one instant, to the microsecond, whatever the spelling; two empty. */
+const sameTimestamp = (a: string | null | undefined, b: string | null | undefined): boolean => {
+  if (a == null || b == null) return a == null && b == null;
+  const x = timestampMicros(a);
+  return x !== null && x === timestampMicros(b);
+};
 
 /** An admin_audit_log row as the queue reads it back (moderation-restore.ts reportActionFromAudit). */
 type AuditRow = Parameters<typeof reportActionFromAudit>[0];
@@ -767,6 +775,7 @@ type ActionReport = Pick<
   | "reason"
   | "resolution_notes"
   | "reviewed_at"
+  | "status"
 >;
 
 /** The states an account put-back writes over: writing this report's own suspension or ban back only raises them. */
@@ -1267,7 +1276,7 @@ export const applyModerationAction = createServerFn({ method: "POST" })
     await assertModerator(context);
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
     const ACTION_COLUMNS =
-      "id, reported_id, subject_type, game_id, message_id, reel_id, reason, resolution_notes, reviewed_at";
+      "id, reported_id, subject_type, game_id, message_id, reel_id, reason, resolution_notes, reviewed_at, status";
     const { data: found, error: rErr } = await withPostIdIfPresent((withPostId) =>
       looseFrom(supabaseAdmin, "user_reports")
         .select(withPostId ? `${ACTION_COLUMNS}, post_id` : ACTION_COLUMNS)
@@ -1437,8 +1446,9 @@ export const applyModerationAction = createServerFn({ method: "POST" })
     // Whether this action resolved the report. When the write did not say so (an error, a throw, no row), a read of the
     // report tells, since an error on the way back (a lost response, a gateway timeout) can follow a write the database
     // made: "resolved" when the report holds this action's write (resolved, with this action's `now` as reviewed_at),
-    // "not" when it does not, "unknown" when that read fails too.
-    const resolveReport = async (): Promise<"resolved" | "not" | "unknown"> => {
+    // "not" when it still has the status and reviewed_at the action read at its start (it was left as it was), "changed"
+    // when it has others or is gone (someone changed it while the action ran), "unknown" when that read fails too.
+    const resolveReport = async (): Promise<"resolved" | "not" | "changed" | "unknown"> => {
       if (await writeResolved()) return "resolved";
       try {
         const res = await looseFrom(supabaseAdmin, "user_reports")
@@ -1447,10 +1457,12 @@ export const applyModerationAction = createServerFn({ method: "POST" })
           .maybeSingle();
         if (res.error) return "unknown";
         const row = res.data as { status?: string | null; reviewed_at?: string | null } | null;
-        const at = timestampMicros(row?.reviewed_at);
-        return row?.status === "resolved" && at !== null && at === timestampMicros(now)
-          ? "resolved"
-          : "not";
+        if (row?.status === "resolved" && sameTimestamp(row.reviewed_at, now)) return "resolved";
+        return row &&
+          row.status === report.status &&
+          sameTimestamp(row.reviewed_at, report.reviewed_at)
+          ? "not"
+          : "changed";
       } catch {
         return "unknown";
       }
@@ -1521,13 +1533,15 @@ export const applyModerationAction = createServerFn({ method: "POST" })
 
     const resolved = await resolveReport();
     if (resolved !== "resolved") {
-      // The action fails visibly and the report is left as it was (owner decision 2026-11-29, PR #491). Its audit entry
+      // The action fails visibly and the report is left as it is (owner decision 2026-11-29, PR #491). Its audit entry
       // is written first, so a Restore of another report that reads again from then on counts this report as one that
       // acted and puts back what it undid; then the action checks again, without rewriting the notes (the report is not
       // resolved), and what that check writes, or that it failed, gets a second entry (the audit log is append-only).
       // Whatever the action wrote stays in place and its entries record it: this report owns it, and Restore can undo
-      // it. When an entry could not be written, nothing records that, so the message says Restore cannot undo it.
-      const resolvedAs = resolved === "not" ? false : "unknown";
+      // it. When an entry that records a change could not be written, nothing records that change, so the message says
+      // Restore cannot undo it; a lost entry that records no change (the action found its change in place, or its check
+      // failed) owns nothing, and the message stays the one for how the report was left.
+      const resolvedAs = resolved === "unknown" ? "unknown" : false;
       const logged = await auditEntry(wrote, { reportResolved: resolvedAs });
       const again = await checkAgain();
       let loggedAgain = true;
@@ -1546,8 +1560,16 @@ export const applyModerationAction = createServerFn({ method: "POST" })
           },
         );
       }
-      if (!logged || !loggedAgain) throw new Error(ACTION_NOT_RECORDED);
-      throw new Error(resolved === "not" ? ACTION_NOT_RESOLVED : ACTION_RESOLVE_UNKNOWN);
+      if ((!logged && wroteSomething(wrote)) || (!loggedAgain && wroteSomething(again.wrote))) {
+        throw new Error(ACTION_NOT_RECORDED);
+      }
+      throw new Error(
+        resolved === "not"
+          ? ACTION_NOT_RESOLVED
+          : resolved === "changed"
+            ? ACTION_REPORT_CHANGED
+            : ACTION_RESOLVE_UNKNOWN,
+      );
     }
 
     // The report is resolved: check again, and record what the check wrote with the rest. A change it made is this

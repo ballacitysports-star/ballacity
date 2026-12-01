@@ -11,6 +11,7 @@ import { describe, expect, it } from "vitest";
 import {
   ACTION_NOT_RECORDED,
   ACTION_NOT_RESOLVED,
+  ACTION_REPORT_CHANGED,
   ACTION_RESOLVE_UNKNOWN,
   ACTION_SUMMARY,
   GUARDIAN_MADE_MEDIA_PRIVATE,
@@ -910,13 +911,14 @@ describe("the moderation state, once suspended_at is cleared (a superadmin's lif
         keeps: [keptOlderAccount("suspended")],
         refusals: [],
       });
-      // a superadmin's Restore account clears suspended_at only: the sentence says the state stays restricted after it
-      // (finding: no screen resets it), not that the superadmin's lift undoes it
+      // a superadmin's Restore account clears suspended_at only: the sentence says the state stays after it (finding: no
+      // screen resets it), and names the few database checks that still read it, since most gates read suspended_at
+      // alone and the lift frees the account there (finding: not "keeps the account restricted")
       expect(keptSentence(olderAction)).toBe(
-        "The account stays banned: only this report's notes say its Suspend or Ban made it (no audit entry records that), and Restore undoes only what the audit log records. A superadmin lifts the suspension on /superadmin, Users & profiles, Restore account, but that leaves its moderation state banned, which keeps the account restricted, and nothing in the app resets that state.",
+        "The account stays banned: only this report's notes say its Suspend or Ban made it (no audit entry records that), and Restore undoes only what the audit log records. A superadmin lifts the suspension on /superadmin, Users & profiles, Restore account, but that leaves its moderation state banned, which some database checks still treat as restricted (game series copies, availability posts, regular invites, invite pushes), and nothing in the app resets that state.",
       );
       expect(keptSentence(keptOlderAccount("suspended"))).toContain(
-        "but that leaves its moderation state suspended, which keeps the account restricted",
+        "but that leaves its moderation state suspended, which some database checks still treat as restricted (",
       );
       // once a superadmin has lifted it, the state it leaves is one Restore cannot tell this report set
       expect(plan(lifted, { ...notes, actions: [] }).keeps).toEqual([
@@ -1582,7 +1584,12 @@ it("reads a timestamptz to the microsecond, whatever its spelling", () => {
 it("lets the queue show Restore's own error sentences as they are, and nothing else", () => {
   expect(restoreMessageShownAsIs(RESTORE_READ_FAILED)).toBe(true);
   // an action that could not resolve its report says so in its own words (owner list, PR #491)
-  for (const own of [ACTION_NOT_RESOLVED, ACTION_RESOLVE_UNKNOWN, ACTION_NOT_RECORDED]) {
+  for (const own of [
+    ACTION_NOT_RESOLVED,
+    ACTION_REPORT_CHANGED,
+    ACTION_RESOLVE_UNKNOWN,
+    ACTION_NOT_RECORDED,
+  ]) {
     expect(restoreMessageShownAsIs(own)).toBe(true);
     expect(restoreMessageShownAsIs(`${own} (code 42501)`)).toBe(false);
   }
