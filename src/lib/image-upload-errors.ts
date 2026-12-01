@@ -19,6 +19,14 @@ export const UNREADABLE_IMAGE_REFUSAL = "The file is not a readable JPG, PNG or 
 export const METADATA_IMAGE_REFUSAL =
   "This photo's location details could not be removed, so it was not uploaded. Try another photo.";
 
+/**
+ * The image editor (G3): background removal sends the picture to an AI provider, so it is refused for a picture whose
+ * location details could not be removed. Nothing is uploaded by that refusal, and the editor can still save the
+ * picture, because saving draws it on a canvas, which carries no metadata.
+ */
+export const BG_REMOVE_METADATA_REFUSAL =
+  "Background removal isn't available for this photo because its location details couldn't be removed. You can still save it.";
+
 /** validateImageMeta's sentences (type, empty, size, dimensions, resolution) and the ones above. */
 const IMAGE_UPLOAD_OWN_TEXT =
   /^(?:Only JPG, PNG or WEBP images are allowed|The file is empty|Image is too (?:large|small) \([^)]{1,40}\)|Image resolution is too high)$/;

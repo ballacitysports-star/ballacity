@@ -76,7 +76,7 @@ const COPY: Record<
       `Leave ${t}? Your spot will be released. If you paid, contact the host about refunds.`,
     confirm: "Leave game",
     success: "You left the game.",
-    error: "Could not leave the game.",
+    error: "Couldn't leave the game. You still have your spot. Please try again.",
   },
 };
 
@@ -138,7 +138,9 @@ export function LeaveFlowButton({
         leaveGame(gameId);
         void notifyHostOfLeave(gameId, gameTitle);
       } else {
-        await withdrawMyApprovedJoinRequest(gameId).catch(() => {});
+        // The approved request goes before the roster row, and a failure stops the leave with the spot kept: left
+        // behind with no roster row it would seat the player again on their next visit.
+        await withdrawMyApprovedJoinRequest(gameId);
         await cancelMyJoinRequest(gameId).catch(() => {});
         leaveGame(gameId);
         void notifyHostOfLeave(gameId, gameTitle);

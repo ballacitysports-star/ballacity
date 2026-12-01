@@ -7,10 +7,13 @@ const h = vi.hoisted(() => ({
   cancel: vi.fn(async (_id: string) => undefined),
   withdraw: vi.fn(async (_id: string) => undefined),
   clearSubs: vi.fn(async (_id: string) => undefined),
+  leave: vi.fn((_id: string) => undefined),
+  notify: vi.fn(async (_id: string, _title: string) => undefined),
+  toast: { success: vi.fn(), error: vi.fn() },
 }));
 
 vi.mock("@tanstack/react-router", () => ({ useNavigate: () => vi.fn() }));
-vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
+vi.mock("sonner", () => ({ toast: h.toast }));
 vi.mock("@/lib/game-flow-status", () => ({
   useMyFlowStatus: () => ({ status: h.status }),
   isGameId: () => true,
@@ -19,10 +22,10 @@ vi.mock("@/lib/payments", () => ({
   cancelMyJoinRequest: h.cancel,
   withdrawMyApprovedJoinRequest: h.withdraw,
 }));
-vi.mock("@/lib/games-store", () => ({ leaveGame: vi.fn() }));
+vi.mock("@/lib/games-store", () => ({ leaveGame: h.leave }));
 vi.mock("@/lib/leave-game", () => ({
   clearPendingSubmissions: h.clearSubs,
-  notifyHostOfLeave: vi.fn(async () => undefined),
+  notifyHostOfLeave: h.notify,
 }));
 vi.mock("@/integrations/supabase/client", () => ({
   supabase: {
@@ -37,6 +40,12 @@ beforeEach(() => {
   h.cancel.mockClear();
   h.withdraw.mockClear();
   h.clearSubs.mockClear();
+  h.withdraw.mockReset();
+  h.withdraw.mockImplementation(async (_id: string) => undefined);
+  h.leave.mockClear();
+  h.notify.mockClear();
+  h.toast.success.mockClear();
+  h.toast.error.mockClear();
 });
 afterEach(cleanup);
 
@@ -82,5 +91,42 @@ describe("LeaveFlowButton once a payment is sent", () => {
     fireEvent.click(screen.getAllByRole("button", { name: /leave game/i }).at(-1)!);
     await waitFor(() => expect(h.cancel).toHaveBeenCalledWith("g1"));
     expect(h.clearSubs).not.toHaveBeenCalled();
+  });
+});
+
+// Leave used to swallow a failed release of the approved request and still say "You left the game.", which left an
+// approved request with no roster row: on an approval game the next visit seats the player again, and on a paid game
+// it holds a place. The release now has to succeed before the roster row goes.
+describe("LeaveFlowButton when the approved request cannot be released", () => {
+  it("keeps the spot, says so and does not report the leave as done", async () => {
+    h.status = "confirmed";
+    h.withdraw.mockRejectedValue({ message: "timeout", code: "57014" });
+    const done = vi.fn();
+    render(<LeaveFlowButton gameId="g1" gameTitle="Run" variant="danger" onDone={done} />);
+    fireEvent.click(screen.getByRole("button", { name: /leave game/i }));
+    fireEvent.click(screen.getAllByRole("button", { name: /leave game/i }).at(-1)!);
+    await waitFor(() => expect(h.toast.error).toHaveBeenCalled());
+    expect(h.toast.error).toHaveBeenCalledWith(
+      "Couldn't leave the game. You still have your spot. Please try again.",
+    );
+    expect(h.leave).not.toHaveBeenCalled();
+    expect(h.notify).not.toHaveBeenCalled();
+    expect(h.toast.success).not.toHaveBeenCalled();
+    expect(done).not.toHaveBeenCalled();
+    // The dialog stays open so the player can try again.
+    expect(screen.getByText("Leave this game?")).toBeTruthy();
+  });
+
+  it("leaves once the release works", async () => {
+    h.status = "confirmed";
+    render(<LeaveFlowButton gameId="g1" gameTitle="Run" variant="danger" />);
+    fireEvent.click(screen.getByRole("button", { name: /leave game/i }));
+    fireEvent.click(screen.getAllByRole("button", { name: /leave game/i }).at(-1)!);
+    await waitFor(() => expect(h.toast.success).toHaveBeenCalledWith("You left the game."));
+    expect(h.withdraw).toHaveBeenCalledWith("g1");
+    expect(h.leave).toHaveBeenCalledWith("g1");
+    expect(h.withdraw.mock.invocationCallOrder[0]).toBeLessThan(
+      h.leave.mock.invocationCallOrder[0]!,
+    );
   });
 });

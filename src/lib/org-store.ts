@@ -388,6 +388,10 @@ export async function addOrg(org: Org): Promise<Org> {
   }
 }
 
+/**
+ * Saves a patch and resolves to the profile as the server stored it, which can differ from what was sent: updateTeam
+ * replaces a staff photo it cannot clean with the member's initials, for example.
+ */
 export async function updateOrg(
   id: string,
   patch: Partial<Omit<Org, "id" | "kind" | "upcoming" | "posts" | "primaryVenue">> & {
@@ -395,7 +399,7 @@ export async function updateOrg(
     verifiedVenues?: string[];
     venueGeo?: { address: string; placeId: string; lat: number; lng: number }[];
   },
-): Promise<void> {
+): Promise<Org> {
   // Snapshot for rollback + optimistic merge
   const idx = ORGS.findIndex((o) => o.id === id);
   const prev = idx === -1 ? null : ORGS[idx];
@@ -482,6 +486,7 @@ export async function updateOrg(
     const row = (await updateTeam({ data: mapped as never })) as TeamRow;
     mergeRow(row);
     emit();
+    return rowToOrg(row);
   } catch (e) {
     // Rollback
     if (prev) {
