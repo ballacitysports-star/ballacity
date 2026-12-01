@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 /**
@@ -192,6 +193,43 @@ describe("the waiting banner on an open game", () => {
     expect(
       joinWait({ hostStatus: "pending", needsGuardian: true, guardianApproved: false }),
     ).toEqual({ onParent: true, onHost: true });
+  });
+});
+
+// Owner decision 2026-11-29: the wait copy no longer says the parent was told. The guardian's notice is best effort
+// and the ask limits can skip it, so the words end at where the parent approves.
+describe("the wait copy does not claim the parent was told", () => {
+  const waits = [
+    { onParent: true, onHost: true },
+    { onParent: true, onHost: false },
+    { onParent: true, onHost: false, guardianOnly: true },
+  ] as const;
+
+  it("each waiting banner ends at the Parent Center", () => {
+    const bodies = [
+      guardedOpenCopy("waiting_parent", { isPaid: false }).body,
+      ...waits.map((w) => playerWaitCopy(w).body),
+    ];
+    for (const body of bodies) {
+      expect(body).toMatch(/in their Parent Center\./);
+      expect(body).not.toMatch(/let them know|we've told|has been told/i);
+    }
+    expect(guardedOpenCopy("waiting_parent", { isPaid: false }).body).toBe(
+      "You're not in yet. Your parent can approve this game in their Parent Center. The host doesn't need to answer.",
+    );
+    expect(playerWaitCopy(waits[0]).body).toBe(
+      "Both have to say yes before you're in. Your parent can approve this in their Parent Center.",
+    );
+    expect(playerWaitCopy(waits[1]).body).toBe(
+      "You're not on the roster until your parent approves. They can do it in their Parent Center.",
+    );
+  });
+
+  it("no copy in either module says it", () => {
+    for (const file of ["./guarded-open-join.ts", "./join-guardian-status.ts"]) {
+      const src = readFileSync(new URL(file, import.meta.url), "utf8");
+      expect(src, file).not.toMatch(/let them know/i);
+    }
   });
 });
 
