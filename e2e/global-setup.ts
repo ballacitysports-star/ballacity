@@ -26,6 +26,7 @@ import {
   type PublishedLegalDocument,
 } from "../src/lib/legal-documents";
 import { TEST_ACCOUNTS } from "../src/lib/test-fixtures";
+import { seedSuperadminFixture } from "./helpers/superadmin-fixture";
 import { assertLaunchedDevServer } from "./safety/dev-server";
 import {
   assertSafeE2eTarget,
@@ -255,6 +256,25 @@ export default async function globalSetup(config?: Pick<FullConfig, "webServer">
 
     const accountIds = new Map<string, string | null>();
     for (const acct of TEST_ACCOUNTS) accountIds.set(acct.key, await upsertAccount(acct));
+
+    // The superadmin fixture (owner decision 2026-11-29: on staging only, see
+    // docs/e2e-test-accounts.md). It is not in TEST_ACCOUNTS, so the loop above
+    // never creates it. This creates it and writes its user_roles row only when
+    // the target verified at the top of this function is the sandbox; on a local
+    // stack it does nothing. The check is here, in this code-owned file, and
+    // again in the helper, which holds the rest of the logic and its tests.
+    if (target.kind === "sandbox") {
+      await seedSuperadminFixture(target, {
+        upsertAccount,
+        grantSuperadmin: (id) =>
+          admin
+            .from("user_roles")
+            .upsert(
+              { user_id: id, role: "superadmin" },
+              { onConflict: "user_id,role", ignoreDuplicates: true },
+            ),
+      });
+    }
 
     // player-orgs-realtime opens player2's profile to members for the length of
     // the test and puts it back in a finally. A run killed in between would
