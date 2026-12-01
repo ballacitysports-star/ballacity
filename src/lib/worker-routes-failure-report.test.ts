@@ -15,6 +15,7 @@ const h = vi.hoisted(() => ({
   reporterCalls: [] as unknown[][],
   sweeps: vi.fn(),
   flushQueue: vi.fn(),
+  expire: vi.fn(),
   rpc: vi.fn(),
   reelsQueue: { data: [] as unknown[], error: null as { message: string } | null },
 }));
@@ -96,6 +97,9 @@ vi.mock("@/lib/game-reminders.server", () => ({
 vi.mock("@/lib/notification-flush.server", () => ({
   flushQueue: (...args: unknown[]) => h.flushQueue(...args),
 }));
+vi.mock("@/lib/data-export-expiry.server", () => ({
+  expireDataExports: (...args: unknown[]) => h.expire(...args),
+}));
 vi.mock("@/lib/push-curfew.server", () => ({ curfewGateFor: vi.fn() }));
 vi.mock("@/lib/push.server", () => ({
   ONESIGNAL_APP_ID: "app",
@@ -114,6 +118,7 @@ import { Route as RemindersRoute } from "@/routes/api/public/reminders/run";
 import { Route as FlushRoute } from "@/routes/api/public/notifications/flush";
 import { Route as ReleaseHoldsRoute } from "@/routes/api/public/payments/release-holds";
 import { Route as ReelsRoute } from "@/routes/api/public/reels/process";
+import { Route as ExpireExportsRoute } from "@/routes/api/public/data-exports/expire";
 
 type Handler = (ctx: { request: Request }) => Promise<Response>;
 const post = (route: unknown) =>
@@ -144,6 +149,7 @@ const REMINDERS = "/api/public/reminders/run";
 const FLUSH = "/api/public/notifications/flush";
 const RELEASE = "/api/public/payments/release-holds";
 const REELS = "/api/public/reels/process";
+const EXPIRE = "/api/public/data-exports/expire";
 
 const summary = { sent: 1, checked: 2, pushed: 1, removed: 0, deferred: 0 };
 
@@ -155,6 +161,7 @@ beforeEach(() => {
   h.reporterCalls.length = 0;
   h.sweeps.mockReset();
   h.flushQueue.mockReset();
+  h.expire.mockReset();
   h.rpc.mockReset();
   h.reelsQueue = { data: [], error: null };
   vi.spyOn(console, "error").mockImplementation(() => {});
@@ -354,5 +361,59 @@ describe("the other worker routes (P2-7a)", () => {
     h.auth = "unauthorized";
     expect((await call(ReelsRoute, REELS)).status).toBe(401);
     expect(h.reporterCalls).toEqual([]);
+  });
+});
+
+describe("data-export expiry (P2-7a, P3-6a)", () => {
+  const counts = {
+    expired: 3,
+    filesRemoved: 0,
+    filesMissing: 0,
+    pointersCleared: 0,
+    batches: 1,
+    more: false,
+  };
+
+  it("a failed stage keeps its 500 and counts, and is filed once as the stage, nothing else", async () => {
+    h.expire.mockResolvedValue({ ok: false, ...counts, error: "remove_failed" });
+    expect(await call(ExpireExportsRoute, EXPIRE)).toEqual({
+      status: 500,
+      body: { ok: false, ...counts, error: "remove_failed" },
+    });
+    expect(h.reporterCalls).toHaveLength(1);
+    expect(h.rows.map((r) => [r.message, r.route, r.kind, r.signed_in])).toEqual([
+      ["expire-data-exports: remove_failed", EXPIRE, "ssr", false],
+    ]);
+    const saved = JSON.stringify(h.rows);
+    for (const leak of [UUID, "jane@example.com", SECRET, "cron", "filesRemoved", "expired"]) {
+      expect(saved).not.toContain(leak);
+    }
+  });
+
+  it("a run that throws answers a JSON 500 and is reported once", async () => {
+    h.expire.mockRejectedValue(new Error(`storage unreachable for ${UUID}`));
+    expect(await call(ExpireExportsRoute, EXPIRE)).toEqual({
+      status: 500,
+      body: { error: "worker_failed" },
+    });
+    expect(h.rows.map((r) => [r.message, r.route])).toEqual([
+      ["expire-data-exports: Error: storage unreachable for [id]", EXPIRE],
+    ]);
+  });
+
+  it("a run that works, or a 401, reports nothing", async () => {
+    h.expire.mockResolvedValue({ ok: true, ...counts });
+    expect(await call(ExpireExportsRoute, EXPIRE)).toEqual({
+      status: 200,
+      body: { ok: true, ...counts },
+    });
+    h.auth = "unauthorized";
+    expect(await call(ExpireExportsRoute, EXPIRE)).toEqual({
+      status: 401,
+      body: { error: "Unauthorized" },
+    });
+    expect(h.expire).toHaveBeenCalledTimes(1);
+    expect(h.reporterCalls).toEqual([]);
+    expect(h.rows).toEqual([]);
   });
 });

@@ -15,7 +15,7 @@ this change, and none of it has been verified as configured.
 | Only the E2E job references secrets (`E2E_SUPABASE_URL`, `E2E_SUPABASE_PUBLISHABLE_KEY`, `E2E_SUPABASE_PROJECT_ID`, `E2E_SUPABASE_SERVICE_ROLE_KEY`)                                                                                                                                                                                                                                                                                                                            | `e2e.yml`                              |
 | The E2E job declares `environment: e2e-sandbox` and runs only for pushes to `main` and for same-repository, non-Dependabot pull requests                                                                                                                                                                                                                                                                                                                                        | `e2e.yml`                              |
 | The first step of the E2E job (`.github/e2e-preflight.mjs`) refuses to continue unless all four `E2E_*` secrets and the `E2E_SANDBOX_PROJECT_REF` variable are present, name one project consistently (URL host, project id, designation, and any readable key claim), and that project is not a production reference. It prints check names only, never a value, and makes no network call. Without it, empty secrets fall through `vite.config.ts` to the production backend. | `.github/e2e-preflight.mjs`, `e2e.yml` |
-| Review is requested from the owner for workflows, the Playwright config, E2E global setup, `e2e/safety/` and `supabase/config*.toml`, `vite.config.ts`, `.env.production`, `package.json` and `bun.lock`                                                                                                                                                                                                                                                                        | `.github/CODEOWNERS`                   |
+| Review is requested from the owner for workflows, the Playwright config, E2E global setup and its server-function warm-up helper, `e2e/safety/` and `supabase/config*.toml`, `vite.config.ts`, `.env.production`, `package.json` and `bun.lock`                                                                                                                                                                                                                                 | `.github/CODEOWNERS`                   |
 | Every `actions/checkout` step sets `persist-credentials: false`, so the job token is not left in the workspace's git config for later steps, dependency install scripts or spec code. No workflow runs an authenticated git operation after checkout (a test checks this). The checkout step itself still authenticates its own fetch, including the full-history fetch the lint job needs.                                                                                     | `.github/workflows/*.yml`              |
 
 A skipped E2E job is **not** a passing remote test. Nothing ran.
@@ -152,6 +152,19 @@ The Playwright step starts the dev server itself (`webServer` in `playwright.con
 built by `e2e/safety/dev-server.ts`). There are no separate server start or stop steps:
 the config refuses to reuse a running server.
 
+After its target checks and the removal of the service role key, global setup imports
+`e2e/helpers/server-fn-warmup.ts` and loads every server-function module on that server
+once, one at a time, so no spec's server-function lookup meets its module half-loaded
+(why, and what it does not cover, in `e2e/local-stack/README.md`). For each module it sends
+a `GET` for the module's browser transform and a `PUT` to one of its functions, to the
+server the guard verified and with no credential. The `PUT` runs the app's request
+middleware and loads the module, then the function rejects the method with 405, so no
+function middleware or handler runs. If a module throws while loading, the app's error
+wrapper records it in `app_error_events` on that server's database, as for any failed
+request. The warm-up has a 3-minute deadline and stops after three failed requests in a
+row. It changes nothing in the guard, the launcher or the environment allowlist, and
+CODEOWNERS covers the helper as it covers global setup.
+
 | Step                                      | Browser-facing values | Payments placeholder | Service role key                                                                                       |
 | ----------------------------------------- | --------------------- | -------------------- | ------------------------------------------------------------------------------------------------------ |
 | Verify E2E target                         | `E2E_*`               | no                   | `E2E_` alias only (first-party script, before install)                                                 |
@@ -212,10 +225,12 @@ check this. Production payment code and `vite.config.ts` are unchanged.
   user's session is injected into the page.
 - **Report.** The only artifact is `ci-sanitized/results.json`, a separate file written by
   `ci-redact.mjs --in playwright-report/results.json --out ci-sanitized/results.json`. Input
-  and output must both be valid JSON. On any failure the tool removes the output, prints one
-  fixed line and exits 1. The step sets `sanitized=true` only after the redactor exits 0, and
-  the upload runs only when that output is `true` and uploads exactly that file with 3-day
-  retention. The raw report, `test-results/` (screenshots, per-test files) and logs are
+  and output must both be valid JSON. The report is redacted string by string, so the output
+  is always valid JSON (a text-level redaction once cut the `\n` escape after
+  `case "check_worker_secret":` in the diff Playwright puts in the report, and the run lost
+  its report). On any failure the tool removes the output, prints one fixed line and
+  exits 1. The step sets `sanitized=true` only after the redactor exits 0, and the upload
+  runs only when that output is `true` and uploads exactly that file with 3-day retention. The raw report, `test-results/` (screenshots, per-test files) and logs are
   never upload candidates. Failure screenshots and traces are not available from CI.
 - **What is in the report.** `results.json` contains Playwright's serialized config,
   including `webServer.env.E2E_DEV_SERVER_SPEC`. That has the Supabase URL, project id and
@@ -233,11 +248,26 @@ check this. Production payment code and `vite.config.ts` are unchanged.
   whole cookie headers; values of fields named like `access_token`, `refresh_token`,
   `id_token`, `password`, `secret`, `token`, `api_key`, `service_role_key`,
   `authorization`, at any depth of backslash escaping, including unicode-escaped values.
-  The report step has no exact values, so it relies on these.
+  The report step is given no secrets. Of the workflow's own values only the job-level
+  `E2E_BASE_URL` reaches it, as an exact value, so `http://localhost:8080` shows as
+  `[REDACTED:E2E_BASE_URL]` in the report. For secrets it relies on these patterns.
+- **The report, specifically.** In each string exact values go first, as written and
+  decoded. Then the string is redacted as written in the file, with rules that never start
+  inside an escape sequence, and again decoded, exactly as a log line is (the result is
+  written back as JSON, so no rule can split an escape there). The report therefore loses
+  nothing log mode would remove from that string: a JWT or key right after an escaped
+  newline, a value on the line after its field name, a unicode-escaped field name. As a
+  check, a string whose result keeps any word more often than log mode's result for it is
+  replaced whole by `"[REDACTED]"` (a rule as written can take part of what a rule decoded
+  needs, such as a cookie name inside a field's value). A credential-named key's value is
+  replaced whole: every string and number in it, at any depth, becomes `"[REDACTED]"`;
+  null and booleans are kept. The step fails (nothing uploaded) if an exact value occurs
+  outside a single string, such as in a number or across JSON structure, or is still in
+  the output.
 - **Not reliably caught:** an opaque value with no recognizable format that is neither a
-  known environment value nor next to a credential-looking field name; a field _name_ that
-  is itself escaped; secrets split across lines or fields; base64- or URL-re-encoded
-  secrets; and tokens minted at run time. The fixture user's session tokens are created
+  known environment value nor next to a credential-looking field name; in logs, a field
+  _name_ that is itself escaped; secrets split across lines or fields; base64- or
+  URL-re-encoded secrets; and tokens minted at run time. The fixture user's session tokens are created
   inside the Playwright process and are deliberately not handed to the report step (that
   would widen secret scope for convenience). JWT-form tokens are still caught by shape; an
   opaque refresh token only next to its field name.
