@@ -233,9 +233,19 @@ first: an answer never replaces what a read sent after it has already put in the
   whose reset cleared the saved copy, puts them back, and a failed new read leaves none of them. From signed out
   nothing is dropped, since those reads only ever showed games anyone may list. The first auth event the store sees is
   not a change (supabase-js holds every request until it has restored its session, so the reads before it went out as
-  whoever it names), nor is a USER_UPDATED for the same user, which reloads as before. Not covered: the realtime
-  channel stays joined across identities and supabase-js moves it to the new token on the auth event, so a change the
-  server sent under the previous token just before that is applied like any other.
+  whoever it names), nor is a USER_UPDATED for the same user, which reloads as before.
+- The realtime channel is joined as one identity too (owner decision 2026-11-29, PR #494). On every change of identity
+  above, the store leaves its `hosted_games` channel and opens a fresh one under a new topic (`hosted_games:all:2`
+  and on: supabase-js hands back a channel still in its list for a topic until the server acknowledges the leave). It
+  joins the fresh one only once the realtime client carries the new session's token (the signed-in user's, or the
+  publishable key when signed out), which the store reads itself and hands to the client, so the join never goes out
+  with the previous identity's token. A change or a status that arrives on a dropped channel is ignored, however late,
+  including a change the server sent under the previous token before the switch: user A's private game never reaches
+  the cache, the feed or the saved copy after A signs out. The fresh channel's SUBSCRIBED catches up with a full read
+  as the new identity, at once even while the old channel's catch-up is still out (that one is dropped when it
+  answers). A token read that answers after a later change, or after the page unloads, joins nothing. Before this the
+  channel stayed joined across identities and supabase-js moved it to the new token on the auth event, so a change the
+  server sent under the previous token just before that was applied like any other.
 
 **The viewer's flow state (round 4).** `holdsPlace` (useIsJoined), `paymentIn` (their submissions) and `approved`
 (their request) only ever lift a block (a unit test checks this over every join state, participation and guardian
@@ -1068,3 +1078,19 @@ Review round 1 (same branch, reviewer verdict "approve", three low findings, all
   read slow though the row would have answered, and on Retry sent a second full read and no read by id. All 25
   `e2e/*pay*.spec.ts` files on the new code: 58 passed, and invite-deeplink-to-pay, the run's first test, timed out on
   the game page's cold "Loading…" before any pay-page code ran; it passed 3 of 3 on a re-run.
+- The realtime channel follows the identity (owner decision 2026-11-29, closing the gap "Not covered" listed here
+  before; section 5a). App only. `src/lib/hosted-games-store.rejoin.test.tsx` (18): for a sign-out, a switch of
+  account and `resetPerUserClientState`, an UPDATE to user A's private game arriving on the old channel after the
+  change never reaches the cache, the feed or `openrun.hostedGames.v1`, and the fresh channel works for the new
+  identity; signing out (the reset, then the sign-out) leaves one channel, joined with the publishable key; the join
+  waits until the client carries the new session's token, also when a token read the client starts meanwhile would
+  leave the old one, when a read answers after a later change (nothing handed over) or fails (it still joins); no
+  channel leaks across repeated switches; the page unloading while a join waits leaves it unjoined; the fresh channel's
+  catch-up goes out at once beside the old one's, and the old one answering late leaves the new one's catch-ups one at
+  a time; no channel before anything read the store; a first channel opened after a sign-out waits for the token too;
+  the channel kept when the identity did not change. Against the branch head before this change, 15 of the first 17
+  fail. `e2e/helpers/realtime-game-row.ts` delivers a pushed change to the store's newest channel only.
+- Mutation checks for it: 28 app-code mutants of the store's channel handling (`openChannel`, `dropChannel`,
+  `rejoinChannel`, `joinAsCurrentSession`, `channelTopic`, `ensureRealtime`, the identity checks on changes, statuses
+  and the catch-up, `startNewIdentity`), run in a copy of the tree; 27 fail a named test. The one left declares
+  `joinedAs` with `let` instead of `const`, which changes nothing at run time.

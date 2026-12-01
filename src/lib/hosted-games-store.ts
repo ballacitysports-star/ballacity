@@ -3,6 +3,7 @@ import { useSyncExternalStore } from "react";
 import type { Game, Sport } from "@/lib/sample-data";
 import { normalizeCutoff } from "@/lib/cancel-window";
 import { imageFor, ME, resolveSportAsset, toStoredCover } from "@/lib/sample-data";
+import type { RealtimeChannel } from "@supabase/supabase-js";
 import { supabase } from "@/integrations/supabase/client";
 import { trackIdentity, type SeenIdentity } from "@/lib/auth-identity";
 import { onPerUserReset } from "@/lib/per-user-state";
@@ -47,7 +48,8 @@ function byIdRowSentAfter(id: string, sentAt: number): boolean {
 }
 // Who the store's reads go out as, counted: one more on each change of identity (another user id, signed in to signed
 // out or back, as the auth handler below sees it, and resetPerUserClientState). A read answers for the identity it was
-// sent as, so a read sent before a change never applies after it (startNewIdentity).
+// sent as, so a read sent before a change never applies after it (startNewIdentity). The realtime channel is joined as
+// one identity too: a change or a status on a channel opened before a change never applies after it (rejoinChannel).
 let identity = 0;
 
 /** Where the first load from the database stands, so a screen can say so. */
@@ -64,7 +66,9 @@ function setLoadStatus(next: HostedGamesLoad) {
 }
 let realtimeAttached = false;
 // Catch-up loads after the hosted_games channel (re)joins: one at a time, with one more run if another join
-// arrives meanwhile, and one right after the first load if the channel joined before that load finished.
+// arrives meanwhile, and one right after the first load if the channel joined before that load finished. One sent as an
+// identity the store has since left holds nothing back: startNewIdentity lets the next one go at once, and when it
+// answers (fetchAll drops it) it leaves the new identity's catch-ups alone.
 let resyncInFlight = false;
 let resyncAgain = false;
 let resyncAfterFirstLoad = false;
@@ -78,11 +82,13 @@ function resync() {
     return;
   }
   resyncInFlight = true;
+  const sentUnder = identity;
   fetchAll()
     .catch(() => {
       /* keep the cache; the next join or auth event loads again */
     })
     .finally(() => {
+      if (sentUnder !== identity) return;
       resyncInFlight = false;
       if (resyncAgain) {
         resyncAgain = false;
@@ -430,13 +436,38 @@ export function retryHostedGames() {
   ensureDbHydrated();
 }
 
-function ensureRealtime() {
-  if (realtimeAttached || typeof window === "undefined") return;
-  realtimeAttached = true;
+// The hosted_games channel the store listens on: null until the first read of the store opens one, and after the page
+// unloads. Each one is joined as one identity, the one the store read as when it was opened (openChannel), and a change
+// of identity replaces it (rejoinChannel).
+let realtimeChannel: RealtimeChannel | null = null;
+// How many hosted_games channels this tab has opened, for each one's topic (channelTopic).
+let channelsOpened = 0;
+
+/**
+ * A topic no hosted_games channel in this tab has used yet: "hosted_games:all" for the first, "hosted_games:all:2" and
+ * on for the ones rejoinChannel opens. supabase.channel() hands back the channel already in its list for a topic, and a
+ * removed channel stays there until the server acknowledges its leave, so a rejoin under the same topic would get the
+ * dropped channel back (as for the payments panel, freshPaymentsTopic in GamePaymentsPanel). The topic is not an access
+ * control: Row Level Security decides which rows a channel receives, under the token it joined with.
+ */
+function channelTopic(): string {
+  channelsOpened += 1;
+  return channelsOpened === 1 ? "hosted_games:all" : `hosted_games:all:${channelsOpened}`;
+}
+
+/**
+ * Open a hosted_games channel for the identity the store reads as now, bind its changes, and make it the store's
+ * channel. Nothing arrives on it until the function it returns subscribes it. A change or a status that arrives on it
+ * once the store's identity has changed is ignored: the server sent it under the token the channel joined with, which
+ * was the previous identity's (rejoinChannel).
+ */
+function openChannel(): () => void {
+  const joinedAs = identity;
   const channel = supabase
     // Hold SUBSCRIBED until the server is streaming changes, so the catch-up load below runs once they flow.
-    .channel("hosted_games:all", { config: { postgres_changes_options: { wait: true } } })
+    .channel(channelTopic(), { config: { postgres_changes_options: { wait: true } } })
     .on("postgres_changes", { event: "*", schema: "public", table: "hosted_games" }, (payload) => {
+      if (joinedAs !== identity) return;
       const newRow = payload.new as DbRow | null;
       const oldRow = payload.old as DbRow | null;
       const changedId = newRow?.id ?? oldRow?.id;
@@ -459,22 +490,95 @@ function ensureRealtime() {
         else cache = [g, ...cache];
         emit();
       }
-    })
-    .subscribe((status) => {
+    });
+  realtimeChannel = channel;
+  return () => {
+    channel.subscribe((status) => {
+      if (joinedAs !== identity) return;
       // Every join, the first included: changes made before it (since the first load, or while a phone slept or a
       // laptop was closed) were never delivered, so catch up with a load.
       if (status === "SUBSCRIBED") resync();
     });
+  };
+}
 
-  if (typeof window !== "undefined") {
-    window.addEventListener("beforeunload", () => {
-      try {
-        supabase.removeChannel(channel);
-      } catch {
-        /* ignore */
-      }
-    });
+/** Leave the store's channel and take it out of the client's list (removeChannel finishes once the server answers). */
+function dropChannel() {
+  const channel = realtimeChannel;
+  realtimeChannel = null;
+  if (!channel) return;
+  try {
+    void Promise.resolve(supabase.removeChannel(channel)).catch(() => undefined);
+  } catch {
+    /* ignore */
   }
+}
+
+function ensureRealtime() {
+  if (realtimeAttached || typeof window === "undefined") return;
+  realtimeAttached = true;
+  window.addEventListener("beforeunload", dropChannel);
+  // As the identity the page loaded with, the channel joins at once: supabase-js puts that session's token on the
+  // client when it restores it. After a change of identity, it joins as the new session, as rejoinChannel's does.
+  if (identity === 0) openChannel()();
+  else joinAsCurrentSession();
+}
+
+/**
+ * The token the realtime client is to carry for the session supabase-js holds now: the signed-in user's access token,
+ * or the project's publishable key when signed out. It is what supabase-js's own token callback for realtime answers
+ * (`accessToken`, which realtime-js also reads on its heartbeat); null when the client has none.
+ */
+async function realtimeTokenNow(): Promise<string | null> {
+  const read = supabase.realtime.accessToken;
+  return read ? await read() : null;
+}
+
+/**
+ * On a change of identity (startNewIdentity), drop the channel joined as the previous identity and join a fresh one as
+ * the new session (owner decision 2026-11-29, PR #494). Until then a channel stayed joined across identities and
+ * supabase-js moved it to the new token on the auth event, so a change the server sent under the previous token, a
+ * private game of the person who signed out included, could still land after the change. Now nothing that arrives on
+ * the dropped channel applies, however late it arrives (openChannel). Nothing is opened before the first read of the
+ * store: that read opens the store's first channel (ensureRealtime), as the session of the moment.
+ */
+function rejoinChannel() {
+  if (!realtimeAttached) return;
+  dropChannel();
+  joinAsCurrentSession();
+}
+
+/**
+ * Open the store's channel and join it once the realtime client carries the token of the session supabase-js holds
+ * now, so the server sends it what that session may see. supabase-js puts a signed-in user's token on the client
+ * before the store's auth handler runs, but after a sign-out only once its own read of the session answers, and
+ * realtime-js applies only the newest of its reads (setAuth with no token): one that its heartbeat starts meanwhile
+ * drops an older one's answer, and a join sent before the newer one answers carries the old token. So the store reads
+ * the token itself and hands it to the client (setAuth with a token, applied at once), then joins. A read that answers
+ * once a later change of identity, or the page unloading, has dropped the channel hands nothing over and joins nothing:
+ * that change's own read does. The join's SUBSCRIBED catches up with a full read as the new identity (resync).
+ */
+function joinAsCurrentSession() {
+  const join = openChannel();
+  const channel = realtimeChannel;
+  void (async () => {
+    let token: string | null = null;
+    try {
+      token = await realtimeTokenNow();
+    } catch {
+      /* join with the token the client holds: its heartbeat reads the session again and sends its channels a newer one */
+    }
+    // A later change of identity, or the page unloading, dropped this channel before it joined.
+    if (realtimeChannel !== channel) return;
+    if (token) {
+      try {
+        void Promise.resolve(supabase.realtime.setAuth(token)).catch(() => undefined);
+      } catch {
+        /* join with the token the client holds, as above */
+      }
+    }
+    join();
+  })();
 }
 
 /**
@@ -488,7 +592,9 @@ function ensureRealtime() {
  * saved copy, also from another tab that a reset in this one cleared it for, nor leave them there if the new read
  * fails. The store reports loading until the new identity's full read, sent at once, answers. From signed out nothing
  * is dropped: those reads only ever showed the games anyone may list. The send numbers of rows read by id stay: every
- * read sent from now on is newer than all of them.
+ * read sent from now on is newer than all of them. The realtime channel is dropped and a fresh one joined as the new
+ * session (rejoinChannel): a change that arrives on the old one, also one the server sent before the change, is
+ * ignored, from signed out too.
  */
 function startNewIdentity(forgetGames: boolean) {
   identity += 1;
@@ -496,6 +602,9 @@ function startNewIdentity(forgetGames: boolean) {
   retryNotBefore = 0;
   dbHydrated = false;
   dbHydratePromise = null;
+  // Nor does its catch-up still out: the new channel's catch-up goes when it joins, not once that one answers (resync).
+  resyncInFlight = false;
+  resyncAgain = false;
   if (forgetGames) {
     loadLocal();
     cache = cache.filter((g) => !g.hostUserId);
@@ -503,6 +612,7 @@ function startNewIdentity(forgetGames: boolean) {
     loadStatus = "loading";
     emit();
   }
+  rejoinChannel();
   ensureDbHydrated();
 }
 
