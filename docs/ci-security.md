@@ -15,7 +15,7 @@ this change, and none of it has been verified as configured.
 | Only the E2E job references secrets (`E2E_SUPABASE_URL`, `E2E_SUPABASE_PUBLISHABLE_KEY`, `E2E_SUPABASE_PROJECT_ID`, `E2E_SUPABASE_SERVICE_ROLE_KEY`)                                                                                                                                                                                                                                                                                                                            | `e2e.yml`                              |
 | The E2E job declares `environment: e2e-sandbox` and runs only for pushes to `main` and for same-repository, non-Dependabot pull requests                                                                                                                                                                                                                                                                                                                                        | `e2e.yml`                              |
 | The first step of the E2E job (`.github/e2e-preflight.mjs`) refuses to continue unless all four `E2E_*` secrets and the `E2E_SANDBOX_PROJECT_REF` variable are present, name one project consistently (URL host, project id, designation, and any readable key claim), and that project is not a production reference. It prints check names only, never a value, and makes no network call. Without it, empty secrets fall through `vite.config.ts` to the production backend. | `.github/e2e-preflight.mjs`, `e2e.yml` |
-| Review is requested from the owner for workflows, the Playwright config, E2E global setup, `e2e/safety/` and `supabase/config*.toml`, `vite.config.ts`, `.env.production`, `package.json` and `bun.lock`                                                                                                                                                                                                                                                                        | `.github/CODEOWNERS`                   |
+| Review is requested from the owner for workflows, the Playwright config, E2E global setup and its server-function warm-up helper, `e2e/safety/` and `supabase/config*.toml`, `vite.config.ts`, `.env.production`, `package.json` and `bun.lock`                                                                                                                                                                                                                                 | `.github/CODEOWNERS`                   |
 | Every `actions/checkout` step sets `persist-credentials: false`, so the job token is not left in the workspace's git config for later steps, dependency install scripts or spec code. No workflow runs an authenticated git operation after checkout (a test checks this). The checkout step itself still authenticates its own fetch, including the full-history fetch the lint job needs.                                                                                     | `.github/workflows/*.yml`              |
 
 A skipped E2E job is **not** a passing remote test. Nothing ran.
@@ -151,6 +151,19 @@ level except `E2E_BASE_URL` and the Chromium path.
 The Playwright step starts the dev server itself (`webServer` in `playwright.config.ts`,
 built by `e2e/safety/dev-server.ts`). There are no separate server start or stop steps:
 the config refuses to reuse a running server.
+
+After its target checks and the removal of the service role key, global setup imports
+`e2e/helpers/server-fn-warmup.ts` and loads every server-function module on that server
+once, one at a time, so no spec's server-function lookup meets its module half-loaded
+(why, and what it does not cover, in `e2e/local-stack/README.md`). For each module it sends
+a `GET` for the module's browser transform and a `PUT` to one of its functions, to the
+server the guard verified and with no credential. The `PUT` runs the app's request
+middleware and loads the module, then the function rejects the method with 405, so no
+function middleware or handler runs. If a module throws while loading, the app's error
+wrapper records it in `app_error_events` on that server's database, as for any failed
+request. The warm-up has a 3-minute deadline and stops after three failed requests in a
+row. It changes nothing in the guard, the launcher or the environment allowlist, and
+CODEOWNERS covers the helper as it covers global setup.
 
 | Step                                      | Browser-facing values | Payments placeholder | Service role key                                                                                       |
 | ----------------------------------------- | --------------------- | -------------------- | ------------------------------------------------------------------------------------------------------ |
