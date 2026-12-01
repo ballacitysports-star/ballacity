@@ -383,19 +383,13 @@ describe("a report whose own Restore undid its change keeps nothing (finding: a 
       left(`Ban lifted. ${reelStays(GUARDIAN_MADE_MEDIA_PRIVATE)}`),
     );
     expect(restoreAudit().after).toMatchObject({ undid: ["account"] });
-    // another report, acted on before actions were recorded (owned by its notes, so every other report counts, however
-    // old), bans the player: this report's Ban entry no longer keeps it, since its own Restore lifted that ban
-    Object.assign(kid()!, {
-      suspended_at: T_LAST,
-      suspended_reason: "Moderation action: ban",
-      moderation_state: "banned",
-    });
-    Object.assign(reportNow(OTHER)!, {
-      status: "resolved",
-      resolution_notes: "Account banned — x",
-      reviewed_at: T_LAST,
-    });
+    // a superadmin suspends the player, and another report's Ban raises the state over that suspension: it found the
+    // account restricted, so every other report counts, however old; the superadmin then lifts the suspension
+    Object.assign(kid()!, { suspended_at: T_LAST, suspended_reason: "Abusive image upload" });
     at(T_LAST);
+    expect((await act("ban", OTHER)).summary).toBe("Account banned (it was already restricted)");
+    Object.assign(kid()!, { suspended_at: null, suspended_reason: null });
+    // this report's Ban entry no longer keeps the state, since its own Restore lifted that ban
     expect((await restore(OTHER)).summary).toBe("Ban lifted.");
     expect(kid()).toMatchObject({ suspended_at: null, moderation_state: "active" });
   });

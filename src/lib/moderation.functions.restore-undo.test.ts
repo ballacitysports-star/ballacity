@@ -27,6 +27,7 @@ import { applyModerationAction, listReports, setReportStatus } from "@/lib/moder
 import {
   CONSENT_NOT_APPROVED,
   GUARDIAN_MADE_MEDIA_PRIVATE,
+  NO_REEL_SCREEN,
   RESTORE_CHECK_FAILED,
   RESTORE_KEEPS,
   RESTORE_KEEPS_WARNING,
@@ -49,12 +50,14 @@ import {
   banned,
   fresh,
   h,
+  hidEntry,
   other,
   profileNow,
   report,
   reportNow,
   resetDb,
   restoreAudit,
+  restrictEntry,
   row,
   writesTo,
   type Row,
@@ -83,11 +86,11 @@ describe("a Restore that undoes nothing keeps this report's own undo (finding: n
   const reelStays = (why: string) =>
     keptSentence({ target: "reel", state: "hidden", why, screen: false });
 
-  it("leaves a report acted on before hides were recorded as it is while the guardian holds its reel, and undoes the hide once the hold ends", async () => {
-    // owned by its notes and reviewed_at only (no audit entry): rewriting either would lose the undo for good
+  it("leaves the report as it is while the guardian holds its reel, and undoes its own recorded hide once the hold ends", async () => {
     h.db.user_reports = [reelReport()];
     h.db.highlight_reels = [{ id: "r-1", title: "Clip", hidden_at: T_MINE, user_id: "kid" }];
     h.db.child_controls = [{ child_user_id: "kid", media_visibility: "private" }];
+    h.db.admin_audit_log = [hidEntry("reel", "r-1")];
     const held = await restore();
     expect(held.summary).toBe(left(`Nothing undone. ${reelStays(GUARDIAN_MADE_MEDIA_PRIVATE)}`));
     expect(reportNow()).toMatchObject({
@@ -101,6 +104,26 @@ describe("a Restore that undoes nothing keeps this report's own undo (finding: n
     expect((await restore()).summary).toBe("Reel unhidden.");
     expect(row("highlight_reels", "r-1")?.hidden_at).toBeNull();
     expect(reportNow()?.status).toBe("dismissed");
+  });
+
+  it("keeps a reel acted on before hides were recorded hidden for good, held or not, and leaves the report as it is (owner decision 2026-11-29)", async () => {
+    // owned by its notes and reviewed_at only (no audit entry): Restore never undoes it, and says no screen does
+    const older = keptSentence({
+      target: "reel",
+      state: "hidden",
+      why: RESTORE_KEEPS.reel.olderAction,
+      next: NO_REEL_SCREEN,
+    });
+    h.db.user_reports = [reelReport()];
+    h.db.highlight_reels = [{ id: "r-1", title: "Clip", hidden_at: T_MINE, user_id: "kid" }];
+    h.db.child_controls = [{ child_user_id: "kid", media_visibility: "private" }];
+    expect((await restore()).summary).toBe(left(`Nothing undone. ${older}`));
+    h.db.child_controls = [{ child_user_id: "kid", media_visibility: "team" }];
+    expect((await restore()).summary).toBe(left(`Nothing undone. ${older}`));
+    expect(row("highlight_reels", "r-1")?.hidden_at).toBe(T_MINE);
+    expect(writesTo("highlight_reels")).toEqual([]);
+    expect(writesTo("user_reports")).toEqual([]);
+    expect(reportNow()).toMatchObject({ status: "resolved", reviewed_at: T_MINE });
   });
 
   it("keeps the report as it is when it undid one change and holds another of its own", async () => {
@@ -118,6 +141,7 @@ describe("a Restore that undoes nothing keeps this report's own undo (finding: n
         after: { summary: "Warning issued", reportedUserId: "author" },
         created_at: T_EARLIER,
       },
+      hidEntry("reel", "r-1"),
     ];
     const out = await restore();
     expect(out.summary).toBe(left(`Warning cleared. ${reelStays(GUARDIAN_MADE_MEDIA_PRIVATE)}`));
@@ -134,6 +158,7 @@ describe("a Restore that undoes nothing keeps this report's own undo (finding: n
       other({ resolution_notes: "Account banned (it was already restricted) — x" }),
     ];
     h.db.profiles = [banned(T_MINE)];
+    h.db.admin_audit_log = [restrictEntry("user.ban")];
     await expect(restore()).rejects.toThrow("(report 22222222)");
     expect(h.writes).toEqual([]);
     await setReportStatus({ data: { reportId: OTHER, status: "dismissed" } });
@@ -157,6 +182,7 @@ describe("a reel whose owner's parental consent is not approved (finding: guardi
       h.db.user_reports = [reelReport()];
       h.db.highlight_reels = [{ id: "r-1", title: "Clip", hidden_at: T_MINE, user_id: "kid" }];
       h.db.parental_consents = [{ child_user_id: "kid", status }];
+      h.db.admin_audit_log ??= [hidEntry("reel", "r-1")];
       h.writes = [];
       const out = await restore();
       expect(writesTo("highlight_reels")).toEqual([]);
@@ -171,6 +197,7 @@ describe("a reel whose owner's parental consent is not approved (finding: guardi
     h.db.profiles = [author()];
     h.db.highlight_reels = [{ id: "r-1", title: "Clip", hidden_at: T_MINE, user_id: "kid" }];
     h.db.parental_consents = [{ child_user_id: "kid", status: "revoked" }];
+    h.db.admin_audit_log = [hidEntry("reel", "r-1")];
     const list = async () =>
       (await listReports({ data: { status: "all", subjectType: "all" } })).reports[0].restoreKeeps;
     expect(await list()).toEqual([stays]);
@@ -250,6 +277,7 @@ describe("another report acted on while Restore ran (finding: races between mode
       other({ subject_type: "post", post_id: "post-1", status: "new", reviewed_at: null }),
     ];
     h.db.posts = [{ id: "post-1", hidden_at: T_MINE }];
+    h.db.admin_audit_log = [hidEntry("post", "post-1")];
     // between Restore's first read and its unhide, another moderator resolves the other report (status only)
     once("posts", () =>
       Object.assign(reportNow(OTHER)!, { status: "resolved", reviewed_at: T_LATER }),
@@ -293,6 +321,7 @@ describe("another report acted on while Restore ran (finding: races between mode
   it("puts back a ban it lifted when another report chose Ban while it ran", async () => {
     h.db.user_reports = [report({ resolution_notes: "Account banned — abuse" })];
     h.db.profiles = [banned(T_MINE)];
+    h.db.admin_audit_log = [restrictEntry("user.ban")];
     once("profiles", () =>
       h.db.user_reports.push(
         other({ resolution_notes: "Account banned (it was already restricted)" }),
@@ -316,6 +345,7 @@ describe("another report acted on while Restore ran (finding: races between mode
   it("goes back to 'warned' when another report warned the account while it lifted the ban", async () => {
     h.db.user_reports = [report({ resolution_notes: "Account banned — abuse" })];
     h.db.profiles = [banned(T_MINE)];
+    h.db.admin_audit_log = [restrictEntry("user.ban")];
     once("profiles", () => h.db.user_reports.push(other({ resolution_notes: "Warning issued" })));
     const out = await restore();
     expect(profileNow()).toMatchObject({ suspended_at: null, moderation_state: "warned" });
@@ -354,6 +384,7 @@ describe("another report acted on while Restore ran (finding: races between mode
         after: { summary: "Post hidden", reportedUserId: "author", hiddenAt: T_MINE },
         created_at: T_MINE,
       },
+      restrictEntry("user.ban"),
     ];
     once("profiles", () => (h.failRead = (t) => t === "admin_audit_log"));
     const out = await restore();
@@ -376,6 +407,7 @@ describe("another report acted on while Restore ran (finding: races between mode
       other({ subject_type: "post", post_id: "post-1", status: "new", reviewed_at: null }),
     ];
     h.db.posts = [{ id: "post-1", hidden_at: T_MINE }];
+    h.db.admin_audit_log = [hidEntry("post", "post-1")];
     let writes = 0;
     h.beforeWrite = (t) => {
       if (t === "posts" && ++writes === 1) Object.assign(reportNow(OTHER)!, { status: "resolved" });
@@ -395,6 +427,7 @@ describe("another report acted on while Restore ran (finding: races between mode
       other({ subject_type: "post", post_id: "post-1", status: "new", reviewed_at: null }),
     ];
     h.db.posts = [{ id: "post-1", hidden_at: T_MINE }];
+    h.db.admin_audit_log = [hidEntry("post", "post-1")];
     let writes = 0;
     h.beforeWrite = (t) => {
       if (t !== "posts") return;
@@ -425,6 +458,7 @@ describe("another report acted on while Restore ran (finding: races between mode
   it("never overwrites a suspension made after its lift when it puts the ban back", async () => {
     h.db.user_reports = [report({ resolution_notes: "Account banned — abuse" })];
     h.db.profiles = [banned(T_MINE)];
+    h.db.admin_audit_log = [restrictEntry("user.ban")];
     let writes = 0;
     h.beforeWrite = (t) => {
       if (t !== "profiles") return;
@@ -514,4 +548,35 @@ describe("another report acted on while Restore ran (finding: races between mode
     expect((await act("remove_content")).summary).toBe("Post already hidden");
     expect(audits()[0]).toMatchObject({ metadata: { recheckFailed: true } });
   });
+
+  it.each([
+    ["warn", { summary: "Warning issued", moderationState: "warned" }, "Warning issued"],
+    ["ban", { summary: "Account banned", fresh: true }, "Account banned"],
+  ] as const)(
+    "%s that writes after all on its check again, when rewriting the report's notes then fails, keeps the report resolved and says the check failed (owner decision 2026-11-29)",
+    async (action, wrote, summary) => {
+      h.db.user_reports = [fresh()];
+      h.db.profiles = [banned(T_EARLIER)];
+      at(T_MINE);
+      // another report's Restore lifts the ban between this action's write and its resolve
+      once("user_reports", () =>
+        Object.assign(profileNow()!, {
+          suspended_at: null,
+          suspended_reason: null,
+          moderation_state: "active",
+        }),
+      );
+      let reportWrites = 0;
+      h.failWrite = (t) => t === "user_reports" && ++reportWrites === 2;
+      expect((await act(action)).summary).toBe(summary);
+      // resolved by its first write, with the notes the action wrote then
+      expect(reportNow()).toMatchObject({
+        status: "resolved",
+        resolution_notes: `${summary} (it was already restricted) — abuse`,
+      });
+      // its entry records what the check wrote, and that the check failed
+      expect(audits()).toHaveLength(1);
+      expect(audits()[0]).toMatchObject({ after: wrote, metadata: { recheckFailed: true } });
+    },
+  );
 });

@@ -7,14 +7,21 @@
  * Remove content wrote on its reel or post (on a game, the moderators' hide, moderator_hidden_at), or the suspended_at its
  * Suspend or Ban wrote on the reported account. Every action records what it wrote in its audit entry (after.hiddenAt,
  * after.suspendedAt), so a later action, status change or Restore on the same report never makes it lose its earlier
- * action. A report acted on before that was recorded owns a change by its notes and reviewed_at, which its action wrote
- * from one timestamp; anything that changed either since keeps the change (the rule fails safe). Remove content, Suspend
- * and Ban never overwrite a hide or suspension that is already there, so a report never takes over a change someone
- * else made.
+ * action. Remove content, Suspend and Ban never overwrite a hide or suspension that is already there, so a report never
+ * takes over a change someone else made.
+ *
+ * Owner decision 2026-11-29 (PR #491, "Older actions"): Restore undoes only a change an audit entry records. A report
+ * whose claim to a change rests only on its notes and reviewed_at (one acted on before actions recorded what they wrote,
+ * when Remove content, Suspend and Ban could still overwrite an earlier hide or suspension, or one whose action's audit
+ * insert failed) no longer undoes it: Restore keeps it, changes nothing for it, leaves the report as it is, and says
+ * where a superadmin undoes it (RESTORE_KEEPS[target].olderAction, then the screen in SUPERADMIN_UNDOES; no screen
+ * unhides a reel). That is stricter than main, which undid it. Every change a report owns by an audit entry is undone as
+ * before.
  *
  * Restore changes the report only when it undid something and holds nothing this report owns: a Restore that undoes
- * nothing, or keeps this report's own change for now (a guardian's hold on a reel, another report acted on while it ran),
- * leaves the report's status, notes and reviewed_at as they are, so a later Restore can still undo its own action.
+ * nothing, or keeps this report's own change for now (a guardian's hold on a reel, another report acted on while it ran)
+ * or for a superadmin (an older action's change), leaves the report's status, notes and reviewed_at as they are, so a
+ * later Restore can still undo its own recorded action and the report keeps counting.
  *
  * Suspend and Ban also record the moderation_state they wrote (after.moderationState) and the one it replaced
  * (after.previousState), whether they found the account unrestricted (after.fresh), and when they ran (after.actedAt). A
@@ -105,13 +112,25 @@ const RESTRICTING_AUDITS: readonly string[] = ["user.suspend", "user.ban"];
  * - otherReport: this report owns the change, but another report keeps it (Restore is then refused, see restoreRefusal);
  * - notThisReport: this report's latest action did not make it;
  * - already: it was there before this report's action, which kept it and so owns nothing;
- * - changedSince: this report made it, but it, or this report, changed after.
+ * - changedSince: this report made it, but it, or this report, changed after;
+ * - olderAction: only this report's notes and reviewed_at say its action made it (no audit entry records it), so
+ *   Restore keeps it for a superadmin (owner decision 2026-11-29). The report is left as it is.
  */
-export type RestoreBlock = "otherReport" | "notThisReport" | "already" | "changedSince";
+export type RestoreBlock =
+  "otherReport" | "notThisReport" | "already" | "changedSince" | "olderAction";
 
 const NOT_HIDDEN_BY_THIS = "this report's latest action did not hide it";
 const ALREADY_HIDDEN = "it was already hidden when this report's Remove content ran";
 const HIDDEN_SINCE = "it was hidden again, or this report was updated, after this report hid it";
+/**
+ * A hide that only this report's notes and reviewed_at tie to its Remove content (owner decision 2026-11-29). keptSentence
+ * adds the superadmin screen where there is one; for a reel, NO_REEL_SCREEN.
+ */
+const HIDDEN_BY_NOTES_ONLY =
+  "only this report's notes say its Remove content hid it (no audit entry records that), and Restore undoes only what the audit log records";
+
+/** Said after an older action's hide on a reel (olderAction) in place of a superadmin screen: there is none. */
+export const NO_REEL_SCREEN = "No superadmin screen unhides a reel.";
 
 /**
  * Why Restore leaves a change in place, in the words the summary and the queue card both use. Each is true whenever it
@@ -125,24 +144,29 @@ export const RESTORE_KEEPS: Record<RestoreTarget, Record<RestoreBlock, string>> 
     already: "it was already suspended or banned when this report's action ran",
     changedSince:
       "the suspension was changed, or this report was updated, after this report's action",
+    olderAction:
+      "only this report's notes say its Suspend or Ban made it (no audit entry records that), and Restore undoes only what the audit log records",
   },
   game: {
     otherReport: "another report about this game was acted on",
     notThisReport: NOT_HIDDEN_BY_THIS,
     already: ALREADY_HIDDEN,
     changedSince: HIDDEN_SINCE,
+    olderAction: HIDDEN_BY_NOTES_ONLY,
   },
   reel: {
     otherReport: "another report about this reel was acted on",
     notThisReport: NOT_HIDDEN_BY_THIS,
     already: ALREADY_HIDDEN,
     changedSince: HIDDEN_SINCE,
+    olderAction: HIDDEN_BY_NOTES_ONLY,
   },
   post: {
     otherReport: "another report about this post was acted on",
     notThisReport: NOT_HIDDEN_BY_THIS,
     already: ALREADY_HIDDEN,
     changedSince: HIDDEN_SINCE,
+    olderAction: HIDDEN_BY_NOTES_ONLY,
   },
 };
 
@@ -219,9 +243,26 @@ export const RESTORE_REFUSED_PREFIX = "Restore changed nothing and left this rep
 export const RESTORE_CHECK_FAILED =
   "Couldn't check what Restore would leave in place. Restore checks again, and changes nothing it cannot account for.";
 
-/** Whether the queue shows an error from Restore as it is: its own sentences, never a database's. */
+/**
+ * Warn, Remove content, Suspend or Ban made its write, but its write that resolves the report failed (an error, or it
+ * matched no row): the action fails visibly and the report is left as it was, not resolved (owner decision 2026-11-29,
+ * PR #491: that write is checked like the action's other writes). What the action wrote stays in place, and its audit
+ * entry records it (metadata.reportResolved false), so this report owns it as any action's: Restore can undo it.
+ * Resolve closes the report; applying the action again would find its own change in place and say "already".
+ */
+export const ACTION_NOT_RESOLVED =
+  "The action was applied, but this report could not be marked resolved, so the report was left as it was. Use Resolve to close it.";
+
+/**
+ * Whether the queue shows an error from Restore or an action as it is: our own sentences (Restore's read failure and
+ * refusals, an action that could not resolve its report), never a database's.
+ */
 export function restoreMessageShownAsIs(text: string): boolean {
-  return text === RESTORE_READ_FAILED || text.startsWith(RESTORE_REFUSED_PREFIX);
+  return (
+    text === RESTORE_READ_FAILED ||
+    text === ACTION_NOT_RESOLVED ||
+    text.startsWith(RESTORE_REFUSED_PREFIX)
+  );
 }
 
 /** Where a superadmin undoes what Restore keeps, when a screen does. No superadmin screen unhides a reel. */
@@ -643,7 +684,7 @@ export function stateKeptReason(input: {
  * When the other reports about the account start to count (accountBlockers' `since`): the earliest time of the actions
  * this report owns the account by (the one that wrote suspended_at, the one that set moderation_state), when every one
  * of them found the account unrestricted; whatever an older report did had been lifted by then. Otherwise null, and
- * every other report counts, however old (also for an older report, owned by its notes).
+ * every other report counts, however old.
  */
 function ownedSince(owning: readonly ReportAction[]): string | null {
   const times = owning.map((a) => timestampMicros(ranAt(a)));
@@ -655,10 +696,12 @@ function ownedSince(owning: readonly ReportAction[]): string | null {
 /**
  * Why Restore must leave a hidden game, reel or post hidden, or null when it may unhide it. It may only when:
  * - it is the content this report is about (its subject): no other action hides anything;
- * - this report owns the hide: an audit entry of its own Remove content recorded exactly the hide (`hiddenAt`), or (for
- *   a report acted on before that was recorded) its notes are its Remove content's and the hide is exactly its
- *   reviewed_at (Remove content writes both from one `now`; anything that changes either later keeps the hide);
+ * - this report owns the hide: an audit entry of its own Remove content recorded exactly the hide (`hiddenAt`);
  * - and no other report keeps it (otherContentReports).
+ * A hide that only this report's notes and reviewed_at tie to it (its notes are its Remove content's and the hide is
+ * exactly its reviewed_at, which Remove content writes from the same `now`, but no audit entry records it: a report
+ * acted on before that was recorded, when Remove content could overwrite an earlier hide) is "olderAction": Restore
+ * leaves it to a superadmin and the report as it is (owner decision 2026-11-29; it used to undo it, as main does).
  * Ownership is judged first: otherReport is given only for a hide this report owns, which Restore can undo once that
  * other report is dismissed. For hidden content only (hiddenAt set): content that is not hidden has nothing to unhide.
  */
@@ -700,6 +743,8 @@ export function contentRestoreBlocker(input: {
     if (removals.length) return "already";
     return "notThisReport";
   }
+  // Owned by its notes and reviewed_at only: kept, for a superadmin (owner decision 2026-11-29).
+  if (!byAudit) return "olderAction";
   if (input.otherReports > 0) return "otherReport";
   return null;
 }
@@ -713,7 +758,8 @@ export function notesClaimAccountAction(notes: string | null): boolean {
  * How this report owns the reported user's suspension: "audit" when an audit entry of its own Suspend or Ban recorded
  * exactly the suspended_at (written on an account nobody had restricted), "notes" when (for a report acted on before
  * that was recorded) its notes say its Suspend or Ban made it (the summary alone, or "<summary> — …", never "(it was
- * already restricted)") and suspended_at is exactly its reviewed_at, else null.
+ * already restricted)") and suspended_at is exactly its reviewed_at, else null. Only "audit" lets Restore lift it:
+ * "notes" keeps the suspension and its moderation state, for a superadmin (owner decision 2026-11-29, olderAction).
  */
 export function suspensionOwnership(input: {
   resolutionNotes: string | null;
@@ -735,8 +781,9 @@ export function suspensionOwnership(input: {
 
 /**
  * Why Restore must leave the reported user's suspension or ban in place, or null when it may lift it: this report owns
- * the suspension (suspensionOwnership) and no other report keeps it (otherAccountReports). Ownership is judged first, as
- * for content. For an account with suspended_at set only.
+ * the suspension by an audit entry (suspensionOwnership "audit") and no other report keeps it (otherAccountReports).
+ * One it owns only by its notes and reviewed_at is "olderAction" (owner decision 2026-11-29). Ownership is judged first,
+ * as for content. For an account with suspended_at set only.
  */
 export function accountRestoreBlocker(input: {
   resolutionNotes: string | null;
@@ -753,7 +800,8 @@ export function accountRestoreBlocker(input: {
   ownAccountActions?: readonly Pick<ReportAction, "summary" | "actedAt">[];
   otherReports: number;
 }): RestoreBlock | null {
-  if (!suspensionOwnership(input)) {
+  const owned = suspensionOwnership(input);
+  if (!owned) {
     const notes = input.resolutionNotes ?? "";
     const acts = input.ownAccountActions ?? [];
     if (input.ownSuspensions.length) return "changedSince";
@@ -770,6 +818,8 @@ export function accountRestoreBlocker(input: {
     if (acts.length) return "already";
     return "notThisReport";
   }
+  // Owned by its notes and reviewed_at only: kept, for a superadmin (owner decision 2026-11-29).
+  if (owned === "notes") return "olderAction";
   if (input.otherReports > 0) return "otherReport";
   return null;
 }
@@ -779,7 +829,10 @@ export function accountRestoreBlocker(input: {
  * warned them (its notes say its Warn wrote it, "Warning issued" or "Warning issued — <reason>", or an audit entry of its
  * own Warn that wrote it: ownWarnings) and no other report did (otherWarningReports). A Warn that found the account
  * suspended or banned wrote nothing ("Warning issued (it was already restricted)"), so it owns no warning. A warning has
- * no timestamp, so this is as close as Restore can tell.
+ * no timestamp, so this is as close as Restore can tell. The owner decision of 2026-11-29 (olderAction) does not apply
+ * here: it is about a hide or suspension that only a report's notes and reviewed_at tie to it, which an action taken
+ * before this change could have written over someone else's. A warning was never tied by reviewed_at, its notes count
+ * as they did, and no superadmin screen clears a warning.
  */
 export function warningRestoreBlocker(input: {
   resolutionNotes: string | null;
@@ -884,7 +937,7 @@ export type RestoreStep =
       /** The suspended_at it clears (this report's own); null when suspended_at is already clear (a state reset only). */
       changedAt: string | null;
       reason: string | null;
-      /** Whether it resets moderation_state: only one this report's own action set (stateOwnership), or by notes. */
+      /** Whether it resets moderation_state: only one this report's own action set (stateOwnership). */
       resetState: boolean;
       /**
        * The state after: 'warned' while another report's warning stands, or when the account was warned before this
@@ -916,11 +969,15 @@ export type RestoreKept = {
   why: string;
   /** false when no superadmin screen undoes it, so the sentence names none. */
   screen?: boolean;
-  /** This report's own change, kept for now: Restore can undo it later, so the report is left as it is. */
+  /**
+   * This report's own change, which Restore keeps: the report is left as it is, so it keeps counting. Restore can undo
+   * it later (a guardian's hold, another report acting while Restore ran, a state on someone else's suspension), or,
+   * for one known only by its notes (olderAction), never: a superadmin does (owner decision 2026-11-29).
+   */
   held?: boolean;
   /** The other reports that keep it (refusals, and a change put back after Restore wrote). */
   by?: readonly string[];
-  /** What to do next, said in place of a superadmin screen (keptOwnState). */
+  /** Said in place of a superadmin screen: what to do next (keptOwnState), or that no screen undoes it (NO_REEL_SCREEN). */
   next?: string;
 };
 
@@ -981,17 +1038,19 @@ export function keptOwnState(moderationState: string): RestoreKept {
 /**
  * What Restore would do with these facts, before any write:
  * - the account: a suspended_at that is not this report's own stays, and so does the moderation_state with it; one this
- *   report owns is cleared (with suspended_reason); moderation_state is set back only when this report's own action set
- *   it (stateOwnership; for a report acted on before that was recorded, its notes, as before), also once a superadmin
- *   cleared suspended_at: to 'warned' while another report's warning stands or when the account was warned before that
- *   action (stateBefore), else 'active'; a state that action raised over another report's suspension stays; and only
- *   while no other report keeps it (accountBlockers, from ownedSince), or Restore is refused. A suspended_at this report
- *   filled in on an account already banned is cleared, and the ban state stays (`stateStays`);
+ *   report owns by an audit entry is cleared (with suspended_reason); moderation_state is set back only when this
+ *   report's own action set it (stateOwnership), also once a superadmin cleared suspended_at: to 'warned' while another
+ *   report's warning stands or when the account was warned before that action (stateBefore), else 'active'; a state that
+ *   action raised over another report's suspension stays; and only while no other report keeps it (accountBlockers,
+ *   from ownedSince), or Restore is refused. A suspended_at this report filled in on an account already banned is
+ *   cleared, and the ban state stays (`stateStays`). A suspension known only by this report's notes and reviewed_at
+ *   stays, with its state, for a superadmin (olderAction, `held`; owner decision 2026-11-29);
  * - the warning is cleared only when this report issued it (and its own Restore has not cleared it since) and no other
  *   report did;
- * - the report's game, reel or post is unhidden only when this report owns the hide and no other report keeps it, and a
- *   reel only while no guardian setting that changed at or after the hide holds it (guardianHold: media private, or a
- *   parental consent not approved), which keeps this report's own hide for now (`held`);
+ * - the report's game, reel or post is unhidden only when this report owns the hide by an audit entry and no other
+ *   report keeps it, and a reel only while no guardian setting that changed at or after the hide holds it (guardianHold:
+ *   media private, or a parental consent not approved), which keeps this report's own hide for now (`held`). A hide
+ *   known only by its notes and reviewed_at stays, for a superadmin (olderAction, `held`; owner decision 2026-11-29);
  * - a removed message stays removed.
  * Each refusal names the other reports that keep the change (`by`).
  */
@@ -1022,28 +1081,23 @@ export function planRestore(f: RestoreFacts): RestorePlan {
     };
     const suspension = suspensionOwnership(base);
     let priorRestricted = false;
-    // An older report owns its suspension by its notes; another report's Suspend or Ban since its reviewed_at may have
-    // written the state (its own audit insert may have failed, so its own entries are left out).
-    const notesStateWritten =
-      suspension === "notes" &&
-      stateWrittenSince(
-        f.actions.filter((a) => a.reportId !== f.reportId),
-        null,
-        f.reviewedAt,
-      );
     const stateStays = () =>
-      notesStateWritten
-        ? RESTORE_KEEPS_STATE.changedSince
-        : priorRestricted
-          ? RESTORE_KEEPS_STATE.already
-          : stateKeptReason({
-              resolutionNotes: f.resolutionNotes,
-              actions: f.actions,
-              reportId: f.reportId,
-            });
+      priorRestricted
+        ? RESTORE_KEEPS_STATE.already
+        : stateKeptReason({
+            resolutionNotes: f.resolutionNotes,
+            actions: f.actions,
+            reportId: f.reportId,
+          });
     let resetting = false;
     const isRestricted = (s: string | null) => s !== null && RESTRICTED_STATES.includes(s);
-    if (suspendedAt !== null && !suspension) {
+    if (suspension === "notes") {
+      // Known only by its notes and reviewed_at (no audit entry records it): the suspension stays, and its moderation
+      // state with it, for a superadmin to lift (owner decision 2026-11-29). The report is left as it is. A superadmin's
+      // lift clears suspended_at only, and Restore on this report still cannot tell its own action set the state then
+      // (stateKeptReason "unknown"), so the state stays (docs/moderation-restore.md, Known gaps).
+      keeps.push({ ...keptAccount(state, RESTORE_KEEPS.account.olderAction), held: true });
+    } else if (suspendedAt !== null && !suspension) {
       // Not this report's suspension: everything stays, its moderation_state too. When that state is this report's own
       // (a raise on that suspension) and Restore would reset it once the suspension is lifted, say so and hold the report.
       const ownState = stateOwnership(f.actions, f.reportId, state);
@@ -1059,15 +1113,14 @@ export function planRestore(f: RestoreFacts): RestorePlan {
         keeps.push(keptAccount(state, RESTORE_KEEPS.account[block]));
       }
     } else {
-      const stateWrite =
-        suspension === "notes" ? null : stateOwnership(f.actions, f.reportId, state);
+      // This report owns suspended_at by an audit entry, or suspended_at is clear.
+      const stateWrite = stateOwnership(f.actions, f.reportId, state);
       // The state this report's own action replaced: one another report's Suspend set stays (fail closed).
       const prior = stateWrite ? stateBefore(f.actions, f.reportId, stateWrite) : null;
       priorRestricted = isRestricted(prior);
       // A warning that was there before this report's own action, and is not this report's own.
       const warnedBefore = prior === "warned" && warningRestoreBlocker(warning) === "notThisReport";
-      const resetState =
-        (suspension === "notes" && !notesStateWritten) || (stateWrite !== null && !priorRestricted);
+      const resetState = stateWrite !== null && !priorRestricted;
       if (suspendedAt === null && !resetState) {
         if (restricted) keeps.push(keptState(state, stateStays()));
       } else {
@@ -1142,7 +1195,16 @@ export function planRestore(f: RestoreFacts): RestorePlan {
     });
     const guardian = c.target === "reel" ? guardianHold(c.guardianHolds, c.hiddenAt) : null;
     if (block === "otherReport") refusals.push(kept(RESTORE_KEEPS[c.target][block], { by }));
-    else if (block) {
+    else if (block === "olderAction") {
+      // A hide known only by this report's notes is its own, kept for a superadmin: the report is left as it is (owner
+      // decision 2026-11-29). No superadmin screen unhides a reel, so its sentence says so.
+      keeps.push(
+        kept(RESTORE_KEEPS[c.target][block], {
+          held: true,
+          ...(c.target === "reel" ? { next: NO_REEL_SCREEN } : {}),
+        }),
+      );
+    } else if (block) {
       keeps.push(kept(RESTORE_KEEPS[c.target][block]));
     } else if (guardian) {
       keeps.push(kept(guardian, { screen: false, held: true }));

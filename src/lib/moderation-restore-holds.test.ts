@@ -103,6 +103,8 @@ describe("guardianHold", () => {
       facts({
         subjectType: "reel",
         resolutionNotes: "Reel hidden",
+        // this report's own Remove content, as its audit entry records it (owner decision 2026-11-29)
+        actions: [act(MINE_ID, "content.remove", { hiddenAt: T_MINE })],
         content: [
           { target: "reel", hiddenAt: T_MINE, reports: [], guardianHolds: [media(changedAt)] },
         ],

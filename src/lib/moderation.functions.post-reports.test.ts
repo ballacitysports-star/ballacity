@@ -5,104 +5,31 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
  * text changed after the report, and its context. Remove content hides a post that is not hidden yet; Suspend and Ban
  * restrict an author nobody restricted, and never overwrite or lower a restriction that is there. Restore undoes only
  * this report's own actions (owner decisions 2026-11-28 a and b, moderation-restore.ts): a hide or suspension it wrote
- * that the row still holds (its audit entries record what it wrote; a report acted on before that by its notes and
- * reviewed_at), while no other report keeps it. When another report keeps this report's own action, Restore is refused
- * and changes nothing, so it can undo it later. A failed read changes nothing. Every other report type runs the same rule
+ * that the row still holds, as its audit entries record it, while no other report keeps it. One that only a report's
+ * notes and reviewed_at tie to it (acted on before actions recorded what they wrote) is kept for a superadmin (owner
+ * decision 2026-11-29). When another report keeps this report's own action, Restore is refused and changes nothing, so
+ * it can undo it later. A failed read changes nothing. Every other report type runs the same rule
  * (moderation.functions.restore.test.ts). user_reports.post_id is read only where it exists, so the queue keeps working
  * before the migration is applied and after its rollback.
  */
 
-// A server function is its handler for these tests: validate the input, then run it.
-vi.mock("@tanstack/react-start", () => ({
-  createServerFn: () => {
-    let validate = (d: unknown) => d;
-    const b = {
-      middleware() {
-        return b;
-      },
-      inputValidator(fn: (d: unknown) => unknown) {
-        validate = fn;
-        return b;
-      },
-      handler(fn: (ctx: { data: unknown; context: unknown }) => unknown) {
-        return async (arg?: { data?: unknown }) =>
-          fn({ data: validate(arg?.data), context: { userId: "mod-1", supabase: {} } });
-      },
-    };
-    return b;
-  },
-}));
+vi.mock(
+  "@tanstack/react-start",
+  async () => (await import("@/lib/moderation-restore-test-db")).reactStart,
+);
 vi.mock("@/integrations/supabase/auth-middleware", () => ({ requireSupabaseAuth: {} }));
-
-type Result = {
-  data: unknown;
-  error: { code?: string; message?: string } | null;
-  count?: number | null;
-};
-type Call = { table: string; ops: [string, ...unknown[]][] };
-
-const h = vi.hoisted(() => ({
-  calls: [] as Call[],
-  /** Answers per table, in order; the last one repeats. */
-  answers: {} as Record<string, Result[]>,
-  assertModerator: vi.fn(async (..._args: unknown[]) => undefined),
-  audit: vi.fn(async (..._args: unknown[]) => undefined),
+vi.mock("@/lib/moderation.server", async () => ({
+  assertModerator: (await import("@/lib/moderation-post-reports-test-mock")).h.assertModerator,
 }));
-
-vi.mock("@/lib/moderation.server", () => ({ assertModerator: h.assertModerator }));
-vi.mock("@/lib/audit-log.server", () => ({ logAdminAction: h.audit }));
-vi.mock("@/integrations/supabase/client.server", () => {
-  const answer = (table: string): Result => {
-    const list = h.answers[table] ?? [];
-    return (list.length > 1 ? list.shift() : list[0]) ?? { data: [], error: null };
-  };
-  const supabaseAdmin = {
-    from(table: string) {
-      const call: Call = { table, ops: [] };
-      h.calls.push(call);
-      const q: Record<string, unknown> = {};
-      for (const m of [
-        "select",
-        "eq",
-        "neq",
-        "gt",
-        "is",
-        "in",
-        "like",
-        "order",
-        "limit",
-        "update",
-        "insert",
-      ]) {
-        q[m] = (...args: unknown[]) => {
-          call.ops.push([m, ...args]);
-          return q;
-        };
-      }
-      q.maybeSingle = () => {
-        call.ops.push(["maybeSingle"]);
-        const r = answer(table);
-        return Promise.resolve({
-          ...r,
-          data: Array.isArray(r.data) ? (r.data[0] ?? null) : r.data,
-        });
-      };
-      // A read with { count: "exact" } is told how many rows it matched: all it got, unless the answer says more.
-      const counted = (r: Result): Result => {
-        const select = call.ops.find((o) => o[0] === "select");
-        const wantsCount = (select?.[2] as { count?: string } | undefined)?.count === "exact";
-        if (!wantsCount || "count" in r) return r;
-        return { ...r, count: Array.isArray(r.data) ? r.data.length : r.data ? 1 : 0 };
-      };
-      q.then = (resolve: (r: Result) => unknown, reject?: (e: unknown) => unknown) =>
-        Promise.resolve(counted(answer(table))).then(resolve, reject);
-      return q;
-    },
-  };
-  return { supabaseAdmin };
-});
+vi.mock("@/lib/audit-log.server", async () => ({
+  logAdminAction: (await import("@/lib/moderation-post-reports-test-mock")).h.audit,
+}));
+vi.mock("@/integrations/supabase/client.server", async () => ({
+  supabaseAdmin: (await import("@/lib/moderation-post-reports-test-mock")).supabaseAdmin,
+}));
 
 import { createHash } from "crypto";
+import { h, type Result } from "@/lib/moderation-post-reports-test-mock";
 import {
   applyModerationAction,
   isMissingPostIdColumn,
@@ -110,6 +37,7 @@ import {
 } from "@/lib/moderation.functions";
 import { postBodyMd5, postEditedSinceReport } from "@/lib/post-fingerprint.server";
 import {
+  ACTION_NOT_RESOLVED,
   RESTORE_CHECK_FAILED,
   RESTORE_KEEPS,
   RESTORE_KEEPS_STATE,
@@ -188,6 +116,10 @@ const auditRow = (
   after: { summary: "x", reportedUserId: "author", ...after },
   created_at: createdAt,
 });
+
+/** This report's own Remove content on the post, as its audit entry records the hide it wrote. */
+const ownHide = (reportId = MINE_ID, at = T_MINE) =>
+  auditRow(reportId, "content.remove", { summary: "Post hidden", hiddenAt: at }, at);
 
 /** A paged list read's last two steps (moderation.functions.ts readAllRows): id order, one page of rows. */
 const PAGE = [
@@ -331,6 +263,7 @@ describe("listReports with post reports", () => {
       },
     ];
     h.answers.posts = [{ data: [visiblePost(T_MINE)], error: null }];
+    h.answers.admin_audit_log = [{ data: [ownHide()], error: null }];
     const out = await listReports({ data: { status: "new", subjectType: "post" } });
     const others = h.calls.filter((c) => c.table === "user_reports")[1];
     // every row, page by page, each page counted (readAllRows)
@@ -360,7 +293,7 @@ describe("listReports with post reports", () => {
         { data: [{ id: OTHER_ID, post_id: "post-1", ...other }], error: null },
       ];
       h.answers.posts = [{ data: [visiblePost(T_MINE)], error: null }];
-      h.answers.admin_audit_log = [{ data: audit, error: null }];
+      h.answers.admin_audit_log = [{ data: [ownHide(), ...audit], error: null }];
       return (await listReports({ data: { status: "all", subjectType: "post" } })).reports[0]
         .restoreKeeps;
     };
@@ -391,7 +324,9 @@ describe("listReports with post reports", () => {
       },
     ];
     h.answers.posts = [{ data: [visiblePost(T_MINE)], error: null }];
-    h.answers.admin_audit_log = [{ data: [auditRow(OTHER_ID, "content.remove")], error: null }];
+    h.answers.admin_audit_log = [
+      { data: [ownHide(), auditRow(OTHER_ID, "content.remove")], error: null },
+    ];
     const out = await listReports({ data: { status: "all", subjectType: "post" } });
     expect(out.reports[0].post).toMatchObject({ id: "post-1" });
     expect(out.reports[0].restoreKeeps).toEqual([]);
@@ -475,7 +410,7 @@ describe("listReports with post reports", () => {
       // the queue's list, the post's reports (cut short), the author's reports, then the post's next page
       h.answers.user_reports = [{ data: [r], error: null }, cut, { data: [], error: null }, next];
       h.answers.posts = [{ data: [visiblePost(T_MINE)], error: null }];
-      h.answers.admin_audit_log = [{ data: [], error: null }];
+      h.answers.admin_audit_log = [{ data: [ownHide()], error: null }];
       const out = await listReports({ data: { status: "all", subjectType: "post" } });
       expect(out.reports[0].restoreKeeps).toEqual(keeps);
       expect(
@@ -486,6 +421,7 @@ describe("listReports with post reports", () => {
 
   it("tells a moderator before Restore when the post was hidden again after this report hid it", async () => {
     const r = mine();
+    h.answers.admin_audit_log = [{ data: [ownHide()], error: null }];
     h.answers.user_reports = [
       { data: [r], error: null },
       {
@@ -668,6 +604,30 @@ describe("applyModerationAction on a post report", () => {
         summary: "Post already hidden",
         reportedUserId: "author",
       });
+    });
+
+    it("fails visibly and leaves the report as it was when resolving it fails, and still records the hide it wrote (owner list, PR #491)", async () => {
+      // the write resolving the report fails, or matches no row
+      for (const resolved of [BOOM, NONE]) {
+        h.calls = [];
+        h.audit.mockClear();
+        h.answers.user_reports = [ok([report()]), resolved];
+        h.answers.posts = [ok([{ id: "post-1" }])];
+        await expect(act("remove_content")).rejects.toThrow(ACTION_NOT_RESOLVED);
+        // one write to the report, and no check again after it
+        expect(writesTo("user_reports")).toHaveLength(1);
+        expect(writesTo("user_reports")[0].ops.at(-1)).toEqual(["select", "id"]);
+        expect(postWrites()).toHaveLength(1);
+        const hiddenAt = (postWrites()[0].ops[0][1] as { hidden_at: string }).hidden_at;
+        // its audit entry records the hide, so this report owns it and Restore can undo it
+        expect(h.audit).toHaveBeenCalledTimes(1);
+        expect(auditCall()).toMatchObject({
+          action: "content.remove",
+          before: { reportId: MINE_ID },
+          after: { summary: "Post hidden", reportedUserId: "author", hiddenAt },
+          metadata: { reportResolved: false },
+        });
+      }
     });
 
     it("fails without resolving the report when the hide fails", async () => {
@@ -940,6 +900,7 @@ describe("applyModerationAction on a post report", () => {
 
     it("unhides the post when this report's own Remove content hid it, then dismisses the report while it is as read", async () => {
       const r = mine();
+      h.answers.admin_audit_log = [ok([ownHide()])];
       h.answers.user_reports = reports(r);
       h.answers.profiles = [ACTIVE];
       h.answers.posts = [hiddenAt(T_MINE), ok()];
@@ -1070,6 +1031,7 @@ describe("applyModerationAction on a post report", () => {
 
       it("refuses while another report about the post is resolved, then unhides once it is dismissed", async () => {
         const r = mine();
+        h.answers.admin_audit_log = [ok([ownHide()])];
         h.answers.user_reports = reports(r, [
           row(r.id, "resolved", r.resolution_notes),
           row(OTHER_ID, "resolved", "duplicate"),
@@ -1093,6 +1055,7 @@ describe("applyModerationAction on a post report", () => {
 
       it("refuses while an escalated report chose Remove content on the post (it found the post already hidden)", async () => {
         const r = mine();
+        h.answers.admin_audit_log = [ok([ownHide()])];
         h.answers.user_reports = reports(r, [
           row(OTHER_ID, "escalated", "Post already hidden — x"),
         ]);
@@ -1103,6 +1066,7 @@ describe("applyModerationAction on a post report", () => {
 
       it("is not refused by an open report about the post that chose nothing", async () => {
         const r = mine();
+        h.answers.admin_audit_log = [ok([ownHide()])];
         h.answers.user_reports = reports(r, [
           row(OTHER_ID, "new", null),
           row(OTHER_ID, "investigating", "looking"),
@@ -1167,6 +1131,7 @@ describe("applyModerationAction on a post report", () => {
           row(me.id, "resolved", me.resolution_notes),
           row(OTHER_ID, "resolved", other.resolution_notes),
         ];
+        h.answers.admin_audit_log = [ok([ownHide()])];
         h.answers.user_reports = reports(other, both);
         h.answers.posts = [hiddenAt(T_MINE)];
         const first = await act("restore", OTHER_ID);
@@ -1258,6 +1223,7 @@ describe("applyModerationAction on a post report", () => {
 
     describe("changes made while it runs, and failed writes", () => {
       it("keeps a hide made between its read and its write", async () => {
+        h.answers.admin_audit_log = [ok([ownHide()])];
         h.answers.user_reports = reports(mine());
         // the read sees this report's hide; the guarded unhide then matches no row
         h.answers.posts = [hiddenAt(T_MINE), NONE];
@@ -1267,6 +1233,7 @@ describe("applyModerationAction on a post report", () => {
       });
 
       it("leaves the report as it was when unhiding failed, so Restore can run again", async () => {
+        h.answers.admin_audit_log = [ok([ownHide()])];
         h.answers.user_reports = reports(mine());
         h.answers.posts = [hiddenAt(T_MINE), BOOM];
         const out = await act("restore");
@@ -1281,6 +1248,7 @@ describe("applyModerationAction on a post report", () => {
 
       it("says so, and keeps the report's status and notes, when the report changed while it ran", async () => {
         // another moderator acted on this report meanwhile: the guarded update matches no row
+        h.answers.admin_audit_log = [ok([ownHide()])];
         h.answers.user_reports = reports(mine(), [], [], NONE);
         h.answers.posts = [hiddenAt(T_MINE), ok()];
         const out = await act("restore");
@@ -1292,6 +1260,7 @@ describe("applyModerationAction on a post report", () => {
       });
 
       it("says so when updating the report failed, after what it undid", async () => {
+        h.answers.admin_audit_log = [ok([ownHide()])];
         h.answers.user_reports = reports(mine(), [], [], BOOM);
         h.answers.posts = [hiddenAt(T_MINE), ok()];
         const out = await act("restore");
@@ -1336,6 +1305,7 @@ describe("applyModerationAction on a post report", () => {
 
       it("lifts this report's own ban, only while suspended_at and moderation_state still hold it, and audits it on the user", async () => {
         const r = banned();
+        h.answers.admin_audit_log = [ok([freshRestrict(r.id, T_MINE)])];
         h.answers.user_reports = reports(r, [], [row(r.id, "resolved", r.resolution_notes)]);
         h.answers.profiles = [author(T_MINE, "banned"), ok()];
         h.answers.posts = [hiddenAt(null)];
@@ -1361,6 +1331,7 @@ describe("applyModerationAction on a post report", () => {
       });
 
       it("lifts this report's own suspension", async () => {
+        h.answers.admin_audit_log = [ok([freshRestrict(MINE_ID, T_MINE, "user.suspend")])];
         h.answers.user_reports = reports(banned({ resolution_notes: "Account suspended — abuse" }));
         h.answers.profiles = [author("2026-11-27T11:00:00.123Z", "suspended"), ok()];
         const out = await act("restore");
@@ -1370,6 +1341,7 @@ describe("applyModerationAction on a post report", () => {
 
       it("lifts back to 'warned' while another report's warning stands", async () => {
         const r = banned();
+        h.answers.admin_audit_log = [ok([freshRestrict(r.id, T_MINE)])];
         h.answers.user_reports = reports(r, [], [row(OTHER_ID, "resolved", "Warning issued — x")]);
         h.answers.profiles = [author(T_MINE, "banned"), ok()];
         const out = await act("restore");
@@ -1380,6 +1352,7 @@ describe("applyModerationAction on a post report", () => {
       });
 
       it("never lifts a ban this report did not make, even while this report's own hide is undone", async () => {
+        h.answers.admin_audit_log = [ok([ownHide()])];
         h.answers.user_reports = reports(mine());
         h.answers.profiles = [author(T_LATER, "banned")];
         h.answers.posts = [hiddenAt(T_MINE), ok()];
@@ -1424,7 +1397,9 @@ describe("applyModerationAction on a post report", () => {
         expect((await act("restore")).summary).toBe("Ban lifted.");
       });
 
-      it("counts that old report when this report's own ban is known only by its notes", async () => {
+      it("keeps this report's own ban known only by its notes for a superadmin, and is never refused for it, however old the other report (owner decision 2026-11-29)", async () => {
+        // an older action: no audit entry records its suspended_at; it used to be lifted by its notes, and refused
+        // while any other report that chose Suspend or Ban stood, however old
         const r = banned();
         h.answers.user_reports = reports(
           r,
@@ -1432,8 +1407,20 @@ describe("applyModerationAction on a post report", () => {
           [row(OTHER_ID, "resolved", "Account banned — months ago", T_EARLIER)],
         );
         h.answers.profiles = [author(T_MINE, "banned")];
-        await expect(act("restore")).rejects.toThrow(RESTORE_REFUSED_PREFIX);
+        const out = await act("restore");
+        expect(out.summary).toBe(noOp(keptBan(ACCOUNT.olderAction)));
+        expect(out.summary).toContain("/superadmin, Users & profiles, Restore account");
         expect(anyWrites()).toEqual([]);
+        expect(auditCall()).toMatchObject({
+          action: "user.restore",
+          metadata: {
+            restore: {
+              lifted: [],
+              kept: [{ what: "account", state: "banned", why: ACCOUNT.olderAction }],
+              reportUpdated: false,
+            },
+          },
+        });
       });
 
       it("does not count another report whose notes and audit entries claim no suspension or ban", async () => {
@@ -1443,7 +1430,9 @@ describe("applyModerationAction on a post report", () => {
           [row(OTHER_ID, "resolved", "Accountability note")],
         );
         h.answers.profiles = [author(T_MINE, "banned"), ok()];
-        h.answers.admin_audit_log = [ok([auditRow(OTHER_ID, "content.remove", {}, T_LATER)])];
+        h.answers.admin_audit_log = [
+          ok([freshRestrict(MINE_ID, T_MINE), auditRow(OTHER_ID, "content.remove", {}, T_LATER)]),
+        ];
         expect((await act("restore")).summary).toBe("Ban lifted.");
       });
 
@@ -1472,6 +1461,7 @@ describe("applyModerationAction on a post report", () => {
       });
 
       it("keeps a ban or lift made between its read and its write", async () => {
+        h.answers.admin_audit_log = [ok([freshRestrict(MINE_ID, T_MINE)])];
         h.answers.user_reports = reports(banned());
         h.answers.profiles = [author(T_MINE, "banned"), NONE];
         const out = await act("restore");
@@ -1481,6 +1471,7 @@ describe("applyModerationAction on a post report", () => {
       });
 
       it("leaves the report as it was when lifting the ban failed", async () => {
+        h.answers.admin_audit_log = [ok([freshRestrict(MINE_ID, T_MINE)])];
         h.answers.user_reports = reports(banned());
         h.answers.profiles = [author(T_MINE, "banned"), BOOM];
         const out = await act("restore");
@@ -1613,6 +1604,7 @@ describe("applyModerationAction on a post report", () => {
       reviewed_at: T_MINE,
     });
     h.answers.user_reports = [ok([r]), ok([]), ok([{ id: r.id }])];
+    h.answers.admin_audit_log = [ok([freshRestrict(r.id, T_MINE)])];
     h.answers.profiles = [
       ok([
         {

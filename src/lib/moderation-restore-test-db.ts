@@ -274,6 +274,70 @@ export const author = (over: Row = {}): Row => ({
 export const banned = (at: string, state = "banned") =>
   author({ suspended_at: at, suspended_reason: "Moderation action: ban", moderation_state: state });
 
+let seeded = 0;
+/**
+ * An audit entry of a report's own action as applyModerationAction writes it now, with what it wrote in `after`:
+ * Restore undoes only a change such an entry records (owner decision 2026-11-29). A report seeded with only its notes
+ * and reviewed_at is an older action, whose change Restore keeps for a superadmin. Seeded ids sort before the ones the
+ * actions write, as entries written earlier do.
+ */
+export const entry = (
+  action: string,
+  wrote: Row,
+  {
+    reportId = ME,
+    when = T_MINE,
+    targetType = "user",
+    targetId = "author",
+    reportedUserId = "author",
+  }: {
+    reportId?: string;
+    when?: string;
+    targetType?: string;
+    targetId?: string | null;
+    reportedUserId?: string;
+  } = {},
+): Row => ({
+  id: `audit-000000-${String(++seeded).padStart(4, "0")}`,
+  actor_id: "mod-1",
+  action,
+  target_type: targetType,
+  target_id: targetId,
+  before: { reportId, reportReason: "harassment" },
+  after: { reportedUserId, ...wrote },
+  metadata: null,
+  created_at: when,
+});
+const NOUN: Record<string, string> = { game: "Game", reel: "Reel", post: "Post" };
+/** A report's own Remove content on a game, reel or post, recording the hide it wrote. */
+export const hidEntry = (
+  target: string,
+  targetId: string,
+  { hiddenAt = T_MINE, reportId = ME, reportedUserId = "author" } = {},
+): Row =>
+  entry(
+    "content.remove",
+    { summary: `${NOUN[target]} hidden`, hiddenAt },
+    { reportId, when: hiddenAt, targetType: target, targetId, reportedUserId },
+  );
+/** A report's own Suspend or Ban on an account nobody had restricted, recording what it wrote. */
+export const restrictEntry = (
+  action: "user.suspend" | "user.ban" = "user.ban",
+  { at: when = T_MINE, reportId = ME, reportedUserId = "author", previousState = "active" } = {},
+): Row =>
+  entry(
+    action,
+    {
+      summary: action === "user.ban" ? "Account banned" : "Account suspended",
+      suspendedAt: when,
+      moderationState: action === "user.ban" ? "banned" : "suspended",
+      previousState,
+      fresh: true,
+      actedAt: when,
+    },
+    { reportId, when, targetId: reportedUserId, reportedUserId },
+  );
+
 export const row = (table: string, id: unknown) => h.db[table]?.find((r) => r.id === id);
 export const profileNow = () => row("profiles", "author");
 export const reportNow = (id = ME) => row("user_reports", id);
@@ -299,4 +363,5 @@ export function resetDb() {
   h.failRead = null;
   h.maxRows = null;
   h.reads = [];
+  seeded = 0;
 }

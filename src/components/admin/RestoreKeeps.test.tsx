@@ -6,6 +6,7 @@ import {
   GUARDIAN_MADE_MEDIA_PRIVATE,
   HOST_HIDE_STAYS,
   MESSAGE_STAYS_REMOVED,
+  NO_REEL_SCREEN,
   RESTORE_CHECK_FAILED,
   RESTORE_KEEPS,
   RESTORE_KEEPS_STATE,
@@ -21,9 +22,11 @@ import {
 
 /**
  * The moderation queue card says, before Restore runs, what Restore would keep in place, or that it would change
- * nothing while another report keeps this report's own action, for every report type. The card's sentences come from
- * the same rule Restore runs (moderation-restore.ts), built here from the same facts; listReports builds the facts
- * (moderation.functions.restore.test.ts and moderation.functions.post-reports.test.ts).
+ * nothing while another report keeps this report's own action, for every report type. A change only a report's notes
+ * and reviewed_at tie to it (an older action) is one Restore keeps for a superadmin, and the card says so first (owner
+ * decision 2026-11-29). The card's sentences come from the same rule Restore runs (moderation-restore.ts), built here
+ * from the same facts; listReports builds the facts (moderation.functions.restore.test.ts and
+ * moderation.functions.post-reports.test.ts).
  */
 
 /** This report's action: the change's timestamp and its reviewed_at, as PostgREST returns them. */
@@ -58,6 +61,18 @@ const removal = (reportId: string, hiddenAt: string | null): ReportAction => ({
   suspendedAt: null,
   createdAt: T_MINE,
 });
+/** This report's own Ban as its audit entry records it, on an account nobody had restricted. */
+const ownBan = (at = T_MINE): ReportAction => ({
+  reportId: ME,
+  action: "user.ban",
+  hiddenAt: null,
+  suspendedAt: at,
+  moderationState: "banned",
+  previousState: "active",
+  fresh: true,
+  actedAt: at,
+  createdAt: at,
+});
 
 afterEach(cleanup);
 
@@ -83,8 +98,34 @@ describe("RestoreKeeps (moderation queue card)", () => {
     const stays = (state: string, why: string) => keptSentence(keptAccount(state, why));
 
     it("warns of nothing when Restore would lift this report's own ban", () => {
-      card(facts({ resolutionNotes: "Account banned — abuse", ...banned(T_MINE) }));
+      card(
+        facts({
+          resolutionNotes: "Account banned — abuse",
+          ...banned(T_MINE),
+          actions: [ownBan()],
+        }),
+      );
       expect(kept()).toEqual([]);
+    });
+
+    it("warns that a ban only this report's notes tie to it stays, for a superadmin, even while another report banned too (owner decision 2026-11-29)", () => {
+      const older = keptSentence(keptAccount("banned", RESTORE_KEEPS.account.olderAction));
+      card(facts({ resolutionNotes: "Account banned — abuse", ...banned(T_MINE) }));
+      expect(kept()).toEqual([older]);
+      expect(kept()[0]).toContain(
+        "A superadmin lifts the suspension on /superadmin, Users & profiles, Restore account",
+      );
+      cleanup();
+      card(
+        facts({
+          resolutionNotes: "Account banned — abuse",
+          ...banned(T_MINE),
+          accountReports: [
+            { id: OTHER, status: "escalated", resolution_notes: "Account banned — x" },
+          ],
+        }),
+      );
+      expect(kept()).toEqual([older]);
     });
 
     it("says Restore changes nothing while another report not dismissed banned the account too", () => {
@@ -92,6 +133,7 @@ describe("RestoreKeeps (moderation queue card)", () => {
         facts({
           resolutionNotes: "Account banned — abuse",
           ...banned(T_MINE),
+          actions: [ownBan()],
           accountReports: [
             { id: OTHER, status: "escalated", resolution_notes: "Account banned — x" },
           ],
@@ -162,8 +204,23 @@ describe("RestoreKeeps (moderation queue card)", () => {
     const WHY = RESTORE_KEEPS[target];
 
     it("warns of nothing when Restore would undo this report's own hide", () => {
-      card(facts(hidden(T_MINE)));
+      card(facts({ ...hidden(T_MINE), actions: [removal(ME, T_MINE)] }));
       expect(kept()).toEqual([]);
+    });
+
+    it("warns that a hide only this report's notes tie to it stays, and where a superadmin undoes it (owner decision 2026-11-29)", () => {
+      const where = {
+        game: "A superadmin lifts the moderators' hide on /superadmin, Content, Games.",
+        reel: NO_REEL_SCREEN,
+        post: "A superadmin unhides it on /superadmin, Content, Network posts.",
+      }[target];
+      const older = `The ${target} stays hidden: ${WHY.olderAction}. ${where}`;
+      card(facts(hidden(T_MINE)));
+      expect(kept()).toEqual([older]);
+      cleanup();
+      // kept, not refused, while another report keeps it
+      card(facts(hidden(T_MINE, "resolved")));
+      expect(kept()).toEqual([older]);
     });
 
     it("warns that a later hide stays, whoever made it", () => {
@@ -176,7 +233,7 @@ describe("RestoreKeeps (moderation queue card)", () => {
     });
 
     it("says Restore changes nothing, and keeps the report, while another report keeps this report's own hide", () => {
-      card(facts(hidden(T_MINE, "resolved")));
+      card(facts({ ...hidden(T_MINE, "resolved"), actions: [removal(ME, T_MINE)] }));
       expect(kept()).toEqual([
         `Restore changes nothing while ${WHY.otherReport} (report 22222222): this report's own hide stays, and so does the report. Dismiss that report first if its action no longer applies.`,
       ]);
@@ -222,6 +279,7 @@ describe("RestoreKeeps (moderation queue card)", () => {
       facts({
         subjectType: "game",
         resolutionNotes: "Game hidden",
+        actions: [removal(ME, T_MINE)],
         content: [{ target: "game", hiddenAt: T_MINE, reports: [], hostHidden: true }],
       }),
     );
@@ -233,6 +291,7 @@ describe("RestoreKeeps (moderation queue card)", () => {
       facts({
         subjectType: "reel",
         resolutionNotes: "Reel hidden",
+        actions: [removal(ME, T_MINE)],
         content: [
           {
             target: "reel",

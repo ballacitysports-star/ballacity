@@ -49,6 +49,7 @@ import {
   audits,
   author,
   h,
+  hidEntry,
   other,
   profileNow,
   report,
@@ -236,8 +237,9 @@ describe.each(["user", "post", "game", "reel", "message"] as const)(
       expect(profileNow()).toMatchObject({ suspended_at: T_EARLIER, moderation_state: "banned" });
     });
 
-    it("lifts an older report's own suspension by its notes but keeps a ban another report raised since (finding: its own audit insert failed)", async () => {
-      // this report's Suspend at T_MINE left no audit entry; another report's Ban raised the state at T_LATER
+    it("keeps an older report's own suspension, known only by its notes, and its state, for a superadmin, and the card says so first (owner decision 2026-11-29)", async () => {
+      // this report's Suspend at T_MINE left no audit entry (it ran before actions recorded what they wrote, or its
+      // insert failed); another report's Ban raised the state at T_LATER
       setUp(
         author({ suspended_at: T_MINE, suspended_reason: "abuse", moderation_state: "banned" }),
         [
@@ -269,12 +271,25 @@ describe.each(["user", "post", "game", "reel", "message"] as const)(
           created_at: T_LATER,
         },
       ];
+      const older = (state: string) =>
+        keptSentence(keptAccount(state, RESTORE_KEEPS.account.olderAction));
+      const card = async () =>
+        (await listReports({ data: { status: "all", subjectType: "all" } })).reports.find(
+          (r) => r.id === ME,
+        )?.restoreKeeps;
+      expect(await card()).toEqual([older("banned")]);
       const out = await restore();
-      expect(profileNow()).toMatchObject({ suspended_at: null, moderation_state: "banned" });
-      expect(out.summary).toBe(
-        `Suspension lifted. ${stateStays("banned", RESTORE_KEEPS_STATE.changedSince)}`,
-      );
-      // without that entry, its notes own the state as before
+      // nothing lifted or reset, and the report is left as it is
+      expect(writesTo("profiles")).toEqual([]);
+      expect(profileNow()).toMatchObject({ suspended_at: T_MINE, moderation_state: "banned" });
+      expect(out.summary).toBe(left(`Nothing undone. ${older("banned")}`));
+      expect(writesTo("user_reports")).toEqual([]);
+      expect(reportNow()).toMatchObject({
+        status: "resolved",
+        reviewed_at: T_MINE,
+        resolution_notes: "Account suspended — abuse",
+      });
+      // without that entry too: only an audit entry lets Restore lift a suspension (main lifted it by its notes)
       resetDb();
       setUp(
         author({ suspended_at: T_MINE, suspended_reason: "abuse", moderation_state: "suspended" }),
@@ -286,8 +301,10 @@ describe.each(["user", "post", "game", "reel", "message"] as const)(
           }),
         ],
       );
-      expect((await restore()).summary).toBe("Suspension lifted.");
-      expect(profileNow()).toMatchObject({ suspended_at: null, moderation_state: "active" });
+      expect(await card()).toEqual([older("suspended")]);
+      expect((await restore()).summary).toBe(left(`Nothing undone. ${older("suspended")}`));
+      expect(profileNow()).toMatchObject({ suspended_at: T_MINE, moderation_state: "suspended" });
+      expect(reportNow()).toMatchObject({ status: "resolved", reviewed_at: T_MINE });
     });
 
     it("is refused while another report not dismissed chose Suspend or Ban, however old, when this report's raise found the account restricted", async () => {
@@ -508,6 +525,8 @@ describe("every row of each list (finding: a flood of reports past the row cap)"
     ];
     h.db.profiles = [author()];
     h.db.posts = [{ id: "post-1", hidden_at: T_MINE }];
+    // this report's own Remove content, as its audit entry records the hide
+    h.db.admin_audit_log = [hidEntry("post", "post-1")];
   };
   const refusal = restoreRefusal([
     { target: "post", state: "hidden", why: RESTORE_KEEPS.post.otherReport, by: [OTHER] },
