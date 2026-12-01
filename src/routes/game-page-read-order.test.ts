@@ -19,6 +19,15 @@ function optimisticReviewBody(): string {
   return m![1];
 }
 
+/** The body of handleRemoveParticipant, from its arrow to the closing brace at its indent. */
+function removeParticipantBody(): string {
+  const m = page.match(
+    /const handleRemoveParticipant = async \(playerId: string, displayName: string\) => \{\n([\s\S]*?)\n {2}\};/,
+  );
+  expect(m).not.toBeNull();
+  return m![1];
+}
+
 describe("game page read order", () => {
   it("lets only the newest host request read replace the list", () => {
     expect(page).toMatch(
@@ -64,6 +73,35 @@ describe("game page read order", () => {
     expect(body).toMatch(
       /undoReview\(prev, before, reviewedAt\)\);\s*void refreshHostRequests\(\);\s*\};/,
     );
+    expect(body.match(/refreshHostRequests\(/g)).toHaveLength(1);
+  });
+
+  it("claims a number for the optimistic removal before it writes the list", () => {
+    const body = removeParticipantBody();
+    expect(body).toMatch(/claimLocalWrite\(hostReqReads\);[\s\S]*setHostRequests\(\(prev\) =>/);
+    // Claimed in the body, not inside the updater, which React may defer or run twice.
+    expect(body.indexOf("claimLocalWrite(hostReqReads)")).toBeLessThan(
+      body.indexOf("setHostRequests("),
+    );
+    expect(body).toMatch(
+      /setHostRequests\(\(prev\) => \{\s*const cut = removePlayerRows\(prev, playerId\);/,
+    );
+  });
+
+  it("puts back only the removed rows when the removal fails, with no claim of its own", () => {
+    const body = removeParticipantBody();
+    expect(body).toMatch(
+      /\} catch \(e: any\) \{[\s\S]*?setHostRequests\(\(prev\) => undoRemoval\(prev, removed\)\);/,
+    );
+    expect(body).not.toMatch(/prevHostReqs/);
+    expect(body).not.toMatch(/setHostRequests\(\s*(?!\(prev\))/);
+    // One claim, by the removal: the undo takes no number of its own.
+    expect(body.match(/claimLocalWrite\(/g)).toHaveLength(1);
+  });
+
+  it("keeps the removal's one re-read of the list in its finally", () => {
+    const body = removeParticipantBody();
+    expect(body).toMatch(/\} finally \{[^}]*refreshHostRequests\(\);\s*\}$/);
     expect(body.match(/refreshHostRequests\(/g)).toHaveLength(1);
   });
 

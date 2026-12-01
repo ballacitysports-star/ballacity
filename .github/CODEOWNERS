@@ -17,6 +17,7 @@
 /e2e/smoke-set.json        @ballacitysports-star
 /playwright.config.ts      @ballacitysports-star
 /e2e/global-setup.ts       @ballacitysports-star
+/e2e/helpers/server-fn-warmup.ts @ballacitysports-star
 /e2e/safety/               @ballacitysports-star
 /supabase/config*.toml     @ballacitysports-star
 /.github/CODEOWNERS        @ballacitysports-star
