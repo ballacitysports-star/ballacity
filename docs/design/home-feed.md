@@ -107,11 +107,14 @@ messages. For a post report:
   too, it says it could not confirm the report was resolved. The queue then reloads. What it wrote stays in place,
   recorded in its audit entry (`metadata.reportResolved: false`), which it writes before it checks again, without
   rewriting the notes; what that check writes gets a second entry. So its Restore can undo it, and another report's
-  Restore that undid what it found in place either puts that back or is caught by the check. If an entry that records a
-  change (the first for the action's own write, the second for its check's) could not be written, the action says
-  Restore cannot undo it; a lost entry that records no change owns nothing and does not change the message. A check
-  that rewrites the notes of a resolved report and fails says so after the summary. Suspend, Ban and Warn do the same on
-  every report type (`docs/moderation-restore.md`, "What the actions write").
+  Restore that undid what it found in place either puts that back or is caught by the check. If no entry could be
+  written at all, even one that records no change, the action says Restore on this report cannot undo any change it
+  made and Restore on another report may not count this report as having chosen it (on this path only its entries
+  record that choice, and Resolve writes no entry of the action). If one entry was written but one that records a
+  change (the first for the action's own write, the second for its check's) could not be, the action says Restore
+  cannot undo it; a lost entry that records no change, while the other was written, does not change the message. A
+  check that rewrites the notes of a resolved report and fails says so after the summary. Suspend, Ban and Warn do the
+  same on every report type (`docs/moderation-restore.md`, "What the actions write").
 - Each of these records what it wrote in its audit entry: Remove content the `hidden_at` it wrote (`after.hiddenAt`);
   Suspend or Ban the `suspended_at` it wrote, on an account nobody had restricted or filled in where it was empty
   (`after.suspendedAt`), the `moderation_state` it wrote, on an account nobody had restricted or raised to a ban

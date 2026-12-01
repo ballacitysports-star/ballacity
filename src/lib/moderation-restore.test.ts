@@ -9,6 +9,7 @@ import { describe, expect, it } from "vitest";
  */
 
 import {
+  ACTION_NOTHING_RECORDED,
   ACTION_NOT_RECORDED,
   ACTION_NOT_RESOLVED,
   ACTION_REPORT_CHANGED,
@@ -1589,6 +1590,7 @@ it("lets the queue show Restore's own error sentences as they are, and nothing e
     ACTION_REPORT_CHANGED,
     ACTION_RESOLVE_UNKNOWN,
     ACTION_NOT_RECORDED,
+    ACTION_NOTHING_RECORDED,
   ]) {
     expect(restoreMessageShownAsIs(own)).toBe(true);
     expect(restoreMessageShownAsIs(`${own} (code 42501)`)).toBe(false);

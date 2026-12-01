@@ -156,13 +156,23 @@ the check then catches a Restore that read again before. What the check writes, 
 for the same report (`metadata.checkedAgain: true`; the audit log is append-only), and a Suspend, Ban or Warn entry
 always says when it ran (`after.actedAt`), so an entry that wrote nothing is read as writing nothing. What the action
 and its check wrote stays in place and these entries record it, so this report owns that change and its Restore can
-undo it. If an entry that records a change could not be written (`logAdminAction` answered `logged: false`): the first
-entry when the action's own write changed something, or the second when its check did, nothing records that change, so
-the action says so instead: "The action was applied, but this report may not be marked resolved and its audit entry
-could not be written, so Restore on this report cannot undo any change it made. Check the report's status, the account
-and the content." A lost entry that records no change (the action found its change already in place, or its check
-failed) owns nothing, so the action says one of the three sentences above; when the action found its change in place
-and its check then made it, the second entry records that, and Restore on this report undoes it.
+undo it. Since the notes are not written on this path, the entries are also the only record that this report chose
+the action, and a Restore of another report counts this report by them even when they record no change: a Suspend that
+found the account suspended owns nothing, but its entry keeps another report's Restore from lifting that suspension.
+So when no entry of the action could be written at all (`logAdminAction` answered `logged: false`), whether or not the
+action changed anything, the action says: "The action was applied, but this report may not be marked resolved and its
+audit entry could not be written, so Restore on this report cannot undo any change it made, and Restore on another
+report may not count this report as having chosen it. Check the report's status, the account and the content."
+Resolve does not repair that for a warning, suspension or ban: it writes no entry of the action, and the only notes it
+writes are the ones the moderator types, so another report's Restore can still undo what this report found in place.
+A game, reel or post report counts once it is resolved or actioned. When one entry was written but an entry that
+records a change could not be (the first when the action's own write changed something, the second when its check
+did), nothing records that change, so the action says: "The action was applied, but this report may not be marked
+resolved and its audit entry could not be written, so Restore on this report cannot undo any change it made. Check the
+report's status, the account and the content." A lost entry that records no change, while the other entry was
+written, leaves one of the three sentences above: the report still counts by the entry that was written. When the
+action found its change in place and its check then made it, the second entry records that, and Restore on this report
+undoes it.
 
 Once the report is resolved, the action **checks again** by repeating its own guarded write: Remove content hides
 again if the content is not hidden, Suspend or Ban restrict again if nobody has, and Warn warns again (a Warn that
@@ -484,7 +494,11 @@ gets a second audit entry on the user. `putBack` appears only when Restore put s
   the insert of an entry that records a change fails too (the first entry, for what the action wrote; the second, for
   what its check wrote), that change stays with no notes and no entry, so no report owns it, and the action says
   Restore cannot undo it ("…its audit entry could not be written, so Restore on this report cannot undo any change it
-  made…"). A lost entry that records no change owns nothing, so the action then says how the report was left instead.
+  made…"). When no entry of the action could be written at all, even one that records no change, nothing records that
+  this report chose the action either: a Restore of another report then counts it for a warning, suspension or ban
+  only by notes a moderator types (Resolve writes no entry of the action), and for a game, reel or post once it is
+  resolved or actioned. The action says so ("…and Restore on another report may not count this report as having chosen
+  it…").
   What is left is then for a superadmin only where a screen does it: a game's or post's hide, or a suspension (whose
   moderation state stays). No screen unhides a reel, clears a warning or resets a moderation state left this way.
 - **A Suspend or Ban whose later write fails.** Its writes go one after another (the fresh write, then the fill, then

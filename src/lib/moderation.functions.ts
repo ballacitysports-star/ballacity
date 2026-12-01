@@ -8,6 +8,7 @@ import {
   ACTION_NOT_RECORDED,
   ACTION_NOT_RESOLVED,
   ACTION_NOTES_NOT_UPDATED,
+  ACTION_NOTHING_RECORDED,
   ACTION_REPORT_CHANGED,
   ACTION_RESOLVE_UNKNOWN,
   ACTION_SUMMARY,
@@ -1538,14 +1539,21 @@ export const applyModerationAction = createServerFn({ method: "POST" })
       // acted and puts back what it undid; then the action checks again, without rewriting the notes (the report is not
       // resolved), and what that check writes, or that it failed, gets a second entry (the audit log is append-only).
       // Whatever the action wrote stays in place and its entries record it: this report owns it, and Restore can undo
-      // it. When an entry that records a change could not be written, nothing records that change, so the message says
-      // Restore cannot undo it; a lost entry that records no change (the action found its change in place, or its check
-      // failed) owns nothing, and the message stays the one for how the report was left.
+      // it. The entries are also, on this path, the only record that this report chose the action (the notes are not
+      // written), which a Restore of another report counts even when they record no change (accountBlockers,
+      // warningBlockers). So when no entry could be written at all, whether or not the action changed anything, the
+      // message says Restore on this report cannot undo a change it made and Restore on another report may not count
+      // this report (for a warning, suspension or ban Resolve does not repair that: it writes no entry of the action and
+      // no notes of it; a resolved game, reel or post report counts by its status). When an entry was written but one
+      // that records a change could not be, nothing records that change, so the message says Restore cannot undo it. A
+      // lost entry that records no change, while the other entry was written, leaves the message for how the report was
+      // left: this report still counts by the entry that was written.
       const resolvedAs = resolved === "unknown" ? "unknown" : false;
       const logged = await auditEntry(wrote, { reportResolved: resolvedAs });
       const again = await checkAgain();
+      const wroteAgainEntry = wroteSomething(again.wrote) || again.failed;
       let loggedAgain = true;
-      if (wroteSomething(again.wrote) || again.failed) {
+      if (wroteAgainEntry) {
         loggedAgain = await auditEntry(
           {
             ...(again.summary ? { summary: again.summary } : {}),
@@ -1560,6 +1568,7 @@ export const applyModerationAction = createServerFn({ method: "POST" })
           },
         );
       }
+      if (!logged && !(wroteAgainEntry && loggedAgain)) throw new Error(ACTION_NOTHING_RECORDED);
       if ((!logged && wroteSomething(wrote)) || (!loggedAgain && wroteSomething(again.wrote))) {
         throw new Error(ACTION_NOT_RECORDED);
       }

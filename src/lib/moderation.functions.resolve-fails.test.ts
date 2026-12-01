@@ -7,7 +7,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
  * puts back what it undid; then the check repeats the action's own guarded write, and what that writes gets a second
  * entry, which Restore undoes like any. A lost answer is told from a failed write by reading the report, which also
  * tells a report left as it was from one someone changed meanwhile, and a lost entry that recorded a change is said,
- * since Restore cannot then undo that change. These run the queue's server functions
+ * since Restore cannot then undo that change. An action that wrote no entry at all says so even when it changed
+ * nothing, since its entries are then the only record that its report chose it. These run the queue's server functions
  * against the in-memory database in moderation-restore-test-db.ts, like moderation.functions.restore.test.ts (which has
  * the failed resolve on every action and report type).
  */
@@ -25,8 +26,9 @@ vi.mock("@/integrations/supabase/client.server", async () => ({
   supabaseAdmin: (await import("@/lib/moderation-restore-test-db")).supabaseAdmin,
 }));
 
-import { applyModerationAction } from "@/lib/moderation.functions";
+import { applyModerationAction, setReportStatus } from "@/lib/moderation.functions";
 import {
+  ACTION_NOTHING_RECORDED,
   ACTION_NOT_RECORDED,
   ACTION_NOT_RESOLVED,
   ACTION_REPORT_CHANGED,
@@ -474,9 +476,97 @@ describe("an action that could not resolve its report or record itself (finding:
     at(T_MINE);
     h.failWrite = (table) => table === "user_reports";
     h.auditFails = true;
-    await expect(act("remove_content")).rejects.toThrow(ACTION_NOT_RECORDED);
+    await expect(act("remove_content")).rejects.toThrow(ACTION_NOTHING_RECORDED);
     // the hide stays, with nothing recording it
     expect(row("posts", "p-1")?.hidden_at).toBe(NOW);
+    expect(audits()).toEqual([]);
+  });
+
+  /**
+   * OTHER suspended the account (its entry records that); ME's Suspend finds it suspended and changes nothing, and the
+   * write resolving ME fails. ME's entry, which records no change, is then the only record that ME chose Suspend (the
+   * notes are not written on this path): it keeps OTHER's Restore from lifting the suspension. Resolve writes no entry of
+   * the action and no notes of it, so it does not bring that back.
+   */
+  const suspendedByOther = () => {
+    h.db.user_reports = [fresh(), other({ resolution_notes: "Account suspended — abuse" })];
+    h.db.profiles = [
+      author({
+        suspended_at: T_EARLIER,
+        suspended_reason: "Moderation action: suspend",
+        moderation_state: "suspended",
+      }),
+    ];
+    h.db.admin_audit_log = [restrictEntry("user.suspend", { at: T_EARLIER, reportId: OTHER })];
+    at(T_MINE);
+    h.failWrite = (table) => table === "user_reports";
+  };
+  /** The moderator closes ME with Resolve, then OTHER is restored. */
+  const resolveThenRestoreOther = async () => {
+    h.failWrite = null;
+    h.auditFails = false;
+    at(T_LATER);
+    await setReportStatus({ data: { reportId: ME, status: "resolved" } });
+    expect(reportNow()).toMatchObject({ status: "resolved", resolution_notes: null });
+    at("2026-11-27T13:00:00.000Z");
+    return restore(OTHER);
+  };
+
+  it("says nothing records it when the entry of a Suspend that changed nothing is lost, since that entry is how another report's Restore counts this report (finding: a lost entry that records no change)", async () => {
+    suspendedByOther();
+    h.auditFails = true;
+    await expect(act("suspend")).rejects.toThrow(ACTION_NOTHING_RECORDED);
+    expect(mine()).toEqual([]);
+    // what the sentence warns of: after Resolve, OTHER's Restore does not count this report and lifts the suspension
+    expect((await resolveThenRestoreOther()).summary).toBe("Suspension lifted.");
+    expect(profileNow()).toMatchObject({ suspended_at: null, moderation_state: "active" });
+  });
+
+  it("keeps the sentence for how the report was left when the entry of a Suspend that changed nothing is written, and that entry counts it", async () => {
+    suspendedByOther();
+    await expect(act("suspend")).rejects.toThrow(ACTION_NOT_RESOLVED);
+    expect(mine().map((a) => [a.after, a.metadata])).toEqual([
+      [
+        {
+          summary: "Account suspended (it was already restricted)",
+          reportedUserId: "author",
+          fresh: false,
+          actedAt: NOW,
+        },
+        { reportResolved: false },
+      ],
+    ]);
+    await expect(resolveThenRestoreOther()).rejects.toThrow(
+      "another report about this account that is not dismissed chose Suspend or Ban (report 11111111)",
+    );
+    expect(profileNow()).toMatchObject({ suspended_at: T_EARLIER, moderation_state: "suspended" });
+  });
+
+  it("says nothing records it when both its entries are lost, the second for a check that failed", async () => {
+    suspendedByOther();
+    let resolveFailed = false;
+    h.failWrite = (table) => {
+      if (table === "user_reports") return (resolveFailed = true);
+      // the check again's first write fails, after the action's own writes went through
+      return table === "profiles" && resolveFailed;
+    };
+    h.auditFails = true;
+    await expect(act("suspend")).rejects.toThrow(ACTION_NOTHING_RECORDED);
+    expect(resolveFailed).toBe(true);
+    expect(mine()).toEqual([]);
+    expect(profileNow()).toMatchObject({ suspended_at: T_EARLIER, moderation_state: "suspended" });
+  });
+
+  it("says nothing records a message's removal when its entry could not be written either (finding: a message's removal is not in what the action wrote)", async () => {
+    h.db.user_reports = [fresh({ subject_type: "message", message_id: "m-1" })];
+    h.db.messages = [{ id: "m-1", body: "x", deleted_at: null }];
+    at(T_MINE);
+    h.failWrite = (table) => table === "user_reports";
+    h.auditFails = true;
+    await expect(act("remove_content")).rejects.toThrow(ACTION_NOTHING_RECORDED);
+    // the message stays removed, with no notes and no entry recording it
+    expect(row("messages", "m-1")?.deleted_at).toBe(NOW);
+    expect(reportNow()).toMatchObject({ status: "new", reviewed_at: null, resolution_notes: null });
     expect(audits()).toEqual([]);
   });
 

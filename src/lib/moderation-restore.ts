@@ -281,15 +281,29 @@ export const ACTION_RESOLVE_UNKNOWN =
   "The action was applied, but it could not be confirmed that this report was marked resolved. Check its status, and use Resolve to close it if it is still open.";
 
 /**
- * The write resolving the report failed (ACTION_NOT_RESOLVED, ACTION_REPORT_CHANGED or ACTION_RESOLVE_UNKNOWN) and an
- * audit entry of the action that records a change could not be written (logAdminAction returned logged false): the first
- * entry when the action's own write changed something, or the second when its check again did. No entry records that
- * change, so Restore on this report cannot undo it. The message says so, rather than suggest Restore can. An entry that
- * records no change (the action found its change already in place, or its check failed) owns nothing, so losing it
- * leaves the message that applies without it.
+ * The write resolving the report failed (ACTION_NOT_RESOLVED, ACTION_REPORT_CHANGED or ACTION_RESOLVE_UNKNOWN), another
+ * audit entry of the action was written, but an entry that records a change could not be (logAdminAction returned
+ * logged false): the first entry when the action's own write changed something, or the second when its check again did.
+ * No entry records that change, so Restore on this report cannot undo it. The message says so, rather than suggest
+ * Restore can. The entry that was written still counts this report as one that chose the action. A lost entry that
+ * records no change, while the other entry was written, leaves the message that applies without it.
  */
 export const ACTION_NOT_RECORDED =
   "The action was applied, but this report may not be marked resolved and its audit entry could not be written, so Restore on this report cannot undo any change it made. Check the report's status, the account and the content.";
+
+/**
+ * The write resolving the report failed and no audit entry of the action could be written at all, whether or not the
+ * action changed anything. On this path the notes are not written either, so nothing records that this report chose the
+ * action: Restore on this report cannot undo a change it made, and a Restore of another report may not count this
+ * report as one that chose it. accountBlockers and warningBlockers count a report only by its notes or its entries, so
+ * a Suspend that found the account suspended owns nothing, but its entry still keeps another report's Restore from
+ * lifting that suspension; without it, that Restore lifts it. Resolve does not repair that for a warning, suspension or
+ * ban, since it writes no notes of the action and no entry of it; for a game, reel or post a resolved or actioned report
+ * counts (contentBlockers), and an open one counts only by its notes or entries. Restore never undoes a message's
+ * removal. This holds even when the action changed nothing, so the action says it whenever it wrote no entry.
+ */
+export const ACTION_NOTHING_RECORDED =
+  "The action was applied, but this report may not be marked resolved and its audit entry could not be written, so Restore on this report cannot undo any change it made, and Restore on another report may not count this report as having chosen it. Check the report's status, the account and the content.";
 
 /**
  * Said after the action's summary when the action's check again made a change (so the summary is now the action's own)
@@ -309,6 +323,7 @@ export function restoreMessageShownAsIs(text: string): boolean {
     text === ACTION_REPORT_CHANGED ||
     text === ACTION_RESOLVE_UNKNOWN ||
     text === ACTION_NOT_RECORDED ||
+    text === ACTION_NOTHING_RECORDED ||
     text.startsWith(RESTORE_REFUSED_PREFIX)
   );
 }
