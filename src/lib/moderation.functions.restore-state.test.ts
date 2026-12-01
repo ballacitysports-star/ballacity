@@ -33,6 +33,7 @@ import {
   RESTORE_READ_FAILED,
   RESTORE_REFUSED_PREFIX,
   keptAccount,
+  keptOlderAccount,
   keptOwnState,
   keptSentence,
   keptState,
@@ -271,8 +272,7 @@ describe.each(["user", "post", "game", "reel", "message"] as const)(
           created_at: T_LATER,
         },
       ];
-      const older = (state: string) =>
-        keptSentence(keptAccount(state, RESTORE_KEEPS.account.olderAction));
+      const older = (state: string) => keptSentence(keptOlderAccount(state));
       const card = async () =>
         (await listReports({ data: { status: "all", subjectType: "all" } })).reports.find(
           (r) => r.id === ME,

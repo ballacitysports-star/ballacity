@@ -9,7 +9,9 @@ import { describe, expect, it } from "vitest";
  */
 
 import {
+  ACTION_NOT_RECORDED,
   ACTION_NOT_RESOLVED,
+  ACTION_RESOLVE_UNKNOWN,
   ACTION_SUMMARY,
   GUARDIAN_MADE_MEDIA_PRIVATE,
   HOST_HIDE_STAYS,
@@ -26,11 +28,13 @@ import {
   OWN_STATE_NEXT,
   keptAccount,
   keptAfter,
+  keptOlderAccount,
   keptOwnState,
   keptSentence,
   keptState,
   keptWarning,
   notesClaimAccountAction,
+  olderAccountNext,
   otherAccountReports,
   otherContentReports,
   otherWarningReports,
@@ -61,6 +65,7 @@ import {
   RESTORE_RECHECK_FAILED,
   accountBlockers,
   contentBlockers,
+  hostHideStays,
   keptPutBack,
   stepsToPutBack,
   warningBlockers,
@@ -866,14 +871,16 @@ describe("the moderation state, once suspended_at is cleared (a superadmin's lif
       ).toEqual([keptAccount("banned", RESTORE_KEEPS.account.already)]);
     });
 
-    it("keeps an older report's own suspension, known only by its notes, and its state, for a superadmin (owner decision 2026-11-29)", () => {
+    it("keeps an older report's own suspension, known only by its notes, and its state, for a superadmin, and says the state stays after a superadmin's lift (owner decision 2026-11-29)", () => {
       // its own Suspend left no audit entry (it ran before actions recorded what they wrote, or its insert failed):
       // Restore lifts nothing and resets nothing, whatever else may have written the state, and holds the report
       const notes = { resolutionNotes: "Account suspended — abuse" };
-      const olderAction = {
+      const olderAction = keptOlderAccount("banned");
+      expect(olderAction).toEqual({
         ...keptAccount("banned", RESTORE_KEEPS.account.olderAction),
         held: true,
-      };
+        next: olderAccountNext("banned"),
+      });
       for (const account of [
         { suspendedAt: T_MINE, moderationState: "banned" },
         { suspendedAt: "2026-11-27T11:00:00.123Z", moderationState: "banned" },
@@ -900,11 +907,16 @@ describe("the moderation state, once suspended_at is cleared (a superadmin's lif
         ),
       ).toEqual({
         steps: [],
-        keeps: [{ ...keptAccount("suspended", RESTORE_KEEPS.account.olderAction), held: true }],
+        keeps: [keptOlderAccount("suspended")],
         refusals: [],
       });
+      // a superadmin's Restore account clears suspended_at only: the sentence says the state stays restricted after it
+      // (finding: no screen resets it), not that the superadmin's lift undoes it
       expect(keptSentence(olderAction)).toBe(
-        "The account stays banned: only this report's notes say its Suspend or Ban made it (no audit entry records that), and Restore undoes only what the audit log records. A superadmin lifts the suspension on /superadmin, Users & profiles, Restore account, which leaves its moderation state as it is.",
+        "The account stays banned: only this report's notes say its Suspend or Ban made it (no audit entry records that), and Restore undoes only what the audit log records. A superadmin lifts the suspension on /superadmin, Users & profiles, Restore account, but that leaves its moderation state banned, which keeps the account restricted, and nothing in the app resets that state.",
+      );
+      expect(keptSentence(keptOlderAccount("suspended"))).toContain(
+        "but that leaves its moderation state suspended, which keeps the account restricted",
       );
       // once a superadmin has lifted it, the state it leaves is one Restore cannot tell this report set
       expect(plan(lifted, { ...notes, actions: [] }).keeps).toEqual([
@@ -921,9 +933,14 @@ describe("the moderation state, once suspended_at is cleared (a superadmin's lif
         ),
       ).toEqual({
         steps: [{ target: "warning" }],
+        // a state that is not restricted stays nothing after the lift: the usual superadmin sentence
         keeps: [{ ...keptAccount("warned", RESTORE_KEEPS.account.olderAction), held: true }],
         refusals: [],
       });
+      expect(olderAccountNext("warned")).toBeUndefined();
+      expect(keptSentence(keptOlderAccount("active"))).toContain(
+        "Restore account, which leaves its moderation state as it is.",
+      );
     });
 
     it("keeps a state it cannot tell it set, and does nothing to an account nobody restricted", () => {
@@ -1031,6 +1048,25 @@ describe("planRestore", () => {
       });
     },
   );
+
+  it("says the host's own hide stays too when it keeps an older action's hide on a game its host also hid", () => {
+    // the moderators' hide stays for a superadmin, and the host's own hide stays whatever a superadmin does with it
+    const plan = planRestore(
+      facts({
+        subjectType: "game",
+        resolutionNotes: "Game hidden",
+        content: [{ target: "game", hiddenAt: T_MINE, reports: [], hostHidden: true }],
+      }),
+    );
+    expect(plan).toEqual({
+      steps: [],
+      keeps: [
+        { target: "game", state: "hidden", why: RESTORE_KEEPS.game.olderAction, held: true },
+        hostHideStays(),
+      ],
+      refusals: [],
+    });
+  });
 
   it("lifts back to 'warned' while another report's warning stands", () => {
     const plan = planRestore(
@@ -1546,8 +1582,10 @@ it("reads a timestamptz to the microsecond, whatever its spelling", () => {
 it("lets the queue show Restore's own error sentences as they are, and nothing else", () => {
   expect(restoreMessageShownAsIs(RESTORE_READ_FAILED)).toBe(true);
   // an action that could not resolve its report says so in its own words (owner list, PR #491)
-  expect(restoreMessageShownAsIs(ACTION_NOT_RESOLVED)).toBe(true);
-  expect(restoreMessageShownAsIs(`${ACTION_NOT_RESOLVED} (code 42501)`)).toBe(false);
+  for (const own of [ACTION_NOT_RESOLVED, ACTION_RESOLVE_UNKNOWN, ACTION_NOT_RECORDED]) {
+    expect(restoreMessageShownAsIs(own)).toBe(true);
+    expect(restoreMessageShownAsIs(`${own} (code 42501)`)).toBe(false);
+  }
   expect(
     restoreMessageShownAsIs(
       restoreRefusal([{ target: "post", state: "hidden", why: RESTORE_KEEPS.post.otherReport }]),

@@ -43,6 +43,8 @@ export const h = (() => {
     failRead: null as null | ((table: string) => boolean),
     /** PostgREST's max-rows: a read sends at most this many rows (its exact count still says how many matched). */
     maxRows: null as null | number,
+    /** logAdminAction's insert fails: it writes nothing and answers logged false, as the real one does. */
+    auditFails: false,
     /** Every read, with its table and filters: what the tests check paging by. */
     reads: [] as { table: string; filters: unknown[] }[],
   };
@@ -51,6 +53,7 @@ export const h = (() => {
     // The audit log, as logAdminAction writes it: the actions read their own entries back. Ids sort in the order the
     // entries were written, as a list is paged by id.
     audit: async (_admin: unknown, actorId: string, entry: Record<string, unknown>) => {
+      if (h.auditFails) return { logged: false };
       const log = (h.db.admin_audit_log ??= []);
       log.push({
         id: `audit-${String(log.length + 1).padStart(6, "0")}`,
@@ -362,6 +365,7 @@ export function resetDb() {
   h.failWrite = null;
   h.failRead = null;
   h.maxRows = null;
+  h.auditFails = false;
   h.reads = [];
   seeded = 0;
 }

@@ -12,6 +12,7 @@ import {
   RESTORE_KEEPS_STATE,
   RESTORE_KEEPS_WARNING,
   keptAccount,
+  keptOlderAccount,
   keptSentence,
   keptState,
   keptWarning,
@@ -109,7 +110,7 @@ describe("RestoreKeeps (moderation queue card)", () => {
     });
 
     it("warns that a ban only this report's notes tie to it stays, for a superadmin, even while another report banned too (owner decision 2026-11-29)", () => {
-      const older = keptSentence(keptAccount("banned", RESTORE_KEEPS.account.olderAction));
+      const older = keptSentence(keptOlderAccount("banned"));
       card(facts({ resolutionNotes: "Account banned — abuse", ...banned(T_MINE) }));
       expect(kept()).toEqual([older]);
       expect(kept()[0]).toContain(

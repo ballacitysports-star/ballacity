@@ -25,6 +25,7 @@ vi.mock("@/integrations/supabase/client.server", async () => ({
 
 import { applyModerationAction, listReports, setReportStatus } from "@/lib/moderation.functions";
 import {
+  ACTION_NOTES_NOT_UPDATED,
   CONSENT_NOT_APPROVED,
   GUARDIAN_MADE_MEDIA_PRIVATE,
   NO_REEL_SCREEN,
@@ -528,7 +529,15 @@ describe("another report acted on while Restore ran (finding: races between mode
       suspended_at: "2026-11-27T11:00:00.123Z",
       moderation_state: "banned",
     });
-    expect(audits()[0]).toMatchObject({ after: { suspendedAt: "2026-11-27T11:00:00.123Z" } });
+    // its entry records what the check wrote, with the state that write replaced, which Restore goes back to
+    expect(audits()[0]).toMatchObject({
+      after: {
+        suspendedAt: "2026-11-27T11:00:00.123Z",
+        moderationState: "banned",
+        previousState: "active",
+        fresh: true,
+      },
+    });
     expect(reportNow()?.resolution_notes).toBe("Account banned — abuse");
   });
 
@@ -553,7 +562,7 @@ describe("another report acted on while Restore ran (finding: races between mode
     ["warn", { summary: "Warning issued", moderationState: "warned" }, "Warning issued"],
     ["ban", { summary: "Account banned", fresh: true }, "Account banned"],
   ] as const)(
-    "%s that writes after all on its check again, when rewriting the report's notes then fails, keeps the report resolved and says the check failed (owner decision 2026-11-29)",
+    "%s that writes after all on its check again, when rewriting the report's notes then fails, keeps the report resolved, says the check failed, and tells the moderator the notes were not updated (owner decision 2026-11-29)",
     async (action, wrote, summary) => {
       h.db.user_reports = [fresh()];
       h.db.profiles = [banned(T_EARLIER)];
@@ -568,7 +577,8 @@ describe("another report acted on while Restore ran (finding: races between mode
       );
       let reportWrites = 0;
       h.failWrite = (t) => t === "user_reports" && ++reportWrites === 2;
-      expect((await act(action)).summary).toBe(summary);
+      // the toast says what the action did, and that the report's notes still say what it found first
+      expect((await act(action)).summary).toBe(`${summary}. ${ACTION_NOTES_NOT_UPDATED}`);
       // resolved by its first write, with the notes the action wrote then
       expect(reportNow()).toMatchObject({
         status: "resolved",

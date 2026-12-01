@@ -221,8 +221,12 @@ function ReportCard({ report, onDone }: { report: ModerationReport; onDone: () =
       toast.success(res?.summary ?? "Action applied");
       onDone();
     },
-    onError: (e: unknown) =>
-      toast.error(moderationErrorMessage(e, "Couldn't apply that action. Please try again.")),
+    onError: (e: unknown) => {
+      toast.error(moderationErrorMessage(e, "Couldn't apply that action. Please try again."));
+      // An action can fail after it changed something (its report could not be marked resolved): reload, so the card
+      // shows the account, the content and what Restore keeps as they are now.
+      onDone();
+    },
   });
 
   const busy = statusMutation.isPending || actionMutation.isPending;

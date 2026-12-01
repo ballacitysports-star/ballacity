@@ -47,7 +47,8 @@ A report **owns** a change when its own action made it and the row still holds e
   Restore undo it either. The queue card says the same before Restore runs. The same holds for a newer action whose
   audit insert failed, which only its notes then tie to its change. Every change a report owns by an audit entry is
   undone as before. This is stricter than main, which undoes the change by id. A warning is not covered: it was never
-  tied by `reviewed_at`, a report's notes still make a warning its own (below), and no superadmin screen clears one.
+  tied by `reviewed_at`, and no superadmin screen clears one. A report's notes still make a warning its own (below),
+  except against an audit entry of another report's Warn that records writing it.
 
 Content counts only for the report's own subject. A user report that carries a `game_id` never owns the game's hide.
 
@@ -73,7 +74,12 @@ Other reports are read in any status but dismissed:
   "warning", and the report has not changed or acted since). This report's own warning is one its own Warn wrote: its
   notes are exactly "Warning issued" or "Warning issued — <reason>", or an audit entry of its Warn records
   `moderationState` 'warned' (or predates Warn recording that). A Warn that found the account suspended or banned wrote
-  nothing and owns no warning. Once its own Restore cleared its warning, a warning there now is not its own.
+  nothing and owns no warning. Once its own Restore cleared its warning, a warning there now is not its own. Notes alone
+  do not outweigh the audit log: when no entry of this report's own Warn records the warning, and an entry of another
+  report's Warn (in any status, dismissed too) records writing it, and that report's own Restore has not cleared it
+  since, the warning is not this report's ("The warning stays: only this report's notes say its Warn issued it, and the
+  audit log records another report's Warn issuing it (report 22222222)."). A moderator can type any notes with
+  Resolve, so typed notes "Warning issued" never clear a warning another report's recorded Warn wrote.
 
 ### When another report keeps this report's own change
 
@@ -126,11 +132,29 @@ as one that acted. Use Dismiss to close a report whose Restore had nothing to un
 If the action's write fails, the action fails and the report is not resolved.
 
 **The write that resolves the report is checked too** (owner decision 2026-11-29). If it returns an error, throws or
-matches no row (the report is gone), the action fails visibly: the queue shows "The action was applied, but this report
-could not be marked resolved, so the report was left as it was. Use Resolve to close it." and the report keeps its
-status, notes and `reviewed_at`. What the action wrote stays in place, and its audit entry still records it, with
-`metadata.reportResolved: false`, so this report owns that change and its Restore can undo it. The action does not
-check again (below), since that follows a resolved report; applying it again does.
+matches no row (the report is gone), the action reads the report: an error on the way back (a lost response, a gateway
+timeout) can follow a write the database made. When the report holds this action's write (resolved, with the action's
+own timestamp as `reviewed_at`), the action goes on as below. Otherwise it fails visibly, and the queue reloads:
+
+- the report is not resolved: "The action was applied, but this report could not be marked resolved, so the report was
+  left as it was. Use Resolve to close it." The report keeps its status, notes and `reviewed_at`
+  (`metadata.reportResolved: false`);
+- the read failed too, so whether the report was resolved is not known: "The action was applied, but it could not be
+  confirmed that this report was marked resolved. Check its status, and use Resolve to close it if it is still open."
+  (`metadata.reportResolved: "unknown"`).
+
+Either way the action writes its audit entry first, with what it wrote, and then checks again, as below, without
+rewriting the notes. Writing the entry first matters: a Restore of another report that read before this action counted
+it may have undone what the action found in place (a hide or suspension it kept, a warning), and from the moment the
+entry exists, that Restore's own read again (below) counts this report as one that acted and puts back what it undid;
+the check then catches a Restore that read again before. What the check writes, or that it failed, gets a second entry
+for the same report (`metadata.checkedAgain: true`; the audit log is append-only), and a Suspend, Ban or Warn entry
+always says when it ran (`after.actedAt`), so an entry that wrote nothing is read as writing nothing. What the action
+and its check wrote stays in place and these entries record it, so this report owns that change and its Restore can
+undo it. If an entry could not be written (`logAdminAction` answered `logged: false`), nothing records the change, so
+the action says so instead: "The action was applied, but this report may not be marked resolved and its audit entry
+could not be written, so Restore on this report cannot undo any change it made. Check the report's status, the account
+and the content."
 
 Once the report is resolved, the action **checks again** by repeating its own guarded write: Remove content hides
 again if the content is not hidden, Suspend or Ban restrict again if nobody has, and Warn warns again (a Warn that
@@ -139,7 +163,8 @@ Restore of another report that read before this report was resolved and then und
 A change made then is this report's own: it is recorded in the audit entry, and the notes become the action's own
 summary. If that check fails, the action still stands and its audit entry says `metadata.recheckFailed: true`. That
 includes rewriting the notes after the check made a change: the report stays resolved with the notes its first write
-gave it, and the audit entry still records what the check wrote.
+gave it, the audit entry still records what the check wrote, and the moderator is told, after the action's summary:
+"This report's notes could not be updated to say so, and may still say what the action found first."
 
 ## What Restore does
 
@@ -170,8 +195,9 @@ Then, by the rule:
 - **Account.** A `suspended_at` this report owns by an audit entry is cleared, with `suspended_reason`. One that only
   its notes and `reviewed_at` tie to it stays, with its `moderation_state` ("The account stays banned: only this
   report's notes say its Suspend or Ban made it (no audit entry records that), and Restore undoes only what the audit
-  log records. A superadmin lifts the suspension on /superadmin, Users & profiles, Restore account, which leaves its
-  moderation state as it is."), and the report is left as it is. `moderation_state` is set back only when this report
+  log records. A superadmin lifts the suspension on /superadmin, Users & profiles, Restore account, but that leaves its
+  moderation state banned, which keeps the account restricted, and nothing in the app resets that state."; with a state
+  that is not restricted, the usual superadmin sentence), and the report is left as it is. `moderation_state` is set back only when this report
   owns it (above). It goes to
   'warned' while another report's warning stands ("The warning stays: another report …"), or when the state this
   report's own action replaced was 'warned' and that warning is not this report's own ("The warning stays: the account
@@ -279,6 +305,8 @@ The reasons:
 - **Warning:**
   - "another report about this account that is not dismissed issued a warning", naming that report
   - "this report's latest action did not issue it"
+  - "only this report's notes say its Warn issued it, and the audit log records another report's Warn issuing it",
+    naming that report
   - "the account was already warned when this report's Suspend or Ban ran" (after a lift that goes back to 'warned')
 - **Game, reel or post:**
   - "another report about this game was acted on" (or reel, or post; Restore is refused, or the hide was put back)
@@ -308,7 +336,10 @@ The superadmin hints:
 
 - **Account:** "A superadmin lifts the suspension on /superadmin, Users & profiles, Restore account, which leaves its
   moderation state as it is." (`superadminSuspendUser` clears `suspended_at` and `suspended_reason` only. Restore on
-  the report whose own Suspend or Ban set that state then resets it.)
+  the report whose own Suspend or Ban set that state then resets it.) For an older action's suspension with a
+  restricted state, which no report's Restore can reset, the sentence says so: "A superadmin lifts the suspension on
+  /superadmin, Users & profiles, Restore account, but that leaves its moderation state banned, which keeps the account
+  restricted, and nothing in the app resets that state."
 - **Game:** "A superadmin lifts the moderators' hide on /superadmin, Content, Games." (Unhide there clears
   `moderator_hidden_at` only.)
 - **Post:** "A superadmin unhides it on /superadmin, Content, Network posts."
@@ -398,8 +429,10 @@ gets a second audit entry on the user. `putBack` appears only when Restore put s
     tell its own action set the state ("Restore cannot tell that this report's own Suspend or Ban set it"), so nothing
     in the app resets it. The database's checks that read `moderation_state` (a game series' copies, availability posts
     and regular invites, among others) keep treating the account as restricted. A newer report's Restore resets only a
-    state its own recorded action set. Resetting the state from a superadmin screen would need a change to that screen,
-    which waits for the owner.
+    state its own recorded action set. The card and Restore's summary say so before anyone lifts it (above). Undoing
+    it fully waits for the owner: either Restore on that report resets the state once a superadmin has cleared
+    `suspended_at` and no other Suspend or Ban may have written it since its `reviewed_at` (which goes back to undoing
+    by notes), or the superadmin's Restore account resets a restricted state too.
   - An older report left as it is keeps counting as one that acted: once a superadmin has undone its change, it still
     keeps a later report's hide on the same content (owner decision a, below) until it is dismissed.
   - An older report is never refused: what other reports say does not matter, since Restore keeps its change anyway.
@@ -434,8 +467,12 @@ gets a second audit entry on the user. `putBack` appears only when Restore put s
   missing, Restore cannot see that it wrote the state, and once `suspended_at` is cleared and that report is
   dismissed, Restore on the report whose own Ban set the state earlier resets it. Main's Restore always resets it. When
   this report's own entry is missing, only its notes tie it to its change, and Restore keeps that change for a
-  superadmin, as for an older action. When the write resolving the report fails and that entry's insert fails too, the
-  action's change stays with no notes and no entry, so no report owns it and a superadmin undoes it.
+  superadmin, as for an older action; the action that resolved its report does not say at the time that its entry was
+  lost (for a hide or suspension, the card says so before Restore runs). When the write resolving the report fails and an entry's insert fails too, the
+  action's change stays with no notes and no entry, so no report owns it, and the action says Restore cannot undo it
+  ("…its audit entry could not be written, so Restore on this report cannot undo any change it made…"). What is left is
+  then for a superadmin only where a screen does it: a game's or post's hide, or a suspension (whose moderation state
+  stays). No screen unhides a reel, clears a warning or resets a moderation state left this way.
 - **A Suspend or Ban whose later write fails.** Its writes go one after another (the fresh write, then the fill, then
   the raise). If a later one fails after an earlier one succeeded, the action fails before its audit entry, so the
   earlier write (a filled `suspended_at`) stays with no entry and no notes: Restore does not see it as this report's,
@@ -451,6 +488,12 @@ gets a second audit entry on the user. `putBack` appears only when Restore put s
   owns it alongside the report that wrote it first (while that report is dismissed, Restore on this one clears it). A
   Warn that found the account suspended or banned owns nothing, but still counts as another report's warning: Restore
   on another report puts 'warned' back for it when it lifts a ban, and nothing on this report then clears it.
+- **A warning by its notes.** A report's notes ("Warning issued", or "Warning issued — <reason>") still make a warning
+  its own when no audit entry of another report's Warn records writing it, as for a Warn whose own entry was lost or one
+  taken before Warn recorded its writes. Notes typed with Resolve can say that too, and only the audit log tells them
+  apart. Against another report's recorded Warn the notes do not count (above), which can keep a warning nobody can then
+  clear (a report whose own Warn's entry was lost, after a later recorded Warn of a report since dismissed); that fails
+  closed. Owning a warning only by an audit entry, as for a hide or suspension, waits for the owner.
 - **The action's check again can override a superadmin's lift or unhide.** Once its report is resolved, an action
   repeats its own guarded write, which cannot tell a superadmin's Unhide or Restore account from another report's
   Restore. If a superadmin unhides the content (or lifts the suspension) in the milliseconds between the action's first

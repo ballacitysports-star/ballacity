@@ -19,7 +19,8 @@ export const h = {
   /** Answers per table, in order; the last one repeats. */
   answers: {} as Record<string, Result[]>,
   assertModerator: vi.fn(async (..._args: unknown[]) => undefined),
-  audit: vi.fn(async (..._args: unknown[]) => undefined),
+  /** logAdminAction: written, as the real one answers when its insert succeeds. */
+  audit: vi.fn(async (..._args: unknown[]) => ({ logged: true })),
 };
 
 const answer = (table: string): Result => {

@@ -1,0 +1,412 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+/**
+ * An action whose write resolving the report fails (owner decision 2026-11-29, PR #491): the action fails visibly and
+ * leaves the report as it was, but it still checks again, as it does once its report is resolved. Its audit entry is
+ * written first, so a Restore of another report that reads again from then on counts this report as one that acted and
+ * puts back what it undid; then the check repeats the action's own guarded write, and what that writes gets a second
+ * entry, which Restore undoes like any. A lost answer is told from a failed write by reading the report, and an entry
+ * that could not be written is said, since Restore cannot then undo the change. These run the queue's server functions
+ * against the in-memory database in moderation-restore-test-db.ts, like moderation.functions.restore.test.ts (which has
+ * the failed resolve on every action and report type).
+ */
+
+vi.mock(
+  "@tanstack/react-start",
+  async () => (await import("@/lib/moderation-restore-test-db")).reactStart,
+);
+vi.mock("@/integrations/supabase/auth-middleware", () => ({ requireSupabaseAuth: {} }));
+vi.mock("@/lib/moderation.server", () => ({ assertModerator: async () => undefined }));
+vi.mock("@/lib/audit-log.server", async () => ({
+  logAdminAction: (await import("@/lib/moderation-restore-test-db")).h.audit,
+}));
+vi.mock("@/integrations/supabase/client.server", async () => ({
+  supabaseAdmin: (await import("@/lib/moderation-restore-test-db")).supabaseAdmin,
+}));
+
+import { applyModerationAction } from "@/lib/moderation.functions";
+import {
+  ACTION_NOT_RECORDED,
+  ACTION_NOT_RESOLVED,
+  ACTION_RESOLVE_UNKNOWN,
+  contentBlockers,
+  reportActionFromAudit,
+} from "@/lib/moderation-restore";
+import {
+  ME,
+  OTHER,
+  T_EARLIER,
+  T_LATER,
+  T_MINE,
+  at,
+  audits,
+  author,
+  banned,
+  fresh,
+  h,
+  hidEntry,
+  other,
+  profileNow,
+  reportNow,
+  resetDb,
+  restrictEntry,
+  row,
+  writesTo,
+  type Row,
+} from "@/lib/moderation-restore-test-db";
+
+const restore = (reportId = ME) =>
+  applyModerationAction({ data: { reportId, action: "restore", reason: "appeal upheld" } });
+const act = (action: string, reportId = ME) =>
+  applyModerationAction({ data: { reportId, action, reason: "abuse" } });
+/** This report's action's `now` (T_MINE as toISOString writes it). */
+const NOW = "2026-11-27T11:00:00.123Z";
+/** This report's own audit entries, in the order it wrote them. */
+const mine = () => audits().filter((a) => (a.before as Row | null)?.reportId === ME);
+
+beforeEach(resetDb);
+afterEach(() => vi.useRealTimers());
+
+/**
+ * Another report (OTHER) owns the change by its audit entry; this report (ME) is new. Just before ME's write resolving
+ * it, OTHER's Restore undoes the change and OTHER is dismissed; ME's write resolving the report then fails.
+ */
+const raceThenFail = (undo: () => void) => {
+  let first = true;
+  h.beforeWrite = (table) => {
+    if (table !== "user_reports" || !first) return;
+    first = false;
+    undo();
+    Object.assign(reportNow(OTHER)!, { status: "dismissed", reviewed_at: T_LATER });
+  };
+  h.failWrite = (table) => table === "user_reports";
+};
+
+describe("an action whose resolve fails checks again, so another report's Restore cannot leave its choice undone (finding: no check on failure)", () => {
+  const CONTENT = {
+    game: { idCol: "game_id", table: "hosted_games", id: "g-1", noun: "Game" },
+    reel: { idCol: "reel_id", table: "highlight_reels", id: "r-1", noun: "Reel" },
+    post: { idCol: "post_id", table: "posts", id: "p-1", noun: "Post" },
+  } as const;
+
+  it.each(["game", "reel", "post"] as const)(
+    "Remove content that found the %s hidden hides it again, records that in a second entry, and fails visibly",
+    async (target) => {
+      const c = CONTENT[target];
+      h.db.user_reports = [
+        fresh({ subject_type: target, [c.idCol]: c.id }),
+        other({ subject_type: target, [c.idCol]: c.id, resolution_notes: `${c.noun} hidden` }),
+      ];
+      h.db.profiles = [author()];
+      h.db.hosted_games = [
+        {
+          id: "g-1",
+          title: "Run",
+          hidden_at: T_EARLIER,
+          moderator_hidden_at: T_EARLIER,
+          owner_hidden_at: null,
+        },
+      ];
+      h.db.highlight_reels = [
+        { id: "r-1", title: "Clip", hidden_at: T_EARLIER, user_id: "author" },
+      ];
+      h.db.posts = [{ id: "p-1", body: "x", hidden_at: T_EARLIER }];
+      h.db.admin_audit_log = [hidEntry(target, c.id, { reportId: OTHER, hiddenAt: T_EARLIER })];
+      at(T_MINE);
+      raceThenFail(() =>
+        Object.assign(row(c.table, c.id)!, {
+          hidden_at: null,
+          ...(target === "game" ? { moderator_hidden_at: null } : {}),
+        }),
+      );
+      await expect(act("remove_content")).rejects.toThrow(ACTION_NOT_RESOLVED);
+      // hidden again by this report's check, and the report left as it was
+      expect(row(c.table, c.id)?.hidden_at).toBe(NOW);
+      expect(reportNow()).toMatchObject({ status: "new", reviewed_at: null });
+      expect(writesTo("user_reports")).toHaveLength(1);
+      // the first entry says what the action found; the second records the hide its check wrote
+      expect(mine().map((a) => [a.after, a.metadata])).toEqual([
+        [
+          { summary: `${c.noun} already hidden`, reportedUserId: "author" },
+          { reportResolved: false },
+        ],
+        [
+          { summary: `${c.noun} hidden`, reportedUserId: "author", hiddenAt: NOW },
+          { reportResolved: false, checkedAgain: true },
+        ],
+      ]);
+      // so this report owns that hide, and its Restore undoes it
+      h.beforeWrite = null;
+      h.failWrite = null;
+      at(T_LATER);
+      expect((await restore()).summary).toBe(`${c.noun} unhidden.`);
+      expect(row(c.table, c.id)?.hidden_at).toBeNull();
+    },
+  );
+
+  it.each([
+    ["suspend", "suspended", "Account suspended", "Suspension lifted."],
+    ["ban", "banned", "Account banned", "Ban lifted."],
+  ] as const)(
+    "%s that found the account restricted restricts it again when another report's Restore lifted it, and fails visibly",
+    async (action, state, summary, undone) => {
+      h.db.user_reports = [fresh(), other({ resolution_notes: "Account banned — abuse" })];
+      h.db.profiles = [banned(T_EARLIER)];
+      h.db.admin_audit_log = [restrictEntry("user.ban", { at: T_EARLIER, reportId: OTHER })];
+      at(T_MINE);
+      raceThenFail(() =>
+        Object.assign(profileNow()!, {
+          suspended_at: null,
+          suspended_reason: null,
+          moderation_state: "active",
+        }),
+      );
+      await expect(act(action)).rejects.toThrow(ACTION_NOT_RESOLVED);
+      expect(profileNow()).toMatchObject({ suspended_at: NOW, moderation_state: state });
+      expect(reportNow()).toMatchObject({ status: "new", reviewed_at: null });
+      expect(mine().map((a) => [a.after, a.metadata])).toEqual([
+        [
+          {
+            summary: `${summary} (it was already restricted)`,
+            reportedUserId: "author",
+            fresh: false,
+            actedAt: NOW,
+          },
+          { reportResolved: false },
+        ],
+        [
+          {
+            summary,
+            reportedUserId: "author",
+            suspendedAt: NOW,
+            moderationState: state,
+            previousState: "active",
+            fresh: true,
+            actedAt: NOW,
+          },
+          { reportResolved: false, checkedAgain: true },
+        ],
+      ]);
+      // this report owns that suspension and its state, and its Restore undoes both
+      h.beforeWrite = null;
+      h.failWrite = null;
+      at(T_LATER);
+      expect((await restore()).summary).toBe(undone);
+      expect(profileNow()).toMatchObject({ suspended_at: null, moderation_state: "active" });
+    },
+  );
+
+  it("Warn that found the account banned warns it when another report's Restore lifted the ban, and fails visibly", async () => {
+    h.db.user_reports = [fresh(), other({ resolution_notes: "Account banned — abuse" })];
+    h.db.profiles = [banned(T_EARLIER)];
+    h.db.admin_audit_log = [restrictEntry("user.ban", { at: T_EARLIER, reportId: OTHER })];
+    at(T_MINE);
+    raceThenFail(() =>
+      Object.assign(profileNow()!, {
+        suspended_at: null,
+        suspended_reason: null,
+        moderation_state: "active",
+      }),
+    );
+    await expect(act("warn")).rejects.toThrow(ACTION_NOT_RESOLVED);
+    expect(profileNow()?.moderation_state).toBe("warned");
+    expect(mine().map((a) => [a.after, a.metadata])).toEqual([
+      [
+        {
+          summary: "Warning issued (it was already restricted)",
+          reportedUserId: "author",
+          actedAt: NOW,
+        },
+        { reportResolved: false },
+      ],
+      [
+        {
+          summary: "Warning issued",
+          reportedUserId: "author",
+          moderationState: "warned",
+          actedAt: NOW,
+        },
+        { reportResolved: false, checkedAgain: true },
+      ],
+    ]);
+    h.beforeWrite = null;
+    h.failWrite = null;
+    at(T_LATER);
+    expect((await restore()).summary).toBe("Warning cleared.");
+    expect(profileNow()?.moderation_state).toBe("active");
+  });
+
+  it("writes its entry before it checks again, so a Restore that reads again from then on counts this report", async () => {
+    // OTHER's Restore, reading again at the moment of this action's check, must see this report as one that acted
+    h.db.user_reports = [
+      fresh({ subject_type: "post", post_id: "p-1" }),
+      other({ subject_type: "post", post_id: "p-1", status: "dismissed" }),
+    ];
+    h.db.posts = [{ id: "p-1", body: "x", hidden_at: T_EARLIER }];
+    at(T_MINE);
+    raceThenFail(() => Object.assign(row("posts", "p-1")!, { hidden_at: null }));
+    const seen: string[][] = [];
+    const before = h.beforeWrite!;
+    h.beforeWrite = (table) => {
+      before(table);
+      if (table !== "posts") return;
+      const actions = audits().map(reportActionFromAudit);
+      seen.push(contentBlockers("post", [reportNow()! as never], actions, OTHER));
+    };
+    await expect(act("remove_content")).rejects.toThrow(ACTION_NOT_RESOLVED);
+    // the first hide found the post hidden; at the check, this report already keeps the post for OTHER's Restore
+    expect(seen).toEqual([[], [ME]]);
+  });
+
+  it("fails without a second entry when its check writes nothing", async () => {
+    // nobody undid what it found: the post stays hidden by someone else, and the check writes nothing
+    h.db.user_reports = [fresh({ subject_type: "post", post_id: "p-1" })];
+    h.db.posts = [{ id: "p-1", body: "x", hidden_at: T_EARLIER }];
+    at(T_MINE);
+    h.failWrite = (table) => table === "user_reports";
+    await expect(act("remove_content")).rejects.toThrow(ACTION_NOT_RESOLVED);
+    expect(row("posts", "p-1")?.hidden_at).toBe(T_EARLIER);
+    expect(mine()).toHaveLength(1);
+    expect(writesTo("posts")).toHaveLength(2);
+  });
+
+  it("records that its check failed in a second entry", async () => {
+    h.db.user_reports = [fresh({ subject_type: "post", post_id: "p-1" })];
+    h.db.posts = [{ id: "p-1", body: "x", hidden_at: T_EARLIER }];
+    at(T_MINE);
+    // the write resolving the report fails, and so does the check's hide
+    let postWrites = 0;
+    h.failWrite = (table) => table === "user_reports" || (table === "posts" && ++postWrites === 2);
+    await expect(act("remove_content")).rejects.toThrow(ACTION_NOT_RESOLVED);
+    expect(mine().map((a) => a.metadata)).toEqual([
+      { reportResolved: false },
+      { reportResolved: false, checkedAgain: true, recheckFailed: true },
+    ]);
+  });
+
+  it("says when a Warn ran in an entry for its failed check, so that entry owns no warning", async () => {
+    // an entry of a profile action without actedAt reads as one recorded before actions recorded their writes, which
+    // owns a warning (ownWarnings)
+    h.db.user_reports = [fresh()];
+    h.db.profiles = [banned(T_EARLIER)];
+    at(T_MINE);
+    let profileWrites = 0;
+    h.failWrite = (table) =>
+      table === "user_reports" || (table === "profiles" && ++profileWrites === 2);
+    await expect(act("warn")).rejects.toThrow(ACTION_NOT_RESOLVED);
+    expect(mine().map((a) => [a.after, a.metadata])).toEqual([
+      [
+        {
+          summary: "Warning issued (it was already restricted)",
+          reportedUserId: "author",
+          actedAt: NOW,
+        },
+        { reportResolved: false },
+      ],
+      [
+        {
+          summary: "Warning issued (it was already restricted)",
+          reportedUserId: "author",
+          actedAt: NOW,
+        },
+        { reportResolved: false, checkedAgain: true, recheckFailed: true },
+      ],
+    ]);
+  });
+});
+
+describe("telling a failed resolve from a lost answer (finding: a resolve that throws after the database wrote it)", () => {
+  const seedPost = () => {
+    h.db.user_reports = [fresh({ subject_type: "post", post_id: "p-1" })];
+    h.db.posts = [{ id: "p-1", body: "x", hidden_at: null }];
+    at(T_MINE);
+  };
+
+  it("succeeds as usual when the write resolving the report reached the database but its answer was lost", async () => {
+    seedPost();
+    // the database applies the write; the answer that comes back is an error
+    h.failWrite = (table) => {
+      if (table !== "user_reports") return false;
+      Object.assign(reportNow()!, writesTo("user_reports").at(-1)!.set);
+      return true;
+    };
+    const out = await act("remove_content");
+    expect(out).toEqual({ ok: true, summary: "Post hidden" });
+    expect(reportNow()).toMatchObject({
+      status: "resolved",
+      reviewed_at: NOW,
+      resolution_notes: "Post hidden — abuse",
+    });
+    expect(audits()).toHaveLength(1);
+    expect(audits()[0]).toMatchObject({ after: { hiddenAt: NOW }, metadata: null });
+  });
+
+  it("fails as not resolved when the read shows another moderator's resolve, not this action's", async () => {
+    seedPost();
+    h.failWrite = (table) => {
+      if (table !== "user_reports") return false;
+      Object.assign(reportNow()!, {
+        status: "resolved",
+        reviewed_at: T_LATER,
+        reviewed_by: "mod-2",
+      });
+      return true;
+    };
+    await expect(act("remove_content")).rejects.toThrow(ACTION_NOT_RESOLVED);
+    expect(audits()[0]).toMatchObject({ metadata: { reportResolved: false } });
+  });
+
+  it("says it cannot confirm the report was resolved, and does not say it was left as it was, when the read of it fails too", async () => {
+    seedPost();
+    h.beforeWrite = (table) => {
+      if (table === "user_reports") throw new Error("fetch failed");
+    };
+    let reads = 0;
+    h.failRead = (table) => table === "user_reports" && ++reads === 2;
+    await expect(act("remove_content")).rejects.toThrow(ACTION_RESOLVE_UNKNOWN);
+    expect(row("posts", "p-1")?.hidden_at).toBe(NOW);
+    expect(audits()).toEqual([
+      expect.objectContaining({
+        after: expect.objectContaining({ hiddenAt: NOW }),
+        metadata: { reportResolved: "unknown" },
+      }),
+    ]);
+  });
+});
+
+describe("an action that could not resolve its report or record itself (finding: a lost audit entry)", () => {
+  it("says Restore cannot undo it when its audit entry could not be written either", async () => {
+    h.db.user_reports = [fresh({ subject_type: "post", post_id: "p-1" })];
+    h.db.posts = [{ id: "p-1", body: "x", hidden_at: null }];
+    at(T_MINE);
+    h.failWrite = (table) => table === "user_reports";
+    h.auditFails = true;
+    await expect(act("remove_content")).rejects.toThrow(ACTION_NOT_RECORDED);
+    // the hide stays, with nothing recording it
+    expect(row("posts", "p-1")?.hidden_at).toBe(NOW);
+    expect(audits()).toEqual([]);
+  });
+
+  it("says so when only the entry for what its check wrote could not be written", async () => {
+    h.db.user_reports = [fresh(), other({ resolution_notes: "Account banned — abuse" })];
+    h.db.profiles = [banned(T_EARLIER)];
+    h.db.admin_audit_log = [restrictEntry("user.ban", { at: T_EARLIER, reportId: OTHER })];
+    at(T_MINE);
+    raceThenFail(() =>
+      Object.assign(profileNow()!, {
+        suspended_at: null,
+        suspended_reason: null,
+        moderation_state: "active",
+      }),
+    );
+    // the first entry is written; the one for the check's ban is not
+    const before = h.beforeWrite!;
+    h.beforeWrite = (table) => {
+      before(table);
+      if (table === "profiles" && mine().length === 1) h.auditFails = true;
+    };
+    await expect(act("ban")).rejects.toThrow(ACTION_NOT_RECORDED);
+    expect(profileNow()).toMatchObject({ suspended_at: NOW, moderation_state: "banned" });
+    expect(mine()).toHaveLength(1);
+  });
+});

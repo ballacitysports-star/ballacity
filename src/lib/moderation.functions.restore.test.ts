@@ -28,6 +28,7 @@ vi.mock("@/integrations/supabase/client.server", async () => ({
 
 import { applyModerationAction, listReports, setReportStatus } from "@/lib/moderation.functions";
 import {
+  ACTION_NOTES_NOT_UPDATED,
   ACTION_NOT_RESOLVED,
   GUARDIAN_MADE_MEDIA_PRIVATE,
   HOST_HIDE_STAYS,
@@ -43,6 +44,7 @@ import {
   RESTORE_REFUSED_PREFIX,
   RESTORE_REPORT_CHANGED,
   keptAccount,
+  keptOlderAccount,
   keptOwnState,
   keptSentence,
   keptState,
@@ -81,6 +83,8 @@ const restore = (reportId = ME) =>
 const act = (action: string, reportId = ME) =>
   applyModerationAction({ data: { reportId, action, reason: "abuse" } });
 const accountStays = (state: string, why: string) => keptSentence(keptAccount(state, why));
+/** An older action's suspension or ban, kept for a superadmin (owner decision 2026-11-29), as the summary says it. */
+const olderAccountStays = (state: string) => keptSentence(keptOlderAccount(state));
 /** A Restore that undid nothing, or keeps this report's own change for now, leaves the report as it is, and says so. */
 const left = (summary: string) => `${summary} ${RESTORE_LEFT_AS_IS}`;
 const WHO = RESTORE_KEEPS.account;
@@ -175,7 +179,7 @@ describe("Restore on an account (a suspension or ban)", () => {
     // superadmin lifts it
     expect(writesTo("profiles")).toEqual([]);
     expect(profileNow()).toMatchObject({ suspended_at: T_MINE, moderation_state: "suspended" });
-    expect(out.summary).toBe(left(`Nothing undone. ${accountStays("suspended", WHO.olderAction)}`));
+    expect(out.summary).toBe(left(`Nothing undone. ${olderAccountStays("suspended")}`));
     expect(out.summary).toContain("/superadmin, Users & profiles, Restore account");
     expect(writesTo("user_reports")).toEqual([]);
     expect(reportNow()).toMatchObject({
@@ -472,6 +476,25 @@ describe("Restore and a warning", () => {
     expect(profileNow()?.moderation_state).toBe("warned");
   });
 
+  it("keeps a warning another report's recorded Warn wrote when this report never warned but its typed notes say so (finding: typed notes)", async () => {
+    h.db.user_reports = [fresh(), fresh({ id: OTHER })];
+    h.db.profiles = [author()];
+    // OTHER's Warn writes the warning and records it; OTHER is then dismissed, which leaves the warning
+    await act("warn", OTHER);
+    await setReportStatus({ data: { reportId: OTHER, status: "dismissed" } });
+    // this report never warned: a moderator resolves it, typing the notes "Warning issued"
+    await setReportStatus({ data: { reportId: ME, status: "resolved", notes: "Warning issued" } });
+    expect(profileNow()?.moderation_state).toBe("warned");
+    const out = await restore();
+    expect(out.summary).toBe(
+      left(
+        `Nothing undone. ${keptSentence(keptWarning(RESTORE_KEEPS_WARNING.recordedByOther, [OTHER]))}`,
+      ),
+    );
+    expect(profileNow()?.moderation_state).toBe("warned");
+    expect(writesTo("profiles").filter((w) => w.set.moderation_state === "active")).toEqual([]);
+  });
+
   it("lifts its own ban back to 'warned' while another report's warning stands", async () => {
     h.db.user_reports = [
       report({ resolution_notes: "Account banned — abuse" }),
@@ -718,9 +741,7 @@ describe.each([
       const out = await restore();
       expect(hiddenNow()).toBeNull();
       expect(profileNow()).toMatchObject({ suspended_at: T_MINE, moderation_state: "banned" });
-      expect(out.summary).toBe(
-        left(`${noun} unhidden. ${accountStays("banned", WHO.olderAction)}`),
-      );
+      expect(out.summary).toBe(left(`${noun} unhidden. ${olderAccountStays("banned")}`));
       expect(writesTo("user_reports")).toEqual([]);
       expect(reportNow()).toMatchObject({
         status: "resolved",
@@ -1069,7 +1090,7 @@ describe("listReports: what the card says before Restore", () => {
       [id(3)]: [accountStays("banned", WHO.notThisReport)],
       // the other report's own ban, known only by its notes (an older action): Restore on that report keeps it for a
       // superadmin, and its card says so (owner decision 2026-11-29)
-      [id(4)]: [accountStays("banned", WHO.olderAction)],
+      [id(4)]: [olderAccountStays("banned")],
       [id(5)]: [
         warningStays,
         keptSentence({ target: "reel", state: "hidden", why: RESTORE_KEEPS.reel.changedSince }),
@@ -1292,7 +1313,7 @@ describe("an action whose write resolving the report fails (owner list, PR #491)
     ]);
   });
 
-  it("keeps the report resolved and records that the check failed when rewriting its notes after the check fails", async () => {
+  it("keeps the report resolved, records that the check failed, and says the notes were not updated when rewriting its notes after the check fails", async () => {
     // Remove content finds the post hidden; another report's Restore unhides it before the check, which hides it
     // again, so this report's notes are rewritten to "Post hidden", and that write fails
     seed("post");
@@ -1304,7 +1325,7 @@ describe("an action whose write resolving the report fails (owner list, PR #491)
     h.failWrite = (table) => table === "user_reports" && reportWrites === 2;
     at(T_MINE);
     const out = await act("remove_content");
-    expect(out.summary).toBe("Post hidden");
+    expect(out.summary).toBe(`Post hidden. ${ACTION_NOTES_NOT_UPDATED}`);
     expect(row("posts", "p-1")?.hidden_at).toBe(NOW);
     expect(reportNow()).toMatchObject({
       status: "resolved",

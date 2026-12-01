@@ -100,10 +100,15 @@ messages. For a post report:
   restricted)". **Warn** never lowers a suspension or ban to a warning: on an account that is suspended or banned it
   writes nothing, and its summary is "Warning issued (it was already restricted)" (the warning notification is still
   sent). If a write fails, the action fails and the report is not resolved. That includes the write that resolves the
-  report (owner decision 2026-11-29): if it fails, the action fails with "The action was applied, but this report could
-  not be marked resolved, so the report was left as it was. Use Resolve to close it.", and what it wrote stays in place,
-  recorded in its audit entry (`metadata.reportResolved: false`), so its Restore can undo it. Suspend, Ban and Warn do
-  the same on every report type.
+  report (owner decision 2026-11-29): if it fails and a read of the report shows it is not resolved, the action fails
+  with "The action was applied, but this report could not be marked resolved, so the report was left as it was. Use
+  Resolve to close it." (if that read fails too, it says it could not confirm the report was resolved), and the queue
+  reloads. What it wrote stays in place, recorded in its audit entry (`metadata.reportResolved: false`), which it writes
+  before it checks again, without rewriting the notes; what that check writes gets a second entry. So its Restore can
+  undo it, and another report's Restore that undid what it found in place either puts that back or is caught by the
+  check. If an entry could not be written, the action says Restore cannot undo it. A check that rewrites the notes of a
+  resolved report and fails says so after the summary. Suspend, Ban and Warn do the same on every report type
+  (`docs/moderation-restore.md`, "What the actions write").
 - Each of these records what it wrote in its audit entry: Remove content the `hidden_at` it wrote (`after.hiddenAt`);
   Suspend or Ban the `suspended_at` it wrote, on an account nobody had restricted or filled in where it was empty
   (`after.suspendedAt`), the `moderation_state` it wrote, on an account nobody had restricted or raised to a ban
@@ -137,7 +142,8 @@ messages. For a post report:
   its audit entry. A suspension or ban that only an older report's notes and `reviewed_at` tie to it stays, with its
   `moderation_state`, whatever other reports say ("The account stays banned: only this report's notes say its Suspend or
   Ban made it (no audit entry records that), and Restore undoes only what the audit log records. A superadmin lifts the
-  suspension on /superadmin, Users & profiles, Restore account, which leaves its moderation state as it is."). It sets
+  suspension on /superadmin, Users & profiles, Restore account, but that leaves its moderation state banned, which keeps
+  the account restricted, and nothing in the app resets that state."). It sets
   `moderation_state` to 'active' (or back to 'warned' while another report's warning stands, or when the state this
   report's own action replaced was 'warned' and that warning is not this report's) only when this report's own action
   set it: its latest Suspend or Ban that recorded a state wrote exactly the state the account has, and no other Suspend
@@ -159,7 +165,8 @@ messages. For a post report:
 
   It clears a warning only when this report's own Warn wrote it (its notes are "Warning issued" or start with "Warning
   issued — ", or its audit entry records `moderationState` 'warned'; a Warn that found the account suspended or banned
-  owns no warning) and no other report not dismissed chose Warn, and only while the state is still 'warned'.
+  owns no warning; notes alone do not count against an audit entry of another report's Warn that records writing it)
+  and no other report not dismissed chose Warn, and only while the state is still 'warned'.
 
   When this report owns a hide, suspension or state that another report keeps, Restore is refused: it changes nothing, leaves
   the report as it is, and says why, naming that report by the reference on its card ("Restore changed nothing and
@@ -196,8 +203,9 @@ messages. For a post report:
     moderation state is still banned, and …" "this report's latest action did not suspend or ban it", "Restore cannot
     tell that this report's own Suspend or Ban set it", "it was already suspended or banned when this report's action
     ran", or "another action may have set it after this report's own Suspend or Ban";
-  - the warning: "this report's latest action did not issue it", or "another report about this account that is not
-    dismissed issued a warning".
+  - the warning: "this report's latest action did not issue it", "another report about this account that is not
+    dismissed issued a warning", or "only this report's notes say its Warn issued it, and the audit log records another
+    report's Warn issuing it".
 
   The "latest action" wording is deliberate: for a report acted on before its actions were recorded, the rule can read
   only its notes, which its latest action wrote. A summary never starts with an action's summary. Restore's audit entry
@@ -224,7 +232,8 @@ Post reports share Restore's known gaps with every report type; they are listed 
 Restore account leaves the moderation state such an action set, which nothing in the app then resets), a flood of
 reports past 25 pages (for the card, across the whole queue page), the audit-log index (deferred, owner decision
 2026-11-29: no migration), the audit log as the record of who wrote what, the two clocks, a warning's lack of a
-timestamp, and an action's check again overriding a superadmin's lift or unhide made in the same milliseconds. A change
+timestamp, a warning owned by notes, and an action's check again overriding a superadmin's lift or unhide made in the
+same milliseconds. A change
 made while Restore runs is caught by Restore's second read and the action's own check again (see "Restore checks again
 after it writes" there), and Suspend and Ban record the state they replaced (`after.previousState`), so Restore goes
 back to it rather than to 'active'.

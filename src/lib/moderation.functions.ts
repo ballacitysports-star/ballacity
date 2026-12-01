@@ -5,7 +5,10 @@ import type { AuditAction } from "@/lib/audit-actions";
 import { assertModerator } from "@/lib/moderation.server";
 import { postEditedSinceReport } from "@/lib/post-fingerprint.server";
 import {
+  ACTION_NOT_RECORDED,
   ACTION_NOT_RESOLVED,
+  ACTION_NOTES_NOT_UPDATED,
+  ACTION_RESOLVE_UNKNOWN,
   ACTION_SUMMARY,
   ALREADY_HIDDEN_SUMMARY,
   ALREADY_RESTRICTED_NOTE,
@@ -36,6 +39,7 @@ import {
   restoreRefusal,
   restoreSummary,
   stepsToPutBack,
+  timestampMicros,
   undoneLabel,
   type ContentFacts,
   type ContentTarget,
@@ -78,9 +82,10 @@ async function audit(
     after?: unknown;
     metadata?: Record<string, unknown>;
   },
-) {
+): Promise<boolean> {
   const { logAdminAction } = await import("@/lib/audit-log.server");
-  await logAdminAction(admin, actorId, entry);
+  // Whether the entry was written: logAdminAction never throws, and says logged false when its insert failed.
+  return (await logAdminAction(admin, actorId, entry))?.logged === true;
 }
 
 export const moderationCheck = createServerFn({ method: "GET" })
@@ -1411,9 +1416,9 @@ export const applyModerationAction = createServerFn({ method: "POST" })
       summary = account.fresh ? own : `${own}${ALREADY_RESTRICTED_NOTE}`;
     }
 
-    // Resolves the report with the action's summary; false when the write failed, threw or matched no row (the report is
-    // then not resolved). Checked like the action's other writes (owner decision 2026-11-29, PR #491).
-    const resolve = async () => {
+    // The write that resolves the report with the action's summary: true only when it matched the report (checked like
+    // the action's other writes, owner decision 2026-11-29, PR #491). Rewriting the notes after the check again uses it.
+    const writeResolved = async () => {
       try {
         const res = await looseFrom(supabaseAdmin, "user_reports")
           .update({
@@ -1429,83 +1434,150 @@ export const applyModerationAction = createServerFn({ method: "POST" })
         return false;
       }
     };
-    const auditEntry = (metadata?: Record<string, unknown>) =>
+    // Whether this action resolved the report. When the write did not say so (an error, a throw, no row), a read of the
+    // report tells, since an error on the way back (a lost response, a gateway timeout) can follow a write the database
+    // made: "resolved" when the report holds this action's write (resolved, with this action's `now` as reviewed_at),
+    // "not" when it does not, "unknown" when that read fails too.
+    const resolveReport = async (): Promise<"resolved" | "not" | "unknown"> => {
+      if (await writeResolved()) return "resolved";
+      try {
+        const res = await looseFrom(supabaseAdmin, "user_reports")
+          .select("status, reviewed_at")
+          .eq("id", data.reportId)
+          .maybeSingle();
+        if (res.error) return "unknown";
+        const row = res.data as { status?: string | null; reviewed_at?: string | null } | null;
+        const at = timestampMicros(row?.reviewed_at);
+        return row?.status === "resolved" && at !== null && at === timestampMicros(now)
+          ? "resolved"
+          : "not";
+      } catch {
+        return "unknown";
+      }
+    };
+    // An audit entry of this action, with what it wrote (`after` may replace the summary); false when it could not be
+    // written (logAdminAction never throws).
+    const auditEntry = (after: Record<string, unknown>, metadata?: Record<string, unknown>) =>
       audit(supabaseAdmin, context.userId, {
         action: MODERATION_AUDIT_ACTION[data.action],
         targetType: report.subject_type,
         targetId,
         reason,
         before: { reportId: report.id, reportReason: report.reason },
-        after: { summary, reportedUserId: report.reported_id, ...wrote },
+        after: { summary, reportedUserId: report.reported_id, ...after },
         ...(metadata ? { metadata } : {}),
       });
-    if (!(await resolve())) {
-      // The action fails visibly and the report is left as it was, not resolved (owner decision 2026-11-29, PR #491). Its
-      // write stays in place, so its audit entry still records what it wrote: this report owns that change, and Restore
-      // can undo it (Restore undoes only what an audit entry records, owner decision 2026-11-29). No check again: that
-      // is for after the report is resolved; applying the action again repeats it.
-      await auditEntry({ reportResolved: false });
-      throw new Error(ACTION_NOT_RESOLVED);
-    }
-
-    // Once the report is resolved, check again what the action found in place: a Restore of another report that read
-    // before this report was resolved may have undone it since. Restore reads again after its own write too
-    // (moderation-restore.ts stepsToPutBack): each side writes first and checks after, so whichever checks last sees the
-    // other's write. Each check is the action's own guarded write again; a change it then makes is this report's own,
-    // and its audit entry records it. Rewriting the report's notes then is part of the check: if that fails, the report
-    // stays resolved with the earlier notes and the entry says recheckFailed.
-    let recheckFailed = false;
-    try {
-      if (data.action === "warn") {
-        const res = await warnAccount();
-        if (res.error) recheckFailed = true;
-        else if (rowsOf(res).length && !wrote.moderationState) {
-          // A Restore of another report lowered the account meanwhile: this Warn wrote the warning after all.
-          wrote.moderationState = "warned";
-          summary = ACTION_SUMMARY.warn;
-          if (!(await resolve())) recheckFailed = true;
+    // Check again what the action found in place: a Restore of another report that read before this report counted as
+    // one that acted may have undone it since. Restore reads again after its own write too (moderation-restore.ts
+    // stepsToPutBack): each side writes first (this action: the report resolved with its notes, or, when the report could
+    // not be resolved, its audit entry) and checks after, so whichever checks last sees the other's write. The check is
+    // the action's own guarded write again, and a change it makes is this report's own. Returns only what this check
+    // wrote, the summary that then applies (null when it changed nothing), and whether it failed.
+    const checkAgain = async () => {
+      const again: {
+        wrote: { hiddenAt?: string } & Partial<AccountWrite>;
+        summary: string | null;
+        failed: boolean;
+      } = { wrote: {}, summary: null, failed: false };
+      try {
+        if (data.action === "warn") {
+          const res = await warnAccount();
+          if (res.error) again.failed = true;
+          else if (rowsOf(res).length && !wrote.moderationState) {
+            // A Restore of another report lowered the account meanwhile: this Warn wrote the warning after all.
+            again.wrote = { moderationState: "warned", actedAt: now };
+            again.summary = ACTION_SUMMARY.warn;
+          }
+        } else if (data.action === "remove_content" && target && !wrote.hiddenAt) {
+          const hiddenAt = await hideContent(
+            supabaseAdmin,
+            target,
+            report[CONTENT_ROW[target].idColumn] as string,
+            now,
+          );
+          if (hiddenAt) {
+            again.wrote = { hiddenAt };
+            again.summary = ACTION_SUMMARY[target];
+          }
+        } else if ((data.action === "suspend" || data.action === "ban") && !wrote.fresh) {
+          again.wrote = await restrictAccount(
+            supabaseAdmin,
+            report.reported_id,
+            data.action,
+            now,
+            reason ?? `Moderation action: ${data.action}`,
+          );
+          if (again.wrote.fresh) {
+            again.summary = data.action === "ban" ? ACTION_SUMMARY.ban : ACTION_SUMMARY.suspend;
+          }
         }
-      } else if (data.action === "remove_content" && target && !wrote.hiddenAt) {
-        const hiddenAt = await hideContent(
-          supabaseAdmin,
-          target,
-          report[CONTENT_ROW[target].idColumn] as string,
-          now,
-        );
-        if (hiddenAt) {
-          wrote.hiddenAt = hiddenAt;
-          summary = ACTION_SUMMARY[target];
-          if (!(await resolve())) recheckFailed = true;
-        }
-      } else if ((data.action === "suspend" || data.action === "ban") && !wrote.fresh) {
-        // Whatever this second run writes is this report's own too, and is recorded with the first.
-        const again = await restrictAccount(
-          supabaseAdmin,
-          report.reported_id,
-          data.action,
-          now,
-          reason ?? `Moderation action: ${data.action}`,
-        );
-        if (again.suspendedAt) wrote.suspendedAt = again.suspendedAt;
-        if (again.moderationState) {
-          wrote.moderationState = again.moderationState;
-          // Both runs wrote a state: Restore goes back no further than the more restrictive state either replaced.
-          wrote.previousState =
-            moreRestrictiveState(wrote.previousState, again.previousState) ?? undefined;
-        }
-        if (again.fresh) {
-          wrote.fresh = true;
-          summary = data.action === "ban" ? ACTION_SUMMARY.ban : ACTION_SUMMARY.suspend;
-          if (!(await resolve())) recheckFailed = true;
-        }
+      } catch {
+        again.failed = true;
       }
-    } catch {
-      recheckFailed = true;
+      return again;
+    };
+    const wroteSomething = (w: { hiddenAt?: string } & Partial<AccountWrite>) =>
+      !!(w.hiddenAt || w.suspendedAt || w.moderationState);
+
+    const resolved = await resolveReport();
+    if (resolved !== "resolved") {
+      // The action fails visibly and the report is left as it was (owner decision 2026-11-29, PR #491). Its audit entry
+      // is written first, so a Restore of another report that reads again from then on counts this report as one that
+      // acted and puts back what it undid; then the action checks again, without rewriting the notes (the report is not
+      // resolved), and what that check writes, or that it failed, gets a second entry (the audit log is append-only).
+      // Whatever the action wrote stays in place and its entries record it: this report owns it, and Restore can undo
+      // it. When an entry could not be written, nothing records that, so the message says Restore cannot undo it.
+      const resolvedAs = resolved === "not" ? false : "unknown";
+      const logged = await auditEntry(wrote, { reportResolved: resolvedAs });
+      const again = await checkAgain();
+      let loggedAgain = true;
+      if (wroteSomething(again.wrote) || again.failed) {
+        loggedAgain = await auditEntry(
+          {
+            ...(again.summary ? { summary: again.summary } : {}),
+            ...again.wrote,
+            // A profile action's entry always says when it ran, so one that wrote no state is read as writing none.
+            ...(data.action === "remove_content" ? {} : { actedAt: now }),
+          },
+          {
+            reportResolved: resolvedAs,
+            checkedAgain: true,
+            ...(again.failed ? { recheckFailed: true } : {}),
+          },
+        );
+      }
+      if (!logged || !loggedAgain) throw new Error(ACTION_NOT_RECORDED);
+      throw new Error(resolved === "not" ? ACTION_NOT_RESOLVED : ACTION_RESOLVE_UNKNOWN);
     }
 
-    await auditEntry(recheckFailed ? { recheckFailed: true } : undefined);
+    // The report is resolved: check again, and record what the check wrote with the rest. A change it made is this
+    // report's own, so the notes become the action's own summary; if rewriting them fails, the report stays resolved with
+    // the notes its first write gave it, the entry says recheckFailed, and the moderator is told (owner decision
+    // 2026-11-29: a failed write to the report is visible).
+    const again = await checkAgain();
+    let recheckFailed = again.failed;
+    let notesFailed = false;
+    if (again.wrote.hiddenAt) wrote.hiddenAt = again.wrote.hiddenAt;
+    if (again.wrote.suspendedAt) wrote.suspendedAt = again.wrote.suspendedAt;
+    if (again.wrote.moderationState) {
+      wrote.moderationState = again.wrote.moderationState;
+      // Both runs of a Suspend or Ban wrote a state: Restore goes back no further than the more restrictive state either
+      // replaced. (Warn records none.)
+      const prev = moreRestrictiveState(wrote.previousState, again.wrote.previousState);
+      if (prev) wrote.previousState = prev;
+    }
+    if (again.wrote.fresh) wrote.fresh = true;
+    if (again.summary) {
+      summary = again.summary;
+      if (!(await writeResolved())) {
+        recheckFailed = true;
+        notesFailed = true;
+      }
+    }
 
-    return { ok: true, summary };
+    await auditEntry(wrote, recheckFailed ? { recheckFailed: true } : undefined);
+
+    return { ok: true, summary: notesFailed ? `${summary}. ${ACTION_NOTES_NOT_UPDATED}` : summary };
   });
 
 export const listModerationAudit = createServerFn({ method: "GET" })

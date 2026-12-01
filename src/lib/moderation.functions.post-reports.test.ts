@@ -49,6 +49,7 @@ import {
   RESTORE_REPORT_CHANGED,
   RESTORE_REPORT_UPDATE_FAILED,
   keptAccount,
+  keptOlderAccount,
   keptSentence,
   keptState,
   keptWarning,
@@ -607,16 +608,22 @@ describe("applyModerationAction on a post report", () => {
     });
 
     it("fails visibly and leaves the report as it was when resolving it fails, and still records the hide it wrote (owner list, PR #491)", async () => {
-      // the write resolving the report fails, or matches no row
+      // the write resolving the report fails, or matches no row, and a read of the report then shows it is not resolved
       for (const resolved of [BOOM, NONE]) {
         h.calls = [];
         h.audit.mockClear();
-        h.answers.user_reports = [ok([report()]), resolved];
+        h.answers.user_reports = [ok([report()]), resolved, ok([report()])];
         h.answers.posts = [ok([{ id: "post-1" }])];
         await expect(act("remove_content")).rejects.toThrow(ACTION_NOT_RESOLVED);
-        // one write to the report, and no check again after it
+        // one write to the report (no notes rewritten), then a read of it
         expect(writesTo("user_reports")).toHaveLength(1);
         expect(writesTo("user_reports")[0].ops.at(-1)).toEqual(["select", "id"]);
+        expect(h.calls.filter((c) => c.table === "user_reports").at(-1)?.ops).toEqual([
+          ["select", "status, reviewed_at"],
+          ["eq", "id", MINE_ID],
+          ["maybeSingle"],
+        ]);
+        // the hide it wrote is its own, so its check again writes nothing more
         expect(postWrites()).toHaveLength(1);
         const hiddenAt = (postWrites()[0].ops[0][1] as { hidden_at: string }).hidden_at;
         // its audit entry records the hide, so this report owns it and Restore can undo it
@@ -1408,7 +1415,7 @@ describe("applyModerationAction on a post report", () => {
         );
         h.answers.profiles = [author(T_MINE, "banned")];
         const out = await act("restore");
-        expect(out.summary).toBe(noOp(keptBan(ACCOUNT.olderAction)));
+        expect(out.summary).toBe(noOp(keptSentence(keptOlderAccount("banned"))));
         expect(out.summary).toContain("/superadmin, Users & profiles, Restore account");
         expect(anyWrites()).toEqual([]);
         expect(auditCall()).toMatchObject({

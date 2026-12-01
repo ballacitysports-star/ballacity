@@ -185,6 +185,12 @@ export const RESTORE_KEEPS_STATE = {
 export const RESTORE_KEEPS_WARNING = {
   otherReport: "another report about this account that is not dismissed issued a warning",
   notThisReport: "this report's latest action did not issue it",
+  /**
+   * Only this report's notes say its Warn wrote the warning, and the audit log records another report's Warn writing it
+   * (recordedWarners): the notes do not outweigh that entry (a moderator can type any notes with Resolve).
+   */
+  recordedByOther:
+    "only this report's notes say its Warn issued it, and the audit log records another report's Warn issuing it",
   /** The account was warned (by a report since dismissed, say) before this report's own Suspend or Ban replaced it. */
   already: "the account was already warned when this report's Suspend or Ban ran",
 } as const;
@@ -244,23 +250,50 @@ export const RESTORE_CHECK_FAILED =
   "Couldn't check what Restore would leave in place. Restore checks again, and changes nothing it cannot account for.";
 
 /**
- * Warn, Remove content, Suspend or Ban made its write, but its write that resolves the report failed (an error, or it
- * matched no row): the action fails visibly and the report is left as it was, not resolved (owner decision 2026-11-29,
- * PR #491: that write is checked like the action's other writes). What the action wrote stays in place, and its audit
- * entry records it (metadata.reportResolved false), so this report owns it as any action's: Restore can undo it.
- * Resolve closes the report; applying the action again would find its own change in place and say "already".
+ * Warn, Remove content, Suspend or Ban ran, but its write that resolves the report failed (an error, a throw, or it
+ * matched no row) and a read of the report then showed it is not resolved: the action fails visibly and the report is
+ * left as it was (owner decision 2026-11-29, PR #491: that write is checked like the action's other writes). Its audit
+ * entry is written first (metadata.reportResolved false) and the action then checks again, as it does once its report is
+ * resolved, without rewriting the notes; what that writes gets a second entry. Whatever the action wrote stays in place
+ * and its entries record it, so this report owns it as any action's: Restore can undo it. Resolve closes the report;
+ * applying the action again would find its own change in place and say "already".
  */
 export const ACTION_NOT_RESOLVED =
   "The action was applied, but this report could not be marked resolved, so the report was left as it was. Use Resolve to close it.";
 
 /**
+ * As ACTION_NOT_RESOLVED, but the read of the report after the failed write failed too, so whether the write reached the
+ * database is not known (a lost response can follow a write the database made): the message does not say the report was
+ * left as it was (metadata.reportResolved "unknown").
+ */
+export const ACTION_RESOLVE_UNKNOWN =
+  "The action was applied, but it could not be confirmed that this report was marked resolved. Check its status, and use Resolve to close it if it is still open.";
+
+/**
+ * The write resolving the report failed (ACTION_NOT_RESOLVED or ACTION_RESOLVE_UNKNOWN) and an audit entry of the action
+ * could not be written either (logAdminAction returned logged false): no entry records what it wrote, so Restore on this
+ * report cannot undo it. The message says so, rather than suggest Restore can.
+ */
+export const ACTION_NOT_RECORDED =
+  "The action was applied, but this report may not be marked resolved and its audit entry could not be written, so Restore on this report cannot undo any change it made. Check the report's status, the account and the content.";
+
+/**
+ * Said after the action's summary when the action's check again made a change (so the summary is now the action's own)
+ * but rewriting the report's notes to say so failed: the report stays resolved with the notes its first write gave it.
+ */
+export const ACTION_NOTES_NOT_UPDATED =
+  "This report's notes could not be updated to say so, and may still say what the action found first.";
+
+/**
  * Whether the queue shows an error from Restore or an action as it is: our own sentences (Restore's read failure and
- * refusals, an action that could not resolve its report), never a database's.
+ * refusals, an action that could not resolve its report or record itself), never a database's.
  */
 export function restoreMessageShownAsIs(text: string): boolean {
   return (
     text === RESTORE_READ_FAILED ||
     text === ACTION_NOT_RESOLVED ||
+    text === ACTION_RESOLVE_UNKNOWN ||
+    text === ACTION_NOT_RECORDED ||
     text.startsWith(RESTORE_REFUSED_PREFIX)
   );
 }
@@ -831,8 +864,11 @@ export function accountRestoreBlocker(input: {
  * suspended or banned wrote nothing ("Warning issued (it was already restricted)"), so it owns no warning. A warning has
  * no timestamp, so this is as close as Restore can tell. The owner decision of 2026-11-29 (olderAction) does not apply
  * here: it is about a hide or suspension that only a report's notes and reviewed_at tie to it, which an action taken
- * before this change could have written over someone else's. A warning was never tied by reviewed_at, its notes count
- * as they did, and no superadmin screen clears a warning.
+ * before this change could have written over someone else's. A warning was never tied by reviewed_at, and no superadmin
+ * screen clears a warning. Its notes still count, but not against the audit log: when no audit entry of this report's
+ * own Warn records the warning and another report's Warn recorded writing it (recordedWarners, dismissed reports among
+ * them), the notes alone do not make it this report's ("recordedByOther"), since a moderator can type any notes with
+ * Resolve.
  */
 export function warningRestoreBlocker(input: {
   resolutionNotes: string | null;
@@ -840,6 +876,8 @@ export function warningRestoreBlocker(input: {
   otherReports: number;
   /** This report's own Restore cleared its warning since (undoneByOwnRestore): the warning now is not its own. */
   undoneByOwnRestore?: boolean;
+  /** The other reports whose own Warn's audit entry records writing the warning (recordedWarners). */
+  recordedByOthers?: readonly string[];
 }): Exclude<keyof typeof RESTORE_KEEPS_WARNING, "already"> | null {
   if (
     input.undoneByOwnRestore ||
@@ -848,7 +886,38 @@ export function warningRestoreBlocker(input: {
     return "notThisReport";
   }
   if (input.otherReports > 0) return "otherReport";
+  // Only its notes claim the warning, and another report's Warn recorded writing it.
+  if (!input.ownWarnings && input.recordedByOthers?.length) return "recordedByOther";
   return null;
+}
+
+/**
+ * The other reports, in any status (dismissed among them), whose own Warn's audit entry records that it wrote the warning
+ * (moderationState 'warned', which only entries that record their writes carry), unless their own Restore cleared that
+ * warning since (undoneByOwnRestore, by their entries alone: a dismissed report is not read). Against such an entry a
+ * report's notes alone do not own the warning (warningRestoreBlocker).
+ */
+export function recordedWarners(actions: readonly ReportAction[], selfId: string): string[] {
+  const ids = unique(
+    actions
+      .filter(
+        (a) =>
+          a.action === "user.warn" &&
+          a.reportId !== null &&
+          a.reportId !== selfId &&
+          a.moderationState === "warned",
+      )
+      .map((a) => a.reportId as string),
+  );
+  return ids.filter(
+    (id) =>
+      !undoneByOwnRestore(
+        actions,
+        { id, reviewed_at: null },
+        "warning",
+        actionsBy(actions, id, ["user.warn"]),
+      ),
+  );
 }
 
 /** A hidden game, reel or post a report names, as Restore and the card read it. */
@@ -1036,6 +1105,30 @@ export function keptOwnState(moderationState: string): RestoreKept {
 }
 
 /**
+ * What to do next for an older action's suspension (olderAction) whose moderation state is 'suspended' or 'banned': a
+ * superadmin's Restore account clears suspended_at only, so the account stays restricted by that state, which the
+ * database's checks read, and nothing in the app resets it (Restore on this report cannot tell its own action set it).
+ */
+export function olderAccountNext(moderationState: string): string | undefined {
+  if (!RESTRICTED_STATES.includes(moderationState)) return undefined;
+  return `A superadmin lifts the suspension on /superadmin, Users & profiles, Restore account, but that leaves its moderation state ${moderationState}, which keeps the account restricted, and nothing in the app resets that state.`;
+}
+
+/**
+ * The account Restore keeps when only this report's notes and reviewed_at tie its suspension to this report's Suspend or
+ * Ban (olderAction, owner decision 2026-11-29): held, so the report is left as it is, with where a superadmin lifts the
+ * suspension and, when the moderation state is restricted, that the state stays after that lift (olderAccountNext).
+ */
+export function keptOlderAccount(moderationState: string): RestoreKept {
+  const next = olderAccountNext(moderationState);
+  return {
+    ...keptAccount(moderationState, RESTORE_KEEPS.account.olderAction),
+    held: true,
+    ...(next ? { next } : {}),
+  };
+}
+
+/**
  * What Restore would do with these facts, before any write:
  * - the account: a suspended_at that is not this report's own stays, and so does the moderation_state with it; one this
  *   report owns by an audit entry is cleared (with suspended_reason); moderation_state is set back only when this
@@ -1071,6 +1164,7 @@ export function planRestore(f: RestoreFacts): RestorePlan {
       ownWarnings: ownWarnings(f.actions, f.reportId),
       otherReports: otherWarnings,
       undoneByOwnRestore: undoneByOwnRestore(f.actions, selfReport, "warning", ownWarn),
+      recordedByOthers: recordedWarners(f.actions, f.reportId),
     };
     const restricted = RESTRICTED_STATES.includes(state);
     const base = {
@@ -1095,8 +1189,9 @@ export function planRestore(f: RestoreFacts): RestorePlan {
       // Known only by its notes and reviewed_at (no audit entry records it): the suspension stays, and its moderation
       // state with it, for a superadmin to lift (owner decision 2026-11-29). The report is left as it is. A superadmin's
       // lift clears suspended_at only, and Restore on this report still cannot tell its own action set the state then
-      // (stateKeptReason "unknown"), so the state stays (docs/moderation-restore.md, Known gaps).
-      keeps.push({ ...keptAccount(state, RESTORE_KEEPS.account.olderAction), held: true });
+      // (stateKeptReason "unknown"), so the state stays, and the sentence says so (keptOlderAccount;
+      // docs/moderation-restore.md, Known gaps).
+      keeps.push(keptOlderAccount(state));
     } else if (suspendedAt !== null && !suspension) {
       // Not this report's suspension: everything stays, its moderation_state too. When that state is this report's own
       // (a raise on that suspension) and Restore would reset it once the suspension is lifted, say so and hold the report.
@@ -1119,7 +1214,10 @@ export function planRestore(f: RestoreFacts): RestorePlan {
       const prior = stateWrite ? stateBefore(f.actions, f.reportId, stateWrite) : null;
       priorRestricted = isRestricted(prior);
       // A warning that was there before this report's own action, and is not this report's own.
-      const warnedBefore = prior === "warned" && warningRestoreBlocker(warning) === "notThisReport";
+      const notOwnWarning = warningRestoreBlocker(warning);
+      const warnedBefore =
+        prior === "warned" &&
+        (notOwnWarning === "notThisReport" || notOwnWarning === "recordedByOther");
       const resetState = stateWrite !== null && !priorRestricted;
       if (suspendedAt === null && !resetState) {
         if (restricted) keeps.push(keptState(state, stateStays()));
@@ -1169,7 +1267,14 @@ export function planRestore(f: RestoreFacts): RestorePlan {
       const block = warningRestoreBlocker(warning);
       if (block) {
         keeps.push(
-          keptWarning(RESTORE_KEEPS_WARNING[block], block === "otherReport" ? warnedBy : undefined),
+          keptWarning(
+            RESTORE_KEEPS_WARNING[block],
+            block === "otherReport"
+              ? warnedBy
+              : block === "recordedByOther"
+                ? warning.recordedByOthers
+                : undefined,
+          ),
         );
       } else steps.push({ target: "warning" });
     }
