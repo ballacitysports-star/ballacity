@@ -63,7 +63,8 @@ INSERT INTO public.join_requests (id, game_id, host_id, player_id, status, idemp
   (t.id('req-rd'),  'glink', t.id('host'), t.id('rd'),  'rejected', 'k3', now() - interval '2 hours', now() - interval '2 hours', now() - interval '4 hours'),
   -- ghold: hp was approved an hour ago and has not paid (the 30-minute window has run out).
   (t.id('req-hp'),  'ghold', t.id('host'), t.id('hp'),  'approved', 'k4', now() - interval '1 hour', NULL, now() - interval '90 minutes'),
-  -- gtwo: gone was approved and then deleted their account (join_requests has no foreign key to auth.users).
+  -- gtwo: gone was approved and then deleted their account. Before 20261206100000 join_requests had no foreign key to
+  -- auth.users, so the request stayed behind; section 1 deletes the account with the key dropped to get that leftover.
   (t.id('req-gone'), 'gtwo', t.id('host'), t.id('gone'), 'approved', 'k5', now() - interval '3 hours', NULL, now() - interval '4 hours');
 UPDATE public.join_requests SET guardian_approved_at = now() - interval '3 hours', guardian_approved_by = t.id('mom')
  WHERE id = t.id('req-kid');
@@ -227,14 +228,19 @@ SELECT t.eq(pg_temp.remove('glink', '00000000-0000-4000-8000-00000000d00d'::uuid
   'NO LINK: an id with no account: the same answer, no error (no account check)');
 SELECT t.eq(pg_temp.rec('glink', '00000000-0000-4000-8000-00000000d00d'::uuid), 0, 'NO LINK: and nothing is recorded');
 -- A deleted account's leftover request: declined as before, nothing recorded, no error naming the missing account.
+-- Since 20261206100000 deleting an account deletes its requests (985), so a leftover exists only on a database before
+-- it: the key is dropped here, inside a savepoint, to run host_remove_player on one, with or without that migration.
+SAVEPOINT leftover;
+ALTER TABLE public.join_requests DROP CONSTRAINT IF EXISTS join_requests_player_id_fkey;
 DELETE FROM auth.users WHERE id = t.id('gone');
 SELECT t.eq((SELECT count(*)::int FROM public.join_requests WHERE game_id = 'gtwo' AND player_id = t.id('gone')), 1,
-  'a deleted account leaves its request behind');
+  'a deleted account leaves its request behind (without the key, as before 20261206100000)');
 SELECT t.eq(pg_temp.remove('gtwo', 'gone'), '{"removed": false, "request_declined": true, "invites_cancelled": 0}'::jsonb,
   'DELETED ACCOUNT: removing its leftover request answers as before, with no error');
 SELECT t.eq((SELECT status FROM public.join_requests WHERE game_id = 'gtwo' AND player_id = t.id('gone')), 'rejected',
   'DELETED ACCOUNT: the request is declined');
 SELECT t.eq(pg_temp.rec('gtwo', 'gone'), 0, 'DELETED ACCOUNT: and nothing is recorded');
+ROLLBACK TO SAVEPOINT leftover;
 SELECT t.eq(pg_temp.remove('gopen', 'ana'), '{"removed": false, "request_declined": false, "invites_cancelled": 0}'::jsonb,
   'removing ana again (no place, no request, no invitation left): the answer as before');
 SELECT t.eq(pg_temp.rec('gopen', 'ana'), 1, 'and her record stays');
