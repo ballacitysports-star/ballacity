@@ -95,6 +95,7 @@ import { joinGame, leaveGame, useIsJoined } from "@/lib/games-store";
 import { useLiveParticipantCount } from "@/lib/game-participants-store";
 import { useLiveParticipants } from "@/lib/game-roster";
 import { rosterPlaceholderCount } from "@/lib/roster-placeholders";
+import { hostRosterView } from "@/lib/roster-count";
 import { useGameRealtimeChannels } from "@/lib/game-realtime";
 import { useGameWaitlist, joinWaitlist, leaveWaitlist } from "@/lib/waitlist-store";
 import { WaitlistManager, WaitlistStatusPill } from "@/components/WaitlistManager";
@@ -2880,37 +2881,20 @@ function GameDetail() {
           {/* Roster (host view) */}
           <div>
             {(() => {
-              // Only surface approved join_requests whose player is still on
-              // the live roster. Once liveRoster hydrates, any join_request
-              // whose participant row was removed (host action, cleanup)
-              // stops rendering immediately — this was the "roster still
-              // shows removed player" bug.
-              const liveIds = new Set(liveRoster.map((p) => p.userId));
-              const rosterHydrated = liveRoster.length > 0 || (liveParticipantCount ?? 0) === 0;
-              const approvedReqs = hostRequests
-                .filter((r) => r.status === "approved")
-                .filter((r) => (rosterHydrated ? liveIds.has(r.player_id) : true));
-              const approvedIds = new Set(approvedReqs.map((r) => r.player_id));
-              // On a paid game a player isn't a participant until their payment
-              // is verified, so an approved-but-unpaid player is (correctly)
-              // missing from the live roster. Show them in their own group so
-              // the host can see who still owes the fee and nudge them, without
-              // counting them as confirmed.
-              const awaitingPaymentReqs =
-                isPaid && rosterHydrated
-                  ? hostRequests
-                      .filter((r) => r.status === "approved")
-                      .filter((r) => !liveIds.has(r.player_id))
-                  : [];
-              // Realtime participants that aren't already surfaced via an
-              // approved join request. Falls back to placeholder rows only
-              // while hydrating and the cached count says there should be
-              // players.
-              const rosterFromLive = liveRoster.filter((p) => !approvedIds.has(p.userId));
-              const fallbackPlaceholderCount =
-                liveRoster.length === 0 ? (liveParticipantCount ?? game.joined ?? 0) : 0;
-              const totalConfirmed =
-                approvedReqs.length + Math.max(rosterFromLive.length, fallbackPlaceholderCount);
+              // Approved requests, the live roster and placeholders while it loads (src/lib/roster-count.ts).
+              const {
+                approvedReqs,
+                awaitingPaymentReqs,
+                rosterFromLive,
+                fallbackPlaceholderCount,
+                totalConfirmed,
+              } = hostRosterView({
+                liveRoster,
+                liveParticipantCount,
+                cachedJoined: game.joined,
+                requests: hostRequests,
+                isPaid,
+              });
               return (
                 <>
                   <h2 className="section-eyebrow text-muted-foreground mb-2">
