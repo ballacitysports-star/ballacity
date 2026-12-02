@@ -100,7 +100,7 @@ export function guardedOpenCopy(
     case "waiting_parent":
       return {
         title: "Waiting for your parent",
-        body: "You're not in yet. Your parent can approve this game in their Parent Center, and we've let them know. The host doesn't need to answer.",
+        body: "You're not in yet. Your parent can approve this game in their Parent Center. The host doesn't need to answer.",
       };
     case "declined":
       return {

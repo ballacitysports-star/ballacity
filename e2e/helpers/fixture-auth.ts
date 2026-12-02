@@ -2,7 +2,9 @@
  * Shared helpers for the fixture-account E2E specs.
  *
  * The three seeded accounts in `src/lib/test-fixtures.ts` (host, player,
- * player2) exist in the project's live backend. These helpers sign them in
+ * player2) exist in the project's live backend, and on the E2E sandbox only
+ * so does the superadmin fixture (`superadmin`, see
+ * `e2e/helpers/superadmin-fixture.ts`). These helpers sign them in
  * through the real `/auth` form — no session injection — so the specs exercise
  * the same code path a member does.
  *
@@ -13,26 +15,32 @@
  */
 import { expect, type Page } from "@playwright/test";
 import { toJSONAsync } from "seroval";
-import { TEST_ACCOUNTS, type TestAccountKey } from "../../src/lib/test-fixtures";
+import {
+  SUPERADMIN_TEST_ACCOUNT,
+  TEST_ACCOUNTS,
+  type TestAccountKey,
+} from "../../src/lib/test-fixtures";
 import { DEFAULT_AGE_POLICY, DEFAULT_CHILD_CONTROLS } from "../../src/lib/child-policy";
 
-export function account(key: TestAccountKey) {
-  const a = TEST_ACCOUNTS.find((x) => x.key === key);
+/** A shared fixture, or the sandbox-only superadmin fixture. */
+export type FixtureAccountKey = TestAccountKey | typeof SUPERADMIN_TEST_ACCOUNT.key;
+
+export function account(key: FixtureAccountKey) {
+  const a = [...TEST_ACCOUNTS, SUPERADMIN_TEST_ACCOUNT].find((x) => x.key === key);
   if (!a) throw new Error(`Unknown fixture account: ${key}`);
   return a;
 }
 
 /** Sign in via the real email/password form and wait until we leave /auth. */
-export async function signInAs(page: Page, key: TestAccountKey) {
+export async function signInAs(page: Page, key: FixtureAccountKey) {
   const a = account(key);
   await page.goto("/auth", { waitUntil: "domcontentloaded" });
   await page.getByPlaceholder("Email").fill(a.email);
   await page.getByPlaceholder("Password").fill(a.password);
   await page.getByRole("button", { name: /^Sign in$/ }).click();
-  await expect(page, `${a.email} should be signed in`).not.toHaveURL(
-    /\/auth(?:[?#].*)?$/,
-    { timeout: 30_000 },
-  );
+  await expect(page, `${a.email} should be signed in`).not.toHaveURL(/\/auth(?:[?#].*)?$/, {
+    timeout: 30_000,
+  });
   return a;
 }
 
@@ -116,6 +124,4 @@ export async function stubChildStatus(page: Page, value: ChildStatus) {
 }
 
 /** True when the project has a usable backend connection for E2E runs. */
-export const HAS_BACKEND = Boolean(
-  process.env.VITE_SUPABASE_URL ?? process.env.SUPABASE_URL,
-);
+export const HAS_BACKEND = Boolean(process.env.VITE_SUPABASE_URL ?? process.env.SUPABASE_URL);

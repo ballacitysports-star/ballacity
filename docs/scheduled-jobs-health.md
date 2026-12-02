@@ -74,14 +74,16 @@ and pg_net's.
 
 Each worker endpoint files its own 5xx answers in `app_error_events`, so they show in the superadmin error view (the
 Errors tab; "Server only" keeps them) next to pages and server functions that failed. That covers
-`/api/public/reminders/run`, `/api/public/notifications/flush`, `/api/public/payments/release-holds` and
-`/api/public/reels/process` (`src/lib/worker-failure-report.server.ts`, which wraps each route's handler).
+`/api/public/reminders/run`, `/api/public/notifications/flush`, `/api/public/payments/release-holds`,
+`/api/public/reels/process` and `/api/public/data-exports/expire` (`src/lib/worker-failure-report.server.ts`, which
+wraps each route's handler).
 
 - **What is filed.** A row for an answer of 500 or above, whether the sweep failed and the route answered 500 or the
   handler threw (it then answers `{ "error": "worker_failed" }` with status 500, and the request middleware does not
   file it again). The message is `<job>: <error>`: `<job>` is `send-game-reminders`, `flush-held-notifications`,
-  `release-expired-payment-holds` or `process-highlight-reels`, and `<error>` is the `error` field of the answer (for
-  reels, the code it answers, such as `queue_read_failed`), what the handler threw, or `http_<status>` when the answer
+  `release-expired-payment-holds`, `process-highlight-reels` or `expire-data-exports`, and `<error>` is the `error`
+  field of the answer (for reels, the code it answers, such as `queue_read_failed`; for data exports, the stage that
+  failed, such as `remove_failed`), what the handler threw, or `http_<status>` when the answer
   has no error field. The route is the endpoint's path. The kind is `ssr`, the kind the server already uses for a
   request that failed. No pg_cron job calls `/api/public/payments/release-holds` (the `release-expired-payment-holds`
   job runs the same sweep in SQL); a row under that route comes from an external scheduler.

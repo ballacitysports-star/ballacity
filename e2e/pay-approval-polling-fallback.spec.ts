@@ -3,8 +3,7 @@ import {
   PAY_FIXTURE_HOST_ID,
   anyRealtimeChannelJoined,
   blockRealtime,
-  payFixtureGameRow,
-  serveFixtureGame,
+  servePayEntryReads,
 } from "./helpers/pay-fixtures";
 import { answerSessionChecks } from "./helpers/signed-in";
 
@@ -66,7 +65,6 @@ test("pay page flips from gate to picker via polling when realtime is unavailabl
   // never sees WebSockets, so aborting "/realtime/" there blocked nothing and
   // the channels joined; see helpers/pay-fixtures.ts.)
   await blockRealtime(page);
-  await serveFixtureGame(page, payFixtureGameRow(GAME_ID));
 
   await page.route(
     (u) => isTable(u, "game_payment_settings"),
@@ -160,6 +158,11 @@ test("pay page flips from gate to picker via polling when realtime is unavailabl
       });
     },
   );
+
+  // The game row and its roster count, the viewer's roster and removal reads and the guardian checks, answered here
+  // rather than by the shared staging project: left to it, a stall of about 20 s held the approval gate past this
+  // spec's budget (main run 46775704316, 2026-12-02). The spec's own routes above answer the reads it tests.
+  await servePayEntryReads(page, GAME_ID);
 
   await restoreSession(page);
   await page.goto(`/games/${GAME_ID}/pay`, { waitUntil: "domcontentloaded" });

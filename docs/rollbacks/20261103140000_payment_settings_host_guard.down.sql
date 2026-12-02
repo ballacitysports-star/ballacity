@@ -2,9 +2,10 @@
 -- NOT a migration. Re-opens the hole: any signed-in account can write payment settings for any game, a payment
 -- submission can name any payee, and "the latest settings row" is believed again.
 --     PGOPTIONS="-c app.confirm_reopen_payment_settings=yes" psql ... -f <this file>
--- It stops, changing nothing, while public.game_removals exists: roll back 20261204110000, 20261204100000 and
--- 20261202100000 first, in that order (docs/rollbacks/20261204110000_paid_invite_capacity.down.sql,
--- docs/rollbacks/20261204100000_removal_ask_limits.down.sql, docs/rollbacks/20261202100000_removal_sticks.down.sql).
+-- It stops, changing nothing, while public.game_removals exists: roll back 20261207100000, 20261204110000,
+-- 20261204100000 and 20261202100000 first, in that order (docs/rollbacks/20261207100000_removal_allows_reinvite.down.sql,
+-- docs/rollbacks/20261204110000_paid_invite_capacity.down.sql, docs/rollbacks/20261204100000_removal_ask_limits.down.sql,
+-- docs/rollbacks/20261202100000_removal_sticks.down.sql).
 -- Run while removals are recorded, it would put back a join gate and a release sweep that do not read them.
 -- It also stops, changing nothing, unless each of the seven functions it puts back (validate_join_request,
 -- enforce_approval_before_payment, enforce_game_join_gate, release_expired_payment_holds, settle_paid_spot,
@@ -52,7 +53,7 @@ DECLARE
 BEGIN
   -- First, because it names the order to follow, which a bare md5 mismatch does not.
   IF to_regclass('public.game_removals') IS NOT NULL THEN
-    RAISE EXCEPTION 'Refusing to run: public.game_removals exists, so 20261202100000 is still applied and this would put back a join gate and a release sweep that ignore recorded removals. Roll back 20261204110000, 20261204100000 and 20261202100000 first, in that order.';
+    RAISE EXCEPTION 'Refusing to run: public.game_removals exists, so 20261202100000 is still applied and this would put back a join gate and a release sweep that ignore recorded removals. Roll back 20261207100000, 20261204110000, 20261204100000 and 20261202100000 first, in that order.';
   END IF;
   FOR i IN 1 .. array_length(_want, 1) LOOP
     _fn := to_regprocedure(_want[i][1]);

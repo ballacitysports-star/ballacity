@@ -1,6 +1,6 @@
 import { createServerFn } from "@tanstack/react-start";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
-import { TEST_ACCOUNTS } from "./test-fixtures";
+import { SUPERADMIN_TEST_ACCOUNT, TEST_ACCOUNTS } from "./test-fixtures";
 
 /** Every fixture account is a clear adult so onboarding's age step is settled. */
 const FIXTURE_ADULT_BIRTHDAY = "1990-06-15";
@@ -13,14 +13,20 @@ const FIXTURE_ADULT_BIRTHDAY = "1990-06-15";
  * Admin-only. Intended for setting up multi-user notification E2E flows.
  * Refuses to run anywhere but a local Supabase or the E2E sandbox, so it can
  * never create known-password accounts in production (see seed-target.ts).
+ *
+ * On the E2E sandbox only, it also creates the superadmin fixture and grants
+ * it the superadmin role with a user_roles row, as superadminSetRole does
+ * (owner decision 2026-11-29, docs/e2e-test-accounts.md). A local Supabase
+ * gets the shared fixtures but not that account.
  */
 export const seedTestAccounts = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
   .handler(async ({ context }) => {
     // Target gate first, so a production call touches nothing.
-    const { seedTargetRefusal } = await import("./seed-target");
+    const { seedTargetRefusal, superadminFixtureAllowed } = await import("./seed-target");
     const refusal = seedTargetRefusal(process.env.SUPABASE_URL);
     if (refusal) throw new Error(refusal);
+    const withSuperadmin = superadminFixtureAllowed(process.env.SUPABASE_URL);
 
     // Admin gate
     const { data: isAdmin, error: roleErr } = await context.supabase.rpc("has_role", {
@@ -39,7 +45,9 @@ export const seedTestAccounts = createServerFn({ method: "POST" })
       created: boolean;
     }> = [];
 
-    for (const acct of TEST_ACCOUNTS) {
+    const accounts = withSuperadmin ? [...TEST_ACCOUNTS, SUPERADMIN_TEST_ACCOUNT] : TEST_ACCOUNTS;
+
+    for (const acct of accounts) {
       // Find existing user by email (paginate up to 1000 — enough for fixtures)
       const { data: list, error: listErr } = await supabaseAdmin.auth.admin.listUsers({
         page: 1,
@@ -106,6 +114,20 @@ export const seedTestAccounts = createServerFn({ method: "POST" })
         .upsert({ user_id: user.id, birthday: FIXTURE_ADULT_BIRTHDAY }, { onConflict: "user_id" });
 
       results.push({ key: acct.key, email: acct.email, userId: user.id, created });
+    }
+
+    // The superadmin fixture's role, through the role table like every other
+    // grant. ignoreDuplicates leaves an existing row as it is.
+    const superadmin = results.find((r) => r.key === SUPERADMIN_TEST_ACCOUNT.key);
+    if (withSuperadmin && superadmin) {
+      const { error: grantErr } = await supabaseAdmin
+        .from("user_roles")
+        .upsert(
+          { user_id: superadmin.userId, role: "superadmin" },
+          { onConflict: "user_id,role", ignoreDuplicates: true },
+        );
+      if (grantErr)
+        throw new Error(`granting the superadmin fixture its role: ${grantErr.message}`);
     }
 
     // Seed a hosted game for the host + availabilities for players (idempotent by tag)
