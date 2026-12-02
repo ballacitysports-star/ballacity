@@ -1,24 +1,29 @@
 import { test, expect } from "@playwright/test";
-import { HAS_BACKEND, signInAs } from "./helpers/fixture-auth";
+import { signInAs } from "./helpers/fixture-auth";
+import { superadminFixtureExpected } from "./helpers/superadmin-fixture";
 
 /**
  * E2E: §17 SuperAdmin journey.
  *
- * Needs a fixture account holding the `superadmin` role, which the standard
- * seed does not create — set E2E_SUPERADMIN_ACCOUNT to the fixture key once one
- * exists. Skipped otherwise rather than failing, so the suite stays green.
+ * Signs in as the superadmin fixture (SUPERADMIN_TEST_ACCOUNT), which
+ * e2e/global-setup.ts seeds and grants the role on the E2E sandbox only. Runs
+ * whenever the backend is the sandbox; skipped elsewhere, since a local stack
+ * has no such account.
+ *
+ * Neither test writes a setting. The second clicks the Platform Free Mode
+ * switch, which only opens the confirmation while free mode is on (switching
+ * it on from off would save at once), so it first checks the switch is on and
+ * fails rather than write to the shared sandbox if it is not.
  */
 
-const KEY = process.env.E2E_SUPERADMIN_ACCOUNT;
-
 test.skip(
-  !KEY || !HAS_BACKEND,
-  "Requires a fixture account with the superadmin role (E2E_SUPERADMIN_ACCOUNT).",
+  !superadminFixtureExpected(process.env),
+  "The superadmin fixture exists on the E2E sandbox only.",
 );
 
 test.describe("superadmin monetization controls", () => {
   test("shows the status readout and the per-feature table", async ({ page }) => {
-    await signInAs(page, KEY as never);
+    await signInAs(page, "superadmin");
     await page.goto("/superadmin", { waitUntil: "domcontentloaded" });
     await page.getByRole("tab", { name: /monetization/i }).click();
 
@@ -32,11 +37,16 @@ test.describe("superadmin monetization controls", () => {
   });
 
   test("asks for confirmation before turning monetization on", async ({ page }) => {
-    await signInAs(page, KEY as never);
+    await signInAs(page, "superadmin");
     await page.goto("/superadmin", { waitUntil: "domcontentloaded" });
     await page.getByRole("tab", { name: /monetization/i }).click();
 
-    await page.getByLabel("Platform Free Mode").click();
+    const freeMode = page.getByLabel("Platform Free Mode");
+    await expect(
+      freeMode,
+      "free mode must be on, or this click would save a setting",
+    ).toBeChecked();
+    await freeMode.click();
 
     await expect(page.getByText(/may introduce subscription requirements/i)).toBeVisible();
     // The confirm button stays disabled until the word is typed.

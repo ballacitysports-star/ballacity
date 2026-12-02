@@ -26,6 +26,12 @@ What it does elsewhere:
 So no environment gets a superadmin from this file except production, and production
 already has one. Every other environment needs a deliberate grant.
 
+One exception is by design: the E2E sandbox gets a fixture superadmin,
+`e2e-superadmin@lovable.test`, whose password is in source. The E2E seed creates it
+and writes its `user_roles` row on the sandbox only, never on a local stack or any
+other project (owner decision 2026-11-29; see `docs/e2e-test-accounts.md`). It is a
+test account, not a way to make a real superadmin anywhere.
+
 ## Granting a superadmin now
 
 Use `scripts/bootstrap-superadmin.mjs`. Do not write a migration that names a person.

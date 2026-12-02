@@ -595,8 +595,16 @@ export async function hostCancelPaymentSubmission(
 }
 
 // ----- Withdraw submission -----
+/**
+ * Delete one of the viewer's unreviewed payment claims. Only a pending claim: a verified one, or the refund record
+ * the database writes when a player leaves (settle_paid_spot), must stay, whatever the caller's local copy says.
+ */
 export async function deleteMyPendingSubmission(id: string) {
-  const { error } = await supabase.from("payment_submissions").delete().eq("id", id);
+  const { error } = await supabase
+    .from("payment_submissions")
+    .delete()
+    .eq("id", id)
+    .eq("status", "pending");
   if (error) throw error;
 }
 
@@ -725,17 +733,29 @@ export async function cancelMyJoinRequest(gameId: string) {
  * confirmed player taps "Leave" — without this the approval gate stays
  * cleared and the roster refetch flips them right back to Confirmed.
  * RLS scopes deletes to `player_id = auth.uid()`.
+ *
+ * An approved request left behind with no roster row seats the player again on their next visit and holds a place on
+ * a paid game, so callers must not swallow a failure here. A failed delete (an answered error or a throw) is tried
+ * once more: it reaches only the player's own approved row for the game, so repeating it is safe. The error left
+ * after that is thrown as it came, for userErrorMessage.
  */
 export async function withdrawMyApprovedJoinRequest(gameId: string) {
   const userId = await getCurrentUserId();
   if (!userId) return;
-  const { error } = await supabase
-    .from("join_requests")
-    .delete()
-    .eq("game_id", gameId)
-    .eq("player_id", userId)
-    .eq("status", "approved");
-  if (error) throw error;
+  const release = async () => {
+    const { error } = await supabase
+      .from("join_requests")
+      .delete()
+      .eq("game_id", gameId)
+      .eq("player_id", userId)
+      .eq("status", "approved");
+    if (error) throw error;
+  };
+  try {
+    await release();
+  } catch {
+    await release();
+  }
 }
 
 /** host_remove_player (20261129130000) is not in the generated types yet. */

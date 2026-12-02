@@ -49,6 +49,7 @@ import { planRiskAckTap, riskAckReadFrom, settleRiskAckTap } from "@/lib/risk-ac
 import { createLocalWriteGuard } from "@/lib/local-write-guard";
 import { claimLocalWrite, claimNewestRead, newReadOrder } from "@/lib/read-order";
 import { markReviewed, undoReview } from "@/lib/optimistic-review";
+import { removePlayerRows, undoRemoval, type RemovedRow } from "@/lib/optimistic-removal";
 import {
   GAME_FULL_MESSAGE,
   INVITE_EXPIRED_MESSAGE,
@@ -94,6 +95,7 @@ import { joinGame, leaveGame, useIsJoined } from "@/lib/games-store";
 import { useLiveParticipantCount } from "@/lib/game-participants-store";
 import { useLiveParticipants } from "@/lib/game-roster";
 import { rosterPlaceholderCount } from "@/lib/roster-placeholders";
+import { hostRosterView } from "@/lib/roster-count";
 import { useGameRealtimeChannels } from "@/lib/game-realtime";
 import { useGameWaitlist, joinWaitlist, leaveWaitlist } from "@/lib/waitlist-store";
 import { WaitlistManager, WaitlistStatusPill } from "@/components/WaitlistManager";
@@ -162,7 +164,8 @@ import {
 } from "@/lib/hosted-games-store";
 import { formatSkillValue } from "@/lib/sport-levels";
 import type { Game } from "@/lib/sample-data";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { invalidateGameRemovals } from "@/lib/game-removals-query";
 import { useJoinGate, SIGNUP_CUTOFF_PRESETS, cutoffAmountLabel } from "@/lib/live-status";
 import type { JoinGate } from "@/lib/live-status";
 import { JoinBlockedReason } from "@/components/JoinBlockedReason";
@@ -347,6 +350,7 @@ function GameRoute() {
 
 function GameDetail() {
   const { gameId } = Route.useLoaderData();
+  const qc = useQueryClient();
   useEffect(() => {
     trackEvent("view_game", { game_id: gameId });
   }, [gameId]);
@@ -748,11 +752,26 @@ function GameDetail() {
     if (!game || !isHost) return;
     setRemovingId(playerId);
     // Optimistic UI: drop from both roster sources immediately.
-    const prevHostReqs = hostRequests;
+    // The removal is a local write of the host request list, so it claims a read number of its own,
+    // as applyOptimisticReview does: a read sent before it still holds the player's rows and would
+    // otherwise answer after it and show the player again. The claim is taken here and not in the
+    // updater, which React may run later or twice. On failure the undo puts back only the rows the
+    // removal took out, so a read that landed since and a tap on another row are kept
+    // (see optimistic-removal.ts). The undo takes no number, and the re-read in `finally` takes a
+    // fresh one, so it lands and brings back what a read dropped by the removal carried.
     removeRosterLocal(playerId);
-    setHostRequests((prev) => prev.filter((r) => r.player_id !== playerId));
+    claimLocalWrite(hostReqReads);
+    let removed: RemovedRow[] = [];
+    setHostRequests((prev) => {
+      const cut = removePlayerRows(prev, playerId);
+      removed = cut.removed;
+      return cut.rows;
+    });
     try {
       await hostRemoveParticipant({ gameId: game.id, playerId });
+      // The roster cut above changed the "Removed from this game" key before the removal committed, so the read it
+      // started may answer without this player; refresh it now that the removal is in (RemovedPlayersSection).
+      void invalidateGameRemovals(qc, game.id);
       // Notify the removed player (best-effort).
       if (user && playerId !== user.id) {
         void createNotification({
@@ -765,8 +784,8 @@ function GameDetail() {
       }
       toast.success(`Removed ${displayName} from the roster.`);
     } catch (e: any) {
-      // Rollback.
-      setHostRequests(prevHostReqs);
+      // Rollback of only the rows the removal took out.
+      setHostRequests((prev) => undoRemoval(prev, removed));
       void refetchRoster();
       toast.error(userErrorMessage(e, "Couldn't remove this player. Please try again."));
     } finally {
@@ -866,6 +885,9 @@ function GameDetail() {
     hostsThisGame,
     onHostJoinRequestChange: () => {
       refreshHostRequests();
+      // A player's own answer can change the "Removed from this game" list without touching the roster: accepting an
+      // invitation back on a paid game approves her request (no place yet) and lifts the record.
+      if (game?.id) void invalidateGameRemovals(qc, game.id);
     },
     onMyJoinRequestChange: () => {
       refreshStatus();
@@ -1210,20 +1232,26 @@ function GameDetail() {
       const endSubsWrite = mySubsGuard.beginWrite();
       setMyReq(null);
       setMySubs([]);
-      leaveGame(game.id);
-      if (user) removeRosterLocal(user.id);
+      // Whether the roster row and the payments have started to go, so a failure before that keeps the spot as it is.
+      let tornDown = false;
       try {
-        // Delete every open/verified submission the viewer had for this game
-        // FIRST so the host's "pending approval" list clears and any realtime
-        // refetch that lands after this step no longer sees a verified row.
-        const clearableSubs = prevSubs.filter((s) => s.status !== "rejected");
+        // Release an approved request before anything else goes, and stop the leave if it cannot be released (after
+        // the one retry inside): an approved request left with no roster row would seat the player again on their
+        // next visit (the auto-join in refreshStatus) and hold a place on a paid game.
+        if (prevReq?.status === "approved") await withdrawMyApprovedJoinRequest(game.id);
+        tornDown = true;
+        leaveGame(game.id);
+        if (user) removeRosterLocal(user.id);
+        // Delete the viewer's unreviewed payment claims for this game, so the host's "pending approval" list clears.
+        // Only pending ones: a verified payment is settled by the database when the request or the roster row goes
+        // (settle_on_player_leave turns it into the refund record), and deleting that row would lose the refund.
+        // The same rule as guardian_cancel_child_game.
+        const clearableSubs = prevSubs.filter((s) => s.status === "pending");
         await Promise.all(
           clearableSubs.map((s) => deleteMyPendingSubmission(s.id).catch(() => {})),
         );
         if (prevReq?.status === "pending") {
           await cancelMyJoinRequest(game.id).catch(() => {});
-        } else if (prevReq?.status === "approved") {
-          await withdrawMyApprovedJoinRequest(game.id).catch(() => {});
         }
         // Also ensure the participant row is gone server-side before we drop
         // the guard, so the reconcile refetch sees a fully torn-down state.
@@ -1261,8 +1289,15 @@ function GameDetail() {
         // Rollback optimistic state.
         setMyReq(prevReq);
         setMySubs(prevSubs);
-        if (wasJoined) void joinGame(game.id, undefined, viewerPolicy);
-        toast.error(userErrorMessage(e, "Couldn't leave this game. Please try again."));
+        if (tornDown && wasJoined) void joinGame(game.id, undefined, viewerPolicy);
+        toast.error(
+          userErrorMessage(
+            e,
+            tornDown
+              ? "Couldn't leave this game. Please try again."
+              : "Couldn't leave this game. You still have your spot. Please try again.",
+          ),
+        );
       } finally {
         leavingRef.current = false;
         endReqWrite();
@@ -2846,37 +2881,20 @@ function GameDetail() {
           {/* Roster (host view) */}
           <div>
             {(() => {
-              // Only surface approved join_requests whose player is still on
-              // the live roster. Once liveRoster hydrates, any join_request
-              // whose participant row was removed (host action, cleanup)
-              // stops rendering immediately — this was the "roster still
-              // shows removed player" bug.
-              const liveIds = new Set(liveRoster.map((p) => p.userId));
-              const rosterHydrated = liveRoster.length > 0 || (liveParticipantCount ?? 0) === 0;
-              const approvedReqs = hostRequests
-                .filter((r) => r.status === "approved")
-                .filter((r) => (rosterHydrated ? liveIds.has(r.player_id) : true));
-              const approvedIds = new Set(approvedReqs.map((r) => r.player_id));
-              // On a paid game a player isn't a participant until their payment
-              // is verified, so an approved-but-unpaid player is (correctly)
-              // missing from the live roster. Show them in their own group so
-              // the host can see who still owes the fee and nudge them, without
-              // counting them as confirmed.
-              const awaitingPaymentReqs =
-                isPaid && rosterHydrated
-                  ? hostRequests
-                      .filter((r) => r.status === "approved")
-                      .filter((r) => !liveIds.has(r.player_id))
-                  : [];
-              // Realtime participants that aren't already surfaced via an
-              // approved join request. Falls back to placeholder rows only
-              // while hydrating and the cached count says there should be
-              // players.
-              const rosterFromLive = liveRoster.filter((p) => !approvedIds.has(p.userId));
-              const fallbackPlaceholderCount =
-                liveRoster.length === 0 ? (liveParticipantCount ?? game.joined ?? 0) : 0;
-              const totalConfirmed =
-                approvedReqs.length + Math.max(rosterFromLive.length, fallbackPlaceholderCount);
+              // Approved requests, the live roster and placeholders while it loads (src/lib/roster-count.ts).
+              const {
+                approvedReqs,
+                awaitingPaymentReqs,
+                rosterFromLive,
+                fallbackPlaceholderCount,
+                totalConfirmed,
+              } = hostRosterView({
+                liveRoster,
+                liveParticipantCount,
+                cachedJoined: game.joined,
+                requests: hostRequests,
+                isPaid,
+              });
               return (
                 <>
                   <h2 className="section-eyebrow text-muted-foreground mb-2">

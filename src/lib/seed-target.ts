@@ -35,3 +35,14 @@ export function seedTargetRefusal(supabaseUrl: string | undefined): string | nul
   if (target && SEED_ALLOWED_PROJECT_REFS.includes(target)) return null;
   return SEED_TARGET_REFUSAL;
 }
+
+/**
+ * Whether the seed may also create the superadmin fixture (SUPERADMIN_TEST_ACCOUNT) at `supabaseUrl`. Owner decision
+ * 2026-11-29: that account, whose password is in source, exists on the E2E sandbox only. So this is narrower than
+ * seedTargetRefusal: a local Supabase may get the other fixtures but not this one, and production, an unknown project
+ * and a missing URL are refused as before.
+ */
+export function superadminFixtureAllowed(supabaseUrl: string | undefined): boolean {
+  const target = supabaseUrl?.trim() ? seedTarget(supabaseUrl) : null;
+  return target !== null && target !== "local" && SEED_ALLOWED_PROJECT_REFS.includes(target);
+}

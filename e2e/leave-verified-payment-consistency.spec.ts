@@ -10,9 +10,11 @@ import { answerSessionChecks } from "./helpers/signed-in";
  *      own profile, is gone and the count updates),
  *   3. hide the "You're in! Payment confirmed" status strip
  *      and keep it hidden (guards a realtime-rehydrate regression),
- *   4. fire DELETE calls against `join_requests`, `payment_submissions`,
- *      and `game_participants` scoped to the viewer — which is exactly
- *      what clears them from the host's pending-approval list under RLS.
+ *   4. fire DELETE calls against `join_requests` and `game_participants`
+ *      scoped to the viewer, which is what clears them from the host's
+ *      pending-approval list under RLS, and never one against the verified
+ *      payment: the database settles it into a refund record when the request
+ *      or the roster row goes (settle_on_player_leave), and that record stays.
  *
  * Runs entirely against the local dev server with all Supabase REST
  * responses mocked via `page.route`, so no fixture DB rows are needed.
@@ -70,7 +72,9 @@ test("leaving with a verified payment flips CTA, roster, and clears host-visible
   // Flip these when the corresponding DELETE lands so subsequent GETs (and
   // realtime-triggered refetches) return the post-leave shape.
   let joinReqDeleted = false;
-  let submissionDeleted = false;
+  // The verified payment, as the database keeps it: settled (status "cancelled", refund owed) once the request or
+  // the roster row is deleted, never removed.
+  let submissionSettled = false;
   let participantDeleted = false;
 
   const deleteRequests = {
@@ -190,39 +194,41 @@ test("leaving with a verified payment flips CTA, roster, and clears host-visible
       if (method === "DELETE") {
         deleteRequests.join_requests += 1;
         joinReqDeleted = true;
+        submissionSettled = true;
         return route.fulfill({ status: 204, body: "" });
       }
       return route.fallback();
     },
   );
 
-  // payment_submissions: verified row for viewer, then empty after DELETE.
+  // payment_submissions: verified row for viewer, settled into its refund record once the leave lands. A DELETE of
+  // the verified row is answered as the database answers it (keep_verified_payment_on_delete keeps the row and
+  // settles it), and counted: the app must not send one.
   await page.route(
     (u) => tableUrl(u, "payment_submissions"),
     async (route: Route) => {
       const method = route.request().method();
       if (method === "GET") {
-        const rows = submissionDeleted
-          ? []
-          : [
-              {
-                id: SUBMISSION_ID,
-                player_id: userId,
-                game_id: GAME_ID,
-                host_id: HOST_ID,
-                payment_method_id: METHOD_ID,
-                payment_type: "venmo",
-                screenshot_path: null,
-                transaction_reference: null,
-                paid_amount: 15,
-                paid_at: new Date().toISOString(),
-                notes: null,
-                status: "verified",
-                reviewer_notes: "Thanks — see you at the game!",
-                submitted_at: new Date().toISOString(),
-                reviewed_at: new Date().toISOString(),
-              },
-            ];
+        const rows = [
+          {
+            id: SUBMISSION_ID,
+            player_id: userId,
+            game_id: GAME_ID,
+            host_id: HOST_ID,
+            payment_method_id: METHOD_ID,
+            payment_type: "venmo",
+            screenshot_path: null,
+            transaction_reference: null,
+            paid_amount: 15,
+            paid_at: new Date().toISOString(),
+            notes: null,
+            status: submissionSettled ? "cancelled" : "verified",
+            refund_status: submissionSettled ? "owed" : null,
+            reviewer_notes: "Thanks — see you at the game!",
+            submitted_at: new Date().toISOString(),
+            reviewed_at: new Date().toISOString(),
+          },
+        ];
         return route.fulfill({
           status: 200,
           contentType: "application/json",
@@ -232,7 +238,7 @@ test("leaving with a verified payment flips CTA, roster, and clears host-visible
       }
       if (method === "DELETE") {
         deleteRequests.payment_submissions += 1;
-        submissionDeleted = true;
+        submissionSettled = true;
         return route.fulfill({ status: 204, body: "" });
       }
       return route.fallback();
@@ -266,6 +272,7 @@ test("leaving with a verified payment flips CTA, roster, and clears host-visible
       if (method === "DELETE") {
         deleteRequests.game_participants += 1;
         participantDeleted = true;
+        submissionSettled = true;
         // The server's game_participants_sync_count trigger recounts the game.
         game.row.joined = 0;
         return route.fulfill({ status: 204, body: "" });
@@ -344,16 +351,16 @@ test("leaving with a verified payment flips CTA, roster, and clears host-visible
       .toBeLessThan(baselineJoined);
   }
 
-  // 7. All three DELETEs fired — this is the contract that clears the row
-  //    from the host's pending-approval list under RLS.
+  // 7. The request and roster DELETEs fired, which clear the rows from the host's pending-approval list under RLS,
+  //    and no DELETE went to the verified payment, whose refund record must stay.
   expect(
     deleteRequests.join_requests,
     "join_requests DELETE must fire so host's pending list clears",
   ).toBeGreaterThan(0);
   expect(
     deleteRequests.payment_submissions,
-    "payment_submissions DELETE must fire so verified row no longer rehydrates",
-  ).toBeGreaterThan(0);
+    "no payment_submissions DELETE for a verified payment: the database keeps it as the refund record",
+  ).toBe(0);
   expect(
     deleteRequests.game_participants,
     "game_participants DELETE must fire so viewer leaves the roster server-side",

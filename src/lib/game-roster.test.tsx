@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, renderHook, waitFor } from "@testing-library/react";
 
 /**
@@ -19,6 +19,8 @@ const db = vi.hoisted(() => ({
   opened: [] as { name: string; options: unknown }[],
   // When set, a roster load waits for it, and answers with the roster as it was when the load was sent.
   gate: null as Promise<void> | null,
+  // The next this many roster reads fail, as a degraded server answers.
+  failReads: 0,
 }));
 
 vi.mock("@/integrations/supabase/client", () => {
@@ -30,6 +32,10 @@ vi.mock("@/integrations/supabase/client", () => {
         db.loads += 1;
         const visible = db.member ? [...db.rows] : db.rows.filter((r) => r.user_id === db.me);
         if (db.gate) await db.gate;
+        if (db.failReads > 0) {
+          db.failReads -= 1;
+          return { data: null, error: { message: "upstream timeout" } };
+        }
         return { data: visible, error: null };
       },
     };
@@ -62,7 +68,7 @@ vi.mock("@/integrations/supabase/client", () => {
   };
 });
 
-import { useLiveParticipants } from "./game-roster";
+import { ROSTER_RETRY_MS, useLiveParticipants } from "./game-roster";
 
 const row = (user_id: string) => ({ user_id, created_at: "2026-11-11T00:00:00Z", position: null });
 
@@ -156,5 +162,96 @@ describe("useLiveParticipants", () => {
     });
     await act(async () => new Promise<void>((r) => setTimeout(r, 0)));
     expect(result.current.participants.map((p) => p.userId)).toEqual(["p1", "p2"]);
+  });
+
+  describe("a roster read that fails", () => {
+    // Fake timers: testing-library's waitFor would wait on them, so these tests flush with act instead.
+    const flush = () => act(async () => vi.advanceTimersByTimeAsync(0));
+    const wait = (ms: number) => act(async () => vi.advanceTimersByTimeAsync(ms));
+    const start = (rows: string[], failReads: number) => {
+      vi.useFakeTimers();
+      db.rows = rows.map(row);
+      db.member = true;
+      db.gate = null;
+      db.loads = 0;
+      db.failReads = failReads;
+    };
+    afterEach(() => {
+      db.failReads = 0;
+      vi.useRealTimers();
+    });
+
+    it("is read again once, a moment later, and the roster shows", async () => {
+      start(["p1"], 1);
+      const { result } = renderHook(() => useLiveParticipants("g6"));
+      await flush();
+      expect(db.loads).toBe(1);
+      // Still loading: the page keeps its placeholders rather than an empty roster.
+      expect(result.current.loading).toBe(true);
+      await wait(ROSTER_RETRY_MS);
+      expect(db.loads).toBe(2);
+      expect(result.current.participants.map((p) => p.userId)).toEqual(["p1"]);
+      expect(result.current.loading).toBe(false);
+    });
+
+    it("is not read again once the page has gone", async () => {
+      start(["p1"], 1);
+      const { result, unmount } = renderHook(() => useLiveParticipants("g7"));
+      await flush();
+      expect(db.loads).toBe(1);
+      expect(result.current.loading).toBe(true); // the second read is waiting
+      unmount();
+      await wait(ROSTER_RETRY_MS * 2);
+      expect(db.loads).toBe(1);
+      expect(result.current.participants).toEqual([]);
+    });
+
+    it("is not read again when a newer load has started meanwhile, which answers for itself", async () => {
+      start(["p1"], 1);
+      const { result } = renderHook(() => useLiveParticipants("g8"));
+      await flush();
+      expect(result.current.loading).toBe(true);
+      // The channel joins during the wait: its reload is the newer load.
+      await act(async () => db.status?.("SUBSCRIBED"));
+      await flush();
+      expect(db.loads).toBe(2);
+      expect(result.current.participants.map((p) => p.userId)).toEqual(["p1"]);
+      await wait(ROSTER_RETRY_MS * 2);
+      expect(db.loads).toBe(2);
+      expect(result.current.loading).toBe(false);
+    });
+
+    it("keeps the roster it has, and stops loading, when the second read fails too", async () => {
+      start(["p1"], 0);
+      const { result } = renderHook(() => useLiveParticipants("g9"));
+      await flush();
+      expect(result.current.participants.map((p) => p.userId)).toEqual(["p1"]);
+      expect(db.loads).toBe(1);
+
+      db.rows.push(row("p2"));
+      db.failReads = 2;
+      let done = false;
+      const refetched = result.current.refetch().then(() => (done = true));
+      await flush();
+      expect(db.loads).toBe(2);
+      expect(done).toBe(false); // the second read is waiting
+      await wait(ROSTER_RETRY_MS);
+      expect(db.loads).toBe(3);
+      await act(async () => refetched);
+      expect(done).toBe(true);
+      expect(result.current.participants.map((p) => p.userId)).toEqual(["p1"]);
+      expect(result.current.loading).toBe(false);
+    });
+
+    it("stops loading with an empty roster when the first load fails twice", async () => {
+      start(["p1"], 2);
+      const { result } = renderHook(() => useLiveParticipants("g10"));
+      await flush();
+      expect(result.current.loading).toBe(true);
+      await wait(ROSTER_RETRY_MS);
+      expect(db.loads).toBe(2);
+      expect(result.current.participants).toEqual([]);
+      expect(result.current.loading).toBe(false);
+    });
   });
 });

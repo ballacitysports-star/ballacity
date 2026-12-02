@@ -34,12 +34,12 @@ export function playerWaitCopy(w: JoinWait): { title: string; body: string } {
   if (w.onHost) {
     return {
       title: "Waiting for your parent and the host",
-      body: "Both have to say yes before you're in. Your parent can approve this in their Parent Center, and we've let them know.",
+      body: "Both have to say yes before you're in. Your parent can approve this in their Parent Center.",
     };
   }
   return {
     title: "The host said yes · waiting for your parent",
-    body: "You're not on the roster until your parent approves. They can do it in their Parent Center, and we've let them know.",
+    body: "You're not on the roster until your parent approves. They can do it in their Parent Center.",
   };
 }
 
