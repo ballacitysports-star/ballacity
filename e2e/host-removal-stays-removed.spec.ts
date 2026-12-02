@@ -212,10 +212,12 @@ test("a player the host removed is not put back on the roster when they open the
   const removalCalls = recordRemovalCalls(h.page);
   h.page.on("dialog", (d) => void d.accept());
   await h.page.goto(`/games/${GAME_ID}`, { waitUntil: "domcontentloaded" });
-  const rosterHeading = h.page.getByRole("heading", { name: /^Roster · 1 \/ 10$/ });
-  await expect(rosterHeading).toBeVisible({ timeout: 30_000 });
+  // Find the roster by a heading that does not depend on the count (the live count can arrive before the rows),
+  // wait for the player's row, then check the count.
+  const rosterHeading = h.page.getByRole("heading", { name: /^Roster · / });
   const roster = rosterHeading.locator("xpath=..");
-  await expect(roster.locator(`a[href="/players/${player.id}"]`)).toBeVisible({ timeout: 10_000 });
+  await expect(roster.locator(`a[href="/players/${player.id}"]`)).toBeVisible({ timeout: 30_000 });
+  await expect(rosterHeading).toHaveAccessibleName(/^Roster · 1 \/ 10$/, { timeout: 10_000 });
   await roster.getByRole("button", { name: /^remove$/i }).click();
 
   await expect
@@ -277,12 +279,11 @@ test("the roster's other Remove takes the player off through host_remove_player"
   contexts.push(h.context);
   const removalCalls = recordRemovalCalls(h.page);
   await h.page.goto(`/games/${OPEN_ID}`, { waitUntil: "domcontentloaded" });
-  const rosterHeading = h.page.getByRole("heading", { name: /^Roster · 1 \/ 10$/ });
-  await expect(rosterHeading).toBeVisible({ timeout: 30_000 });
-  await rosterHeading
-    .locator("xpath=..")
-    .getByRole("button", { name: /^remove .+ from roster$/i })
-    .click();
+  const rosterHeading = h.page.getByRole("heading", { name: /^Roster · / });
+  const roster = rosterHeading.locator("xpath=..");
+  await expect(roster.locator(`a[href="/players/${player.id}"]`)).toBeVisible({ timeout: 30_000 });
+  await expect(rosterHeading).toHaveAccessibleName(/^Roster · 1 \/ 10$/, { timeout: 10_000 });
+  await roster.getByRole("button", { name: /^remove .+ from roster$/i }).click();
   const dialog = h.page.getByRole("alertdialog", { name: /^remove .+ from this game\?$/i });
   await expect(dialog).toBeVisible({ timeout: 5_000 });
   const answered = h.page.waitForResponse(
