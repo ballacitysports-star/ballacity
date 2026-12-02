@@ -3,8 +3,10 @@ import { useSyncExternalStore } from "react";
 import type { Game, Sport } from "@/lib/sample-data";
 import { normalizeCutoff } from "@/lib/cancel-window";
 import { imageFor, ME, resolveSportAsset, toStoredCover } from "@/lib/sample-data";
+import type { RealtimeChannel } from "@supabase/supabase-js";
 import { supabase } from "@/integrations/supabase/client";
 import { trackIdentity, type SeenIdentity } from "@/lib/auth-identity";
+import { onPerUserReset } from "@/lib/per-user-state";
 import type { TablesInsert, TablesUpdate } from "@/integrations/supabase/types";
 
 const STORAGE_KEY = "openrun.hostedGames.v1";
@@ -31,6 +33,28 @@ function noteChange(id: string) {
 function changedSince(id: string, count: number): boolean {
   return (lastChangeAt.get(id) ?? 0) > count;
 }
+// Every read of hosted_games this store sends, a full read (fetchAll) or a read by id (readHostedGame), takes the next
+// number of one counter when it is sent. Two reads are ordered by when they were sent, whichever answers first: the one
+// sent later saw the database as it stood when it was sent or later, which the one sent earlier may not have. So an
+// answer never replaces what a read sent after it has already put in the cache for that game (keepLaterChanges for a
+// full read, readHostedGame for a read by id).
+let readsSent = 0;
+// For each game whose row in the cache came from a read by id, the send number of that read. A full read keeps that row
+// only when the read by id was sent after it; a full read sent after the read by id replaces or removes the row,
+// whichever of the two answers first.
+const byIdRowSentAt = new Map<string, number>();
+function byIdRowSentAfter(id: string, sentAt: number): boolean {
+  return (byIdRowSentAt.get(id) ?? 0) > sentAt;
+}
+// Who the store's reads go out as, counted: one more on each change of identity (another user id, signed in to signed
+// out or back, as the auth handler below sees it, and resetPerUserClientState). A read answers for the identity it was
+// sent as, so a read sent before a change never applies after it (startNewIdentity). The realtime channel is joined as
+// one identity too: a change or a status on a channel opened before a change never applies after it (rejoinChannel).
+let identity = 0;
+// While the store reads which session this tab holds for the identity it reads as now (after an auth event naming a
+// user it may not hold: the auth handler below), that read's answer, failed or not; null otherwise. Every change of
+// identity clears it (startNewIdentity). The identity's full read and its channel's token read wait for it.
+let heldSessionRead: Promise<void> | null = null;
 
 /** Where the first load from the database stands, so a screen can say so. */
 export type HostedGamesLoad = "loading" | "ready" | "error";
@@ -46,7 +70,9 @@ function setLoadStatus(next: HostedGamesLoad) {
 }
 let realtimeAttached = false;
 // Catch-up loads after the hosted_games channel (re)joins: one at a time, with one more run if another join
-// arrives meanwhile, and one right after the first load if the channel joined before that load finished.
+// arrives meanwhile, and one right after the first load if the channel joined before that load finished. One sent as an
+// identity the store has since left holds nothing back: startNewIdentity lets the next one go at once, and when it
+// answers (fetchAll drops it) it leaves the new identity's catch-ups alone.
 let resyncInFlight = false;
 let resyncAgain = false;
 let resyncAfterFirstLoad = false;
@@ -60,11 +86,13 @@ function resync() {
     return;
   }
   resyncInFlight = true;
+  const sentUnder = identity;
   fetchAll()
     .catch(() => {
       /* keep the cache; the next join or auth event loads again */
     })
     .finally(() => {
+      if (sentUnder !== identity) return;
       resyncInFlight = false;
       if (resyncAgain) {
         resyncAgain = false;
@@ -297,14 +325,18 @@ function gameToInsertRow(g: Game): TablesInsert<"hosted_games"> {
 /**
  * The games a full read answered, with every game a realtime change touched after `since` (the change count when the
  * read went out) as that change left it: kept in its changed form, left out when the change deleted or hid it, and
- * added when the change brought it in after the read was answered. Every other game is as the read answered it.
+ * added when the change brought it in after the read was answered. A game whose row in the cache came from a read by id
+ * sent after this full read (`sentAt`, its send number) is kept as that read left it the same way, also when the full
+ * read left it out. Every other game is as the read answered it, a row read by id before this full read was sent
+ * included: that row is older, whichever answered first.
  */
-function keepLaterChanges(read: Game[], since: number): Game[] {
+function keepLaterChanges(read: Game[], since: number, sentAt: number): Game[] {
+  const newer = (id: string) => changedSince(id, since) || byIdRowSentAfter(id, sentAt);
   const out: Game[] = [];
   const inRead = new Set<string>();
   for (const g of read) {
     inRead.add(g.id);
-    if (!changedSince(g.id, since)) {
+    if (!newer(g.id)) {
       out.push(g);
       continue;
     }
@@ -312,34 +344,70 @@ function keepLaterChanges(read: Game[], since: number): Game[] {
     if (live) out.push(live);
   }
   for (const g of cache) {
-    if (!inRead.has(g.id) && g.hostUserId && changedSince(g.id, since)) out.push(g);
+    if (!inRead.has(g.id) && g.hostUserId && newer(g.id)) out.push(g);
   }
   return out;
 }
 
-async function fetchAll(): Promise<void> {
+// The send number (readsSent) of the newest full read whose answer was applied. Two full reads can be out at once (an
+// auth change while the first load is out, a catch-up, a Retry while a load is out), and they can answer in either
+// order: an answer from a full read sent earlier than one already applied is older, so it is dropped. A read by id sent
+// before that full read is older than it too: its answer is not cached (readHostedGame), unless it is a row no full read
+// can list (fullReadCanList), which that full read says nothing about.
+let newestFullReadApplied = 0;
+
+/**
+ * Whether a full read (fetchAll) can list this row: its query's only filter, `hidden_at` is null. A full read never
+ * lists any other row (a game its host or a moderator hid, which the database still shows its host, and its players
+ * when only the host hid it, by id), so its leaving such a game out says nothing about it (readHostedGame). Change this
+ * with fetchAll's filters.
+ */
+function fullReadCanList(r: DbRow): boolean {
+  return r.hidden_at == null;
+}
+
+/**
+ * Read every game and replace the cache with the answer (keepLaterChanges). False when the read was sent as an identity
+ * the store has since left: nothing was applied, and its answer says nothing about the current identity's load.
+ */
+async function fetchAll(): Promise<boolean> {
   const since = changeCount;
+  const sentUnder = identity;
+  const sentAt = ++readsSent;
   const { data, error } = await supabase
     .from("hosted_games")
     .select("*")
-    // Moderator-hidden games must never surface in the feed or on the map.
+    // Moderator-hidden games must never surface in the feed or on the map. fullReadCanList states this filter for a
+    // row read by id: change the two together.
     .is("hidden_at", null)
     .order("date", { ascending: true });
   if (error) throw error;
-  const games = keepLaterChanges((data as DbRow[] | null)?.map(rowToGame) ?? [], since);
+  if (sentUnder !== identity) return false;
+  if (sentAt < newestFullReadApplied) return true;
+  newestFullReadApplied = sentAt;
+  const games = keepLaterChanges((data as DbRow[] | null)?.map(rowToGame) ?? [], since, sentAt);
   // Preserve any unclaimed local-only games (no hostUserId, not in DB) as pending.
   const dbIds = new Set(games.map((g) => g.id));
   const pending = cache.filter((g) => !dbIds.has(g.id) && !g.hostUserId);
   cache = [...games, ...pending];
   emit();
+  return true;
 }
 
 function ensureDbHydrated() {
   if (dbHydrated || typeof window === "undefined") return;
   if (dbHydratePromise) return;
   if (Date.now() < retryNotBefore) return;
-  dbHydratePromise = fetchAll()
-    .then(() => {
+  // While the store reads which session this tab holds, the full read waits for it and then goes as that session
+  // (startNewIdentity's `heldSession`).
+  if (heldSessionRead) return;
+  // An earlier load can still be out (an auth change, or retryHostedGames, sends another without waiting for it). Its
+  // answer, if it comes, is used like any other; its failure says nothing about the newer load, so only the newest one
+  // reports one, and not once an earlier one has loaded the store. A load sent as an identity the store has since left
+  // applies nothing (fetchAll), so it does not count as loaded either: startNewIdentity has sent the new identity's.
+  const attempt: Promise<void> = fetchAll()
+    .then((current) => {
+      if (!current) return;
       dbHydrated = true;
       dbLoadedOnce = true;
       setLoadStatus("ready");
@@ -349,14 +417,24 @@ function ensureDbHydrated() {
       }
     })
     .catch(() => {
-      // Keep the local cache, say the load failed, and try again after a pause.
+      if (dbHydratePromise !== attempt) return;
       dbHydratePromise = null;
+      if (dbHydrated) return;
+      // Keep the local cache, say the load failed, and try again after a pause.
       retryNotBefore = Date.now() + RETRY_BACKOFF_MS;
       setLoadStatus("error");
     });
+  dbHydratePromise = attempt;
 }
 
-/** Try the first load again now (a Retry button). */
+/**
+ * Try the first load again now (a Retry button). Called while a load is still out, it sends another: the first answer
+ * to come is used, and the newer read's answer replaces it if it comes after (fetchAll drops an older answer that comes
+ * after a newer one). The pay page's roster count reads the game by id instead (readHostedGame), and calls this only
+ * while the store reports its load failed. That can still be beside a load out: after a failure the next read of the
+ * store sends its own re-load once the pause (RETRY_BACKOFF_MS) has passed, and the status stays 'error' while that is
+ * out, so a Retry then sends a second full read beside it.
+ */
 export function retryHostedGames() {
   if (dbHydrated) return;
   retryNotBefore = 0;
@@ -365,13 +443,38 @@ export function retryHostedGames() {
   ensureDbHydrated();
 }
 
-function ensureRealtime() {
-  if (realtimeAttached || typeof window === "undefined") return;
-  realtimeAttached = true;
+// The hosted_games channel the store listens on: null until the first read of the store opens one, and after the page
+// unloads. Each one is joined as one identity, the one the store read as when it was opened (openChannel), and a change
+// of identity replaces it (rejoinChannel).
+let realtimeChannel: RealtimeChannel | null = null;
+// How many hosted_games channels this tab has opened, for each one's topic (channelTopic).
+let channelsOpened = 0;
+
+/**
+ * A topic no hosted_games channel in this tab has used yet: "hosted_games:all" for the first, "hosted_games:all:2" and
+ * on for the ones rejoinChannel opens. supabase.channel() hands back the channel already in its list for a topic, and a
+ * removed channel stays there until the server acknowledges its leave, so a rejoin under the same topic would get the
+ * dropped channel back (as for the payments panel, freshPaymentsTopic in GamePaymentsPanel). The topic is not an access
+ * control: Row Level Security decides which rows a channel receives, under the token it joined with.
+ */
+function channelTopic(): string {
+  channelsOpened += 1;
+  return channelsOpened === 1 ? "hosted_games:all" : `hosted_games:all:${channelsOpened}`;
+}
+
+/**
+ * Open a hosted_games channel for the identity the store reads as now, bind its changes, and make it the store's
+ * channel. Nothing arrives on it until the function it returns subscribes it. A change or a status that arrives on it
+ * once the store's identity has changed is ignored: the server sent it under the token the channel joined with, which
+ * was the previous identity's (rejoinChannel).
+ */
+function openChannel(): () => void {
+  const joinedAs = identity;
   const channel = supabase
     // Hold SUBSCRIBED until the server is streaming changes, so the catch-up load below runs once they flow.
-    .channel("hosted_games:all", { config: { postgres_changes_options: { wait: true } } })
+    .channel(channelTopic(), { config: { postgres_changes_options: { wait: true } } })
     .on("postgres_changes", { event: "*", schema: "public", table: "hosted_games" }, (payload) => {
+      if (joinedAs !== identity) return;
       const newRow = payload.new as DbRow | null;
       const oldRow = payload.old as DbRow | null;
       const changedId = newRow?.id ?? oldRow?.id;
@@ -394,23 +497,183 @@ function ensureRealtime() {
         else cache = [g, ...cache];
         emit();
       }
-    })
-    .subscribe((status) => {
+    });
+  realtimeChannel = channel;
+  return () => {
+    channel.subscribe((status) => {
+      if (joinedAs !== identity) return;
       // Every join, the first included: changes made before it (since the first load, or while a phone slept or a
       // laptop was closed) were never delivered, so catch up with a load.
       if (status === "SUBSCRIBED") resync();
     });
+  };
+}
 
-  if (typeof window !== "undefined") {
-    window.addEventListener("beforeunload", () => {
-      try {
-        supabase.removeChannel(channel);
-      } catch {
-        /* ignore */
-      }
-    });
+/** Leave the store's channel and take it out of the client's list (removeChannel finishes once the server answers). */
+function dropChannel() {
+  const channel = realtimeChannel;
+  realtimeChannel = null;
+  if (!channel) return;
+  try {
+    void Promise.resolve(supabase.removeChannel(channel)).catch(() => undefined);
+  } catch {
+    /* ignore */
   }
 }
+
+function ensureRealtime() {
+  if (realtimeAttached || typeof window === "undefined") return;
+  realtimeAttached = true;
+  window.addEventListener("beforeunload", dropChannel);
+  // As the identity the page loaded with, the channel joins at once: supabase-js puts that session's token on the
+  // client when it restores it. After a change of identity, it joins as the new session, as rejoinChannel's does.
+  if (identity === 0) openChannel()();
+  else joinAsCurrentSession();
+}
+
+/**
+ * The token the realtime client is to carry for the session supabase-js holds now: the signed-in user's access token,
+ * or the project's publishable key when signed out. It is what supabase-js's own token callback for realtime answers
+ * (`accessToken`, which realtime-js also reads on its heartbeat); null when the client has no such callback, so the
+ * token it holds is all there is. supabase-js 2.116 always sets one.
+ */
+async function realtimeTokenNow(): Promise<string | null> {
+  const read = supabase.realtime?.accessToken;
+  return read ? await read() : null;
+}
+
+// After a failed read of the session's token, the fresh channel tries again after this long, doubling on each failure
+// up to TOKEN_RETRY_MAX_MS, for as long as it is still the store's channel (joinAsCurrentSession).
+const TOKEN_RETRY_MS = 1_000;
+const TOKEN_RETRY_MAX_MS = 30_000;
+
+/**
+ * On a change of identity (startNewIdentity), drop the channel joined as the previous identity and join a fresh one as
+ * the new session (owner decision 2026-11-29, PR #494). Until then a channel stayed joined across identities and
+ * supabase-js moved it to the new token on the auth event, so a change the server sent under the previous token, a
+ * private game of the person who signed out included, could still land after the change. Now nothing that arrives on
+ * the dropped channel applies, however late it arrives (openChannel). Nothing is opened before the first read of the
+ * store: that read opens the store's first channel (ensureRealtime), as the session of the moment.
+ */
+function rejoinChannel() {
+  if (!realtimeAttached) return;
+  dropChannel();
+  joinAsCurrentSession();
+}
+
+/**
+ * Open the store's channel and join it once the realtime client carries the token of the session supabase-js holds
+ * now, so the server sends it what that session may see. supabase-js puts a signed-in user's token on the client
+ * before the store's auth handler runs, but after a sign-out only once its own read of the session answers, and
+ * realtime-js applies only the newest of its reads (setAuth with no token): one that its heartbeat starts meanwhile
+ * drops an older one's answer, and a join sent before the newer one answers carries the old token. So the store reads
+ * the token itself and hands it to the client (setAuth with a token, applied at once), then joins. A read that answers
+ * once a later change of identity, or the page unloading, has dropped the channel hands nothing over and joins nothing:
+ * that change's own read does. The join's SUBSCRIBED catches up with a full read as the new identity (resync).
+ *
+ * It fails closed: when the read fails (or handing the token over throws), the channel does not join, since the client
+ * may still hold the previous identity's token (realtime-js keeps the token it holds when its own read fails, and
+ * supabase-js's read after a sign-out is the same read). It reads again after TOKEN_RETRY_MS, doubling up to
+ * TOKEN_RETRY_MAX_MS, and joins once a read answers, for as long as the channel is still the store's.
+ */
+function joinAsCurrentSession() {
+  const join = openChannel();
+  const channel = realtimeChannel;
+  let failures = 0;
+  const attempt = async () => {
+    // A later change of identity, or the page unloading, dropped this channel before it joined.
+    if (realtimeChannel !== channel) return;
+    // While the store reads which session this tab holds, the token is read once that read has answered, so the join
+    // goes out as that session or a later one (startNewIdentity's `heldSession`).
+    const heldSession = heldSessionRead;
+    if (heldSession) {
+      await heldSession;
+      if (realtimeChannel !== channel) return;
+    }
+    try {
+      const token = await realtimeTokenNow();
+      if (realtimeChannel !== channel) return;
+      if (token) void Promise.resolve(supabase.realtime.setAuth(token)).catch(() => undefined);
+    } catch {
+      const wait = Math.min(TOKEN_RETRY_MAX_MS, TOKEN_RETRY_MS * 2 ** failures);
+      failures += 1;
+      setTimeout(() => void attempt(), wait);
+      return;
+    }
+    join();
+  };
+  void attempt();
+}
+
+/**
+ * The store now reads as someone else (the auth handler below), or is told the signed-in person's state must go
+ * (resetPerUserClientState, before a sign-out or after a switch of account). Every read still out was sent as the
+ * previous identity, so none of them applies: a full read is dropped (fetchAll), a read by id answers no game and
+ * caches nothing (readHostedGame), and a failed delete puts nothing back (deleteHostedGame). With `forgetGames` (the
+ * previous identity was signed in) the games it read are dropped from the cache, the feed and this browser's saved copy
+ * at once, and none counts as read by id any more (useHostedGameJoined); only games hosted on this device that no
+ * account holds yet stay, as a full read keeps them. Nothing else can then write that identity's games back into the
+ * saved copy, also from another tab that a reset in this one cleared it for, nor leave them there if the new read
+ * fails. The store reports loading until the new identity's full read answers (sent at once, or with `heldSession` once
+ * that read has answered). From signed out nothing is dropped: those reads only ever showed the games anyone may list.
+ * The send numbers of rows read by id stay: every read sent from now on is newer than all of them. The realtime channel
+ * is dropped and a fresh one joined as the new session (rejoinChannel): a change that arrives on the old one, also one
+ * the server sent before the change, is ignored, from signed out too.
+ *
+ * With `heldSession` (an auth event named a user this tab may not hold: the auth handler below), the new identity's
+ * full read and the fresh channel's token read wait until that read of the session this tab holds has answered or
+ * failed, so both go out as the session it saw or a later one (whose own auth event the store then sees as a change).
+ * The fresh channel is opened at once, so the page unloading or a later change still drops it before it joins.
+ * Returns the new identity's number.
+ */
+function startNewIdentity(forgetGames: boolean, heldSession?: Promise<unknown>): number {
+  identity += 1;
+  const now = identity;
+  heldSessionRead = null;
+  if (heldSession) {
+    const answered = heldSession.then(
+      () => undefined,
+      () => undefined,
+    );
+    heldSessionRead = answered;
+    // A read that answers after a later change of identity lets nothing go: that change cleared it, or set its own.
+    void answered.then(() => {
+      if (identity !== now) return;
+      heldSessionRead = null;
+      ensureDbHydrated();
+    });
+  }
+  // The previous identity's failed load says nothing about this one's: its pause does not hold this load back.
+  retryNotBefore = 0;
+  dbHydrated = false;
+  dbHydratePromise = null;
+  // Nor does its catch-up still out: the new channel's catch-up goes when it joins, not once that one answers (resync).
+  resyncInFlight = false;
+  resyncAgain = false;
+  if (forgetGames) {
+    loadLocal();
+    cache = cache.filter((g) => !g.hostUserId);
+    dbReadIds.clear();
+    loadStatus = "loading";
+    emit();
+  }
+  rejoinChannel();
+  ensureDbHydrated();
+  return now;
+}
+
+/** The user whose session this tab holds now (auth-js reads it from storage), or null when it holds none. */
+async function readHeldUser(): Promise<string | null> {
+  const { data, error } = await supabase.auth.getSession();
+  if (error) throw error;
+  return data.session?.user?.id ?? null;
+}
+
+// What the auth handler below has seen while it does not know whose session this tab holds: after an event naming a
+// user it may not hold, until its read of the session answers, and for good when that read fails. It is no user id
+// (Supabase's are UUIDs) and not null (signed out), so the next event naming any user, or a sign-out, is a change from
+// it (trackIdentity), and that change forgets the games read meanwhile.
+const HELD_SESSION_UNKNOWN = "held-session-unknown";
 
 // Re-hydrate when auth state changes so newly signed-in users pull DB rows.
 // A SIGNED_IN for the user already loaded (re-emitted whenever any tab opens
@@ -418,14 +681,50 @@ function ensureRealtime() {
 if (typeof window !== "undefined") {
   let seenIdentity: SeenIdentity = undefined;
   supabase.auth.onAuthStateChange((event, session) => {
+    const before = seenIdentity;
     const step = trackIdentity(seenIdentity, event, session);
-    seenIdentity = step.seen;
-    if (step.changed) {
-      dbHydrated = false;
-      dbHydratePromise = null;
-      ensureDbHydrated();
+    // An event whose session names another user than the one seen is a change of identity here, whatever the event.
+    // trackIdentity counts only SIGNED_IN, USER_UPDATED and SIGNED_OUT, but supabase-js moves the realtime client to
+    // the token of a TOKEN_REFRESHED too (SupabaseClient._handleTokenChanged), and reads go out as the session it
+    // holds: setSession with an expired token (a parked guardian session restored to revoke it, or to switch back)
+    // emits only TOKEN_REFRESHED, and another tab's TOKEN_REFRESHED reaches this one also after it signed out. Without
+    // this the channel would stay joined and carry that user's changes into this identity's cache (rejoinChannel).
+    // Such an event, one trackIdentity counts (SIGNED_IN, USER_UPDATED) or not, does not say that this tab holds that
+    // user's session: auth-js passes another tab's events on without storing them (that tab's SIGNED_IN on every page
+    // load and every time it becomes visible again among them), so one that tab sent before this one signed out (or
+    // switched) arrives naming a session this tab no longer holds. So the store does not take the event's user as the
+    // one it reads as: it reads the session this tab holds first, and remembers that user (or signed out) once the
+    // read answers. The new identity's full read and the fresh channel's join go out after that read
+    // (startNewIdentity). Until then, and for good if it fails, it has seen no one (HELD_SESSION_UNKNOWN). Taking the
+    // event's user instead made a later real change to that user no change: no reload and no rejoin on a sign-in, and
+    // the games read meanwhile, another user's private ones included, kept in the cache, the feed and the saved copy.
+    // A real sign-in, in this tab or in another one (the session in storage is the same for every tab), reads that
+    // user, so it still reloads and rejoins, once.
+    const named = session?.user?.id;
+    if (before !== undefined && named !== undefined && named !== before) {
+      seenIdentity = HELD_SESSION_UNKNOWN;
+      let readFor = 0;
+      const heldUser = readHeldUser().then((user) => {
+        if (identity === readFor) seenIdentity = user;
+      });
+      readFor = startNewIdentity(before !== null, heldUser);
+      return;
     }
+    seenIdentity = step.seen;
+    if (!step.changed) return;
+    // Signed in (or not known) to signed out: an event naming another user took the path above. Not the first event
+    // this listener sees (nothing seen yet): supabase-js holds every request until it has restored its session, so the
+    // reads sent before that event went out as whoever it names. A USER_UPDATED for the same user reloads, but the
+    // identity is the same.
+    if (before !== undefined && step.seen !== before) {
+      startNewIdentity(before !== null);
+      return;
+    }
+    dbHydrated = false;
+    dbHydratePromise = null;
+    ensureDbHydrated();
   });
+  onPerUserReset(() => startNewIdentity(true));
 }
 
 // ---------- Public API ----------
@@ -600,8 +899,36 @@ export async function fetchHostedGame(id: string): Promise<Game | null> {
   loadLocal();
   const local = cache.find((g) => g.id === id);
   if (local) return local;
+  return readHostedGame(id);
+}
 
+/**
+ * Read one game's row from the database by id, whatever this browser saved (fetchHostedGame answers from the saved copy
+ * when it holds one), and keep it: from then on useHostedGameJoined answers for it with the database's count. The pay
+ * page's roster count asks for it while the store's full read is out or left the game out (usePayRosterCount): one
+ * row, not every game. The row is kept with this read's send number (readsSent): a full read sent before this read
+ * keeps the row when it answers (keepLaterChanges), and a full read sent after it replaces or removes it.
+ *
+ * The row is not kept when the cache already holds something newer for this game: a realtime change that arrived while
+ * the read was out, a row read by id by a read sent after this one, or a full read sent after this read whose answer is
+ * already applied. It then answers what the cache holds for the game, and null when that is nothing: a realtime change
+ * deleted or hid the game, or the newer read left out a game a full read can list (fullReadCanList). The game is gone
+ * for this viewer, and this older row does not bring it back into the cache, the feed or this browser's saved copy.
+ *
+ * A full read never lists any other row, a hidden game its host or players open by id (the game page's lookup, the pay
+ * page's lookup and roster count), so for such a row a newer full read says nothing, except through a copy of the game
+ * it listed (one not hidden), which is answered. Without one the row is kept as when no newer full read was applied,
+ * over a hidden copy that a read by id sent before this one left. When a read by id sent after this one brought the
+ * game's row and a full read sent after that removed it, the game is answered and nothing is kept: that row's count is
+ * newer than this one's. The realtime rule above holds for it as for any row. Null too when the database shows this
+ * viewer no such game, and when the store's identity changed while the read was out (startNewIdentity): the row was
+ * read as someone else, and nothing of it is kept.
+ */
+export async function readHostedGame(id: string): Promise<Game | null> {
+  loadLocal();
   const since = changeCount;
+  const sentUnder = identity;
+  const sentAt = ++readsSent;
   const { data, error } = await supabase
     .from("hosted_games")
     .select("*")
@@ -610,22 +937,39 @@ export async function fetchHostedGame(id: string): Promise<Game | null> {
     // everyone but its host (and, when only the host hid it, its players).
     .maybeSingle();
   if (error) throw error;
+  if (sentUnder !== identity) return null;
   if (!data) return null;
 
-  const game = rowToGame(data as DbRow);
-  // A realtime change to this game arrived while the read was out: the copy it left is newer than this answer. That
-  // copy is a database row too, so useHostedGameJoined can follow this game from here on.
-  const live = changedSince(game.id, since) ? cache.find((g) => g.id === game.id) : undefined;
-  if (live) {
-    if (!dbReadIds.has(game.id)) {
-      dbReadIds.add(game.id);
-      emit();
+  const row = data as DbRow;
+  const game = rowToGame(row);
+  const live = cache.find((g) => g.id === game.id);
+  const changed = changedSince(game.id, since);
+  const newerRowById = byIdRowSentAfter(game.id, sentAt);
+  // A full read sent after this read is applied. For a row a full read can list, what it left (a copy, or no game) is
+  // newer than this row. It never lists any other row, so for a hidden game it says nothing, except through a copy it
+  // listed (one not hidden): a hidden copy came from a read by id, sent before this one when newerRowById is false.
+  const newerFullRead =
+    sentAt < newestFullReadApplied &&
+    (fullReadCanList(row) || (live !== undefined && !live.hidden));
+  if (changed || newerFullRead || newerRowById) {
+    if (live) {
+      // What the cache holds came from the database too, so useHostedGameJoined can follow this game from here on.
+      if (!dbReadIds.has(game.id)) {
+        dbReadIds.add(game.id);
+        emit();
+      }
+      return live;
     }
-    return live;
+    // No copy: a realtime change removed the game, or a newer read left out a game a full read can list.
+    if (changed || fullReadCanList(row)) return null;
+    // A hidden game whose newer row read by id a full read sent after that read removed (it cannot list the game): the
+    // game is there, but this older row does not put an older count back. The next read by id keeps the game again.
+    return game;
   }
   const exists = cache.some((g) => g.id === game.id);
   cache = exists ? cache.map((g) => (g.id === game.id ? game : g)) : [game, ...cache];
   dbReadIds.add(game.id);
+  byIdRowSentAt.set(game.id, sentAt);
   emit();
   return game;
 }
@@ -738,14 +1082,19 @@ export async function updateHostedGame(
 export async function deleteHostedGame(id: string): Promise<void> {
   loadLocal();
   const prev = cache;
+  const sentUnder = identity;
   cache = cache.filter((g) => g.id !== id);
   emit();
   try {
     const { error } = await supabase.from("hosted_games").delete().eq("id", id);
     if (error) throw error;
   } catch (err) {
-    cache = prev;
-    emit();
+    // The cache as it was belongs to the identity that deleted: after a change of identity it would put that identity's
+    // games back (startNewIdentity), so it is not restored then.
+    if (sentUnder === identity) {
+      cache = prev;
+      emit();
+    }
     throw err;
   }
 }

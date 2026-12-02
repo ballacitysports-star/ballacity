@@ -74,7 +74,7 @@ import { useGameRefundTerms } from "@/hooks/use-game-refund-terms";
 import { useLiveParticipantCount } from "@/lib/game-participants-store";
 
 // joinGame no longer called here — player is added to roster only after host verifies payment.
-import { retryHostedGames, useHostedGames, useHostedGamesStatus } from "@/lib/hosted-games-store";
+import { useHostedGames } from "@/lib/hosted-games-store";
 import { useGameLookup } from "@/hooks/use-game-lookup";
 import { reloadRoster, retryRosterLoad, useIsJoined, useRosterLoadState } from "@/lib/games-store";
 import { hasPaymentIn } from "@/lib/spots-urgency";
@@ -110,6 +110,7 @@ import {
   useGameManualClaimGuardianReady,
   useGamePaymentGuardianReady,
 } from "@/hooks/use-game-payment-guardian-ready";
+import { usePayRosterCount } from "@/hooks/use-pay-roster-count";
 import { z } from "zod";
 
 // Local YYYY-MM-DD for a Date, avoiding UTC shift from toISOString().
@@ -285,14 +286,11 @@ function PayPage() {
   const maxPlayers = game?.maxPlayers ?? 0;
   // The roster count a full-game block rests on (payment_claim_block's GAME_FULL): the store's live count, which
   // answers once the store has loaded from the database, or once the by-id lookup (fetchHostedGame) has read this
-  // game from it. Only this browser's saved copy waits for the store's first load: fail closed.
-  const hostedGamesStatus = useHostedGamesStatus();
-  const rosterCount: CheckState<number> =
-    liveCount !== undefined
-      ? { state: "ready", value: liveCount }
-      : hostedGamesStatus === "error"
-        ? { state: "error" }
-        : { state: "loading" };
+  // game from it. Only this browser's saved copy waits for more: fail closed. While it waits the page reads this game's
+  // row by id, and it waits as long as for its other entry reads (ROSTER_COUNT_DEADLINE_MS), then shows the Retry; a
+  // count that comes later is used (usePayRosterCount).
+  const rosterRead = usePayRosterCount({ gameId, liveCount, needed: hasGame && !!userId });
+  const rosterCount: CheckState<number> = rosterRead.count;
   const rosterCheck: CheckState<{ count: number; maxPlayers: number }> =
     rosterCount.state === "ready"
       ? { state: "ready", value: { count: rosterCount.value, maxPlayers } }
@@ -839,12 +837,15 @@ function PayPage() {
   };
   const retryEntryChecks = () => {
     if (childQuery.isError) void childQuery.refetch();
-    if (guardianQuery.isError) void guardianQuery.refetch();
-    if (manualClaimQuery.isError) void manualClaimQuery.refetch();
+    // A guardian check that failed or ran past its deadline: a new request (one still out is cancelled first).
+    if (guardianQuery.isError) guardianQuery.refetch();
+    if (manualClaimQuery.isError) manualClaimQuery.refetch();
     if (lookupFor?.req === "error" || lookupFor?.subs === "error") setViewerAttempt((n) => n + 1);
     if (rosterLoad === "error") retryRosterLoad();
     if (myAge.error) myAge.retry();
-    if (rosterCount.state === "error") retryHostedGames();
+    // The count's reads failed or ran past the deadline: read the game's row again (and the store while it reports its
+    // load failed) and wait anew.
+    if (rosterCount.state === "error") rosterRead.retry();
   };
 
   if (loading || (!game && !lookupTimedOut)) {
