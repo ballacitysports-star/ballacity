@@ -689,16 +689,19 @@ if (typeof window !== "undefined") {
     // holds: setSession with an expired token (a parked guardian session restored to revoke it, or to switch back)
     // emits only TOKEN_REFRESHED, and another tab's TOKEN_REFRESHED reaches this one also after it signed out. Without
     // this the channel would stay joined and carry that user's changes into this identity's cache (rejoinChannel).
-    // Such an event does not say that this tab holds that user's session: auth-js passes another tab's events on
-    // without storing them, so one that tab stored before this one signed out (or switched) arrives naming a session
-    // this tab no longer holds. So the store does not take the event's user as the one it reads as: it reads the
-    // session this tab holds first, and remembers that user (or signed out) once the read answers. The new identity's
-    // full read and the fresh channel's join go out after that read (startNewIdentity). Until then, and for good if it
-    // fails, it has seen no one (HELD_SESSION_UNKNOWN). Taking the event's user instead made a later real change to
-    // that user no change: no reload and no rejoin on a sign-in, and the games read meanwhile, another user's
-    // private ones included, kept in the cache, the feed and the saved copy.
+    // Such an event, one trackIdentity counts (SIGNED_IN, USER_UPDATED) or not, does not say that this tab holds that
+    // user's session: auth-js passes another tab's events on without storing them (that tab's SIGNED_IN on every page
+    // load and every time it becomes visible again among them), so one that tab sent before this one signed out (or
+    // switched) arrives naming a session this tab no longer holds. So the store does not take the event's user as the
+    // one it reads as: it reads the session this tab holds first, and remembers that user (or signed out) once the
+    // read answers. The new identity's full read and the fresh channel's join go out after that read
+    // (startNewIdentity). Until then, and for good if it fails, it has seen no one (HELD_SESSION_UNKNOWN). Taking the
+    // event's user instead made a later real change to that user no change: no reload and no rejoin on a sign-in, and
+    // the games read meanwhile, another user's private ones included, kept in the cache, the feed and the saved copy.
+    // A real sign-in, in this tab or in another one (the session in storage is the same for every tab), reads that
+    // user, so it still reloads and rejoins, once.
     const named = session?.user?.id;
-    if (!step.changed && before !== undefined && named !== undefined && named !== before) {
+    if (before !== undefined && named !== undefined && named !== before) {
       seenIdentity = HELD_SESSION_UNKNOWN;
       let readFor = 0;
       const heldUser = readHeldUser().then((user) => {
@@ -709,9 +712,10 @@ if (typeof window !== "undefined") {
     }
     seenIdentity = step.seen;
     if (!step.changed) return;
-    // Another user id, or signed in to signed out or back. Not the first event this listener sees (nothing seen yet):
-    // supabase-js holds every request until it has restored its session, so the reads sent before that event went out
-    // as whoever it names. A USER_UPDATED for the same user reloads, but the identity is the same.
+    // Signed in (or not known) to signed out: an event naming another user took the path above. Not the first event
+    // this listener sees (nothing seen yet): supabase-js holds every request until it has restored its session, so the
+    // reads sent before that event went out as whoever it names. A USER_UPDATED for the same user reloads, but the
+    // identity is the same.
     if (before !== undefined && step.seen !== before) {
       startNewIdentity(before !== null);
       return;

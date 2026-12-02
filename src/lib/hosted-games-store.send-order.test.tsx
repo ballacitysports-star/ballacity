@@ -22,6 +22,8 @@ const h = vi.hoisted(() => ({
   onChange: null as null | ((payload: unknown) => void),
   onStatus: null as null | ((status: string) => void),
   onAuth: null as null | ((event: string, session: unknown) => void),
+  /** The session in storage, which auth-js's getSession answers: each event here is this tab's, stored before it. */
+  session: null as unknown,
 }));
 
 vi.mock("@/hooks/use-media-url", () => ({ clearMediaUrlCache: () => undefined }));
@@ -56,9 +58,13 @@ vi.mock("@/integrations/supabase/client", () => {
       removeChannel: () => undefined,
       auth: {
         onAuthStateChange: (cb: (event: string, session: unknown) => void) => {
-          h.onAuth = cb;
+          h.onAuth = (event, session) => {
+            h.session = event === "SIGNED_OUT" ? null : session;
+            cb(event, session);
+          };
           return { data: { subscription: { unsubscribe() {} } } };
         },
+        getSession: async () => ({ data: { session: h.session }, error: null }),
       },
     },
   };
@@ -166,6 +172,7 @@ beforeEach(() => {
   h.onChange = null;
   h.onStatus = null;
   h.onAuth = null;
+  h.session = null;
   localStorage.clear();
 });
 
