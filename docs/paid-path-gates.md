@@ -151,7 +151,8 @@ permanently, when it errored.
 
 **Bounded waits (2026-11-28, branch claude/pay-checks-deadline).** A read that never answers is `check_failed`, not
 `checking` for good. The viewer's request and payments, the host's payment settings and methods and the PayPal config
-already stopped waiting at 6 s each, per read; the guardian checks (`GUARDIAN_CHECK_DEADLINE_MS`,
+already stopped waiting at 6 s each, per read (since 2026-12-02 none of them drops a later answer: "Late answers"
+below); the guardian checks (`GUARDIAN_CHECK_DEADLINE_MS`,
 src/hooks/use-game-payment-guardian-ready.ts, through `useWaitDeadline`) and the roster count
 (`ROSTER_COUNT_DEADLINE_MS` and `rosterCountState`, src/lib/pay-entry-gate.ts, through `usePayRosterCount`,
 src/hooks/use-pay-roster-count.ts) now do too, at the same 6 s per request. Each of these is a small read keyed by the
@@ -297,6 +298,31 @@ first: an answer never replaces what a read sent after it has already put in the
   makes them reload as B (every read goes out as the session in storage) while remembering A, so a real sign-in as A
   afterwards is no change there: `org-store` keeps what it read as B, and the root query cache is not invalidated,
   until their next counted change. This is the sequence review round 3 fixed for the hosted games store.
+
+**Late answers (2026-12-02, branch claude/pay-entry-late-answers).** The deadlines above say when the page shows its
+Retry, not when it stops listening. Every entry read now keeps its answer however late it comes, as the guardian checks,
+the roster count and the PayPal config already did:
+
+- The host's payment settings, the public join policy and the host's methods (`loadPayEntry`,
+  src/lib/pay-entry-reads.ts) are still read one after the other with 6 s each (`PAY_ENTRY_READ_DEADLINE_MS`). Past a
+  read's deadline the page shows "Couldn't reach the payment service." with Retry, as before, but the read goes on:
+  when it answers, the next one is sent, and when all have answered the card gives way to what they loaded. Before,
+  each read raced a 6 s timer and its answer was dropped, so a slow but working backend left the card up until Retry
+  was tapped. A failed read is still the card, and nothing more comes; a failed join-policy read is never "no approval
+  needed". Retry, another game, a change of host or viewer, or leaving the page drops the reads still out.
+- The payment terms (fee, deadline and accepted apps by name, for a viewer who cannot read the settings row) have no
+  deadline any more: they were dropped after 4 s, and now show whenever they come. Off the critical path as before:
+  never awaited, never a Retry, a failed read is no terms.
+- The viewer's own payments and join request (`readPastDeadline`) count as failed at 6 s, the "We couldn't check…"
+  card, as before; an answer that comes later is applied (unless a newer read already was) and marks the lookup ready,
+  as a later poll's answer already did. The removal read's late answer is used too, so a removed player's late "yes"
+  now shows the removed card; until it answers the page keeps what it had (not removed, on a first read), where a
+  timeout used to count as not removed.
+- The lookup of the game by id (`useGameLookup`, 8 s) renders "Game not found." at its timeout as before, and now
+  draws the game if the lookup finds it later.
+
+No gate changes: every gate in this document decides on the same answers as before, and the page only stops dropping
+the ones that come late.
 
 **The viewer's flow state (round 4).** `holdsPlace` (useIsJoined), `paymentIn` (their submissions) and `approved`
 (their request) only ever lift a block (a unit test checks this over every join state, participation and guardian

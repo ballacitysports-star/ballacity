@@ -37,7 +37,7 @@ const HOSTED_GAME_TITLE = "E2E Hosted Paid Game";
 /**
  * How long "Host hasn't set up payment yet" may take once the pay screen is drawn, in the test
  * whose viewer lookups (the viewer's payments and join request) hang. The page gives those lookups
- * 6 s (withTimeout in the pay route's viewer-lookup effect, src/routes/games.$gameId.pay.tsx),
+ * 6 s (readPastDeadline in the pay route's viewer-lookup effect, src/routes/games.$gameId.pay.tsx),
  * starting just after the render that draws the screen. A page that held the payment options until
  * they gave up would draw the empty state at least 5 s into this wait (which starts up to a second
  * after the screen is drawn: a pending expect re-checks at most once a second), so it fails here.

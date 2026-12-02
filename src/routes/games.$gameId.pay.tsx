@@ -111,7 +111,21 @@ import {
   useGamePaymentGuardianReady,
 } from "@/hooks/use-game-payment-guardian-ready";
 import { usePayRosterCount } from "@/hooks/use-pay-roster-count";
+import {
+  loadPayEntry,
+  PAY_ENTRY_READ_DEADLINE_MS,
+  readPastDeadline,
+  type PayEntryReads,
+} from "@/lib/pay-entry-reads";
 import { z } from "zod";
+
+// The entry reads loadPayEntry makes (src/lib/pay-entry-reads.ts).
+const PAY_ENTRY_READS: PayEntryReads = {
+  settings: getGamePaymentSettings,
+  policy: getGameJoinPolicy,
+  terms: getGamePaymentTerms,
+  methods: listPaymentMethodsForHost,
+};
 
 // Local YYYY-MM-DD for a Date, avoiding UTC shift from toISOString().
 function toLocalDateInputValue(d: Date) {
@@ -462,7 +476,7 @@ function PayPage() {
 
   useEffect(() => {
     if (!hasGame) return;
-    let cancelled = false;
+    const controller = new AbortController();
     setFetching(true);
     setFetchTimedOut(false);
     setSettings(null);
@@ -471,67 +485,42 @@ function PayPage() {
     setMethodsHeld(false);
     setMethods([]);
     setPicked(null);
-    const withTimeout = <T,>(p: Promise<T>, label: string, ms = 6000): Promise<T> =>
-      Promise.race([
-        p,
-        new Promise<T>((_, reject) =>
-          window.setTimeout(() => reject(new Error(`[pay] ${label} timed out after ${ms}ms`)), ms),
-        ),
-      ]);
-    (async () => {
-      try {
-        const s = await withTimeout(getGamePaymentSettings(gameId), "getGamePaymentSettings");
-        if (cancelled) return;
-        // RLS hides the row from a viewer who is not yet the payee, an approved requester, a payer or a participant:
-        // ask the public join policy for that viewer (a failure is the Retry below, never "no approval needed").
-        const policy = s ? null : await withTimeout(getGameJoinPolicy(gameId), "getGameJoinPolicy");
-        // The payment terms they may read (fee, deadline, accepted apps by name) are best effort and OFF the critical
-        // path: the page renders with what it showed before, and the terms appear when (and if) the read answers. A
-        // read that fails (the function not there yet, an error, a timeout) is no terms: never a Retry, never an
-        // error on screen, never a wait on "Loading payment options...". payTermsView decides whether they are shown.
-        if (!s && !cancelled) {
-          withTimeout(getGamePaymentTerms(gameId), "getGamePaymentTerms", 4000)
-            .then((t) => {
-              if (!cancelled) setTerms(t);
-            })
-            .catch(() => {});
-        }
-        if (cancelled) return;
-        const nextSetup = paySetupFrom({ settings: s, policy, gameHostId });
-        const held = payMethodsHeldForApproval({
-          setup: nextSetup,
-          approved: approvedRef.current,
-        });
-        const all =
-          nextSetup && !held
-            ? await withTimeout(
-                listPaymentMethodsForHost(nextSetup.hostId, gameId),
-                "listPaymentMethodsForHost",
-              )
-            : [];
-        if (cancelled) return;
-        setSettings(s);
-        setSetup(nextSetup);
-        setMethodsHeld(held);
-        setMethods(all);
-
-        // Payment settings + host payment methods are the critical path for
-        // rendering the pay UI. The viewer's own request and payments load
-        // beside them (below) and never blank the screen or show the
-        // payment-service retry; only a block they could lift waits for them.
-        if (!cancelled) setFetching(false);
-      } catch (e: any) {
-        if (cancelled) return;
-        const msg: string = e?.message ?? String(e);
+    // Payment settings + host payment methods are the critical path for rendering the pay UI (loadPayEntry, which also
+    // reads the public join policy for a viewer who cannot read the settings row, and the payment terms best effort).
+    // The viewer's own request and payments load beside them (below) and never blank the screen or show the
+    // payment-service retry; only a block they could lift waits for them.
+    void loadPayEntry({
+      gameId,
+      gameHostId,
+      approved: () => approvedRef.current,
+      reads: PAY_ENTRY_READS,
+      signal: controller.signal,
+      // Past its deadline a read is not given up: the Retry shows, and a late answer still loads the page.
+      onStalled: (read) => {
+        console.warn(
+          `[pay] ${read} read still out after ${PAY_ENTRY_READ_DEADLINE_MS}ms (a later answer is still used)`,
+        );
+        setFetchTimedOut(true);
+        setFetching(false);
+      },
+      onTerms: setTerms,
+      onLoaded: (loaded) => {
+        setSettings(loaded.settings);
+        setSetup(loaded.setup);
+        setMethodsHeld(loaded.held);
+        setMethods(loaded.methods);
+        // An answer that came after the deadline takes the Retry away.
+        setFetchTimedOut(false);
+        setFetching(false);
+      },
+      onFailed: (e) => {
+        const msg = e instanceof Error ? e.message : String(e);
         console.warn(`[pay] fetch failed: ${msg}`);
         setFetchTimedOut(true);
-      } finally {
-        if (!cancelled) setFetching(false);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
+        setFetching(false);
+      },
+    });
+    return () => controller.abort();
   }, [hasGame, gameId, gameHostId, userId, fetchAttempt]);
   // The host approved a viewer whose methods were held back: read the settings (now theirs to read) and the methods.
   // Until that read is in, the options count as loading (optionsFetching), never as "Host hasn't set up payment yet".
@@ -558,51 +547,51 @@ function PayPage() {
       // Back on a viewer seen before, the request counts as unread again (it was just cleared above).
       reqAnsweredForRef.current = null;
     }
-    let cancelled = false;
-    const withTimeout = <T,>(p: Promise<T>, label: string): Promise<T> =>
-      Promise.race([
-        p,
-        new Promise<T>((_, reject) =>
-          window.setTimeout(() => reject(new Error(`[pay] ${label} timed out after 6s`)), 6000),
-        ),
-      ]);
+    const controller = new AbortController();
+    const { signal } = controller;
     const subsReadNo = ++subsReadOrder.current.sent;
     const reqReadNo = ++reqReadOrder.current.sent;
-    void (async () => {
-      const [subsResult, reqResult, removedResult] = await Promise.allSettled([
-        withTimeout(listMySubmissionsForGame(gameId), "listMySubmissionsForGame"),
-        withTimeout(getMyJoinRequest(gameId), "getMyJoinRequest"),
-        // Best effort, never rejects: a missing table or a failed read counts as not removed (the database refuses a
-        // removed player's claim and PayPal checkout either way).
-        withTimeout(getMyGameRemoval(gameId), "getMyGameRemoval"),
-      ]);
-      if (cancelled) return;
-      setMyRemoved(removedResult.status === "fulfilled" && removedResult.value);
-      // An answer is skipped when a read sent after this lookup has already been applied: it is newer, and the lookup
-      // is marked ready by it.
-      if (subsResult.status === "fulfilled") {
+    // Each lookup has PAY_ENTRY_READ_DEADLINE_MS. Past it the payments or request lookup counts as failed (markLookup:
+    // the "We couldn't check…" card with Retry), but it is not given up: an answer that comes later is applied and
+    // marks the lookup ready, as a later poll's would. An answer is skipped when a read sent after this lookup has
+    // already been applied: it is newer, and the lookup is marked ready by it.
+    readPastDeadline(listMySubmissionsForGame(gameId), {
+      signal,
+      onAnswer: (subs) => {
         if (claimNewestRead(subsReadOrder.current, subsReadNo)) {
-          setMySubs(subsResult.value);
+          setMySubs(subs);
           markLookup(key, "subs", true);
         }
-      } else {
-        console.warn(`[pay] submissions lookup failed: ${subsResult.reason}`);
+      },
+      onFailure: (why) => {
+        console.warn(`[pay] submissions lookup failed: ${why}`);
         markLookup(key, "subs", false);
-      }
-      reqAnsweredForRef.current = key;
-      if (reqResult.status === "fulfilled") {
+      },
+    });
+    readPastDeadline(getMyJoinRequest(gameId), {
+      signal,
+      onAnswer: (req) => {
+        reqAnsweredForRef.current = key;
         if (claimNewestRead(reqReadOrder.current, reqReadNo)) {
-          setMyReq(reqResult.value);
+          setMyReq(req);
           markLookup(key, "req", true);
         }
-      } else {
-        console.warn(`[pay] join-request lookup failed: ${reqResult.reason}`);
+      },
+      onFailure: (why) => {
+        reqAnsweredForRef.current = key;
+        console.warn(`[pay] join-request lookup failed: ${why}`);
         markLookup(key, "req", false);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
+      },
+    });
+    // Best effort, never rejects: a missing table or a failed read counts as not removed (the database refuses a
+    // removed player's claim and PayPal checkout either way). One that comes after its deadline is still used; until
+    // it answers, the page keeps what it had (not removed, for a viewer it has not read yet).
+    readPastDeadline(getMyGameRemoval(gameId), {
+      signal,
+      onAnswer: setMyRemoved,
+      onFailure: () => {},
+    });
+    return () => controller.abort();
   }, [hasGame, gameId, userId, fetchAttempt, viewerAttempt, markLookup]);
 
   useEffect(() => {

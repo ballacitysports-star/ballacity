@@ -7,18 +7,22 @@ import { describe, expect, it } from "vitest";
  * large to render here (the e2e spec pay-terms-before-approval.spec.ts drives them against the real database).
  */
 const pay = readFileSync("src/routes/games.$gameId.pay.tsx", "utf8");
+// The pay page's entry reads (loadPayEntry); their behavior is tested in pay-entry-reads.test.ts.
+const entryReads = readFileSync("src/lib/pay-entry-reads.ts", "utf8");
 const game = readFileSync("src/routes/games.$gameId.index.tsx", "utf8");
 const payments = readFileSync("src/lib/payments.ts", "utf8");
 
 describe("pay page", () => {
   it("reads the terms only for a viewer who cannot read the settings row, and never as a Retry", () => {
-    expect(pay).toContain("getGamePaymentTerms(gameId)");
-    // Skipped when the settings row came back; a failed or slow read is no terms, not a thrown error, and it is not
-    // awaited: the page does not wait on it.
-    expect(pay).toMatch(
-      /if \(!s && !cancelled\) \{\s*withTimeout\(getGamePaymentTerms\(gameId\), "getGamePaymentTerms", 4000\)/,
+    expect(pay).toContain("terms: getGamePaymentTerms,");
+    expect(pay).toContain("reads: PAY_ENTRY_READS,");
+    expect(pay).toContain("onTerms: setTerms,");
+    // Skipped when the settings row came back; a failed read is no terms, not a thrown error, and it is not awaited:
+    // the page does not wait on it (pay-entry-reads.test.ts drives each case).
+    expect(entryReads).toMatch(
+      /if \(!settings\) \{\s*reads\.terms\(gameId\)\.then\(\s*\(terms\) => \{\s*if \(!signal\.aborted\) input\.onTerms\(terms\);\s*\},\s*\(\) => \{\},\s*\);/,
     );
-    expect(pay).toMatch(/\.catch\(\(\) => \{\}\);/);
+    expect(entryReads).not.toMatch(/await[^;]*reads\.terms/);
     expect(pay).not.toMatch(/await[^;]*getGamePaymentTerms/);
     expect(pay).not.toMatch(/Promise\.all\(\[[^\]]*getGamePaymentTerms/);
   });
@@ -47,8 +51,14 @@ describe("pay page", () => {
   });
 
   it("does not fetch the host's methods any earlier than before", () => {
-    expect(pay).toContain("payMethodsHeldForApproval({");
-    expect(pay).toContain("listPaymentMethodsForHost(nextSetup.hostId, gameId)");
+    expect(pay).toContain("methods: listPaymentMethodsForHost,");
+    expect(pay).toContain("approved: () => approvedRef.current,");
+    expect(entryReads).toContain(
+      "const held = payMethodsHeldForApproval({ setup, approved: input.approved() });",
+    );
+    expect(entryReads).toContain(
+      "setup && !held ? await waitFor(reads.methods(setup.hostId, gameId)",
+    );
   });
 });
 
