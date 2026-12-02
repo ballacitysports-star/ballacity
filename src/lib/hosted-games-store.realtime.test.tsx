@@ -201,4 +201,107 @@ describe("hosted games store: a read that was out when a realtime change arrived
     act(() => h.onChange!(update(row("g1", 5))));
     expect(hook.result.current.g1).toBe(5);
   });
+
+  const savedIds = () =>
+    (JSON.parse(localStorage.getItem("openrun.hostedGames.v1") ?? "[]") as { id: string }[]).map(
+      (g) => g.id,
+    );
+
+  it.each([
+    ["hidden", update(row("g1", 5, { hidden_at: "2030-01-01T00:00:00.000Z" }))],
+    ["deleted", { eventType: "DELETE", new: null, old: { id: "g1" } }],
+  ])(
+    "a read by id does not bring back a game %s while it was out",
+    async (_kind, removal: unknown) => {
+      // A returning player's cold pay page: the saved copy is shown, the full read is out, and the roster count reads
+      // the game by id. The game is hidden or deleted meanwhile, and the read answers from before that.
+      localStorage.setItem(
+        "openrun.hostedGames.v1",
+        JSON.stringify([{ id: "g1", hostUserId: "host-1", title: "Game g1", joined: 5 }]),
+      );
+      const store = await load();
+      const hook = renderHook(() => ({
+        games: store.useHostedGames(),
+        g1: store.useHostedGameJoined("g1"),
+      }));
+      await waitFor(() => expect(h.listReads).toHaveLength(1));
+      let read!: Promise<unknown>;
+      act(() => {
+        read = store.readHostedGame("g1");
+      });
+      await waitFor(() => expect(h.byIdReads).toHaveLength(1));
+      act(() => h.onChange!(removal));
+      expect(hook.result.current.games).toEqual([]);
+      await act(async () => {
+        h.byIdReads[0]!.resolve({ data: row("g1", 5), error: null });
+        await expect(read).resolves.toBeNull();
+      });
+      expect(hook.result.current.games).toEqual([]);
+      expect(hook.result.current.g1).toBeUndefined();
+      expect(store.getHostedGame("g1")).toBeUndefined();
+      expect(savedIds()).toEqual([]);
+      // Nor does the full read sent before the change, when it answers from before it too.
+      await act(async () => h.listReads[0]!.resolve({ data: [row("g1", 5)], error: null }));
+      expect(hook.result.current.games).toEqual([]);
+      expect(savedIds()).toEqual([]);
+    },
+  );
+
+  it("a read by id that answered no game does not count as a read of it", async () => {
+    // The game comes back later through a change only (a moderator unhides it while the full read is still out): like
+    // any game the store holds only from a change, its count waits for a read, and is not taken from the stale answer.
+    const store = await load();
+    const hook = renderHook(() => ({
+      games: store.useHostedGames(),
+      g1: store.useHostedGameJoined("g1"),
+    }));
+    await waitFor(() => expect(h.listReads).toHaveLength(1));
+    let read!: Promise<unknown>;
+    act(() => {
+      read = store.readHostedGame("g1");
+    });
+    await waitFor(() => expect(h.byIdReads).toHaveLength(1));
+    act(() => h.onChange!(update(row("g1", 5, { hidden_at: "2030-01-01T00:00:00.000Z" }))));
+    await act(async () => {
+      h.byIdReads[0]!.resolve({ data: row("g1", 5), error: null });
+      await expect(read).resolves.toBeNull();
+    });
+    act(() => h.onChange!(update(row("g1", 6))));
+    expect(hook.result.current.games.map((g) => g.id)).toEqual(["g1"]);
+    expect(hook.result.current.g1).toBeUndefined();
+  });
+
+  it("the game page's lookup by id answers no game for one deleted while it was out", async () => {
+    const store = await load();
+    const hook = renderHook(() => ({ games: store.useHostedGames() }));
+    await waitFor(() => expect(h.listReads).toHaveLength(1));
+    const lookup = store.fetchHostedGame("g1");
+    await waitFor(() => expect(h.byIdReads).toHaveLength(1));
+    act(() => h.onChange!({ eventType: "DELETE", new: null, old: { id: "g1" } }));
+    await act(async () => h.byIdReads[0]!.resolve({ data: row("g1", 3), error: null }));
+    await expect(lookup).resolves.toBeNull();
+    expect(hook.result.current.games).toEqual([]);
+    expect(savedIds()).toEqual([]);
+  });
+
+  it("a read by id sent after a game was hidden still answers with its row", async () => {
+    // Only a change that arrived while the read was out makes its answer older; the hidden row a host or player may
+    // still read is kept.
+    const { store, hook } = await started([row("g1", 3)]);
+    act(() => h.onChange!(update(row("g1", 3, { hidden_at: "2030-01-01T00:00:00.000Z" }))));
+    expect(hook.result.current.games).toEqual([]);
+    let read!: Promise<unknown>;
+    act(() => {
+      read = store.readHostedGame("g1");
+    });
+    await waitFor(() => expect(h.byIdReads).toHaveLength(1));
+    await act(async () => {
+      h.byIdReads[0]!.resolve({
+        data: row("g1", 3, { hidden_at: "2030-01-01T00:00:00.000Z" }),
+        error: null,
+      });
+      await expect(read).resolves.toMatchObject({ id: "g1", hidden: true });
+    });
+    expect(hook.result.current.g1).toBe(3);
+  });
 });

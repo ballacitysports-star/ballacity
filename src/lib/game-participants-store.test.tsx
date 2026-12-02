@@ -320,11 +320,12 @@ describe("useLiveParticipantCount", () => {
     expect(db.queries.filter((q) => q === "hosted_games:by-id").length).toBe(byIdReads);
     expect(view.getByTestId("g-local").textContent).toBe("fallback");
 
-    // The full load answers for both.
+    // The full load answers for the saved game. It went out before g-z was read by id, so it may have been answered
+    // from before that read: g-z keeps the count its read by id brought (keepLaterChanges).
     db.hold = null;
     release();
     await settle();
-    expect(view.getByTestId("g-z").textContent).toBe("8");
+    expect(view.getByTestId("g-z").textContent).toBe("7");
     expect(view.getByTestId("g-local").textContent).toBe("4");
     db.byId = null;
     view.unmount();
