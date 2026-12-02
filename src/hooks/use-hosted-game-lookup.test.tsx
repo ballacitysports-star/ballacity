@@ -71,21 +71,26 @@ describe("useHostedGameLookup", () => {
     expect(result.current).toEqual({ remoteGame: GAME, lookupComplete: true, retrying: false });
   });
 
-  it("gives up on a hung lookup at its deadline and asks again", async () => {
+  it("asks again alongside a hung lookup at its deadline, and says it is retrying", async () => {
+    let resolveSecond!: (g: unknown) => void;
     const fetchGame = vi
       .fn()
       .mockReturnValueOnce(new Promise(() => {}))
-      .mockResolvedValueOnce(GAME);
+      .mockReturnValueOnce(new Promise((r) => (resolveSecond = r)));
     const { result } = renderHook(() => useHostedGameLookup("g1", false, fetchGame));
-    const signal = fetchGame.mock.calls[0]![1] as AbortSignal;
+    const firstSignal = fetchGame.mock.calls[0]![1] as AbortSignal;
     await advance(READ_TRY_FIRST_DEADLINE_MS - 1);
     expect(result.current).toEqual(LOADING);
+    expect(fetchGame).toHaveBeenCalledTimes(1);
     await advance(1);
-    expect(signal.aborted).toBe(true);
-    expect(result.current).toEqual(RETRYING);
-    await advance(READ_RETRY_FIRST_MS);
+    // A second lookup is out beside the hung one (which is kept), and the page says it is trying again.
     expect(fetchGame).toHaveBeenCalledTimes(2);
+    expect(firstSignal.aborted).toBe(false);
+    expect(result.current).toEqual(RETRYING);
+    await act(async () => resolveSecond(GAME));
     expect(result.current).toEqual({ remoteGame: GAME, lookupComplete: true, retrying: false });
+    // The hung one is no longer wanted once the second answered.
+    expect(firstSignal.aborted).toBe(true);
   });
 
   it("never waits longer than the longest pause between tries", async () => {

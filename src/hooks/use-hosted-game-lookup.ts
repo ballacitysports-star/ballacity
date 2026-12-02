@@ -8,7 +8,7 @@ export type HostedGameLookup = {
   remoteGame: Game | null;
   /** True once the page holds the game or the lookup has answered for this game, found or not. */
   lookupComplete: boolean;
-  /** True while the lookup is incomplete and at least one try has failed (it is being tried again). */
+  /** True while the lookup is incomplete and a try has failed or reached its deadline (it is being tried again). */
   retrying: boolean;
 };
 

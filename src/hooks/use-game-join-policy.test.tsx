@@ -102,43 +102,40 @@ describe("useGameJoinPolicy", () => {
     expect(JOIN_POLICY_MAX_RETRY_MS).toBe(30_000);
   });
 
-  it("cancels a try that has not answered by its deadline, and tries again", async () => {
+  it("starts another try alongside one that has not answered by its deadline, and takes the first answer", async () => {
     const first = pendingRead();
-    getPolicy.mockReturnValueOnce(first.promise).mockResolvedValueOnce({ requires_approval: true });
+    const second = pendingRead();
+    getPolicy.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
     const { result } = renderHook(() => useGameJoinPolicy("g1", null));
-    const signal = getPolicy.mock.calls[0]![1] as AbortSignal;
+    const firstSignal = getPolicy.mock.calls[0]![1] as AbortSignal;
     await advance(JOIN_POLICY_TRY_DEADLINE_MS - 1);
-    expect(signal.aborted).toBe(false);
+    expect(getPolicy).toHaveBeenCalledTimes(1);
     await advance(1);
-    expect(signal.aborted).toBe(true);
-    // The real read rejects once its signal aborts.
-    await act(async () => first.reject(new Error("AbortError")));
-    await advance(JOIN_POLICY_FIRST_RETRY_MS);
+    // The slow first try is kept; a second one is out beside it.
     expect(getPolicy).toHaveBeenCalledTimes(2);
+    expect(firstSignal.aborted).toBe(false);
+    expect(result.current).toEqual(UNKNOWN);
+    await act(async () => second.resolve({ requires_approval: true }));
     expect(result.current).toEqual({ requiresApproval: true, known: true });
+    // Once one answered, the other is no longer wanted.
+    expect(firstSignal.aborted).toBe(true);
   });
 
-  it("still becomes known when every try is slower than the first deadline (each deadline is longer)", async () => {
-    // Every try answers 1 ms after the first deadline, unless its own signal was aborted before then.
-    getPolicy.mockImplementation(
-      (_id: string, signal: AbortSignal) =>
-        new Promise((resolve, reject) => {
-          const t = setTimeout(
-            () => resolve({ requires_approval: false }),
-            JOIN_POLICY_TRY_DEADLINE_MS + 1,
-          );
-          signal.addEventListener("abort", () => {
-            clearTimeout(t);
-            reject(new Error("AbortError"));
-          });
-        }),
-    );
+  it("uses a slow first answer that comes after its deadline (another try is out beside it)", async () => {
+    const first = pendingRead();
+    const second = pendingRead();
+    getPolicy.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
     const { result } = renderHook(() => useGameJoinPolicy("g1", null));
-    await advance(JOIN_POLICY_TRY_DEADLINE_MS);
-    expect(result.current).toEqual(UNKNOWN);
-    // The second try starts after the first pause, with twice the deadline, and answers.
-    await advance(JOIN_POLICY_FIRST_RETRY_MS + JOIN_POLICY_TRY_DEADLINE_MS + 1);
+    const firstSignal = getPolicy.mock.calls[0]![1] as AbortSignal;
+    await advance(JOIN_POLICY_TRY_DEADLINE_MS + 1);
     expect(getPolicy).toHaveBeenCalledTimes(2);
+    expect(firstSignal.aborted).toBe(false);
+    // The first try answers after its deadline, while the second is still out: its answer is the one used.
+    await act(async () => first.resolve({ requires_approval: false }));
+    expect(result.current).toEqual({ requiresApproval: false, known: true });
+    const secondSignal = getPolicy.mock.calls[1]![1] as AbortSignal;
+    expect(secondSignal.aborted).toBe(true);
+    await act(async () => second.resolve({ requires_approval: true }));
     expect(result.current).toEqual({ requiresApproval: false, known: true });
   });
 
