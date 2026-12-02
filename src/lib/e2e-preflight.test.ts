@@ -792,6 +792,7 @@ describe("repository hardening: checkout credentials, ownership, pinning", () =>
       "/.github/ci-redact-lib.mjs",
       "/playwright.config.ts",
       "/e2e/global-setup.ts",
+      "/e2e/helpers/server-fn-warmup.ts",
       "/e2e/safety/",
       "/vite.config.ts",
       "/.env.production",

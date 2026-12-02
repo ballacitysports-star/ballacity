@@ -63,7 +63,8 @@ INSERT INTO public.join_requests (id, game_id, host_id, player_id, status, idemp
   (t.id('req-rd'),  'glink', t.id('host'), t.id('rd'),  'rejected', 'k3', now() - interval '2 hours', now() - interval '2 hours', now() - interval '4 hours'),
   -- ghold: hp was approved an hour ago and has not paid (the 30-minute window has run out).
   (t.id('req-hp'),  'ghold', t.id('host'), t.id('hp'),  'approved', 'k4', now() - interval '1 hour', NULL, now() - interval '90 minutes'),
-  -- gtwo: gone was approved and then deleted their account (join_requests has no foreign key to auth.users).
+  -- gtwo: gone was approved and then deleted their account. Before 20261206100000 join_requests had no foreign key to
+  -- auth.users, so the request stayed behind; section 1 deletes the account with the key dropped to get that leftover.
   (t.id('req-gone'), 'gtwo', t.id('host'), t.id('gone'), 'approved', 'k5', now() - interval '3 hours', NULL, now() - interval '4 hours');
 UPDATE public.join_requests SET guardian_approved_at = now() - interval '3 hours', guardian_approved_by = t.id('mom')
  WHERE id = t.id('req-kid');
@@ -227,14 +228,19 @@ SELECT t.eq(pg_temp.remove('glink', '00000000-0000-4000-8000-00000000d00d'::uuid
   'NO LINK: an id with no account: the same answer, no error (no account check)');
 SELECT t.eq(pg_temp.rec('glink', '00000000-0000-4000-8000-00000000d00d'::uuid), 0, 'NO LINK: and nothing is recorded');
 -- A deleted account's leftover request: declined as before, nothing recorded, no error naming the missing account.
+-- Since 20261206100000 deleting an account deletes its requests (985), so a leftover exists only on a database before
+-- it: the key is dropped here, inside a savepoint, to run host_remove_player on one, with or without that migration.
+SAVEPOINT leftover;
+ALTER TABLE public.join_requests DROP CONSTRAINT IF EXISTS join_requests_player_id_fkey;
 DELETE FROM auth.users WHERE id = t.id('gone');
 SELECT t.eq((SELECT count(*)::int FROM public.join_requests WHERE game_id = 'gtwo' AND player_id = t.id('gone')), 1,
-  'a deleted account leaves its request behind');
+  'a deleted account leaves its request behind (without the key, as before 20261206100000)');
 SELECT t.eq(pg_temp.remove('gtwo', 'gone'), '{"removed": false, "request_declined": true, "invites_cancelled": 0}'::jsonb,
   'DELETED ACCOUNT: removing its leftover request answers as before, with no error');
 SELECT t.eq((SELECT status FROM public.join_requests WHERE game_id = 'gtwo' AND player_id = t.id('gone')), 'rejected',
   'DELETED ACCOUNT: the request is declined');
 SELECT t.eq(pg_temp.rec('gtwo', 'gone'), 0, 'DELETED ACCOUNT: and nothing is recorded');
+ROLLBACK TO SAVEPOINT leftover;
 SELECT t.eq(pg_temp.remove('gopen', 'ana'), '{"removed": false, "request_declined": false, "invites_cancelled": 0}'::jsonb,
   'removing ana again (no place, no request, no invitation left): the answer as before');
 SELECT t.eq(pg_temp.rec('gopen', 'ana'), 1, 'and her record stays');
@@ -374,8 +380,9 @@ SELECT t.eq(pg_temp.rec('gappr', 'cal'), 1, 'APPROVAL GAME: a resend alone keeps
 SELECT t.eq(pg_temp.approve('gappr', 'cal'), 1, 'the host approves');
 SELECT t.eq(pg_temp.rec('gappr', 'cal'), 0, 'APPROVAL GAME: the approval lifts it');
 SELECT t.eq(pg_temp.join_as('gappr', 'cal'), 'joined 1', 'APPROVAL GAME: and cal joins');
--- f) Invitations through game_invite_player: a removed regular can be invited and the accept lets them back; a removed
---    adult with no post and no past game cannot be invited (their way back is the request).
+-- f) Invitations through game_invite_player: a removed regular can be invited and the accept lets them back. A removed
+--    adult with no post and no past game could not be invited here; since 20261207100000 the removal record lets the host
+--    invite them back (supabase/tests/1000_removal_allows_reinvite.test.sql covers it).
 SELECT t.eq(pg_temp.join_as('gopen', 'reg'), 'joined 1', 'reg (who played the host''s past game) joins the open game');
 SELECT t.eq(pg_temp.remove('gopen', 'reg') ->> 'removed', 'true', 'and is removed');
 SELECT t.as_user(t.id('host'));
@@ -386,10 +393,22 @@ SELECT t.eq((SELECT count(*)::int FROM public.game_invites WHERE game_id = 'gope
 SELECT t.eq(pg_temp.accept((SELECT id FROM public.game_invites WHERE game_id = 'gopen' AND invitee_id = t.id('reg') AND status = 'pending'),
                            'reg') ->> 'on_roster', 'true', 'INVITE: accepting it seats the regular');
 SELECT t.eq(pg_temp.rec('gopen', 'reg'), 0, 'INVITE: and lifts the removal');
-SELECT t.as_user(t.id('host'));
-SELECT t.throws($q$SELECT public.game_invite_player('gopen', t.id('ana'))$q$, 'INVITE_NOT_AVAILABLE',
-  'INVITE: a removed adult with no open post and no past game cannot be invited (as for anyone)');
-SELECT t.reset();
+-- Tried and undone (the block below always ends in an error, so nothing it wrote is kept): 'invited', or the refusal's code.
+CREATE FUNCTION pg_temp.try_invite(game text, who text) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE r text;
+BEGIN
+  PERFORM t.as_user(t.id('host'));
+  BEGIN
+    PERFORM public.game_invite_player(game, t.id(who));
+    RAISE EXCEPTION 'invited: undone';
+  EXCEPTION WHEN OTHERS THEN r := split_part(SQLERRM, ':', 1); END;
+  PERFORM t.reset();
+  RETURN r;
+END $$;
+SELECT t.eq(pg_temp.try_invite('gopen', 'ana'), 'invited',
+  'INVITE: a removed adult with no open post and no past game can be invited back by the host (20261207100000)');
+SELECT t.eq((SELECT count(*)::int FROM public.game_invites WHERE game_id = 'gopen' AND invitee_id = t.id('ana') AND status = 'pending'),
+  0, 'INVITE: (that try was undone, so nothing below changes)');
 
 -- ================= 5. paid open game =================
 SELECT t.eq(pg_temp.remove('gpaid', 'pay') ->> 'removed', 'true', 'the paid player is removed');

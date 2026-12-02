@@ -52,6 +52,7 @@ import {
   type CandidateState,
 } from "@/lib/host-invites";
 import type { Game } from "@/lib/sample-data";
+import { RemovedPlayersSection } from "./RemovedPlayersSection";
 import { errorText, userErrorMessage } from "@/lib/user-error";
 
 /** createHostGroup's own sentence when the host's session is gone; shown as it is. */
@@ -74,6 +75,8 @@ const STATUS_LABEL: Record<GameInvite["status"], string> = {
  * WP 2.1: the host's invitations for one game. A summary line, the invited players with their answers (Withdraw while one
  * waits), and two ways to invite up to 30 at once: "Invite nearby" (players whose availability overlaps the game, near its
  * place, for its sport) and, from WP 3.2a, "Invite regulars" (adults who played in this host's games in the last 90 days).
+ * Below the list, the players the host removed from this game (RemovedPlayersSection), with an Invite back for those
+ * the host can still invite.
  * Shown only to the host of an upcoming game. The database decides who can be invited and says so neutrally; this only
  * offers the people the host can already see.
  */
@@ -217,6 +220,16 @@ export function GameInvitesPanel({
           {showAll ? "Show fewer" : `Show all ${rows.length}`}
         </button>
       )}
+
+      <RemovedPlayersSection
+        gameId={game.id}
+        hostId={hostId}
+        rosterIds={rosterIds}
+        // Not the empty list while the invitations load or after a failed read: a pending one or a decline this week
+        // would then look like none, and the row would offer an Invite the server refuses.
+        invites={invites.isSuccess ? rows : null}
+        onInvited={() => void qc.invalidateQueries({ queryKey: invitesKey })}
+      />
 
       {search.ok && (
         <InviteNearbySheet

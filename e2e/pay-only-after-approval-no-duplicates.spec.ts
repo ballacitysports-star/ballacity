@@ -1,5 +1,6 @@
 import { test, expect, type Page, type Route as PWRoute } from "@playwright/test";
 import { answerSessionChecks } from "./helpers/signed-in";
+import { PAY_FIXTURE_HOST_ID, servePayEntryReads } from "./helpers/pay-fixtures";
 
 /**
  * E2E: while the join request is `pending`, tapping "Pay" (and any direct
@@ -19,7 +20,7 @@ test.skip(
 );
 
 const GAME_ID = "g2";
-const FAKE_HOST_ID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+const FAKE_HOST_ID = PAY_FIXTURE_HOST_ID;
 const METHOD_ID = "mock-method-venmo";
 const ENTRY_FEE = 15;
 
@@ -195,6 +196,11 @@ test("pay is blocked while pending; after approval exactly one submission is cre
       return route.fallback();
     },
   );
+
+  // The game row and its roster count, the viewer's roster and removal reads and the guardian checks, answered here
+  // rather than by the shared staging project: left to it, a stall of about 20 s held the approval gate past this
+  // spec's budget (main run 46775704316, 2026-12-02). The spec's own routes above answer the reads it tests.
+  await servePayEntryReads(page, GAME_ID);
 
   await restoreSession(page);
   await page.goto(`/games/${GAME_ID}/pay`, { waitUntil: "domcontentloaded" });

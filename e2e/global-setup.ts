@@ -8,6 +8,11 @@
  * worker processes because they inherit process.env at spawn time.
  *
  * Flow:
+ *  0. After the target checks and the service-key removal, load every
+ *     server-function module on the dev server once, one at a time
+ *     (e2e/helpers/server-fn-warmup.ts), so no spec's server-function lookup
+ *     meets its module half-loaded. Modules handlers load later with
+ *     `await import()` are not loaded by this; the helper says which matter.
  *  1. If the sandbox already injected a session, pass it through.
  *  2. Otherwise, if a service role key is available, upsert the player
  *     fixture account (idempotent) via the Admin API so CI runs work
@@ -18,6 +23,7 @@
  * Missing env → warn + return; the specs auto-skip as before.
  */
 import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import type { FullConfig } from "@playwright/test";
 import { createClient, type User } from "@supabase/supabase-js";
 import {
@@ -26,6 +32,7 @@ import {
   type PublishedLegalDocument,
 } from "../src/lib/legal-documents";
 import { TEST_ACCOUNTS } from "../src/lib/test-fixtures";
+import { seedSuperadminFixture } from "./helpers/superadmin-fixture";
 import { assertLaunchedDevServer } from "./safety/dev-server";
 import {
   assertSafeE2eTarget,
@@ -71,6 +78,30 @@ export default async function globalSetup(config?: Pick<FullConfig, "webServer">
   // it through the launcher's inherited environment, not through the serialized config.
   const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
   delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+
+  // Load every server-function module once, one at a time, before any spec runs. In
+  // `vite dev` a call that arrives while another call is still loading the same module
+  // finds no function and gets the 500 page (CI: team-post-create on PR #487's re-run).
+  // Each call is a PUT: the app's request middleware and the lookup (which loads the
+  // module) run, then the function rejects the method with 405, so its own middleware
+  // and its handler never run. Only the server verified above is contacted, with no
+  // credential. Throws if any module does not answer so, if requests keep failing, or
+  // past a 3-minute deadline. See e2e/helpers/server-fn-warmup.ts for exactly what
+  // runs and what it does not cover. Runs before the pass-through below, so every path
+  // gets it.
+  //
+  // Imported here, not at the top of the file, so none of the helper's code runs until
+  // the checks above have passed and the service role key is gone from this process.
+  const { listServerFnModules, warmServerFns } = await import("./helpers/server-fn-warmup");
+  const warmup = await warmServerFns({
+    baseUrl: process.env.E2E_BASE_URL ?? "http://localhost:8080",
+    modules: listServerFnModules(fileURLToPath(new URL("..", import.meta.url))),
+    fetch: (url, init) => fetch(url, init),
+  });
+  console.log(
+    `[e2e global-setup] Loaded ${warmup.modules} server-function modules in ${(warmup.ms / 1000).toFixed(1)} s ` +
+      `(slowest ${warmup.slowest?.module} ${warmup.slowest?.ms} ms).`,
+  );
 
   if (
     process.env.LOVABLE_BROWSER_SUPABASE_SESSION_JSON &&
@@ -255,6 +286,25 @@ export default async function globalSetup(config?: Pick<FullConfig, "webServer">
 
     const accountIds = new Map<string, string | null>();
     for (const acct of TEST_ACCOUNTS) accountIds.set(acct.key, await upsertAccount(acct));
+
+    // The superadmin fixture (owner decision 2026-11-29: on staging only, see
+    // docs/e2e-test-accounts.md). It is not in TEST_ACCOUNTS, so the loop above
+    // never creates it. This creates it and writes its user_roles row only when
+    // the target verified at the top of this function is the sandbox; on a local
+    // stack it does nothing. The check is here, in this code-owned file, and
+    // again in the helper, which holds the rest of the logic and its tests.
+    if (target.kind === "sandbox") {
+      await seedSuperadminFixture(target, {
+        upsertAccount,
+        grantSuperadmin: (id) =>
+          admin
+            .from("user_roles")
+            .upsert(
+              { user_id: id, role: "superadmin" },
+              { onConflict: "user_id,role", ignoreDuplicates: true },
+            ),
+      });
+    }
 
     // player-orgs-realtime opens player2's profile to members for the length of
     // the test and puts it back in a finally. A run killed in between would

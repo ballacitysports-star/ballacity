@@ -192,10 +192,12 @@ test("accepting a free game's invitation from My availability puts the player on
   const h = await openAs(browser, host);
   contexts.push(h.context);
   await h.page.goto(`/games/${GAME_ID}`, { waitUntil: "domcontentloaded" });
-  const rosterHeading = h.page.getByRole("heading", { name: /^Roster · 1 \/ 10$/ });
-  await expect(rosterHeading).toBeVisible({ timeout: 30_000 });
+  // The heading's count comes from the live count, which can arrive before the roster rows do (placeholders stand in
+  // for them meanwhile), so find the roster by a heading that does not depend on the count and wait for the row.
+  const rosterHeading = h.page.getByRole("heading", { name: /^Roster · / });
   await expect(
     rosterHeading.locator("xpath=..").locator(`a[href="/players/${player.id}"]`),
     "the host's roster should list the player",
-  ).toBeVisible({ timeout: 10_000 });
+  ).toBeVisible({ timeout: 30_000 });
+  await expect(rosterHeading).toHaveAccessibleName(/^Roster · 1 \/ 10$/, { timeout: 10_000 });
 });

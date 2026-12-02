@@ -354,16 +354,80 @@ type ProfilesTable = {
   };
 };
 
+/** One read of the profiles the viewer may see: the rows that came back, a blank name as "Player", and the error. */
+async function readProfileNames(
+  unique: readonly string[],
+): Promise<{ names: Record<string, string>; error: unknown }> {
+  const t = supabase.from("profiles" as never) as unknown as ProfilesTable;
+  const { data, error } = await t.select("id, display_name").in("id", unique);
+  const names: Record<string, string> = {};
+  for (const p of data ?? []) names[p.id] = p.display_name?.trim() || "Player";
+  return { names, error };
+}
+
 /** Display names for invited players, as the host may read them; an unreadable profile reads "Player". */
 export async function inviteeNames(ids: readonly string[]): Promise<Record<string, string>> {
   const unique = Array.from(new Set(ids));
   if (unique.length === 0) return {};
-  const t = supabase.from("profiles" as never) as unknown as ProfilesTable;
-  const { data } = await t.select("id, display_name").in("id", unique);
+  // A failed read answers every id as "Player", as an unreadable profile does.
+  const { names } = await readProfileNames(unique);
   const out: Record<string, string> = {};
   for (const id of unique) out[id] = "Player";
-  for (const p of data ?? []) if (p.display_name?.trim()) out[p.id] = p.display_name.trim();
-  return out;
+  return Object.assign(out, names);
+}
+
+/**
+ * Display names for the profiles the viewer may read, by id. An id whose profile did not come back (a block either
+ * way, a suspension or a private profile hides the row) is missing, so a caller can tell it from a player whose name
+ * is "Player"; a readable profile with no name reads "Player". A failed read throws rather than answering every id as
+ * unreadable, so a caller that leaves out the unreadable ones fails closed. inviteeNames keeps its own answer.
+ */
+export async function readableProfileNames(
+  ids: readonly string[],
+): Promise<Record<string, string>> {
+  const unique = Array.from(new Set(ids));
+  if (unique.length === 0) return {};
+  const { names, error } = await readProfileNames(unique);
+  if (error) throw error;
+  return names;
+}
+
+/** A player the host removed from one game and has not let back (public.game_removals, 20261202100000). */
+export type GameRemoval = { user_id: string; removed_at: string };
+
+type RemovalsTable = {
+  select: (cols: string) => {
+    eq: (
+      col: string,
+      v: unknown,
+    ) => {
+      order: (
+        col: string,
+        o: { ascending: boolean },
+      ) => PromiseLike<{ data: unknown[] | null; error: unknown }>;
+    };
+  };
+};
+
+/**
+ * The game's removal records, newest first, for the host's "Removed from this game" list: an adult among them may be
+ * invited back with no post (game_invite_player accepts the record). The table's policy "Hosts see removals from their
+ * games" lets the host read them; it also shows a player their own and a guardian their child's, so only the host's
+ * panel asks. Best effort: a failed read or a missing table answers none, and the list stays hidden.
+ */
+export async function listGameRemovals(gameId: string): Promise<GameRemoval[]> {
+  if (!gameId) return [];
+  try {
+    const t = supabase.from("game_removals" as never) as unknown as RemovalsTable;
+    const { data, error } = await t
+      .select("user_id, removed_at")
+      .eq("game_id", gameId)
+      .order("removed_at", { ascending: false });
+    if (error) return [];
+    return (data ?? []) as GameRemoval[];
+  } catch {
+    return [];
+  }
 }
 
 /** WP 3.2a: one of the host's regulars, as my_regular_players returns them (migration 20261123100000). */
