@@ -1,4 +1,5 @@
 import { Link, useNavigate } from "@tanstack/react-router";
+import { useQueryClient } from "@tanstack/react-query";
 import { describeMessagingError } from "@/lib/minor-messaging";
 import {
   CANCELLED_CLAIM_REVIEW_MESSAGE,
@@ -32,6 +33,7 @@ import { createNotification } from "@/lib/notifications";
 import { supabase } from "@/integrations/supabase/client";
 import { fetchProfileNameBits, withManagedProfileNames } from "@/lib/managed-profile-names";
 import { blockPlayer } from "@/components/game-detail/game-player-actions";
+import { invalidateGameRemovals } from "@/lib/game-removals-query";
 import { errorText, paymentSubmissionErrorMessage, userErrorMessage } from "@/lib/user-error";
 
 /** The sentences reviewPaymentAction words itself for a host; shown as they are (WP 4.0). */
@@ -72,6 +74,7 @@ export function RosterPlayerRow({
   gameStartsAt: string;
   onOptimistic: (reqId: string, status: "approved" | "rejected") => () => void;
 }) {
+  const qc = useQueryClient();
   const [busy, setBusy] = useState(false);
   const [reminding, setReminding] = useState(false);
   const [openingChat, setOpeningChat] = useState(false);
@@ -347,6 +350,10 @@ export function RosterPlayerRow({
   // host_remove_player in one transaction: the roster row, the request ("Removed by host"), the pending invitation and
   // (20261202100000) the removal record that keeps the player out until the host lets them back. One retry on a
   // deadlock (hostRemovePlayer). A payment the player sent is left as it is: a refund stays the host's call.
+  // A player awaiting payment is not on the roster, so the roster in the "Removed from this game" key
+  // (RemovedPlayersSection) does not change when they are removed: once the removal is in, that list is refreshed here.
+  const refreshRemovals = () => void invalidateGameRemovals(qc, req.game_id);
+
   const remove = async () => {
     if (!confirm(`Remove ${name} from ${gameTitle}?`)) return;
     setBusy(true);
@@ -354,6 +361,7 @@ export function RosterPlayerRow({
     try {
       const removeErr = await hostRemovePlayer(req.game_id, req.player_id);
       if (removeErr) throw removeErr;
+      refreshRemovals();
       await createNotification({
         user_id: req.player_id,
         type: "join_declined",
@@ -407,6 +415,8 @@ export function RosterPlayerRow({
         `Removed, but couldn't block ${name}. ${userErrorMessage(e, "Try again from their profile.")}`,
       );
     } finally {
+      // After the block has been tried, so the removed list reads the host's blocks with it and leaves the player out.
+      refreshRemovals();
       setBusy(false);
     }
   };

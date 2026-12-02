@@ -163,7 +163,8 @@ import {
 } from "@/lib/hosted-games-store";
 import { formatSkillValue } from "@/lib/sport-levels";
 import type { Game } from "@/lib/sample-data";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { invalidateGameRemovals } from "@/lib/game-removals-query";
 import { useJoinGate, SIGNUP_CUTOFF_PRESETS, cutoffAmountLabel } from "@/lib/live-status";
 import type { JoinGate } from "@/lib/live-status";
 import { JoinBlockedReason } from "@/components/JoinBlockedReason";
@@ -348,6 +349,7 @@ function GameRoute() {
 
 function GameDetail() {
   const { gameId } = Route.useLoaderData();
+  const qc = useQueryClient();
   useEffect(() => {
     trackEvent("view_game", { game_id: gameId });
   }, [gameId]);
@@ -766,6 +768,9 @@ function GameDetail() {
     });
     try {
       await hostRemoveParticipant({ gameId: game.id, playerId });
+      // The roster cut above changed the "Removed from this game" key before the removal committed, so the read it
+      // started may answer without this player; refresh it now that the removal is in (RemovedPlayersSection).
+      void invalidateGameRemovals(qc, game.id);
       // Notify the removed player (best-effort).
       if (user && playerId !== user.id) {
         void createNotification({
@@ -879,6 +884,9 @@ function GameDetail() {
     hostsThisGame,
     onHostJoinRequestChange: () => {
       refreshHostRequests();
+      // A player's own answer can change the "Removed from this game" list without touching the roster: accepting an
+      // invitation back on a paid game approves her request (no place yet) and lifts the record.
+      if (game?.id) void invalidateGameRemovals(qc, game.id);
     },
     onMyJoinRequestChange: () => {
       refreshStatus();

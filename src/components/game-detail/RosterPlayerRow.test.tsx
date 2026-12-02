@@ -1,13 +1,16 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
 /**
  * The roster row's Remove (a player with an approved request): one host_remove_player call (hostRemovePlayer, which
  * retries a deadlock once), no PATCH of the request and no DELETE of the roster row of its own, and then, as before,
  * the player's "Removed from" notice and the host's toast. A failure puts the row back. Remove and block goes through
  * the same host_remove_player call (so the removal is recorded in game_removals), then the notice, then the account
- * block. Only a failed removal puts the row back and skips the block; a failed block after the removal does not.
+ * block. Only a failed removal puts the row back and skips the block; a failed block after the removal does not. A
+ * removal that went through refreshes the host's "Removed from this game" list (["game-removals", gameId]): an
+ * approved player awaiting payment is not on the roster, so the roster in that list's key does not change for them.
  */
 const env = vi.hoisted(() => ({
   writes: [] as string[],
@@ -76,17 +79,23 @@ const req = {
   reviewed_at: "2026-11-20T11:00:00Z",
 } as never;
 
+let qc: QueryClient;
+
 function renderRow(onOptimistic = vi.fn(() => vi.fn())) {
+  qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  vi.spyOn(qc, "invalidateQueries");
   render(
-    <RosterPlayerRow
-      req={req}
-      gameTitle="Sunday Run"
-      feeRequired={false}
-      fee={0}
-      holdMinutes={null}
-      gameStartsAt="2026-12-01T18:00:00Z"
-      onOptimistic={onOptimistic}
-    />,
+    <QueryClientProvider client={qc}>
+      <RosterPlayerRow
+        req={req}
+        gameTitle="Sunday Run"
+        feeRequired={false}
+        fee={0}
+        holdMinutes={null}
+        gameStartsAt="2026-12-01T18:00:00Z"
+        onOptimistic={onOptimistic}
+      />
+    </QueryClientProvider>,
   );
   return onOptimistic;
 }
@@ -209,5 +218,58 @@ describe("RosterPlayerRow: Remove", () => {
     expect(env.toast.error).not.toHaveBeenCalledWith(
       "Couldn't remove this player. Please try again.",
     );
+  });
+});
+
+describe("RosterPlayerRow: the removed list follows a removal", () => {
+  const removalsKey = { queryKey: ["game-removals", "g1"] };
+
+  it("Remove refreshes the game's removed list once the removal went through", async () => {
+    renderRow();
+    await screen.findByText("Pat");
+    fireEvent.click(screen.getByRole("button", { name: /^remove$/i }));
+    await waitFor(() => expect(qc.invalidateQueries).toHaveBeenCalledWith(removalsKey));
+    expect(env.hostRemovePlayer.mock.invocationCallOrder[0]).toBeLessThan(
+      vi.mocked(qc.invalidateQueries).mock.invocationCallOrder[0],
+    );
+  });
+
+  it("a failed Remove leaves the removed list alone", async () => {
+    env.hostRemovePlayer.mockResolvedValueOnce({ message: "something broke" });
+    renderRow();
+    await screen.findByText("Pat");
+    fireEvent.click(screen.getByRole("button", { name: /^remove$/i }));
+    await waitFor(() => expect(env.toast.error).toHaveBeenCalled());
+    expect(qc.invalidateQueries).not.toHaveBeenCalledWith(removalsKey);
+  });
+
+  it("Remove and block refreshes the removed list after the block, so a blocked player drops out", async () => {
+    renderRow();
+    await screen.findByText("Pat");
+    fireEvent.click(screen.getByRole("button", { name: /^block$/i }));
+    await waitFor(() => expect(qc.invalidateQueries).toHaveBeenCalledWith(removalsKey));
+    const refreshed = vi
+      .mocked(qc.invalidateQueries)
+      .mock.calls.findIndex((c) => JSON.stringify(c[0]) === JSON.stringify(removalsKey));
+    expect(env.blockPlayer.mock.invocationCallOrder[0]).toBeLessThan(
+      vi.mocked(qc.invalidateQueries).mock.invocationCallOrder[refreshed],
+    );
+  });
+
+  it("Remove and block refreshes the removed list even when the block fails", async () => {
+    env.blockPlayer.mockRejectedValueOnce(new Error("boom"));
+    renderRow();
+    await screen.findByText("Pat");
+    fireEvent.click(screen.getByRole("button", { name: /^block$/i }));
+    await waitFor(() => expect(qc.invalidateQueries).toHaveBeenCalledWith(removalsKey));
+  });
+
+  it("a failed removal behind Block leaves the removed list alone", async () => {
+    env.hostRemovePlayer.mockResolvedValueOnce({ message: "something broke" });
+    renderRow();
+    await screen.findByText("Pat");
+    fireEvent.click(screen.getByRole("button", { name: /^block$/i }));
+    await waitFor(() => expect(env.toast.error).toHaveBeenCalled());
+    expect(qc.invalidateQueries).not.toHaveBeenCalledWith(removalsKey);
   });
 });

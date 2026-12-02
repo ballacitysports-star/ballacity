@@ -374,8 +374,9 @@ SELECT t.eq(pg_temp.rec('gappr', 'cal'), 1, 'APPROVAL GAME: a resend alone keeps
 SELECT t.eq(pg_temp.approve('gappr', 'cal'), 1, 'the host approves');
 SELECT t.eq(pg_temp.rec('gappr', 'cal'), 0, 'APPROVAL GAME: the approval lifts it');
 SELECT t.eq(pg_temp.join_as('gappr', 'cal'), 'joined 1', 'APPROVAL GAME: and cal joins');
--- f) Invitations through game_invite_player: a removed regular can be invited and the accept lets them back; a removed
---    adult with no post and no past game cannot be invited (their way back is the request).
+-- f) Invitations through game_invite_player: a removed regular can be invited and the accept lets them back. A removed
+--    adult with no post and no past game could not be invited here; since 20261207100000 the removal record lets the host
+--    invite them back (supabase/tests/1000_removal_allows_reinvite.test.sql covers it).
 SELECT t.eq(pg_temp.join_as('gopen', 'reg'), 'joined 1', 'reg (who played the host''s past game) joins the open game');
 SELECT t.eq(pg_temp.remove('gopen', 'reg') ->> 'removed', 'true', 'and is removed');
 SELECT t.as_user(t.id('host'));
@@ -386,10 +387,22 @@ SELECT t.eq((SELECT count(*)::int FROM public.game_invites WHERE game_id = 'gope
 SELECT t.eq(pg_temp.accept((SELECT id FROM public.game_invites WHERE game_id = 'gopen' AND invitee_id = t.id('reg') AND status = 'pending'),
                            'reg') ->> 'on_roster', 'true', 'INVITE: accepting it seats the regular');
 SELECT t.eq(pg_temp.rec('gopen', 'reg'), 0, 'INVITE: and lifts the removal');
-SELECT t.as_user(t.id('host'));
-SELECT t.throws($q$SELECT public.game_invite_player('gopen', t.id('ana'))$q$, 'INVITE_NOT_AVAILABLE',
-  'INVITE: a removed adult with no open post and no past game cannot be invited (as for anyone)');
-SELECT t.reset();
+-- Tried and undone (the block below always ends in an error, so nothing it wrote is kept): 'invited', or the refusal's code.
+CREATE FUNCTION pg_temp.try_invite(game text, who text) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE r text;
+BEGIN
+  PERFORM t.as_user(t.id('host'));
+  BEGIN
+    PERFORM public.game_invite_player(game, t.id(who));
+    RAISE EXCEPTION 'invited: undone';
+  EXCEPTION WHEN OTHERS THEN r := split_part(SQLERRM, ':', 1); END;
+  PERFORM t.reset();
+  RETURN r;
+END $$;
+SELECT t.eq(pg_temp.try_invite('gopen', 'ana'), 'invited',
+  'INVITE: a removed adult with no open post and no past game can be invited back by the host (20261207100000)');
+SELECT t.eq((SELECT count(*)::int FROM public.game_invites WHERE game_id = 'gopen' AND invitee_id = t.id('ana') AND status = 'pending'),
+  0, 'INVITE: (that try was undone, so nothing below changes)');
 
 -- ================= 5. paid open game =================
 SELECT t.eq(pg_temp.remove('gpaid', 'pay') ->> 'removed', 'true', 'the paid player is removed');
