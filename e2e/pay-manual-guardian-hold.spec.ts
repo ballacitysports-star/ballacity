@@ -271,7 +271,7 @@ test("a failed manual-claim check offers a retry, never the handles; the retry t
   await ctx.close();
 });
 
-test("while the manual-claim check has not answered, PayPal is offered and the handles are not", async ({
+test("while the manual-claim check has not answered, PayPal is offered and the handles are not; at its deadline, a retry", async ({
   browser,
 }) => {
   const ctx = await browser.newContext();
@@ -281,12 +281,18 @@ test("while the manual-claim check has not answered, PayPal is offered and the h
   await restoreSession(page);
   await page.goto(`/games/${GAME_ID}/pay`, { waitUntil: "domcontentloaded" });
 
-  await expect(page.locator('[aria-label="Pay with PayPal or card"]')).toHaveCount(1, {
-    timeout: 15_000,
-  });
-  await expect(page.getByText(/loading payment options/i)).toBeVisible();
+  const paypal = page.locator('[aria-label="Pay with PayPal or card"]');
+  await expect(paypal).toHaveCount(1, { timeout: 15_000 });
+  // The manual methods wait for the check: "Loading payment options…" while it is out, and the retry card once its
+  // deadline (GUARDIAN_CHECK_DEADLINE_MS, 6 s) has passed, which a slow load can already be past here. Never the handles.
+  const failed = page.getByTestId("pay-manual-check-failed");
+  await expect(page.getByText(/loading payment options/i).or(failed)).toBeVisible();
   await expectNoManualMethod(page);
   await expect(page.getByTestId("pay-manual-guardian-hold")).toHaveCount(0);
+  // The check never answers: at its deadline the page offers a retry, still without the handles, and PayPal stays.
+  await expect(failed).toBeVisible({ timeout: 15_000 });
+  await expectNoManualMethod(page);
+  await expect(paypal).toHaveCount(1);
 
   await ctx.close();
 });
