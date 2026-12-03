@@ -1358,7 +1358,12 @@ function PayPage() {
               // Do NOT join the roster yet — player is only added after the
               // host verifies the payment (handled on the game details page
               // via a realtime listener on payment_submissions).
+              // A send can end after the player has gone on, in the app, to another game's pay page (a notification's
+              // link): this page stays mounted, so this game's list and the closing of its form are no longer the
+              // page's to apply (the claim itself was reported in, as it should be).
+              const key = `${gameId}:${userId ?? ""}`;
               const subs = await listMySubmissionsForGame(game.id);
+              if (viewerKeyRef.current !== key) return;
               setMySubs(subs);
               setPicked(null);
             }}

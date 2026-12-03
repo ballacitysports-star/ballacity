@@ -125,6 +125,17 @@ describe("pay page: sending the manual claim", () => {
     expect(onListedBody).not.toContain("setPicked");
   });
 
+  it("a send that ends after the player went on to another game's pay page leaves that page's list and form alone", () => {
+    const at = page.indexOf("onSubmitted={async () => {");
+    const onSubmitted = page.slice(at, page.indexOf("}}", at));
+    // The key of the game and viewer the form was for, checked after the read, before the list or `picked` is set:
+    // the same key as the page's own reads (viewerKey).
+    expect(page).toContain('const viewerKey = `${gameId}:${userId ?? ""}`;');
+    expect(onSubmitted).toMatch(
+      /const key = `\$\{gameId\}:\$\{userId \?\? ""\}`;\s*const subs = await listMySubmissionsForGame\(game\.id\);\s*if \(viewerKeyRef\.current !== key\) return;\s*setMySubs\(subs\);\s*setPicked\(null\);/,
+    );
+  });
+
   it("says a slow send is still going and an unconfirmed one may not have landed, and locks a recorded one", () => {
     expect(form).toMatch(
       /\{claim\.slow && \(\s*<p\s+role="status"\s+data-testid="pay-claim-slow"[\s\S]*?\{PAYMENT_CLAIM_SLOW_MESSAGE\}/,

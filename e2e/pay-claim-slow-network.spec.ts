@@ -1,7 +1,12 @@
 import { test, expect, type Page, type Request, type Route } from "@playwright/test";
 import sharp from "sharp";
 import { toJSONAsync } from "seroval";
-import { PAY_FIXTURE_HOST_ID, servePayEntryReads } from "./helpers/pay-fixtures";
+import {
+  PAY_FIXTURE_HOST_ID,
+  fixtureGameAnswers,
+  payFixtureGameRow,
+  servePayEntryReads,
+} from "./helpers/pay-fixtures";
 import { serverFnId } from "./helpers/server-fn";
 import { stubRiskAcknowledged } from "./helpers/risk-ack";
 import { answerSessionChecks } from "./helpers/signed-in";
@@ -12,7 +17,8 @@ import { answerSessionChecks } from "./helpers/signed-in";
  * answer says it could not confirm, then sends the same claim again on the next tap, a claim the page's own list
  * shows meanwhile is in (even after the player closed the form it was sent from, with the method picker showing), and
  * a claim found or listed that holds an earlier version of the proof is said to be that version (the same picture
- * attached again is not a change). The host is told once per claim, with what is on file.
+ * attached again is not a change). The host is told once per claim, with what is on file. A send that ends after the
+ * player went on, in the app, to another game's pay page leaves that page's list and form alone.
  *
  * The pay page is served as pay-submission-confirmation.spec.ts serves it (one Venmo method, or Venmo and Cash App, a
  * stateful payment_submissions, proof uploads answered here); only the claim's own requests are held or broken.
@@ -29,6 +35,11 @@ test.skip(
 );
 
 const GAME_ID = "g2";
+/**
+ * Another paid game of the same host, whose pay page the player goes on to in the app (otherGame). No sandbox row has
+ * this id, so no realtime change can touch it: every read its pay page needs is answered here.
+ */
+const OTHER_GAME_ID = "e2e-pay-other-0001";
 const HOST_ID = PAY_FIXTURE_HOST_ID;
 const METHOD_ID = "mock-method-venmo-1";
 const CASH_METHOD_ID = "mock-method-cashapp-1";
@@ -66,6 +77,8 @@ type ServeOpts = {
   listShows?: () => boolean;
   /** Venmo and Cash App, so the page shows the method picker (no form opens by itself); Venmo is picked to start. */
   twoMethods?: boolean;
+  /** Also serve OTHER_GAME_ID as a paid game of the same host, with its own (empty) list of claims. */
+  otherGame?: boolean;
 };
 
 /** The pay page's methods, as get_game_host_payment_methods answers. */
@@ -107,12 +120,14 @@ async function servePayPage(page: Page, onClaimPost: ClaimPost, opts: ServeOpts 
     (url) => tableUrl(url, "game_payment_settings"),
     async (route) => {
       if (route.request().method() !== "GET") return route.fallback();
+      const gameId =
+        new URL(route.request().url()).searchParams.get("game_id")?.replace(/^eq\./, "") ?? GAME_ID;
       await route.fulfill(
         json(
           [
             {
               id: "mock-settings",
-              game_id: GAME_ID,
+              game_id: gameId,
               host_id: HOST_ID,
               entry_fee: 15,
               accepted_method_ids: opts.twoMethods ? [METHOD_ID, CASH_METHOD_ID] : [METHOD_ID],
@@ -147,6 +162,19 @@ async function servePayPage(page: Page, onClaimPost: ClaimPost, opts: ServeOpts 
     },
   );
   await servePayEntryReads(page, GAME_ID);
+  if (opts.otherGame) {
+    // Registered after servePayEntryReads, so this route answers hosted_games for both games.
+    const games = [payFixtureGameRow(GAME_ID), payFixtureGameRow(OTHER_GAME_ID)];
+    await page.route(/\/rest\/v1\/hosted_games(\?|$)/, async (route) => {
+      if (route.request().method() !== "GET") return route.fallback();
+      const rows = games.filter((g) => fixtureGameAnswers(route.request().url(), String(g.id)));
+      await route.fulfill(
+        json(rows, 200, {
+          "content-range": rows.length ? `0-${rows.length - 1}/${rows.length}` : "*/0",
+        }),
+      );
+    });
+  }
   if (opts.holdPaymentsAllowed) {
     // Registered after servePayEntryReads, which answers this check (true), so this route wins: never answered.
     await page.route(
@@ -200,7 +228,9 @@ async function servePayPage(page: Page, onClaimPost: ClaimPost, opts: ServeOpts 
     async (route: Route) => {
       const req = route.request();
       if (req.method() === "GET") {
-        const id = new URL(req.url()).searchParams.get("id")?.replace(/^eq\./, "");
+        const params = new URL(req.url()).searchParams;
+        const id = params.get("id")?.replace(/^eq\./, "");
+        const gameId = params.get("game_id")?.replace(/^eq\./, "");
         if (id && opts.lookupFails?.(++lookups)) {
           return route.fulfill(
             json(
@@ -218,7 +248,7 @@ async function servePayPage(page: Page, onClaimPost: ClaimPost, opts: ServeOpts 
           ? submissions.filter((s) => s.id === id)
           : opts.listShows && !opts.listShows()
             ? []
-            : submissions;
+            : submissions.filter((s) => !gameId || s.game_id === gameId);
         return route.fulfill(
           json(rows, 200, {
             "content-range": rows.length ? `0-${rows.length - 1}/${rows.length}` : "*/0",
@@ -287,6 +317,15 @@ async function attachScreenshot(page: Page, uploads: string[], bytes: Buffer, na
     .setInputFiles({ name, mimeType: "image/jpeg", buffer: bytes });
   await expect.poll(() => uploads.length, { timeout: 10_000 }).toBe(before + 1);
   await expect(page.getByRole("button", { name: /i have paid/i })).toBeEnabled();
+}
+
+/** Types an amount into the open proof form: what a form that closed and opened again would have lost. */
+async function typeAmount(page: Page, value: string) {
+  const amount = page.locator("#paid-amount");
+  if (!(await amount.isVisible()))
+    await page.locator("summary", { hasText: /add details/i }).click();
+  await amount.fill(value);
+  return amount;
 }
 
 const DUPLICATE_ID = {
@@ -571,6 +610,9 @@ test("a claim sent from a form the player then closed is in once the page lists 
   await page.getByRole("button", { name: "Close Venmo" }).click();
   await expect(page.getByTestId("pay-claim-unconfirmed")).toHaveCount(0);
   await expect(page.getByRole("heading", { name: /i have paid — submit proof/i })).toBeVisible();
+  // Typed into the fresh form: a form that took the claim over would close, and the one the page opens again (one
+  // method) would not have it.
+  const amount = await typeAmount(page, "17");
   expect(alerts).toHaveLength(0);
 
   listShows = true;
@@ -581,11 +623,123 @@ test("a claim sent from a form the player then closed is in once the page lists 
   expect(alerts[0]).toContain("$15 via Venmo");
   expect(ids).toHaveLength(1);
   expect(submissions).toHaveLength(1);
-  // The page reported it; the fresh form did not send it, and stays as it is.
+  // The page reported it; the fresh form did not send it, and stays as it is ("I have paid", not "Submitted").
   await expect(page.getByRole("heading", { name: /i have paid — submit proof/i })).toBeVisible();
+  await expect(amount).toHaveValue("17");
+  await expect(submitBtn).toBeVisible();
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
   await page.waitForTimeout(1_000);
   expect(alerts).toHaveLength(1);
+  await expect(amount).toHaveValue("17");
+  await expect(submitBtn).toBeVisible();
+});
+
+test("with two methods, a closed form's claim the page lists while the next method's form is open is in; that form is left as it is", async ({
+  page,
+}) => {
+  // As above, but the player has opened Cash App's form and typed into it when the page's list shows the claim.
+  let listShows = false;
+  const { submissions, submitBtn, alerts } = await servePayPage(
+    page,
+    async (route, record) => {
+      record();
+      await route.abort("failed");
+    },
+    { lookupFails: () => true, listShows: () => listShows, twoMethods: true },
+  );
+  const ids: string[] = [];
+  page.on("request", (req) => {
+    if (isClaimPost(req)) ids.push(claimIdOf(req) ?? "");
+  });
+  const closeCash = page.getByRole("button", { name: "Close Cash App" });
+
+  await submitBtn.click();
+  await expect(page.getByTestId("pay-claim-unconfirmed")).toBeVisible({ timeout: 15_000 });
+  await page.getByRole("button", { name: "Close Venmo" }).click();
+  await page.getByRole("button", { name: /e2e-cash/ }).click();
+  await expect(closeCash).toBeVisible();
+  const amount = await typeAmount(page, "17");
+  expect(alerts).toHaveLength(0);
+
+  listShows = true;
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(page.getByText(SUCCESS_TOAST)).toBeVisible({ timeout: 10_000 });
+  await expectConfirmation(page);
+  await expect.poll(() => alerts.length).toBe(1);
+  expect(alerts[0]).toContain("$15 via Venmo");
+  // Cash App's form was not taken over: still open, with what was typed into it, and "I have paid".
+  await expect(closeCash).toBeVisible();
+  await expect(amount).toHaveValue("17");
+  await expect(submitBtn).toBeVisible();
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await page.waitForTimeout(1_000);
+  await expect(closeCash).toBeVisible();
+  await expect(amount).toHaveValue("17");
+  await expect(submitBtn).toBeVisible();
+  expect(alerts).toHaveLength(1);
+  expect(ids).toHaveLength(1);
+  expect(submissions).toHaveLength(1);
+});
+
+test("a send that ends after the player went on, in the app, to another game's pay page leaves that page's list and form alone", async ({
+  page,
+}) => {
+  // The route component stays mounted from one game's pay page to another's. A notification's link opens the other
+  // game's pay page in the app (openDeepLink: router.navigate({ href })) while the first game's claim is still out.
+  let release!: () => void;
+  const answered = new Promise<void>((resolve) => (release = resolve));
+  let postedAt = 0;
+  const { submissions, submitBtn, alerts } = await servePayPage(
+    page,
+    async (route, record) => {
+      postedAt = Date.now();
+      await answered;
+      await route.fulfill(json([record()], 201));
+    },
+    { otherGame: true },
+  );
+  const ids: string[] = [];
+  page.on("request", (req) => {
+    if (isClaimPost(req)) ids.push(claimIdOf(req) ?? "");
+  });
+
+  await submitBtn.click();
+  await expect(page.getByRole("button", { name: /submitting/i })).toBeDisabled();
+  await expect.poll(() => ids.length).toBe(1);
+  await page.evaluate((href) => {
+    const w = window as unknown as {
+      __TSR_ROUTER__: { navigate: (to: { href: string }) => Promise<void> };
+    };
+    return w.__TSR_ROUTER__.navigate({ href });
+  }, `/games/${OTHER_GAME_ID}/pay`);
+  await expect(page).toHaveURL(new RegExp(`/games/${OTHER_GAME_ID}/pay$`));
+  // The other game's own form (one method: it opens by itself), typed into; nothing of its own is on file.
+  await expect(page.getByRole("heading", { name: /i have paid — submit proof/i })).toBeVisible({
+    timeout: 10_000,
+  });
+  await expect(page.getByRole("button", { name: /submitting/i })).toHaveCount(0);
+  const amount = await typeAmount(page, "17");
+  await expect(page.getByTestId("payment-status-timeline")).toHaveCount(0);
+
+  // Answered inside the insert's 15 s deadline (PAYMENT_CLAIM_WRITE_DEADLINE_MS), or the send would end unknown.
+  expect(
+    Date.now() - postedAt,
+    "the held claim must be answered within its insert deadline",
+  ).toBeLessThan(12_000);
+  release();
+  // The first game's claim is in, and said to be; its host is told once.
+  await expect(page.getByText(SUCCESS_TOAST)).toBeVisible({ timeout: 10_000 });
+  await expect.poll(() => alerts.length).toBe(1);
+  expect(ids).toHaveLength(1);
+  expect(submissions).toHaveLength(1);
+  expect(submissions[0]!.game_id).toBe(GAME_ID);
+  // It is not this game's: no claim shows here, and this game's form is left as it is.
+  await page.waitForTimeout(1_000);
+  await expect(page).toHaveURL(new RegExp(`/games/${OTHER_GAME_ID}/pay$`));
+  await expect(page.getByTestId("payment-status-timeline")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Close Venmo" })).toBeVisible();
+  await expect(amount).toHaveValue("17");
+  await expect(submitBtn).toBeVisible();
 });
 
 test("with two methods, a closed form's claim the page lists is in while the picker shows; the next method's form stays open", async ({

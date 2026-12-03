@@ -182,7 +182,9 @@ No database change: what it relies on is in 3b (the triggers decide) and `supaba
   arrives while a send of the claim is out (and not waited out) waits for the send, and is looked at again when the
   send ends; a send that ends unknown while the page already lists its claim ends as listed. Not covered: a player who
   leaves /pay with a claim unconfirmed and does not come back in this page session. The app does not alert the host
-  then (the claim is in the host's review list all the same), and a reload starts afresh.
+  then (the claim is in the host's review list all the same), and a reload starts afresh. A send that ends after the
+  player has gone on, in the app, to another game's pay page (a notification's link: the page stays mounted) reports
+  its claim as usual, and leaves that page's list of claims and its open form alone.
 - **The page.** One send at a time (taps while a send is out send nothing, and the form cannot be closed mid-send; its
   close button is named "Close" and the method, for screen readers);
   after `PAYMENT_CLAIM_SLOW_NOTICE_MS` (6 s) the button says "Still sending your proof. Keep this page open."; a
@@ -1376,7 +1378,9 @@ Review round 1 (same branch, reviewer verdict "approve", three low findings, all
   once per claim; the earlier-proof message for every tap it answers; a settled claim said once with no alert; each
   claim its own; a failed alert only logged), `src/lib/image-metadata.client.test.ts` (one more: the same picture
   uploaded again is the same proof under its new path, another picture or a path not uploaded in this session is not)
-  and `src/routes/pay-claim-send-wiring.test.ts` (6, the page's wiring, read from the source).
+  and `src/routes/pay-claim-send-wiring.test.ts` (7, the page's wiring, read from the source; the seventh: a send
+  that ends after the player went on to another game's pay page leaves that page's list and form alone, and fails
+  with the check removed).
   `supabase/tests/990_payment_claim_same_id.test.sql` (13, with a control: no chosen id, two claims).
 - Mutation checks: 11 mutants of `usePaymentClaimSend` (no single flight, the id not held before the write, a refusal
   marking the id as sent, only reviewed listings letting the id go, a listing never making the form sent, a listing
@@ -1418,4 +1422,12 @@ Review round 1 (same branch, reviewer verdict "approve", three low findings, all
   sixth fails; with the page's listing of a closed form's claim turned off the seventh and eighth fail; against the
   second review's app code the eighth and ninth fail, and with screenshots compared by path only the ninth fails (the
   tenth passes in both, as it should). Every pay spec, 69 of 69, passes locally.
+- After the fourth review, the seventh test types into the fresh form and checks it is kept (a form that took the
+  claim over would close, and the one the page opens again would not have it), and two more tests: with two methods,
+  Cash App's form open and typed into when the list shows Venmo's claim, the success toast and one host alert, and
+  the Cash App form still open with what was typed; a claim sent from one game's pay page, held, the player goes on in
+  the app to another game's pay page (`router.navigate({ href })`, as a notification's link does) and types into its
+  form, then the claim lands: the success toast and one host alert, one claim for the first game, and on the second
+  game's page no claim shown and its form as it was. These three were not run on the local stack before they were
+  pushed (the owner chose to push without that run); CI runs them.
 
