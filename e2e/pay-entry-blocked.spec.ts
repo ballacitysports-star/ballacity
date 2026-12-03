@@ -3,6 +3,7 @@ import { restoreSession } from "./helpers/signed-in";
 import { serverFnId, stubServerFn } from "./helpers/server-fn";
 import {
   PAY_FIXTURE_HOST_ID,
+  answerPayEntryChecks,
   blockRealtime,
   payFixtureGameRow,
   serveFixtureGame,
@@ -18,7 +19,7 @@ import {
  *   - the game row (serveFixtureGame), the host's settings and methods, the viewer's request, payments and place;
  *   - the account's child status (restoreSession answers it for the fixture adult; the approved-viewer test asks the
  *     real getMyChildStatus server function instead, so a regression there that would hold every payment fails here)
- *     and the guardian check (game_payment_guardian_ready, answered true: an adult);
+ *     and both guardian checks (answered true: an adult), with no removal (answerPayEntryChecks);
  *   - the PayPal checkout config (a server function, answered with a config) and PayPal's SDK script (a stand-in that
  *     draws nothing), so a PayPal button would be drawn if the page offered one. "No PayPal" below therefore means the
  *     page held it back, not that PayPal was not set up.
@@ -161,14 +162,9 @@ async function mockPayScreen(
       },
     );
   }
-  // The guardian check, as the database answers it for an adult.
-  await page.route(
-    (u) => String(u).includes("/rest/v1/rpc/game_payment_guardian_ready"),
-    async (route) => {
-      if (route.request().method() !== "POST") return route.fallback();
-      await fulfillJson(route, true);
-    },
-  );
+  // The guardian checks (true, as the database answers them for an adult) and the removal read (none), answered here:
+  // a slow sandbox read passed the pay page's client deadline (PR #501, run 46971321660).
+  await answerPayEntryChecks(page);
   // PayPal set up for this game, with a stand-in SDK, so the PayPal section is drawn whenever the page offers it.
   await stubServerFn(page, "getPayPalCheckoutConfig", {
     clientId: "e2e-paypal-client",
