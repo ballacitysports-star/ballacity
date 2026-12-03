@@ -108,12 +108,21 @@ const fulfillJson = (body: string) => ({ status: 200, contentType: "application/
 /**
  * Answer the pay page's entry checks for an adult with no removal: the guardian checks
  * (`game_payment_guardian_ready`, `game_manual_claim_guardian_ready`, both true) and the viewer's
- * `game_removals` read (none). Left to the shared staging project, the guardian check has no client
- * deadline, so a slow staging read kept the page on "Loading payment options…" past the specs'
- * budgets (run 1439, 2026-11-28). Install before the page loads.
+ * `game_removals` read (none). Left to the shared staging project, a slow staging read kept the page
+ * on "Loading payment options…" past the specs' budgets (run 1439, 2026-11-28); since the guardian
+ * checks got their 6 s deadline (GUARDIAN_CHECK_DEADLINE_MS) it would turn the page to the "We
+ * couldn't check…" card instead. Also the submit-time age pre-check (`game_payments_allowed`, true):
+ * createPaymentSubmission (src/lib/payments.ts) awaits it, with no deadline, before the
+ * payment_submissions insert, so a stalled staging read held the "I have paid" POST past a spec's
+ * wait (main run 46999717612, 2026-12-03). The database's insert trigger still guards real inserts.
+ * Install before the page loads.
  */
 export async function answerPayEntryChecks(page: Page): Promise<void> {
-  for (const rpc of ["game_payment_guardian_ready", "game_manual_claim_guardian_ready"]) {
+  for (const rpc of [
+    "game_payment_guardian_ready",
+    "game_manual_claim_guardian_ready",
+    "game_payments_allowed",
+  ]) {
     await page.route(
       (u) => String(u).includes(`/rest/v1/rpc/${rpc}`),
       async (route) => {
