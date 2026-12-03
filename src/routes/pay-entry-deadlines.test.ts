@@ -115,6 +115,19 @@ describe("pay page: the entry reads keep an answer that comes after their deadli
     );
   });
 
+  it("the viewer's own writes read their payments with a send number, so an older read cannot undo them", () => {
+    expect(pay).toMatch(
+      /const readSubsAfterWrite = useCallback\(async \(forGame: string\) => \{\s*const key = viewerKeyRef\.current;\s*const readNo = \+\+subsReadOrder\.current\.sent;\s*const subs = await listMySubmissionsForGame\(forGame\);\s*if \(viewerKeyRef\.current !== key\) return;\s*if \(claimNewestRead\(subsReadOrder\.current, readNo\)\) setMySubs\(subs\);/,
+    );
+    expect(pay).toContain("onChanged={() => readSubsAfterWrite(gameId)}");
+    expect(pay).toContain("await Promise.all([readSubsAfterWrite(paidGame), reloadRoster()]);");
+    expect(pay).toMatch(/await readSubsAfterWrite\(game\.id\);\s*setPicked\(null\);/);
+    // The list's only other writes: the reset for a new viewer, and the answers of the lookup on load and of
+    // refreshSubs, each behind claimNewestRead.
+    expect(pay.match(/setMySubs\(/g) ?? []).toHaveLength(4);
+    expect(pay).not.toMatch(/setMySubs\(await /);
+  });
+
   it("the payment-service card's Retry still asks again", () => {
     expect(pay).toMatch(
       /Couldn't reach the payment service\.<\/div>\s*<button\s*type="button"\s*onClick=\{\(\) => setFetchAttempt\(\(n\) => n \+ 1\)\}/,

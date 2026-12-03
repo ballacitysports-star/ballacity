@@ -689,6 +689,17 @@ function PayPage() {
     }
   }, [gameId, userId, markLookup]);
 
+  // The viewer's payments read again right after their own write (a proof sent, a PayPal capture, a change from the
+  // status timeline). It takes a send number like every other read, so an older read still out cannot answer after it
+  // and put back the list from before the write: a poll, or the lookup on load, which is kept past its deadline.
+  const readSubsAfterWrite = useCallback(async (forGame: string) => {
+    const key = viewerKeyRef.current;
+    const readNo = ++subsReadOrder.current.sent;
+    const subs = await listMySubmissionsForGame(forGame);
+    if (viewerKeyRef.current !== key) return;
+    if (claimNewestRead(subsReadOrder.current, readNo)) setMySubs(subs);
+  }, []);
+
   const refreshSubsRef = useRef(refreshSubs);
   useEffect(() => {
     refreshSubsRef.current = refreshSubs;
@@ -980,7 +991,7 @@ function PayPage() {
           history={mySubs.slice(1)}
           hostId={setup?.hostId ?? null}
           gameId={gameId}
-          onChanged={async () => setMySubs(await listMySubmissionsForGame(gameId))}
+          onChanged={() => readSubsAfterWrite(gameId)}
         />
       )}
 
@@ -1189,11 +1200,7 @@ function PayPage() {
                     setPaypalPaidFor(paidGame);
                     setRosterReloadFor(paidGame);
                     try {
-                      const [subs] = await Promise.all([
-                        listMySubmissionsForGame(paidGame),
-                        reloadRoster(),
-                      ]);
-                      setMySubs(subs);
+                      await Promise.all([readSubsAfterWrite(paidGame), reloadRoster()]);
                     } finally {
                       setRosterReloadFor((cur) => (cur === paidGame ? null : cur));
                     }
@@ -1303,8 +1310,7 @@ function PayPage() {
               // Do NOT join the roster yet — player is only added after the
               // host verifies the payment (handled on the game details page
               // via a realtime listener on payment_submissions).
-              const subs = await listMySubmissionsForGame(game.id);
-              setMySubs(subs);
+              await readSubsAfterWrite(game.id);
               setPicked(null);
             }}
           />

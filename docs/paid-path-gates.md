@@ -318,8 +318,13 @@ the roster count and the PayPal config already did:
   as a later poll's answer already did. The removal read's late answer is used too, so a removed player's late "yes"
   now shows the removed card; until it answers the page keeps what it had (not removed, on a first read), where a
   timeout used to count as not removed.
-- The lookup of the game by id (`useGameLookup`, 8 s) renders "Game not found." at its timeout as before, and now
-  draws the game if the lookup finds it later.
+- The lookup of the game by id (`useGameLookup`, 8 s) renders "Game not found." at its timeout as before. A game the
+  read finds later usually reached the page already, since `readHostedGame` keeps the row in the hosted-games store
+  the page reads; the hook now also returns it, which covers a game the read answers without keeping (a hidden game
+  whose newer row a later full read removed).
+- The viewer's own writes (a proof sent, a PayPal capture, a change from the status timeline) read their payments
+  again with a send number (`readSubsAfterWrite`), so an older read still out, such as the lookup on load now that it
+  is kept past its deadline, or a poll, cannot answer after it and put back the list from before the write.
 
 No gate changes: every gate in this document decides on the same answers as before, and the page only stops dropping
 the ones that come late.
@@ -856,8 +861,8 @@ guardian rule unchanged, (e) a full game blocked on the pay page on branch claud
     follows the terms' fee too. After approval or any entitlement the viewer reads the row and the existing view
     appears unchanged. **Fails closed:** the terms are best effort and **off the critical path**: the function not
     there yet (the migration not applied) or an error is "no terms". The pay page starts the read beside the rest
-    and does not wait for it (it gives up after 4 s, and the page never shows "Loading payment options" because of
-    it); the game page's hook has no timeout and keeps showing today's view until, and unless, the read answers.
+    and does not wait for it (it has no deadline: the terms show when the read answers, however late, and the page
+    never shows "Loading payment options" or a Retry because of it); the game page's hook has no timeout and keeps showing today's view until, and unless, the read answers.
     The answer is kept per signed-in account and game (the user id is part of the key), dropped on sign-out, and
     never read for the game's own host. The pages show what they showed before (the game's price, no
     deadline, no apps), never a Retry for this read, never raw error text, never invented terms. The app works with
