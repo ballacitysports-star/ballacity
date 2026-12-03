@@ -1,6 +1,7 @@
 import { test, expect, type Page, type Route } from "@playwright/test";
 import { pushHostedGameUpdate, serveHostedGame } from "./helpers/realtime-game-row";
 import { answerSessionChecks } from "./helpers/signed-in";
+import { expectCtaVisible } from "./helpers/realtime-join";
 
 /**
  * E2E: leaving a game with a verified payment must, in a single tap,
@@ -281,6 +282,17 @@ test("leaving with a verified payment flips CTA, roster, and clears host-visible
     },
   );
 
+  // game_removals: the viewer was not removed. The game page's viewer status waits for this read before it sets
+  // the request and the payment ("Confirmed" needs both); left to the shared sandbox it was the one live read in
+  // that wait (main run 47024500095, 2026-12-03).
+  await page.route(
+    (u) => tableUrl(u, "game_removals"),
+    async (route: Route) => {
+      if (route.request().method() !== "GET") return route.fallback();
+      return route.fulfill({ status: 200, contentType: "application/json", body: "[]" });
+    },
+  );
+
   // ---- Flow ---------------------------------------------------------------
 
   await restoreSession(page);
@@ -293,7 +305,8 @@ test("leaving with a verified payment flips CTA, roster, and clears host-visible
   await expect(strip).toContainText(/payment confirmed/i);
 
   const cta = page.getByRole("button", { name: /confirmed · tap to leave/i });
-  await expect(cta).toBeVisible({ timeout: 10_000 });
+  // On failure, say which CTA and dialog the page showed instead.
+  await expectCtaVisible(page, cta, 10_000);
 
   // Roster surfaces the viewer: their chip shows their avatar and links to
   // their profile (it used to read "YOU"; nothing else on the page links there).
