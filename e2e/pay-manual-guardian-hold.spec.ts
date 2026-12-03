@@ -18,8 +18,8 @@ import {
  * PayPal-side check, with its adult exemption) answers true, game_manual_claim_guardian_ready (the manual-claim
  * trigger's own rule, no exemption) answers false. PayPal takes their payment; the trigger would refuse their Venmo
  * proof. Every read that decides the page is answered here (the game, the host's settings and methods, the viewer's
- * request, payments and place, both guardian checks, the "Before you join" acknowledgment, the PayPal config and a
- * stand-in PayPal SDK), so nothing depends on the data where the spec runs.
+ * request, payments, place and removal, both guardian checks, the "Before you join" acknowledgment, the PayPal config
+ * and a stand-in PayPal SDK), so nothing depends on the data where the spec runs.
  *
  * Auto-skips when no signed-in Supabase session is available.
  */
@@ -105,7 +105,13 @@ async function mockPayScreen(
       ]);
     },
   );
-  for (const table of ["join_requests", "payment_submissions", "game_participants"]) {
+  // game_removals too: a slow sandbox read passed the pay page's client deadline (PR #501, run 46971321660).
+  for (const table of [
+    "join_requests",
+    "payment_submissions",
+    "game_participants",
+    "game_removals",
+  ]) {
     await page.route(
       (u) => isTable(u, table),
       async (route) => {

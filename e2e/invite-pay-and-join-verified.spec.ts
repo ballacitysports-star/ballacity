@@ -1,6 +1,7 @@
 import { openAlertsAndTap } from "./helpers/invite-alerts";
 import { test, expect, type Page, type Route } from "@playwright/test";
 import { stubRiskAcknowledged } from "./helpers/risk-ack";
+import { answerPayEntryChecks } from "./helpers/pay-fixtures";
 import { answerSessionChecks } from "./helpers/signed-in";
 
 /**
@@ -174,6 +175,9 @@ test("invite → Pay & join → host-verified → Confirmed on game page (invite
       return route.fallback();
     },
   );
+
+  // Guardian and removal reads: a slow sandbox read passed the pay page's client deadline (PR #501, run 46971321660).
+  await answerPayEntryChecks(page);
 
   // Not a spec about "Before you join": the viewer has acknowledged it, so the pay page (which asks it
   // before any payment option, docs/paid-path-gates.md section 7) goes straight to the options.
