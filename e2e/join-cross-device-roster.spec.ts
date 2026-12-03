@@ -1,5 +1,6 @@
 import { test, expect, type BrowserContext, type Page } from "@playwright/test";
 import { stubRiskAcknowledged } from "./helpers/risk-ack";
+import { answerSessionChecks } from "./helpers/signed-in";
 import {
   ensureNotJoined,
   joinFreeRun,
@@ -41,6 +42,11 @@ test.skip(
 const GAME_ID = "g1";
 
 async function restoreSession(ctx: BrowserContext, page: Page) {
+  // Answer the session checks every load starts (GET /auth/v1/user and the root gate's age, onboarding and
+  // child-status server functions) from the injected session, as the other signed-in game-page specs do
+  // (helpers/signed-in.ts): they are not what this spec is about, and on a cold boot they wait on the shared
+  // sandbox's auth server before the page reads anything.
+  await answerSessionChecks(page);
   if (COOKIES_JSON) {
     try {
       const saved = JSON.parse(COOKIES_JSON) as Parameters<BrowserContext["addCookies"]>[0];
@@ -79,9 +85,14 @@ test("another device joining updates roster + counters on feed, map, detail, pro
   await bootA.close();
 
   const aDetail = await deviceA.newPage();
+
+  await answerSessionChecks(aDetail);
   const aFeed = await deviceA.newPage();
+  await answerSessionChecks(aFeed);
   const aMap = await deviceA.newPage();
+  await answerSessionChecks(aMap);
   const aProfile = await deviceA.newPage();
+  await answerSessionChecks(aProfile);
 
   // --- Device B: joiner ---
   const deviceB = await browser.newContext();
@@ -89,6 +100,7 @@ test("another device joining updates roster + counters on feed, map, detail, pro
   await restoreSession(deviceB, bootB);
   await bootB.close();
   const bDetail = await deviceB.newPage();
+  await answerSessionChecks(bDetail);
   await stubRiskAcknowledged(bDetail);
 
   try {
