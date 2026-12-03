@@ -529,47 +529,122 @@ function claimIdTaken(error: WriteError): boolean {
 }
 
 /**
- * The database or the API answered and refused the statement, so nothing was written: a SQLSTATE or PostgREST code,
- * or a 4xx other than a timeout. A failed request (code "", status 0) or a gateway page with no code may have
- * committed, so it is not one of these.
+ * Errors that say the connection to the database broke, possibly after the commit: the statement's outcome is unknown.
+ * SQLSTATE class 08 (connection exception), 57P01 and 57P02 (the server shut the session down), and PostgREST's
+ * PGRST001 ("Database client error", its connection lost mid-request). PGRST000, PGRST002 and PGRST003 come before any
+ * statement runs, so they stay refusals.
+ */
+const CONNECTION_LOST = /^(?:08[0-9A-Z]{3}|57P0[12]|PGRST001)$/;
+
+/**
+ * The database or the API answered and refused the statement, so nothing was written: a SQLSTATE or PostgREST code
+ * (but not a lost connection, CONNECTION_LOST), or a 4xx other than a timeout. A failed request (status 0, whatever
+ * its code) or a gateway page with no code may have committed, so it is not one of these.
  */
 function claimNotWritten(error: WriteError, status: number | undefined): boolean {
-  if (/^(?:[0-9A-Z]{5}|PGRST\w+)$/.test(error.code ?? "")) return true;
-  return status !== undefined && status >= 400 && status < 500 && status !== 408;
+  if (!status) return false;
+  const code = error.code ?? "";
+  if (CONNECTION_LOST.test(code)) return false;
+  if (/^(?:[0-9A-Z]{5}|PGRST\w+)$/.test(code)) return true;
+  return status >= 400 && status < 500 && status !== 408;
 }
 
-/** Whether the signed-in player's claim with this id is in the table; null when the look-up failed or timed out. */
-async function paymentClaimRecorded(id: string, userId: string): Promise<boolean | null> {
+/** The parts of a recorded claim the pay page compares with a proof it sent, and shows or tells the host. */
+export type RecordedPaymentClaim = Pick<
+  PaymentSubmission,
+  | "id"
+  | "status"
+  | "payment_method_id"
+  | "payment_type"
+  | "screenshot_path"
+  | "transaction_reference"
+  | "paid_amount"
+  | "paid_at"
+  | "notes"
+>;
+const RECORDED_CLAIM_COLUMNS =
+  "id, status, payment_method_id, payment_type, screenshot_path, transaction_reference, paid_amount, paid_at, notes";
+
+/**
+ * How a sent claim was recorded: `written`, this send's insert answered; `found`, a look-up by its id found it (an
+ * earlier send of the same claim landed). A found claim may hold an earlier version of the proof, or be reviewed
+ * already: the caller compares it (claimMatchesProof) and reads its status.
+ */
+export type PaymentClaimResult =
+  { kind: "written" } | { kind: "found"; claim: RecordedPaymentClaim };
+
+/**
+ * The signed-in player's claim with this id: the row, false when it is not in the table, null when the look-up failed
+ * or timed out.
+ */
+async function paymentClaimRecorded(
+  id: string,
+  userId: string,
+): Promise<RecordedPaymentClaim | false | null> {
   const answer = await answerWithin(
-    supabase.from("payment_submissions").select("id").eq("id", id).eq("player_id", userId).limit(1),
+    supabase
+      .from("payment_submissions")
+      .select(RECORDED_CLAIM_COLUMNS)
+      .eq("id", id)
+      .eq("player_id", userId)
+      .limit(1),
     PAYMENT_CLAIM_LOOKUP_DEADLINE_MS,
     "payment claim look-up",
   );
   if (!answer || answer.value.error) return null;
-  return ((answer.value.data ?? []) as { id: string }[]).some((row) => row.id === id);
+  const row = ((answer.value.data ?? []) as unknown as RecordedPaymentClaim[]).find(
+    (r) => r.id === id,
+  );
+  return row ?? false;
+}
+
+/** What the pay page sends as a manual claim (createPaymentSubmission's input). */
+export type PaymentClaimInput = {
+  game_id: string;
+  host_id: string;
+  payment_method_id: string | null;
+  payment_type: string | null;
+  screenshot_path: string | null;
+  transaction_reference?: string | null;
+  paid_amount?: number | null;
+  paid_at?: string | null;
+  notes?: string | null;
+};
+
+const sameText = (a: string | null | undefined, b: string | null | undefined) =>
+  (a ?? null) === (b ?? null);
+const sameNumber = (a: unknown, b: unknown) =>
+  a == null || b == null ? a == null && b == null : Number(a) === Number(b);
+const sameInstant = (a: string | null | undefined, b: string | null | undefined) =>
+  !a || !b ? !a && !b : Date.parse(a) === Date.parse(b);
+
+/**
+ * Whether a recorded claim holds this proof: the same method, screenshot, reference, amount, date and note. A claim a
+ * look-up found for a re-send may hold the version sent first, before the player changed the form.
+ */
+export function claimMatchesProof(claim: RecordedPaymentClaim, proof: PaymentClaimInput): boolean {
+  return (
+    sameText(claim.payment_method_id, proof.payment_method_id) &&
+    sameText(claim.payment_type, proof.payment_type) &&
+    sameText(claim.screenshot_path, proof.screenshot_path) &&
+    sameText(claim.transaction_reference, proof.transaction_reference) &&
+    sameText(claim.notes, proof.notes) &&
+    sameNumber(claim.paid_amount, proof.paid_amount) &&
+    sameInstant(claim.paid_at, proof.paid_at)
+  );
 }
 
 /**
- * Sends a manual claim ("I have paid") under `claim.id`. Resolves once the claim is recorded: the insert succeeded,
- * or a look-up by id found it. Throws the player-facing refusal when the database refused it (nothing written), or a
+ * Sends a manual claim ("I have paid") under `claim.id`. Resolves once the claim is recorded: the insert succeeded
+ * (`written`), or a look-up by id found it (`found`, with the recorded row). Throws the player-facing refusal when the database refused it (nothing written), or a
  * PaymentClaimUnconfirmedError when the outcome is unknown. Never hangs: the session read and the look-up have
  * PAYMENT_CLAIM_LOOKUP_DEADLINE_MS each, the wording reads PAYMENT_PRECHECK_DEADLINE_MS together, the insert
  * PAYMENT_CLAIM_WRITE_DEADLINE_MS. Nothing is re-sent here; a re-send is the player's own tap, under the same id.
  */
 export async function createPaymentSubmission(
-  input: {
-    game_id: string;
-    host_id: string;
-    payment_method_id: string | null;
-    payment_type: string | null;
-    screenshot_path: string | null;
-    transaction_reference?: string | null;
-    paid_amount?: number | null;
-    paid_at?: string | null;
-    notes?: string | null;
-  },
+  input: PaymentClaimInput,
   claim: PaymentClaim,
-): Promise<void> {
+): Promise<PaymentClaimResult> {
   // The stored session, which goes to the network only to refresh the access token. A refresh that does not answer
   // sends nothing: "not saved" for a first send, still unknown for an id sent before.
   const session = await answerWithin(
@@ -584,10 +659,10 @@ export async function createPaymentSubmission(
   const userId = session.value;
   if (!userId) throw new Error("Sign in to submit proof.");
   // A refusal of an id sent before may be refusing a second copy of a claim that is already in: look it up first.
-  const refuse = async (message: string): Promise<void> => {
+  const refuse = async (message: string): Promise<PaymentClaimResult> => {
     if (claim.sentBefore) {
       const recorded = await paymentClaimRecorded(claim.id, userId);
-      if (recorded) return;
+      if (recorded) return { kind: "found", claim: recorded };
       if (recorded === null) throw new PaymentClaimUnconfirmedError();
     }
     throw new Error(message);
@@ -621,12 +696,14 @@ export async function createPaymentSubmission(
     "payment claim insert",
   );
   const error = sent ? sent.value.error : null;
-  if (sent && !error) return;
+  if (sent && !error) return { kind: "written" };
   if (error && !claimIdTaken(error) && claimNotWritten(error, sent?.value.status)) {
     return refuse(paymentSubmissionErrorMessage(error));
   }
-  // No answer in time, a failed request or a gateway page, or this id already taken: the claim may be in.
-  if ((await paymentClaimRecorded(claim.id, userId)) === true) return;
+  // No answer in time (or the call threw), a failed request, a lost connection or a gateway page, or this id already
+  // taken: the claim may be in.
+  const recorded = await paymentClaimRecorded(claim.id, userId);
+  if (recorded) return { kind: "found", claim: recorded };
   throw new PaymentClaimUnconfirmedError();
 }
 

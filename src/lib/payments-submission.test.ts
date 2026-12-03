@@ -28,6 +28,7 @@ vi.mock("@/integrations/supabase/client", () => ({
 }));
 
 import {
+  claimMatchesProof,
   createPaymentSubmission,
   PAYMENT_CLAIM_LOOKUP_DEADLINE_MS,
   PAYMENT_CLAIM_WRITE_DEADLINE_MS,
@@ -313,6 +314,7 @@ describe("createPaymentSubmission", () => {
         details: null,
         hint: null,
       },
+      status: 400,
     });
     await expect(createPaymentSubmission(claim, first)).rejects.toThrow(
       PAYMENTS_AGE_REQUIRED_MESSAGE,
@@ -324,6 +326,7 @@ describe("createPaymentSubmission", () => {
     rpc.mockResolvedValue({ data: true });
     insert.mockResolvedValue({
       error: { message: TRIGGER_TEXTS.credentialNumber, code: "P0001", details: null, hint: null },
+      status: 400,
     });
     await expect(createPaymentSubmission(claim, first)).rejects.toThrow(/transaction ID and note/);
   });
@@ -332,6 +335,7 @@ describe("createPaymentSubmission", () => {
     rpc.mockResolvedValue({ data: true });
     insert.mockResolvedValue({
       error: { message: TRIGGER_TEXTS.hostApproval, code: "42501", details: null, hint: null },
+      status: 403,
     });
     await expect(createPaymentSubmission(claim, first)).rejects.toThrow(
       paymentClaimRefusalMessage("HOST_APPROVAL_REQUIRED"),
@@ -340,8 +344,8 @@ describe("createPaymentSubmission", () => {
 
   it("writes the claim as the signed-in player", async () => {
     rpc.mockResolvedValue({ data: true });
-    insert.mockResolvedValue({ error: null });
-    await createPaymentSubmission(claim, first);
+    insert.mockResolvedValue({ error: null, status: 201 });
+    await expect(createPaymentSubmission(claim, first)).resolves.toEqual({ kind: "written" });
     // Under the claim's own id, so a second send of it meets the primary key instead of making a second claim.
     expect(insert).toHaveBeenCalledWith({ ...claim, id: "c1", player_id: "me" });
     expect(insert).toHaveBeenCalledTimes(1);
@@ -350,7 +354,19 @@ describe("createPaymentSubmission", () => {
 
 describe("createPaymentSubmission never hangs and never makes a second claim", () => {
   const never = () => new Promise<never>(() => {});
-  const found = { data: [{ id: "c1" }], error: null };
+  const row = {
+    id: "c1",
+    status: "pending",
+    payment_method_id: "m1",
+    payment_type: "venmo",
+    screenshot_path: null,
+    transaction_reference: null,
+    paid_amount: 10,
+    paid_at: null,
+    notes: null,
+  };
+  const found = { data: [row], error: null };
+  const foundResult = { kind: "found", claim: row };
   const notFound = { data: [], error: null };
   const pkeyTaken = {
     error: {
@@ -394,7 +410,7 @@ describe("createPaymentSubmission never hangs and never makes a second claim", (
     await vi.advanceTimersByTimeAsync(PAYMENT_PRECHECK_DEADLINE_MS - 1);
     expect(insert).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1);
-    expect(out).toEqual({ done: true, value: undefined });
+    expect(out).toEqual({ done: true, value: { kind: "written" } });
     expect(insert).toHaveBeenCalledTimes(1);
     expect(insert).toHaveBeenCalledWith({ ...claim, id: "c1", player_id: "me" });
     expect(rpc).not.toHaveBeenCalledWith("age_verified", expect.anything());
@@ -436,10 +452,10 @@ describe("createPaymentSubmission never hangs and never makes a second claim", (
     await vi.advanceTimersByTimeAsync(PAYMENT_CLAIM_WRITE_DEADLINE_MS - 1);
     expect(lookup).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1);
-    expect(out).toEqual({ done: true, value: undefined });
+    expect(out).toEqual({ done: true, value: foundResult });
     expect(lookup).toHaveBeenCalledWith({
       table: "payment_submissions",
-      cols: "id",
+      cols: "id, status, payment_method_id, payment_type, screenshot_path, transaction_reference, paid_amount, paid_at, notes",
       eqs: [
         ["id", "c1"],
         ["player_id", "me"],
@@ -486,7 +502,7 @@ describe("createPaymentSubmission never hangs and never makes a second claim", (
     });
     await createPaymentSubmission(claim, first);
     insert.mockResolvedValue({ error: { message: "<html>502 Bad Gateway</html>" }, status: 502 });
-    await createPaymentSubmission(claim, first);
+    await expect(createPaymentSubmission(claim, first)).resolves.toEqual(foundResult);
     expect(lookup).toHaveBeenCalledTimes(2);
   });
 
@@ -515,7 +531,7 @@ describe("createPaymentSubmission never hangs and never makes a second claim", (
     rpc.mockResolvedValue({ data: true });
     insert.mockResolvedValue(pkeyTaken);
     lookup.mockResolvedValue(found);
-    await createPaymentSubmission(claim, again);
+    await expect(createPaymentSubmission(claim, again)).resolves.toEqual(foundResult);
     expect(insert).toHaveBeenCalledTimes(1);
     expect(lookup).toHaveBeenCalledTimes(1);
   });
@@ -539,7 +555,7 @@ describe("createPaymentSubmission never hangs and never makes a second claim", (
       fn === "game_payments_allowed" ? { data: false } : { data: true },
     );
     lookup.mockResolvedValue(found);
-    await createPaymentSubmission(claim, again);
+    await expect(createPaymentSubmission(claim, again)).resolves.toEqual(foundResult);
     lookup.mockResolvedValue(notFound);
     await expect(createPaymentSubmission(claim, again)).rejects.toThrow(PAYMENTS_BLOCKED_MESSAGE);
     rpc.mockReset();
@@ -555,6 +571,65 @@ describe("createPaymentSubmission never hangs and never makes a second claim", (
     );
   });
 
+  it("a failed request is unknown whatever its code, and so is a connection lost mid-statement", async () => {
+    rpc.mockResolvedValue({ data: true });
+    lookup.mockResolvedValue(found);
+    for (const answer of [
+      // A fetch failure postgrest-js passes on with the error's own code (status 0).
+      { error: { message: "FetchError: socket hang up", code: "EPIPE" }, status: 0 },
+      {
+        error: { message: "Database client error. Retrying the connection.", code: "PGRST001" },
+        status: 503,
+      },
+      {
+        error: { message: "terminating connection due to administrator command", code: "57P01" },
+        status: 503,
+      },
+      {
+        error: { message: "server closed the connection unexpectedly", code: "08006" },
+        status: 503,
+      },
+    ]) {
+      lookup.mockClear();
+      insert.mockResolvedValue(answer);
+      await expect(createPaymentSubmission(claim, first), answer.error.code).resolves.toEqual(
+        foundResult,
+      );
+      expect(lookup, answer.error.code).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("a connection error before any statement ran is a refusal (nothing written)", async () => {
+    rpc.mockResolvedValue({ data: true });
+    for (const code of ["PGRST000", "PGRST002", "PGRST003"]) {
+      insert.mockResolvedValue({ error: { message: "no connection", code }, status: 503 });
+      await expect(createPaymentSubmission(claim, first), code).rejects.toThrow();
+    }
+    expect(lookup).not.toHaveBeenCalled();
+  });
+
+  it("an insert call that throws is unknown too: looked up, never a refusal", async () => {
+    rpc.mockResolvedValue({ data: true });
+    insert.mockRejectedValue(new TypeError("Failed to fetch"));
+    lookup.mockResolvedValue(found);
+    await expect(createPaymentSubmission(claim, first)).resolves.toEqual(foundResult);
+    lookup.mockResolvedValue(notFound);
+    await expect(createPaymentSubmission(claim, first)).rejects.toBeInstanceOf(
+      PaymentClaimUnconfirmedError,
+    );
+  });
+
+  it("a found claim comes back as recorded, whatever its status or version: the page decides what to say", async () => {
+    rpc.mockResolvedValue({ data: true });
+    insert.mockResolvedValue(pkeyTaken);
+    const reviewed = { ...row, status: "verified", paid_amount: 51 };
+    lookup.mockResolvedValue({ data: [reviewed], error: null });
+    await expect(createPaymentSubmission(claim, again)).resolves.toEqual({
+      kind: "found",
+      claim: reviewed,
+    });
+  });
+
   it("a session read with no answer sends nothing: not saved for a first send, still unknown for one sent before", async () => {
     getSession.mockImplementation(never);
     const firstOut = track(createPaymentSubmission(claim, first));
@@ -564,5 +639,56 @@ describe("createPaymentSubmission never hangs and never makes a second claim", (
     expect(againOut.error).toBeInstanceOf(PaymentClaimUnconfirmedError);
     expect(rpc).not.toHaveBeenCalled();
     expect(insert).not.toHaveBeenCalled();
+  });
+});
+
+describe("claimMatchesProof", () => {
+  const proof = {
+    game_id: "g1",
+    host_id: "host",
+    payment_method_id: "m1",
+    payment_type: "venmo",
+    screenshot_path: "me/a.png",
+    transaction_reference: "R1",
+    paid_amount: 10,
+    paid_at: "2026-12-03T12:00:00.000Z",
+    notes: null,
+  };
+  const stored = {
+    id: "c1",
+    status: "pending" as const,
+    payment_method_id: "m1",
+    payment_type: "venmo",
+    screenshot_path: "me/a.png",
+    transaction_reference: "R1",
+    // As PostgREST returns them: a numeric, a timestamptz with an offset.
+    paid_amount: 10.0,
+    paid_at: "2026-12-03T12:00:00+00:00",
+    notes: null,
+  };
+
+  it("matches the same proof as the database stores it", () => {
+    expect(claimMatchesProof(stored, proof)).toBe(true);
+    expect(claimMatchesProof({ ...stored, notes: null }, { ...proof, notes: undefined })).toBe(
+      true,
+    );
+  });
+
+  it("tells any changed field apart", () => {
+    for (const change of [
+      { payment_method_id: "m2" },
+      { payment_type: "zelle" },
+      { screenshot_path: "me/b.png" },
+      { screenshot_path: null },
+      { transaction_reference: "R2" },
+      { paid_amount: 15 },
+      { paid_amount: null },
+      { paid_at: "2026-12-04T12:00:00.000Z" },
+      { notes: "sent from my phone" },
+    ]) {
+      expect(claimMatchesProof(stored, { ...proof, ...change }), JSON.stringify(change)).toBe(
+        false,
+      );
+    }
   });
 });

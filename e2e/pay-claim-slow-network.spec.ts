@@ -1,12 +1,16 @@
 import { test, expect, type Page, type Request, type Route } from "@playwright/test";
+import { toJSONAsync } from "seroval";
 import { PAY_FIXTURE_HOST_ID, servePayEntryReads } from "./helpers/pay-fixtures";
+import { serverFnId } from "./helpers/server-fn";
 import { stubRiskAcknowledged } from "./helpers/risk-ack";
 import { answerSessionChecks } from "./helpers/signed-in";
 
 /**
  * E2E: "I have paid" on a slow or broken network (docs/paid-path-gates.md section 3e). The page never hangs on the
- * reads that word a refusal, a claim whose answer was lost is read back instead of being sent twice, and a send with
- * no answer says it could not confirm, then sends the same claim again on the next tap.
+ * reads that word a refusal, a claim whose answer was lost is read back instead of being sent twice, a send with no
+ * answer says it could not confirm, then sends the same claim again on the next tap, a claim the page's own list
+ * shows meanwhile is in, and a re-send that finds an earlier version of the proof says that version is on file. The
+ * host is told once per claim, with what is on file.
  *
  * The pay page is served as pay-submission-confirmation.spec.ts serves it (one Venmo method, a stateful
  * payment_submissions); only the claim's own requests are held or broken here.
@@ -34,6 +38,9 @@ const json = (body: unknown, status = 200, headers: Record<string, string> = {})
   headers,
   body: JSON.stringify(body),
 });
+const SUCCESS_TOAST = "Submitted — host will verify shortly.";
+const EARLIER_PROOF =
+  /your earlier proof had already arrived, so that.s the one the host will review/i;
 const isClaimPost = (req: Request) =>
   tableUrl(req.url(), "payment_submissions") && req.method() === "POST";
 const claimIdOf = (req: Request) => {
@@ -44,11 +51,19 @@ const claimIdOf = (req: Request) => {
 /** What the spec does with each claim POST: the page's row is recorded only when the handler calls `record`. */
 type ClaimPost = (route: Route, record: () => Record<string, unknown>, n: number) => Promise<void>;
 
-async function servePayPage(
-  page: Page,
-  onClaimPost: ClaimPost,
-  opts: { holdPaymentsAllowed?: boolean } = {},
-) {
+type ServeOpts = {
+  /** Never answer the wording check game_payments_allowed. */
+  holdPaymentsAllowed?: boolean;
+  /**
+   * Whether the nth look-up of a claim by its id fails, so the send's outcome stays unknown. A 500 (statement
+   * timeout): postgrest-js retries a GET that gets a 503 or 520 by itself.
+   */
+  lookupFails?: (n: number) => boolean;
+  /** Whether the page's own list of claims shows the recorded ones yet (read-after-write lag when false). */
+  listShows?: () => boolean;
+};
+
+async function servePayPage(page: Page, onClaimPost: ClaimPost, opts: ServeOpts = {}) {
   const userId = (JSON.parse(SESSION_JSON!) as { user?: { id?: string } })?.user?.id;
   expect(userId, "session must contain user.id").toBeTruthy();
   const now = () => new Date().toISOString();
@@ -118,6 +133,19 @@ async function servePayPage(
       () => new Promise<void>(() => {}),
     );
   }
+  // The host alert: createNotificationForUser (in-app + push) and the email, answered here and counted.
+  const alerts: string[] = [];
+  await page.route("**/_serverFn/**", async (route) => {
+    const fn = serverFnId(route.request().url());
+    if (fn.includes("createNotificationForUser")) alerts.push(route.request().postData() ?? "");
+    else if (!fn.includes("emailHostPaymentSubmitted")) return route.fallback();
+    const payload = await toJSONAsync({ result: null, error: undefined, context: {} });
+    await route.fulfill({
+      status: 200,
+      headers: { "content-type": "application/json", "x-tss-serialized": "true" },
+      body: JSON.stringify(payload.t),
+    });
+  });
   await page.route(
     (url) => tableUrl(url, "game_participants"),
     async (route) => {
@@ -132,13 +160,31 @@ async function servePayPage(
   // send makes when its outcome is unknown).
   const submissions: Array<Record<string, unknown>> = [];
   let posts = 0;
+  let lookups = 0;
   await page.route(
     (url) => tableUrl(url, "payment_submissions"),
     async (route: Route) => {
       const req = route.request();
       if (req.method() === "GET") {
         const id = new URL(req.url()).searchParams.get("id")?.replace(/^eq\./, "");
-        const rows = id ? submissions.filter((s) => s.id === id) : submissions;
+        if (id && opts.lookupFails?.(++lookups)) {
+          return route.fulfill(
+            json(
+              {
+                message: "canceling statement due to statement timeout",
+                code: "57014",
+                details: null,
+                hint: null,
+              },
+              500,
+            ),
+          );
+        }
+        const rows = id
+          ? submissions.filter((s) => s.id === id)
+          : opts.listShows && !opts.listShows()
+            ? []
+            : submissions;
         return route.fulfill(
           json(rows, 200, {
             "content-range": rows.length ? `0-${rows.length - 1}/${rows.length}` : "*/0",
@@ -188,7 +234,7 @@ async function servePayPage(
   await page.getByRole("checkbox", { name: /refund terms/i }).check();
   const submitBtn = page.getByRole("button", { name: /i have paid/i });
   await expect(submitBtn).toBeEnabled();
-  return { submissions, submitBtn };
+  return { submissions, submitBtn, alerts };
 }
 
 async function expectConfirmation(page: Page) {
@@ -231,7 +277,7 @@ test("a wording check that never answers does not hold the claim back", async ({
 test("a claim that landed but whose answer was lost is read back, not sent twice", async ({
   page,
 }) => {
-  const { submissions, submitBtn } = await servePayPage(page, async (route, record) => {
+  const { submissions, submitBtn, alerts } = await servePayPage(page, async (route, record) => {
     record();
     await route.abort("failed");
   });
@@ -251,7 +297,11 @@ test("a claim that landed but whose answer was lost is read back, not sent twice
   expect(look.get("id")).toBe(`eq.${posts[0]}`);
   expect(look.get("player_id")).toMatch(/^eq\./);
   await expectConfirmation(page);
+  // The claim read back is the proof this form sent.
+  await expect(page.getByText(SUCCESS_TOAST)).toBeVisible();
+  await expect(page.getByText(EARLIER_PROOF)).toHaveCount(0);
   await expect(page.getByTestId("pay-claim-unconfirmed")).toHaveCount(0);
+  await expect.poll(() => alerts.length).toBe(1);
   expect(posts).toHaveLength(1);
   expect(submissions).toHaveLength(1);
 });
@@ -260,7 +310,7 @@ test("a send with no answer says it could not confirm, and the next tap sends th
   page,
 }) => {
   test.setTimeout(90_000);
-  const { submissions, submitBtn } = await servePayPage(page, async (route, record, n) => {
+  const { submissions, submitBtn, alerts } = await servePayPage(page, async (route, record, n) => {
     // The first send is held for good (nothing recorded); the second is answered.
     if (n === 1) return new Promise<void>(() => {});
     await route.fulfill(json([record()], 201));
@@ -281,11 +331,103 @@ test("a send with no answer says it could not confirm, and the next tap sends th
   await expect(page.getByTestId("pay-claim-slow")).toHaveCount(0);
   await expect(page.getByText(/couldn.t save this payment/i)).toHaveCount(0);
 
+  expect(alerts).toHaveLength(0);
+
   await expect(submitBtn).toBeEnabled();
   await submitBtn.click();
   await expectConfirmation(page);
+  await expect(page.getByText(SUCCESS_TOAST)).toBeVisible();
+  await expect.poll(() => alerts.length).toBe(1);
   expect(ids).toHaveLength(2);
   expect(ids[0]).toMatch(UUID);
   expect(ids[1]).toBe(ids[0]);
   expect(submissions).toHaveLength(1);
+});
+
+test("a claim the page lists after an unknown send is in: no tap needed, no second claim, one host alert", async ({
+  page,
+}) => {
+  // The insert landed but its answer was lost, and the look-up by id failed too: the outcome is unknown. The page's
+  // list (realtime, its 15 s poll, focus) then shows the claim.
+  let listShows = false;
+  const { submissions, submitBtn, alerts } = await servePayPage(
+    page,
+    async (route, record) => {
+      record();
+      await route.abort("failed");
+    },
+    { lookupFails: () => true, listShows: () => listShows },
+  );
+  const ids: string[] = [];
+  page.on("request", (req) => {
+    if (isClaimPost(req)) ids.push(claimIdOf(req) ?? "");
+  });
+
+  await submitBtn.click();
+  await expect(page.getByTestId("pay-claim-unconfirmed")).toBeVisible({ timeout: 15_000 });
+  expect(alerts).toHaveLength(0);
+
+  listShows = true;
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(page.getByText(SUCCESS_TOAST)).toBeVisible({ timeout: 10_000 });
+  await expectConfirmation(page);
+  // Nothing asks for another tap. (With one method the page opens a fresh form again, as after any claim.)
+  await expect(page.getByTestId("pay-claim-unconfirmed")).toHaveCount(0);
+  await expect.poll(() => alerts.length).toBe(1);
+  expect(alerts[0]).toContain("$15 via Venmo");
+  expect(ids).toHaveLength(1);
+  expect(submissions).toHaveLength(1);
+});
+
+test("a re-send that finds an earlier version of the proof says that one is on file, and the host is told what is", async ({
+  page,
+}) => {
+  // The first send landed with $15, but its answer and its look-up were lost. The player changes the amount to $20
+  // and taps again: the same claim id is taken (23505), and the look-up finds the $15 version.
+  let listShows = false;
+  const { submissions, submitBtn, alerts } = await servePayPage(
+    page,
+    async (route, record, n) => {
+      if (n === 1) {
+        record();
+        return route.abort("failed");
+      }
+      listShows = true;
+      await route.fulfill(
+        json(
+          {
+            code: "23505",
+            message: 'duplicate key value violates unique constraint "payment_submissions_pkey"',
+            details: "Key (id) already exists.",
+            hint: null,
+          },
+          409,
+        ),
+      );
+    },
+    { lookupFails: (n) => n === 1, listShows: () => listShows },
+  );
+  const ids: string[] = [];
+  page.on("request", (req) => {
+    if (isClaimPost(req)) ids.push(claimIdOf(req) ?? "");
+  });
+
+  await submitBtn.click();
+  await expect(page.getByTestId("pay-claim-unconfirmed")).toBeVisible({ timeout: 15_000 });
+  const amount = page.locator("#paid-amount");
+  if (!(await amount.isVisible()))
+    await page.locator("summary", { hasText: /add details/i }).click();
+  await amount.fill("20");
+  await submitBtn.click();
+
+  await expect(page.getByText(EARLIER_PROOF)).toBeVisible({ timeout: 10_000 });
+  await expect(page.getByText(SUCCESS_TOAST)).toHaveCount(0);
+  await expectConfirmation(page);
+  await expect.poll(() => alerts.length).toBe(1);
+  expect(alerts[0]).toContain("$15 via Venmo");
+  expect(alerts[0]).not.toContain("$20");
+  expect(ids).toHaveLength(2);
+  expect(ids[1]).toBe(ids[0]);
+  expect(submissions).toHaveLength(1);
+  expect(submissions[0]!.paid_amount).toBe(15);
 });

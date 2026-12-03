@@ -39,6 +39,7 @@ import {
   getGameJoinPolicy,
   listPaymentMethodsForHost,
   uploadProofScreenshot,
+  claimMatchesProof,
   createPaymentSubmission,
   listMySubmissionsForGame,
   getMyGameRemoval,
@@ -78,6 +79,8 @@ import { useHostedGames } from "@/lib/hosted-games-store";
 import { useGameLookup } from "@/hooks/use-game-lookup";
 import { usePaymentClaimSend } from "@/hooks/use-payment-claim-send";
 import {
+  PAYMENT_CLAIM_ALREADY_SETTLED_MESSAGE,
+  PAYMENT_CLAIM_EARLIER_PROOF_MESSAGE,
   PAYMENT_CLAIM_SLOW_MESSAGE,
   PAYMENT_CLAIM_UNCONFIRMED_MESSAGE,
 } from "@/lib/payments-policy";
@@ -1829,8 +1832,11 @@ function PaymentInstructionsAndProof({
 }: {
   /** The signed-in player sending the claim. */
   viewerId: string;
-  /** The page's list of this player's claims for the game: a held claim id is let go once its claim is reviewed. */
-  submissions: readonly Pick<PaymentSubmission, "id" | "status">[];
+  /**
+   * The page's list of this player's claims for the game. A claim of this form's that it lists is in, whatever its
+   * status (usePaymentClaimSend).
+   */
+  submissions: readonly PaymentSubmission[];
   game_id: string;
   game_title: string;
   fee?: number | null;
@@ -1863,12 +1869,60 @@ function PaymentInstructionsAndProof({
   // stay folded away; they open on their own if one fails validation.
   const [detailsOpen, setDetailsOpen] = useState(() => !(fee && fee > 0));
   const [errors, setErrors] = useState<Record<string, string>>({});
-  // One claim id per proof: a re-send uses it, so the primary key allows one row (usePaymentClaimSend).
-  const claim = usePaymentClaimSend({ viewerId, gameId: game_id, listed: submissions });
-  const submitting = claim.phase === "sending";
   // Persist "opened" across the round-trip so a hard refresh, a webview
   // relaunch, or a mobile OS backgrounding still resumes at the proof step.
   const resumeKey = externalPaymentResumeKey(game_id, method.id);
+  /** Alert the host (in-app + push, and email) about a claim waiting for review, without blocking the player. */
+  const alertHost = (amount: number | null, paymentType: string | null) => {
+    void (async () => {
+      try {
+        const { createNotification } = await import("@/lib/notifications");
+        await createNotification({
+          user_id: host_id,
+          type: "payment_submitted",
+          title: "Payment proof to review",
+          body: `$${amount ?? ""} via ${paymentTypeMeta(paymentType ?? method.payment_type).name} for ${game_title}`,
+          link: `/games/${game_id}`,
+        });
+        const { emailHostPaymentSubmitted } = await import("@/lib/payment-alerts.functions");
+        await emailHostPaymentSubmitted({ data: { gameId: game_id } });
+      } catch (e) {
+        console.warn("host payment alert failed", e);
+      }
+    })();
+  };
+  /**
+   * The claim is in. Waiting for review: say so (or that an earlier version of the proof is the one on file) and tell
+   * the host what is on file. Already reviewed or cancelled: nothing new was sent, so no host alert. Then the page
+   * closes the form and shows the claim.
+   */
+  const claimIsIn = (
+    recorded: Pick<PaymentSubmission, "status" | "paid_amount" | "payment_type">,
+    earlierProof: boolean,
+  ) => {
+    if (recorded.status !== "pending") {
+      toast.info(PAYMENT_CLAIM_ALREADY_SETTLED_MESSAGE);
+    } else {
+      if (earlierProof) toast.info(PAYMENT_CLAIM_EARLIER_PROOF_MESSAGE);
+      else toast.success("Submitted — host will verify shortly.");
+      alertHost(recorded.paid_amount, recorded.payment_type);
+    }
+    try {
+      window.sessionStorage.removeItem(resumeKey);
+    } catch {
+      /* ignore */
+    }
+    onSubmitted();
+  };
+  // One claim id per proof: a re-send uses it, so the primary key allows one row (usePaymentClaimSend). A claim whose
+  // outcome was unknown and that the page then lists is in, as the version the player sent.
+  const claim = usePaymentClaimSend({
+    viewerId,
+    gameId: game_id,
+    listed: submissions,
+    onListed: (listed) => claimIsIn(listed, false),
+  });
+  const submitting = claim.phase === "sending";
   const [opened, setOpened] = useState<boolean>(() => {
     if (typeof window === "undefined") return false;
     try {
@@ -2053,7 +2107,8 @@ function PaymentInstructionsAndProof({
     }
 
     // Never hangs and never sends a second claim (createPaymentSubmission, usePaymentClaimSend): a refusal is a toast,
-    // an unknown outcome is the line under the button, and the next tap sends the same claim again.
+    // an unknown outcome is the line under the button, and the next tap sends the same claim again. A claim already in
+    // (an earlier send of it landed) is reported as what is on file, not as this form's values.
     const result = await claim.send(async (attempt) => {
       let path: string | null = uploadedPath;
       // Fallback: user attached a file but it hasn't been uploaded (unlikely
@@ -2065,50 +2120,34 @@ function PaymentInstructionsAndProof({
       }
       // Store paid_at at local noon so a date-only value doesn't shift a day in UTC.
       const paidAtIso = new Date(`${parsed.data.paidAt}T12:00:00`).toISOString();
-      await createPaymentSubmission(
-        {
-          game_id,
-          host_id,
-          payment_method_id: method.id,
-          payment_type: method.payment_type,
-          screenshot_path: path,
-          transaction_reference: parsed.data.transactionRef || null,
-          paid_amount: Number(parsed.data.paidAmount),
-          paid_at: paidAtIso,
-          notes: parsed.data.notes || null,
-        },
-        attempt,
-      );
+      const proof = {
+        game_id,
+        host_id,
+        payment_method_id: method.id,
+        payment_type: method.payment_type,
+        screenshot_path: path,
+        transaction_reference: parsed.data.transactionRef || null,
+        paid_amount: Number(parsed.data.paidAmount),
+        paid_at: paidAtIso,
+        notes: parsed.data.notes || null,
+      };
+      return { proof, outcome: await createPaymentSubmission(proof, attempt) };
     });
-    if (!result || result.kind === "unconfirmed") return;
+    // Unknown (the line under the button), or listed meanwhile (handled as the page's listing: claimIsIn).
+    if (!result || result.kind === "unconfirmed" || result.kind === "listed") return;
     if (result.kind === "refused") {
       toast.error(paymentSubmissionErrorMessage(result.error));
       return;
     }
-    toast.success("Submitted — host will verify shortly.");
-    // Alert the host (in-app + push, and email) without blocking the player.
-    void (async () => {
-      try {
-        const { createNotification } = await import("@/lib/notifications");
-        await createNotification({
-          user_id: host_id,
-          type: "payment_submitted",
-          title: "Payment proof to review",
-          body: `$${parsed.data.paidAmount} via ${meta.name} for ${game_title}`,
-          link: `/games/${game_id}`,
-        });
-        const { emailHostPaymentSubmitted } = await import("@/lib/payment-alerts.functions");
-        await emailHostPaymentSubmitted({ data: { gameId: game_id } });
-      } catch (e) {
-        console.warn("host payment alert failed", e);
-      }
-    })();
-    try {
-      window.sessionStorage.removeItem(resumeKey);
-    } catch {
-      /* ignore */
+    const { proof, outcome } = result.value;
+    if (outcome.kind === "found") {
+      claimIsIn(outcome.claim, !claimMatchesProof(outcome.claim, proof));
+    } else {
+      claimIsIn(
+        { status: "pending", paid_amount: proof.paid_amount, payment_type: proof.payment_type },
+        false,
+      );
     }
-    onSubmitted();
   };
 
   const submit = (e: React.FormEvent) => {
