@@ -327,11 +327,15 @@ export async function getGameRefundTerms(gameId: string): Promise<{
  * exposed on its own (public.get_game_join_policy) so a prospective viewer sees
  * the host's actual setting instead of the request-to-join default. Returns null
  * when the game has no settings row (the caller keeps approval-by-default).
+ * `signal` cancels the read (useGameJoinPolicy's per-try deadline): a cancelled
+ * read throws like any other failure.
  */
 export async function getGameJoinPolicy(
   gameId: string,
+  signal?: AbortSignal,
 ): Promise<{ requires_approval: boolean } | null> {
-  const { data, error } = await supabase.rpc("get_game_join_policy", { _game_id: gameId });
+  const call = supabase.rpc("get_game_join_policy", { _game_id: gameId });
+  const { data, error } = await (signal ? call.abortSignal(signal) : call);
   if (error) throw error;
   const row = data?.[0];
   return row ? { requires_approval: !!row.requires_approval } : null;

@@ -895,11 +895,12 @@ export function getHostedGame(id: string): Game | undefined {
   return cache.find((g) => g.id === id);
 }
 
-export async function fetchHostedGame(id: string): Promise<Game | null> {
+/** `signal` cancels the read (useHostedGameLookup's per-try deadline): a cancelled read throws like any failure. */
+export async function fetchHostedGame(id: string, signal?: AbortSignal): Promise<Game | null> {
   loadLocal();
   const local = cache.find((g) => g.id === id);
   if (local) return local;
-  return readHostedGame(id);
+  return readHostedGame(id, signal);
 }
 
 /**
@@ -922,20 +923,18 @@ export async function fetchHostedGame(id: string): Promise<Game | null> {
  * game's row and a full read sent after that removed it, the game is answered and nothing is kept: that row's count is
  * newer than this one's. The realtime rule above holds for it as for any row. Null too when the database shows this
  * viewer no such game, and when the store's identity changed while the read was out (startNewIdentity): the row was
- * read as someone else, and nothing of it is kept.
+ * read as someone else, and nothing of it is kept. `signal` cancels the read (useHostedGameLookup's tries): a cancelled
+ * read throws like any failure and keeps nothing; its send number is simply never used.
  */
-export async function readHostedGame(id: string): Promise<Game | null> {
+export async function readHostedGame(id: string, signal?: AbortSignal): Promise<Game | null> {
   loadLocal();
   const since = changeCount;
   const sentUnder = identity;
   const sentAt = ++readsSent;
-  const { data, error } = await supabase
-    .from("hosted_games")
-    .select("*")
-    .eq("id", id)
-    // No `hidden_at` filter: the database already hides a hidden game from
-    // everyone but its host (and, when only the host hid it, its players).
-    .maybeSingle();
+  const query = supabase.from("hosted_games").select("*").eq("id", id);
+  // No `hidden_at` filter: the database already hides a hidden game from
+  // everyone but its host (and, when only the host hid it, its players).
+  const { data, error } = await (signal ? query.abortSignal(signal) : query).maybeSingle();
   if (error) throw error;
   if (sentUnder !== identity) return null;
   if (!data) return null;
