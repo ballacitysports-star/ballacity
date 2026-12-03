@@ -76,6 +76,11 @@ import { useLiveParticipantCount } from "@/lib/game-participants-store";
 // joinGame no longer called here — player is added to roster only after host verifies payment.
 import { useHostedGames } from "@/lib/hosted-games-store";
 import { useGameLookup } from "@/hooks/use-game-lookup";
+import { usePaymentClaimSend } from "@/hooks/use-payment-claim-send";
+import {
+  PAYMENT_CLAIM_SLOW_MESSAGE,
+  PAYMENT_CLAIM_UNCONFIRMED_MESSAGE,
+} from "@/lib/payments-policy";
 import { reloadRoster, retryRosterLoad, useIsJoined, useRosterLoadState } from "@/lib/games-store";
 import { hasPaymentIn } from "@/lib/spots-urgency";
 import { useMyFlowStatus, FLOW_STEPS, FLOW_META } from "@/lib/game-flow-status";
@@ -1298,6 +1303,8 @@ function PayPage() {
       ) : (
         <>
           <PaymentInstructionsAndProof
+            viewerId={user.id}
+            submissions={mySubs}
             game_id={game.id}
             game_title={game.title}
             fee={payFee}
@@ -1808,6 +1815,8 @@ function PaymentReportLink({ hostId, gameId }: { hostId: string; gameId: string 
 }
 
 function PaymentInstructionsAndProof({
+  viewerId,
+  submissions,
   game_id,
   game_title,
   fee,
@@ -1818,6 +1827,10 @@ function PaymentInstructionsAndProof({
   onCancel,
   onSubmitted,
 }: {
+  /** The signed-in player sending the claim. */
+  viewerId: string;
+  /** The page's list of this player's claims for the game: a held claim id is let go once its claim is reviewed. */
+  submissions: readonly Pick<PaymentSubmission, "id" | "status">[];
   game_id: string;
   game_title: string;
   fee?: number | null;
@@ -1850,7 +1863,9 @@ function PaymentInstructionsAndProof({
   // stay folded away; they open on their own if one fails validation.
   const [detailsOpen, setDetailsOpen] = useState(() => !(fee && fee > 0));
   const [errors, setErrors] = useState<Record<string, string>>({});
-  const [submitting, setSubmitting] = useState(false);
+  // One claim id per proof: a re-send uses it, so the primary key allows one row (usePaymentClaimSend).
+  const claim = usePaymentClaimSend({ viewerId, gameId: game_id, listed: submissions });
+  const submitting = claim.phase === "sending";
   // Persist "opened" across the round-trip so a hard refresh, a webview
   // relaunch, or a mobile OS backgrounding still resumes at the proof step.
   const resumeKey = externalPaymentResumeKey(game_id, method.id);
@@ -2005,7 +2020,7 @@ function PaymentInstructionsAndProof({
   };
 
   const submitProof = async () => {
-    if (submitting) return;
+    if (claim.phase === "sending" || claim.phase === "sent") return;
 
     const parsed = proofSchema.safeParse({
       paidAmount,
@@ -2037,54 +2052,63 @@ function PaymentInstructionsAndProof({
       return;
     }
 
-    setSubmitting(true);
-    try {
+    // Never hangs and never sends a second claim (createPaymentSubmission, usePaymentClaimSend): a refusal is a toast,
+    // an unknown outcome is the line under the button, and the next tap sends the same claim again.
+    const result = await claim.send(async (attempt) => {
       let path: string | null = uploadedPath;
       // Fallback: user attached a file but it hasn't been uploaded (unlikely
-      // in the normal flow — pickFile auto-uploads). Upload now inline.
-      if (file && !path) path = await uploadProofScreenshot(file);
+      // in the normal flow — pickFile auto-uploads). Upload now inline, and
+      // keep the path so a second send of this claim does not upload again.
+      if (file && !path) {
+        path = await uploadProofScreenshot(file);
+        setUploadedPath(path);
+      }
       // Store paid_at at local noon so a date-only value doesn't shift a day in UTC.
       const paidAtIso = new Date(`${parsed.data.paidAt}T12:00:00`).toISOString();
-      await createPaymentSubmission({
-        game_id,
-        host_id,
-        payment_method_id: method.id,
-        payment_type: method.payment_type,
-        screenshot_path: path,
-        transaction_reference: parsed.data.transactionRef || null,
-        paid_amount: Number(parsed.data.paidAmount),
-        paid_at: paidAtIso,
-        notes: parsed.data.notes || null,
-      });
-      toast.success("Submitted — host will verify shortly.");
-      // Alert the host (in-app + push, and email) without blocking the player.
-      void (async () => {
-        try {
-          const { createNotification } = await import("@/lib/notifications");
-          await createNotification({
-            user_id: host_id,
-            type: "payment_submitted",
-            title: "Payment proof to review",
-            body: `$${parsed.data.paidAmount} via ${meta.name} for ${game_title}`,
-            link: `/games/${game_id}`,
-          });
-          const { emailHostPaymentSubmitted } = await import("@/lib/payment-alerts.functions");
-          await emailHostPaymentSubmitted({ data: { gameId: game_id } });
-        } catch (e) {
-          console.warn("host payment alert failed", e);
-        }
-      })();
-      try {
-        window.sessionStorage.removeItem(resumeKey);
-      } catch {
-        /* ignore */
-      }
-      onSubmitted();
-    } catch (e: unknown) {
-      toast.error(paymentSubmissionErrorMessage(e));
-    } finally {
-      setSubmitting(false);
+      await createPaymentSubmission(
+        {
+          game_id,
+          host_id,
+          payment_method_id: method.id,
+          payment_type: method.payment_type,
+          screenshot_path: path,
+          transaction_reference: parsed.data.transactionRef || null,
+          paid_amount: Number(parsed.data.paidAmount),
+          paid_at: paidAtIso,
+          notes: parsed.data.notes || null,
+        },
+        attempt,
+      );
+    });
+    if (!result || result.kind === "unconfirmed") return;
+    if (result.kind === "refused") {
+      toast.error(paymentSubmissionErrorMessage(result.error));
+      return;
     }
+    toast.success("Submitted — host will verify shortly.");
+    // Alert the host (in-app + push, and email) without blocking the player.
+    void (async () => {
+      try {
+        const { createNotification } = await import("@/lib/notifications");
+        await createNotification({
+          user_id: host_id,
+          type: "payment_submitted",
+          title: "Payment proof to review",
+          body: `$${parsed.data.paidAmount} via ${meta.name} for ${game_title}`,
+          link: `/games/${game_id}`,
+        });
+        const { emailHostPaymentSubmitted } = await import("@/lib/payment-alerts.functions");
+        await emailHostPaymentSubmitted({ data: { gameId: game_id } });
+      } catch (e) {
+        console.warn("host payment alert failed", e);
+      }
+    })();
+    try {
+      window.sessionStorage.removeItem(resumeKey);
+    } catch {
+      /* ignore */
+    }
+    onSubmitted();
   };
 
   const submit = (e: React.FormEvent) => {
@@ -2103,7 +2127,12 @@ function PaymentInstructionsAndProof({
             <div className="font-bold text-sm">{meta.name}</div>
             <div className="text-xs text-muted-foreground">Send directly to host</div>
           </div>
-          <button type="button" onClick={onCancel} className="ml-auto text-muted-foreground">
+          <button
+            type="button"
+            onClick={onCancel}
+            disabled={submitting}
+            className="ml-auto text-muted-foreground disabled:opacity-50"
+          >
             <X className="h-4 w-4" />
           </button>
         </div>
@@ -2310,15 +2339,40 @@ function PaymentInstructionsAndProof({
         <PrimaryCTA
           type="button"
           onClick={() => void submitProof()}
-          disabled={uploadState === "uploading" || submitting || !acceptedRefundTerms}
+          disabled={
+            uploadState === "uploading" ||
+            submitting ||
+            claim.phase === "sent" ||
+            !acceptedRefundTerms
+          }
           icon={<ShieldCheck className="h-4 w-4" />}
         >
           {submitting
             ? "Submitting…"
-            : uploadState === "uploading"
-              ? "Uploading proof…"
-              : "I have paid"}
+            : claim.phase === "sent"
+              ? "Submitted"
+              : uploadState === "uploading"
+                ? "Uploading proof…"
+                : "I have paid"}
         </PrimaryCTA>
+        {claim.slow && (
+          <p
+            role="status"
+            data-testid="pay-claim-slow"
+            className="text-center text-xs text-muted-foreground"
+          >
+            {PAYMENT_CLAIM_SLOW_MESSAGE}
+          </p>
+        )}
+        {claim.phase === "unconfirmed" && (
+          <p
+            role="alert"
+            data-testid="pay-claim-unconfirmed"
+            className="text-center text-xs text-coral"
+          >
+            {PAYMENT_CLAIM_UNCONFIRMED_MESSAGE}
+          </p>
+        )}
       </form>
       <div className="flex justify-center pt-1">
         <LeaveFlowButton

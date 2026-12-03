@@ -105,6 +105,45 @@ Written by the player's own client, or by the server with the service role after
 Client-only. `game_safety_acknowledgments` (20260901213929) is not read by any trigger or RPC on game_participants,
 join_requests or payment_submissions. Nothing on the server requires it on any path, free, approval or paid.
 
+### 3e. Sending the manual claim on a slow network (client, branch claude/pay-submit-precheck-deadline)
+
+"I have paid" (`PaymentInstructionsAndProof` in `src/routes/games.$gameId.pay.tsx`) sends the claim through
+`usePaymentClaimSend` (`src/hooks/use-payment-claim-send.ts`) and `createPaymentSubmission` (`src/lib/payments.ts`).
+No database change: what it relies on is in 3b (the triggers decide) and `supabase/tests/990_payment_claim_same_id.test.sql`.
+
+- **The wording reads have a deadline.** Before the insert the app asks `game_payments_allowed`, and on a `false`
+  `age_verified`, only to word a refusal (`PAYMENTS_BLOCKED_MESSAGE`, `PAYMENTS_AGE_REQUIRED_MESSAGE`):
+  `enforce_game_payment_cohort` asks the same on the insert and refuses the same accounts. The two reads share one
+  budget, `PAYMENT_PRECHECK_DEADLINE_MS` (4 s). No answer in time, an error or a rejected call means "send it and let
+  the trigger decide", as an RPC error always did; a `false` in time still writes nothing, and when the age read does
+  not answer in the time left the general refusal is shown. Before this, a stalled read (a token refresh held inside
+  the supabase-js fetch wrapper, which no abort signal reaches) kept the button on "Submitting…" for good.
+- **One claim id per proof.** The app chooses the claim's `id` (`crypto.randomUUID()`) and every send of the same
+  proof uses it, so the primary key holds a proof to one row (RLS allows the player to choose the id: the INSERT check
+  is `player_id = auth.uid()`). The id is kept per viewer and game for the page session, so closing the form after an
+  unknown outcome and opening it again still sends the same claim; it is let go once a send records it, or once the
+  page lists that claim as no longer pending. A reload starts afresh: by then the page lists any claim that landed.
+- **The insert has a deadline, and an unknown outcome is looked up.** `PAYMENT_CLAIM_WRITE_DEADLINE_MS` (15 s). When the
+  insert does not answer in time, fails with no SQLSTATE (a network failure: postgrest-js answers code `""`, status 0;
+  a gateway page with no JSON body), or meets the primary key (23505 on `payment_submissions_pkey`: an earlier send of
+  this claim landed), the app reads the claim back by id and player (`PAYMENT_CLAIM_LOOKUP_DEADLINE_MS`, 6 s). Found:
+  recorded, exactly as a 201. Not found, an error or no answer: `PaymentClaimUnconfirmedError`, shown under the button
+  as `PAYMENT_CLAIM_UNCONFIRMED_MESSAGE` ("We couldn't confirm your proof was sent…"), never "We couldn't save this
+  payment", which invites a fresh claim. postgrest-js never re-sends a POST, so the next tap is the only re-send, and it
+  carries the same id.
+- **A refusal is a refusal, except for a claim sent before.** A coded error (a trigger's P0001, RLS 42501, a check
+  constraint, a statement timeout's 57014) or a 4xx other than 408 means nothing was written: the toast words it as
+  before (`paymentSubmissionErrorMessage`), with no look-up. A claim already sent once may have landed, and the game's
+  rules may now refuse a re-send (a full or closed game: the BEFORE INSERT triggers run before the key is checked), so
+  for such a claim any refusal, the wording reads' included, is looked up first.
+- **The page.** One send at a time (taps while a send is out send nothing, and the form cannot be closed mid-send);
+  after `PAYMENT_CLAIM_SLOW_NOTICE_MS` (6 s) the button says "Still sending your proof. Keep this page open."; a
+  recorded claim locks the form ("Submitted") until the page closes it. The proof upload the form had to finish inline
+  is part of the send and keeps its path, so a second send does not upload again. The upload itself has no deadline
+  (a slow upload of a large screenshot is still progressing); the slow line covers it.
+- Not changed: the host's alert after a recorded claim (best effort, as before), PayPal checkout (section 3a), and the
+  page list's own reload after a claim.
+
 ## 4. Can someone end up paying, or joined, when they should not?
 
 | Case                                                                                                               | Joined (rostered)?                                                                                                                               | Claim recorded?                               | Money moved?                                                                                                                                                                                                                                                               |
@@ -1262,3 +1301,23 @@ Review round 1 (same branch, reviewer verdict "approve", three low findings, all
   the read; nothing forgotten; the event's user taken until the read answers; a USER_UPDATED for the user seen sent the
   held path), run in a copy of the tree against the 6 hosted-games-store test files and game-participants-store; all
   11 fail a named test.
+
+### Sending a claim on a slow network (branch claude/pay-submit-precheck-deadline, 2026-12-03)
+
+- App only, no database change (section 3e). Unit tests: `src/lib/payments-submission.test.ts` (40, 13 new: each
+  deadline and what happens past it, the shared budget of the two wording reads, the look-up by id and player and its
+  outcomes, a network failure or gateway page looked up, coded refusals not, the primary key read back and never
+  success on its own, a claim sent before looked up on a refusal, the session read's deadline),
+  `src/hooks/use-payment-claim-send.test.tsx` (8: one send at a time, the id kept after an unknown outcome and a
+  refusal, across a closed form, per viewer and game, let go when recorded or listed as reviewed, the slow notice) and
+  `src/routes/pay-claim-send-wiring.test.ts` (4, the page's wiring, read from the source).
+  `supabase/tests/990_payment_claim_same_id.test.sql` (13, with a control: no chosen id, two claims).
+- Mutation checks: 6 mutants of `usePaymentClaimSend` (no single flight, the id not held, never let go, kept after
+  recorded, busy never released, `sentBefore` lost), each failing a named test.
+- E2E on the local stack, `e2e/pay-claim-slow-network.spec.ts` (3): `game_payments_allowed` held for good, the claim
+  still goes out and the page reaches "Payment sent"; the POST lands but its answer is lost (aborted), the claim is read
+  back by id and player, one POST, one claim; the first POST held for good, "Still sending…" at 6 s, "We couldn't
+  confirm…" after the insert's 15 s and the look-up, then the next tap sends the same id and the page reaches "Payment
+  sent" with one claim. Negative control: against origin/main's app code all 3 fail (no POST while the check is held;
+  no look-up after a lost answer; no slow notice).
+
