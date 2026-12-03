@@ -68,7 +68,10 @@ none was a regression of the change it ran on.
   a removed player with no accepted invitation who deleted their own request, and a repeat removal that cancels a
   pending invitation back are refused until they ask again. Telling them apart needs a table change.
 - **Removed minors** keep the post path and its guardian rules.
-- **Staging capacity.** The sandbox stays on the free plan (owner, 2026-12-02); its stalls caused most of the red runs above.
+- **Staging capacity.** The sandbox stays on the free plan (owner, 2026-12-02, and again 2026-12-03 after an outage);
+  its stalls caused most of the red runs above. On 2026-12-03 from about 05:00 to past 08:18 UTC its auth, rest, db and
+  storage services failed the Management API health check, and three E2E runs (#505 twice and this record's PR twice)
+  hit the 75-minute Playwright limit. By 15:50 UTC it was healthy again.
 
 ## Rollback
 
