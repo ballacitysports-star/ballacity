@@ -112,10 +112,11 @@ const fulfillJson = (body: string) => ({ status: 200, contentType: "application/
  * on "Loading payment options…" past the specs' budgets (run 1439, 2026-11-28); since the guardian
  * checks got their 6 s deadline (GUARDIAN_CHECK_DEADLINE_MS) it would turn the page to the "We
  * couldn't check…" card instead. Also the submit-time age pre-check (`game_payments_allowed`, true):
- * createPaymentSubmission (src/lib/payments.ts) awaits it, with no deadline, before the
- * payment_submissions insert, so a stalled staging read held the "I have paid" POST past a spec's
- * wait (main run 46999717612, 2026-12-03). The database's insert trigger still guards real inserts.
- * Install before the page loads.
+ * createPaymentSubmission (src/lib/payments.ts) asks it before the payment_submissions insert. It
+ * had no deadline, so a stalled staging read held the "I have paid" POST past a spec's wait (main
+ * run 46999717612, 2026-12-03); it now gives up after PAYMENT_PRECHECK_DEADLINE_MS (4 s) and sends
+ * the claim, and answering it here keeps a slow staging read from adding those 4 s to a spec. The
+ * database's insert trigger still guards real inserts. Install before the page loads.
  */
 export async function answerPayEntryChecks(page: Page): Promise<void> {
   for (const rpc of [

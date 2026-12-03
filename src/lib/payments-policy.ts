@@ -89,6 +89,30 @@ export function paymentClaimRefusalMessage(
  */
 export const PAYMENT_SAVE_FAILED_MESSAGE = "We couldn't save this payment. Please try again.";
 
+/** Under "I have paid" once the claim has been out for a while (PAYMENT_CLAIM_SLOW_NOTICE_MS): it is still being sent. */
+export const PAYMENT_CLAIM_SLOW_MESSAGE = "Still sending your proof. Keep this page open.";
+
+/**
+ * Under "I have paid" when a claim's outcome is unknown: no answer in time and a look-up by its id could not tell
+ * whether it is in. Tapping again sends the same claim (same id), so it cannot make a second one.
+ */
+export const PAYMENT_CLAIM_UNCONFIRMED_MESSAGE =
+  "We couldn't confirm your proof was sent. Check your connection, then tap “I have paid” again.";
+
+/**
+ * After a re-send, when the claim was already in with an earlier version of the proof (the player changed the form
+ * after an unknown outcome, or opened it again): that version is the one on file, and this send changed nothing.
+ */
+export const PAYMENT_CLAIM_EARLIER_PROOF_MESSAGE =
+  "Your earlier proof had already arrived, so that's the one the host will review. The changes you just made weren't sent.";
+
+/**
+ * When the claim was already in and is no longer waiting for review (verified, rejected, disputed or cancelled): nothing
+ * new was sent, and the page shows where it stands.
+ */
+export const PAYMENT_CLAIM_ALREADY_SETTLED_MESSAGE =
+  "Your earlier proof had already arrived. Its status is shown on this page.";
+
 /**
  * A 16-17-year-old with a guardian pays for a game only once a guardian has
  * approved their request for it (enforce_guardian_before_payment). PayPal

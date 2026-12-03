@@ -7,7 +7,12 @@ import { isMissingFunctionError } from "@/lib/managed-profile-names";
 import { hostAnswersRequest, isGuardianOnlyRequest } from "@/lib/guarded-open-join";
 import type { CancellationReason, PaymentSubmissionStatus } from "@/lib/payment-states";
 import type { PaymentMode } from "@/lib/monetization/fees";
-import { PAYMENTS_AGE_REQUIRED_MESSAGE, PAYMENTS_BLOCKED_MESSAGE } from "@/lib/payments-policy";
+import {
+  PAYMENT_SAVE_FAILED_MESSAGE,
+  PAYMENTS_AGE_REQUIRED_MESSAGE,
+  PAYMENTS_BLOCKED_MESSAGE,
+} from "@/lib/payments-policy";
+import { PaymentClaimUnconfirmedError, type PaymentClaim } from "@/lib/payment-claim";
 import { FEATURE_ERROR_MESSAGES, paymentSubmissionErrorMessage } from "@/lib/user-error";
 
 export type PaymentType =
@@ -440,6 +445,26 @@ export async function upsertGamePaymentSettings(input: {
 }
 
 // ----- Submissions -----
+
+/**
+ * The SHA-256 of each proof screenshot uploaded in this page session, by its storage path. Every upload goes to a new
+ * path, so a player who reopens the form and attaches the same picture again sends it under another path: it is still
+ * the same picture (claimMatchesProof). Best effort: a picture whose digest could not be taken matches only its own
+ * path.
+ */
+const proofScreenshotDigests = new Map<string, string>();
+
+async function sha256Hex(file: Blob): Promise<string | null> {
+  try {
+    const subtle = globalThis.crypto?.subtle;
+    if (!subtle) return null;
+    const digest = new Uint8Array(await subtle.digest("SHA-256", await file.arrayBuffer()));
+    return Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("");
+  } catch {
+    return null;
+  }
+}
+
 export async function uploadProofScreenshot(file: File): Promise<string> {
   const userId = await getCurrentUserId();
   if (!userId) throw new Error("Sign in to upload proof.");
@@ -452,12 +477,16 @@ export async function uploadProofScreenshot(file: File): Promise<string> {
   // G3: proofs go straight to storage with no server step, so a phone photo's location and camera tags come off
   // here. A file that cannot be cleaned is not sent.
   const clean = await requireStrippedImageFile(file);
+  // The digest of what is stored, taken while it uploads.
+  const digest = sha256Hex(clean);
   const { error } = await supabase.storage.from("payment-proofs").upload(path, clean, {
     cacheControl: "3600",
     upsert: false,
     contentType: file.type,
   });
   if (error) throw error;
+  const hex = await digest;
+  if (hex) proofScreenshotDigests.set(path, hex);
   return path;
 }
 
@@ -469,7 +498,136 @@ export async function getSignedProofUrl(path: string): Promise<string | null> {
   return data?.signedUrl ?? null;
 }
 
-export async function createPaymentSubmission(input: {
+/**
+ * How long the two reads that word a refusal before a manual claim is sent (`game_payments_allowed`, then
+ * `age_verified` after a false) may take together. They only choose the words: the `enforce_game_payment_cohort`
+ * trigger asks `game_payments_allowed` again on the insert and refuses the same accounts. So no answer in time counts
+ * as no answer, as an RPC error always has: the claim is sent and the database decides. The same 4 s as the page's
+ * other best-effort read, the payment terms.
+ */
+export const PAYMENT_PRECHECK_DEADLINE_MS = 4000;
+
+/**
+ * How long a manual claim's insert is waited for before the app looks the claim up by its id. It is not a cancel: the
+ * request is not aborted and may still land, which is why the claim carries its own id (PaymentClaim) and why "no
+ * answer" is followed by a look-up rather than "not saved". The same 15 s as the PayPal server calls.
+ */
+export const PAYMENT_CLAIM_WRITE_DEADLINE_MS = 15_000;
+
+/** How long the look-up of a claim by its id may take: the pay page's 6 s read bound. */
+export const PAYMENT_CLAIM_LOOKUP_DEADLINE_MS = 6000;
+
+/**
+ * The answer of `call` if it settles within `ms`, or null when it rejects or is still out at `ms` (logged; the call is
+ * not aborted and its late answer is ignored). A timer, not an abort signal, because a stalled access-token refresh
+ * inside the client's fetch wrapper is out of a signal's reach.
+ */
+async function answerWithin<T>(
+  call: PromiseLike<T>,
+  ms: number,
+  label: string,
+): Promise<{ value: T } | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      Promise.resolve(call).then(
+        (value) => ({ value }),
+        () => null,
+      ),
+      new Promise<null>((resolve) => {
+        timer = setTimeout(
+          () => {
+            console.warn(`[pay] ${label} did not answer within ${ms}ms`);
+            resolve(null);
+          },
+          Math.max(0, ms),
+        );
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+type WriteError = { code?: string | null; message?: string | null };
+
+/** This claim's id is already in the table: a 23505 on the primary key. Read back before calling it success. */
+function claimIdTaken(error: WriteError): boolean {
+  return error.code === "23505" && /\bpayment_submissions_pkey\b/.test(error.message ?? "");
+}
+
+/**
+ * Errors that say the connection to the database broke, possibly after the commit: the statement's outcome is unknown.
+ * SQLSTATE class 08 (connection exception), 57P01 and 57P02 (the server shut the session down), and PostgREST's
+ * PGRST001 ("Database client error", its connection lost mid-request). PGRST000, PGRST002 and PGRST003 come before any
+ * statement runs, so they stay refusals.
+ */
+const CONNECTION_LOST = /^(?:08[0-9A-Z]{3}|57P0[12]|PGRST001)$/;
+
+/**
+ * The database or the API answered and refused the statement, so nothing was written: a SQLSTATE or PostgREST code
+ * (but not a lost connection, CONNECTION_LOST), or a 4xx other than a timeout. A failed request (status 0, whatever
+ * its code) or a gateway page with no code may have committed, so it is not one of these.
+ */
+function claimNotWritten(error: WriteError, status: number | undefined): boolean {
+  if (!status) return false;
+  const code = error.code ?? "";
+  if (CONNECTION_LOST.test(code)) return false;
+  if (/^(?:[0-9A-Z]{5}|PGRST\w+)$/.test(code)) return true;
+  return status >= 400 && status < 500 && status !== 408;
+}
+
+/** The parts of a recorded claim the pay page compares with a proof it sent, and shows or tells the host. */
+export type RecordedPaymentClaim = Pick<
+  PaymentSubmission,
+  | "id"
+  | "status"
+  | "payment_method_id"
+  | "payment_type"
+  | "screenshot_path"
+  | "transaction_reference"
+  | "paid_amount"
+  | "paid_at"
+  | "notes"
+>;
+const RECORDED_CLAIM_COLUMNS =
+  "id, status, payment_method_id, payment_type, screenshot_path, transaction_reference, paid_amount, paid_at, notes";
+
+/**
+ * How a sent claim was recorded: `written`, this send's insert answered; `found`, a look-up by its id found it (an
+ * earlier send of the same claim landed). A found claim may hold an earlier version of the proof, or be reviewed
+ * already: the caller compares it (claimMatchesProof) and reads its status.
+ */
+export type PaymentClaimResult =
+  { kind: "written" } | { kind: "found"; claim: RecordedPaymentClaim };
+
+/**
+ * The signed-in player's claim with this id: the row, false when it is not in the table, null when the look-up failed
+ * or timed out.
+ */
+async function paymentClaimRecorded(
+  id: string,
+  userId: string,
+): Promise<RecordedPaymentClaim | false | null> {
+  const answer = await answerWithin(
+    supabase
+      .from("payment_submissions")
+      .select(RECORDED_CLAIM_COLUMNS)
+      .eq("id", id)
+      .eq("player_id", userId)
+      .limit(1),
+    PAYMENT_CLAIM_LOOKUP_DEADLINE_MS,
+    "payment claim look-up",
+  );
+  if (!answer || answer.value.error) return null;
+  const row = ((answer.value.data ?? []) as unknown as RecordedPaymentClaim[]).find(
+    (r) => r.id === id,
+  );
+  return row ?? false;
+}
+
+/** What the pay page sends as a manual claim (createPaymentSubmission's input). */
+export type PaymentClaimInput = {
   game_id: string;
   host_id: string;
   payment_method_id: string | null;
@@ -479,24 +637,127 @@ export async function createPaymentSubmission(input: {
   paid_amount?: number | null;
   paid_at?: string | null;
   notes?: string | null;
-}) {
-  const userId = await getCurrentUserId();
-  if (!userId) throw new Error("Sign in to submit proof.");
-  // Age gate (see PERMISSION_MATRIX.game_payments). Enforced again by the
-  // `enforce_game_payment_cohort` database trigger.
-  const { data: allowed } = await (supabase.rpc as any)("game_payments_allowed", {
-    _user: userId,
-  });
-  if (allowed === false) {
-    // No date of birth on file is the one refusal the player can fix themselves: say so.
-    const { data: verified } = await supabase.rpc("age_verified", { _user: userId });
-    throw new Error(verified === false ? PAYMENTS_AGE_REQUIRED_MESSAGE : PAYMENTS_BLOCKED_MESSAGE);
+};
+
+const sameText = (a: string | null | undefined, b: string | null | undefined) =>
+  (a ?? null) === (b ?? null);
+const sameNumber = (a: unknown, b: unknown) =>
+  a == null || b == null ? a == null && b == null : Number(a) === Number(b);
+const sameInstant = (a: string | null | undefined, b: string | null | undefined) =>
+  !a || !b ? !a && !b : Date.parse(a) === Date.parse(b);
+
+/** Whether two proof screenshot paths hold the same picture: the same path, or the same bytes uploaded twice. */
+function sameScreenshot(a: string | null | undefined, b: string | null | undefined): boolean {
+  if (sameText(a, b)) return true;
+  if (!a || !b) return false;
+  const digest = proofScreenshotDigests.get(a);
+  return digest !== undefined && digest === proofScreenshotDigests.get(b);
+}
+
+/**
+ * Whether a recorded claim holds this proof: the same method, screenshot (the same path, or the same picture uploaded
+ * again in this page session), reference, amount, date and note. A claim a look-up found for a re-send may hold the
+ * version sent first, before the player changed the form.
+ */
+export function claimMatchesProof(claim: RecordedPaymentClaim, proof: PaymentClaimInput): boolean {
+  return (
+    sameText(claim.payment_method_id, proof.payment_method_id) &&
+    sameText(claim.payment_type, proof.payment_type) &&
+    sameScreenshot(claim.screenshot_path, proof.screenshot_path) &&
+    sameText(claim.transaction_reference, proof.transaction_reference) &&
+    sameText(claim.notes, proof.notes) &&
+    sameNumber(claim.paid_amount, proof.paid_amount) &&
+    sameInstant(claim.paid_at, proof.paid_at)
+  );
+}
+
+/**
+ * The signed-in player's id from the stored session, for a claim: null when there is no session (signed out), and
+ * undefined when the read failed (a refresh that errored or threw), which says neither.
+ */
+async function claimSessionUserId(): Promise<string | null | undefined> {
+  try {
+    const { data, error } = await supabase.auth.getSession();
+    if (error) return undefined;
+    return data.session?.user?.id ?? null;
+  } catch {
+    return undefined;
   }
-  const { error } = await supabase.from("payment_submissions").insert({
-    ...input,
-    player_id: userId,
-  });
-  if (error) throw new Error(paymentSubmissionErrorMessage(error));
+}
+
+/**
+ * Sends a manual claim ("I have paid") under `claim.id`. Resolves once the claim is recorded: the insert succeeded
+ * (`written`), or a look-up by id found it (`found`, with the recorded row). Throws the player-facing refusal when the database refused it (nothing written), or a
+ * PaymentClaimUnconfirmedError when the outcome is unknown. Never hangs: the session read and the look-up have
+ * PAYMENT_CLAIM_LOOKUP_DEADLINE_MS each, the wording reads PAYMENT_PRECHECK_DEADLINE_MS together, the insert
+ * PAYMENT_CLAIM_WRITE_DEADLINE_MS. Nothing is re-sent here; a re-send is the player's own tap, under the same id.
+ */
+export async function createPaymentSubmission(
+  input: PaymentClaimInput,
+  claim: PaymentClaim,
+): Promise<PaymentClaimResult> {
+  // The stored session, which goes to the network only to refresh the access token. A refresh that does not answer, or
+  // fails (auth-js keeps a failed refresh's error for a while and answers with it at once), sends nothing and says
+  // nothing about the player being signed out: "not saved" for a first send, still unknown for an id sent before.
+  const session = await answerWithin(
+    claimSessionUserId(),
+    PAYMENT_CLAIM_LOOKUP_DEADLINE_MS,
+    "session read",
+  );
+  const userId = session ? session.value : undefined;
+  if (userId === undefined) {
+    if (claim.sentBefore) throw new PaymentClaimUnconfirmedError();
+    throw new Error(PAYMENT_SAVE_FAILED_MESSAGE);
+  }
+  if (userId === null) throw new Error("Sign in to submit proof.");
+  // A refusal of an id sent before may be refusing a second copy of a claim that is already in: look it up first.
+  const refuse = async (message: string): Promise<PaymentClaimResult> => {
+    if (claim.sentBefore) {
+      const recorded = await paymentClaimRecorded(claim.id, userId);
+      if (recorded) return { kind: "found", claim: recorded };
+      if (recorded === null) throw new PaymentClaimUnconfirmedError();
+    }
+    throw new Error(message);
+  };
+  // Wording only (see PERMISSION_MATRIX.game_payments): `enforce_game_payment_cohort` asks game_payments_allowed again
+  // on this insert and refuses the same accounts (docs/paid-path-gates.md 3b). No answer within
+  // PAYMENT_PRECHECK_DEADLINE_MS counts as no answer, as an RPC error always has: the claim goes and the database
+  // decides. A false in time writes nothing.
+  const until = Date.now() + PAYMENT_PRECHECK_DEADLINE_MS;
+  const allowed = await answerWithin<{ data: unknown }>(
+    (supabase.rpc as any)("game_payments_allowed", { _user: userId }),
+    PAYMENT_PRECHECK_DEADLINE_MS,
+    "game_payments_allowed",
+  );
+  if (allowed?.value?.data === false) {
+    // No date of birth on file is the one refusal the player can fix themselves: say so. A date of birth on file is the
+    // general refusal. Nothing is written either way. No answer in the time left, or an error, words nothing: the claim
+    // goes, and enforce_game_payment_cohort refuses it with the right words (AGE_VERIFICATION_REQUIRED or
+    // PAYMENTS_NOT_AVAILABLE), writing nothing.
+    const verified = await answerWithin<{ data: unknown }>(
+      supabase.rpc("age_verified", { _user: userId }),
+      until - Date.now(),
+      "age_verified",
+    );
+    if (verified?.value?.data === false) return refuse(PAYMENTS_AGE_REQUIRED_MESSAGE);
+    if (verified?.value?.data === true) return refuse(PAYMENTS_BLOCKED_MESSAGE);
+  }
+  // player_id after the spread, so the input can never set it.
+  const sent = await answerWithin(
+    supabase.from("payment_submissions").insert({ ...input, id: claim.id, player_id: userId }),
+    PAYMENT_CLAIM_WRITE_DEADLINE_MS,
+    "payment claim insert",
+  );
+  const error = sent ? sent.value.error : null;
+  if (sent && !error) return { kind: "written" };
+  if (error && !claimIdTaken(error) && claimNotWritten(error, sent?.value.status)) {
+    return refuse(paymentSubmissionErrorMessage(error));
+  }
+  // No answer in time (or the call threw), a failed request, a lost connection or a gateway page, or this id already
+  // taken: the claim may be in.
+  const recorded = await paymentClaimRecorded(claim.id, userId);
+  if (recorded) return { kind: "found", claim: recorded };
+  throw new PaymentClaimUnconfirmedError();
 }
 
 export async function listMySubmissionsForGame(gameId: string): Promise<PaymentSubmission[]> {

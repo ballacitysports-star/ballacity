@@ -15,6 +15,7 @@
  */
 import { AI_ERROR_MESSAGES } from "@/lib/ai/errors";
 import { minorMessagingMessage } from "@/lib/minor-messaging";
+import { PaymentClaimUnconfirmedError } from "@/lib/payment-claim";
 import {
   PAYMENTS_AGE_REQUIRED_MESSAGE,
   PAYMENTS_BLOCKED_MESSAGE,
@@ -790,10 +791,12 @@ function claimRefusalCodeOf(raw: string): PaymentClaimRefusalCode | null {
  * code, read here in the payment's context (the sentences are payments-policy.ts's); the older triggers that refuse
  * with a plain sentence (card or bank details, host approval, host-only review) read as PAYMENT_TRIGGER_REFUSALS words
  * them; anything else reads as userErrorMessage reads it, with PAYMENT_SAVE_FAILED_MESSAGE when there are no better
- * words. Pass the error itself where there is one, so its SQLSTATE and hint are read too. It lives here, not in
+ * words. Pass the error itself where there is one, so its SQLSTATE and hint are read too. A claim whose outcome is
+ * unknown keeps its own words: "not saved, try again" would invite a second claim. It lives here, not in
  * payments-policy.ts, because this module imports that one.
  */
 export function paymentSubmissionErrorMessage(err: unknown): string {
+  if (err instanceof PaymentClaimUnconfirmedError) return err.message;
   const raw = errorText(err) ?? "";
   const refusal = claimRefusalCodeOf(raw);
   if (refusal) return paymentClaimRefusalMessage(refusal);

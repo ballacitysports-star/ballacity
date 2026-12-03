@@ -109,7 +109,7 @@ vi.stubGlobal("XMLHttpRequest", FakeXhr);
 
 const { uploadDataUrlToBucket } = await import("./image-upload");
 const { uploadTeamCover } = await import("./team-covers");
-const { uploadProofScreenshot } = await import("./payments");
+const { claimMatchesProof, uploadProofScreenshot } = await import("./payments");
 const { stripImageFile, strippedImageDataUrl } = await import("./image-metadata-file");
 const { cleanStaffAvatars, stripImageDataUrl } = await import("./inline-image-metadata");
 const { createTeam, updateTeam } = await import("./teams.functions");
@@ -185,6 +185,47 @@ describe("direct uploads with no server step", () => {
     expect(h.uploads[0]!.bucket).toBe("payment-proofs");
     expect(latin1(await bytesOf(h.uploads[0]!.body))).not.toContain("GPS");
     expect(h.uploads[0]!.options).toMatchObject({ contentType: "image/jpeg" });
+  });
+
+  it("payment proof: the same picture attached again is the same proof, under its new path; another is not", async () => {
+    // A reopened form uploads the picture again, to a new path (the claim on file holds the first one's).
+    const proofFile = async (bytes: Uint8Array, name: string) =>
+      uploadProofScreenshot(new File([bytes as BlobPart], name, { type: "image/jpeg" }));
+    const picture = await gpsJpeg();
+    const first = await proofFile(picture, "proof.jpg");
+    const again = await proofFile(picture, "proof (1).jpg");
+    const other = await proofFile(
+      u8(
+        await sharp({ create: { width: 64, height: 64, channels: 3, background: "#993366" } })
+          .jpeg()
+          .toBuffer(),
+      ),
+      "other.jpg",
+    );
+    expect(new Set([first, again, other]).size).toBe(3);
+    const proof = {
+      game_id: "g1",
+      host_id: "host",
+      payment_method_id: "m1",
+      payment_type: "venmo",
+      transaction_reference: null,
+      paid_amount: 15,
+      paid_at: "2026-12-01T12:00:00.000Z",
+      notes: null,
+    };
+    const onFile = { ...proof, id: "c1", status: "pending" as const, screenshot_path: first };
+    expect(claimMatchesProof(onFile, { ...proof, screenshot_path: again })).toBe(true);
+    expect(claimMatchesProof(onFile, { ...proof, screenshot_path: other })).toBe(false);
+    expect(claimMatchesProof(onFile, { ...proof, screenshot_path: null })).toBe(false);
+    // A path this page session did not upload (another device's) is the same picture only as itself.
+    const elsewhere = { ...onFile, screenshot_path: "user-1/elsewhere.jpg" };
+    expect(claimMatchesProof(elsewhere, { ...proof, screenshot_path: again })).toBe(false);
+    expect(
+      claimMatchesProof(elsewhere, { ...proof, screenshot_path: "user-1/somewhere-else.jpg" }),
+    ).toBe(false);
+    expect(
+      claimMatchesProof(elsewhere, { ...proof, screenshot_path: "user-1/elsewhere.jpg" }),
+    ).toBe(true);
   });
 
   it("payment proof: nothing is stored for a file that cannot be cleaned", async () => {

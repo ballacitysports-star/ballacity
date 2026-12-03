@@ -30,6 +30,7 @@ import {
   type GamePaymentSettings,
   type GamePaymentTerms,
   type PaymentMethod,
+  type PaymentClaimInput,
   type PaymentSubmission,
   type JoinRequest,
   paymentTypeMeta,
@@ -39,6 +40,7 @@ import {
   getGameJoinPolicy,
   listPaymentMethodsForHost,
   uploadProofScreenshot,
+  claimMatchesProof,
   createPaymentSubmission,
   listMySubmissionsForGame,
   getMyGameRemoval,
@@ -76,6 +78,12 @@ import { useLiveParticipantCount } from "@/lib/game-participants-store";
 // joinGame no longer called here — player is added to roster only after host verifies payment.
 import { useHostedGames } from "@/lib/hosted-games-store";
 import { useGameLookup } from "@/hooks/use-game-lookup";
+import { useHeldPaymentClaimListing, usePaymentClaimSend } from "@/hooks/use-payment-claim-send";
+import {
+  PAYMENT_CLAIM_SLOW_MESSAGE,
+  PAYMENT_CLAIM_UNCONFIRMED_MESSAGE,
+} from "@/lib/payments-policy";
+import { reportPaymentClaimIn } from "@/lib/payment-claim-report";
 import { reloadRoster, retryRosterLoad, useIsJoined, useRosterLoadState } from "@/lib/games-store";
 import { hasPaymentIn } from "@/lib/spots-urgency";
 import { useMyFlowStatus, FLOW_STEPS, FLOW_META } from "@/lib/game-flow-status";
@@ -260,6 +268,12 @@ export const Route = createFileRoute("/games/$gameId/pay")({
   component: PayPage,
 });
 
+/**
+ * The proof last sent under each claim id, for this page session, by any proof form: a closed form's claim may be
+ * listed with no form open, or another one. A claim the page lists is compared with it, as a claim a look-up finds is
+ * with the proof just sent, so a listed claim that holds an earlier version is reported as one.
+ */
+const proofSentUnder = new Map<string, PaymentClaimInput>();
 function PayPage() {
   const { gameId, game: loaderGame } = Route.useLoaderData();
   const hostedGames = useHostedGames();
@@ -692,13 +706,19 @@ function PayPage() {
   // The viewer's payments read again right after their own write (a proof sent, a PayPal capture, a change from the
   // status timeline). It takes a send number like every other read, so an older read still out cannot answer after it
   // and put back the list from before the write: a poll, or the lookup on load, which is kept past its deadline.
-  const readSubsAfterWrite = useCallback(async (forGame: string) => {
-    const key = viewerKeyRef.current;
-    const readNo = ++subsReadOrder.current.sent;
-    const subs = await listMySubmissionsForGame(forGame);
-    if (viewerKeyRef.current !== key) return;
-    if (claimNewestRead(subsReadOrder.current, readNo)) setMySubs(subs);
-  }, []);
+  // `forViewer` is the game and viewer the write was for (viewerKey), by default the page's now. A write can end after
+  // the player has gone on, in the app, to another game's pay page (a notification's link: this page stays mounted);
+  // that page's list is not this read's to set.
+  const readSubsAfterWrite = useCallback(
+    async (forGame: string, forViewer: string = viewerKeyRef.current) => {
+      if (viewerKeyRef.current !== forViewer) return;
+      const readNo = ++subsReadOrder.current.sent;
+      const subs = await listMySubmissionsForGame(forGame);
+      if (viewerKeyRef.current !== forViewer) return;
+      if (claimNewestRead(subsReadOrder.current, readNo)) setMySubs(subs);
+    },
+    [],
+  );
 
   const refreshSubsRef = useRef(refreshSubs);
   useEffect(() => {
@@ -739,6 +759,34 @@ function PayPage() {
       document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [gameId, userId]);
+
+  // A claim a closed proof form sent with no answer (the player closed the form, or left the page mid-send and came
+  // back), now listed, is in: the page reports it, whatever form is open, or none, and leaves that form as it is
+  // (useHeldPaymentClaimListing). Not before the game is known: its title goes in the host alert.
+  useHeldPaymentClaimListing({
+    viewerId: game ? userId : null,
+    gameId: game?.id ?? gameId,
+    listed: mySubs,
+    onListed: (row) => {
+      const sent = proofSentUnder.get(row.id);
+      const paymentType =
+        row.payment_type ?? methods.find((m) => m.id === row.payment_method_id)?.payment_type;
+      reportPaymentClaimIn(row.id, row, sent !== undefined && !claimMatchesProof(row, sent), {
+        hostId: row.host_id,
+        gameId: row.game_id,
+        gameTitle: game?.title ?? "",
+        typeName: paymentTypeMeta(paymentType ?? "").name,
+      });
+      if (!row.payment_method_id) return;
+      try {
+        window.sessionStorage.removeItem(
+          externalPaymentResumeKey(row.game_id, row.payment_method_id),
+        );
+      } catch {
+        /* ignore */
+      }
+    },
+  });
 
   // Decided before any payment option is drawn. Fails closed: until the child-status policy and the guardian check
   // have answered, the page shows "Loading payment options…" (or a retry), never the host's handles.
@@ -1294,6 +1342,8 @@ function PayPage() {
       ) : (
         <>
           <PaymentInstructionsAndProof
+            viewerId={user.id}
+            submissions={mySubs}
             game_id={game.id}
             game_title={game.title}
             fee={payFee}
@@ -1310,7 +1360,12 @@ function PayPage() {
               // Do NOT join the roster yet — player is only added after the
               // host verifies the payment (handled on the game details page
               // via a realtime listener on payment_submissions).
-              await readSubsAfterWrite(game.id);
+              // A send can end after the player has gone on, in the app, to another game's pay page (a notification's
+              // link): this page stays mounted, so this game's list and the closing of its form are no longer the
+              // page's to apply (the claim itself was reported in, as it should be).
+              const key = `${gameId}:${userId ?? ""}`;
+              await readSubsAfterWrite(game.id, key);
+              if (viewerKeyRef.current !== key) return;
               setPicked(null);
             }}
           />
@@ -1803,6 +1858,8 @@ function PaymentReportLink({ hostId, gameId }: { hostId: string; gameId: string 
 }
 
 function PaymentInstructionsAndProof({
+  viewerId,
+  submissions,
   game_id,
   game_title,
   fee,
@@ -1813,6 +1870,13 @@ function PaymentInstructionsAndProof({
   onCancel,
   onSubmitted,
 }: {
+  /** The signed-in player sending the claim. */
+  viewerId: string;
+  /**
+   * The page's list of this player's claims for the game. A claim of this form's that it lists is in, whatever its
+   * status (usePaymentClaimSend).
+   */
+  submissions: readonly PaymentSubmission[];
   game_id: string;
   game_title: string;
   fee?: number | null;
@@ -1845,10 +1909,43 @@ function PaymentInstructionsAndProof({
   // stay folded away; they open on their own if one fails validation.
   const [detailsOpen, setDetailsOpen] = useState(() => !(fee && fee > 0));
   const [errors, setErrors] = useState<Record<string, string>>({});
-  const [submitting, setSubmitting] = useState(false);
   // Persist "opened" across the round-trip so a hard refresh, a webview
   // relaunch, or a mobile OS backgrounding still resumes at the proof step.
   const resumeKey = externalPaymentResumeKey(game_id, method.id);
+  /**
+   * Claim `id` is in, holding `recorded`: reported once (reportPaymentClaimIn), with the amount and method on file. Then the
+   * page closes the form and shows the claim.
+   */
+  const claimIsIn = (
+    id: string,
+    recorded: Pick<PaymentSubmission, "status" | "paid_amount" | "payment_type">,
+    earlierProof: boolean,
+  ) => {
+    reportPaymentClaimIn(id, recorded, earlierProof, {
+      hostId: host_id,
+      gameId: game_id,
+      gameTitle: game_title,
+      typeName: paymentTypeMeta(recorded.payment_type ?? method.payment_type).name,
+    });
+    try {
+      window.sessionStorage.removeItem(resumeKey);
+    } catch {
+      /* ignore */
+    }
+    onSubmitted();
+  };
+  // One claim id per proof: a re-send uses it, so the primary key allows one row (usePaymentClaimSend). A claim whose
+  // outcome was unknown and that the page then lists is in, as what is on file.
+  const claim = usePaymentClaimSend({
+    viewerId,
+    gameId: game_id,
+    listed: submissions,
+    onListed: (listed) => {
+      const sent = proofSentUnder.get(listed.id);
+      claimIsIn(listed.id, listed, sent !== undefined && !claimMatchesProof(listed, sent));
+    },
+  });
+  const submitting = claim.phase === "sending";
   const [opened, setOpened] = useState<boolean>(() => {
     if (typeof window === "undefined") return false;
     try {
@@ -2000,7 +2097,7 @@ function PaymentInstructionsAndProof({
   };
 
   const submitProof = async () => {
-    if (submitting) return;
+    if (claim.phase === "sending" || claim.phase === "sent") return;
 
     const parsed = proofSchema.safeParse({
       paidAmount,
@@ -2032,15 +2129,21 @@ function PaymentInstructionsAndProof({
       return;
     }
 
-    setSubmitting(true);
-    try {
+    // Never hangs and never sends a second claim (createPaymentSubmission, usePaymentClaimSend): a refusal is a toast,
+    // an unknown outcome is the line under the button, and the next tap sends the same claim again. A claim already in
+    // (an earlier send of it landed) is reported as what is on file, not as this form's values.
+    const result = await claim.send(async (attempt) => {
       let path: string | null = uploadedPath;
       // Fallback: user attached a file but it hasn't been uploaded (unlikely
-      // in the normal flow — pickFile auto-uploads). Upload now inline.
-      if (file && !path) path = await uploadProofScreenshot(file);
+      // in the normal flow — pickFile auto-uploads). Upload now inline, and
+      // keep the path so a second send of this claim does not upload again.
+      if (file && !path) {
+        path = await uploadProofScreenshot(file);
+        setUploadedPath(path);
+      }
       // Store paid_at at local noon so a date-only value doesn't shift a day in UTC.
       const paidAtIso = new Date(`${parsed.data.paidAt}T12:00:00`).toISOString();
-      await createPaymentSubmission({
+      const proof = {
         game_id,
         host_id,
         payment_method_id: method.id,
@@ -2050,35 +2153,25 @@ function PaymentInstructionsAndProof({
         paid_amount: Number(parsed.data.paidAmount),
         paid_at: paidAtIso,
         notes: parsed.data.notes || null,
-      });
-      toast.success("Submitted — host will verify shortly.");
-      // Alert the host (in-app + push, and email) without blocking the player.
-      void (async () => {
-        try {
-          const { createNotification } = await import("@/lib/notifications");
-          await createNotification({
-            user_id: host_id,
-            type: "payment_submitted",
-            title: "Payment proof to review",
-            body: `$${parsed.data.paidAmount} via ${meta.name} for ${game_title}`,
-            link: `/games/${game_id}`,
-          });
-          const { emailHostPaymentSubmitted } = await import("@/lib/payment-alerts.functions");
-          await emailHostPaymentSubmitted({ data: { gameId: game_id } });
-        } catch (e) {
-          console.warn("host payment alert failed", e);
-        }
-      })();
-      try {
-        window.sessionStorage.removeItem(resumeKey);
-      } catch {
-        /* ignore */
-      }
-      onSubmitted();
-    } catch (e: unknown) {
-      toast.error(paymentSubmissionErrorMessage(e));
-    } finally {
-      setSubmitting(false);
+      };
+      proofSentUnder.set(attempt.id, proof);
+      return { proof, outcome: await createPaymentSubmission(proof, attempt) };
+    });
+    // Unknown (the line under the button), or listed meanwhile (handled as the page's listing: claimIsIn).
+    if (!result || result.kind === "unconfirmed" || result.kind === "listed") return;
+    if (result.kind === "refused") {
+      toast.error(paymentSubmissionErrorMessage(result.error));
+      return;
+    }
+    const { proof, outcome } = result.value;
+    if (outcome.kind === "found") {
+      claimIsIn(result.id, outcome.claim, !claimMatchesProof(outcome.claim, proof));
+    } else {
+      claimIsIn(
+        result.id,
+        { status: "pending", paid_amount: proof.paid_amount, payment_type: proof.payment_type },
+        false,
+      );
     }
   };
 
@@ -2098,7 +2191,13 @@ function PaymentInstructionsAndProof({
             <div className="font-bold text-sm">{meta.name}</div>
             <div className="text-xs text-muted-foreground">Send directly to host</div>
           </div>
-          <button type="button" onClick={onCancel} className="ml-auto text-muted-foreground">
+          <button
+            type="button"
+            onClick={onCancel}
+            disabled={submitting}
+            aria-label={`Close ${meta.name}`}
+            className="ml-auto text-muted-foreground disabled:opacity-50"
+          >
             <X className="h-4 w-4" />
           </button>
         </div>
@@ -2305,15 +2404,40 @@ function PaymentInstructionsAndProof({
         <PrimaryCTA
           type="button"
           onClick={() => void submitProof()}
-          disabled={uploadState === "uploading" || submitting || !acceptedRefundTerms}
+          disabled={
+            uploadState === "uploading" ||
+            submitting ||
+            claim.phase === "sent" ||
+            !acceptedRefundTerms
+          }
           icon={<ShieldCheck className="h-4 w-4" />}
         >
           {submitting
             ? "Submitting…"
-            : uploadState === "uploading"
-              ? "Uploading proof…"
-              : "I have paid"}
+            : claim.phase === "sent"
+              ? "Submitted"
+              : uploadState === "uploading"
+                ? "Uploading proof…"
+                : "I have paid"}
         </PrimaryCTA>
+        {claim.slow && (
+          <p
+            role="status"
+            data-testid="pay-claim-slow"
+            className="text-center text-xs text-muted-foreground"
+          >
+            {PAYMENT_CLAIM_SLOW_MESSAGE}
+          </p>
+        )}
+        {claim.phase === "unconfirmed" && (
+          <p
+            role="alert"
+            data-testid="pay-claim-unconfirmed"
+            className="text-center text-xs text-coral"
+          >
+            {PAYMENT_CLAIM_UNCONFIRMED_MESSAGE}
+          </p>
+        )}
       </form>
       <div className="flex justify-center pt-1">
         <LeaveFlowButton
