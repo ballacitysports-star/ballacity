@@ -1,5 +1,6 @@
 import { test, expect, type BrowserContext, type Page } from "@playwright/test";
 import { stubRiskAcknowledged } from "./helpers/risk-ack";
+import { answerSessionChecks } from "./helpers/signed-in";
 import {
   ensureNotJoined,
   joinCta,
@@ -35,6 +36,11 @@ test.skip(
 const GAME_ID = "g1";
 
 async function restoreSession(ctx: BrowserContext, page: Page) {
+  // Answer the session checks every load starts (GET /auth/v1/user and the root gate's age, onboarding and
+  // child-status server functions) from the injected session, as the other signed-in game-page specs do
+  // (helpers/signed-in.ts): they are not what this spec is about, and on a cold boot they wait on the shared
+  // sandbox's auth server before the page reads anything.
+  await answerSessionChecks(page);
   if (COOKIES_JSON) {
     try {
       const saved = JSON.parse(COOKIES_JSON) as Parameters<BrowserContext["addCookies"]>[0];
@@ -71,9 +77,13 @@ test("joining from game detail updates feed, profile, and detail CTA in real tim
   await boot.close();
 
   const detailPage = await ctx.newPage();
+
+  await answerSessionChecks(detailPage);
   await stubRiskAcknowledged(detailPage);
   const feedPage = await ctx.newPage();
+  await answerSessionChecks(feedPage);
   const profilePage = await ctx.newPage();
+  await answerSessionChecks(profilePage);
 
   try {
     // Start un-joined: if a prior run left this account on the roster, leave

@@ -10,12 +10,13 @@ import { describe, expect, it } from "vitest";
  */
 const page = readFileSync("src/routes/games.$gameId.index.tsx", "utf8");
 
-/** The leave branch of the sticky CTA, from its predicate to the pending branch after it. */
+/**
+ * The leave itself: leaveThisGame, which the "Leave game" confirm runs (runLeave) and the join path runs when it
+ * decides on a leave (src/lib/leave-branch.test.ts checks both callers).
+ */
 function leaveBranch(): string {
-  const start = page.indexOf(
-    "if (shouldTriggerLeaveBranch({ isConfirmed, joined, requiresApproval, isPaid })) {",
-  );
-  const end = page.indexOf("// Pending → cancel request / withdraw submission", start);
+  const start = page.indexOf("const leaveThisGame = async () => {");
+  const end = page.indexOf("const executeJoinAction = async", start);
   expect(start).toBeGreaterThan(-1);
   expect(end).toBeGreaterThan(start);
   return page.slice(start, end);

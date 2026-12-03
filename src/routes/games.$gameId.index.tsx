@@ -139,6 +139,7 @@ import { getJoinGuardianNeeds } from "@/lib/join-guardian.functions";
 import { joinWait, playerWaitCopy } from "@/lib/join-guardian-status";
 import { refundTermsDisplay } from "@/lib/refund-policy";
 import { useGameJoinPolicy } from "@/hooks/use-game-join-policy";
+import { useHostedGameLookup } from "@/hooks/use-hosted-game-lookup";
 import { useGameRefundTerms } from "@/hooks/use-game-refund-terms";
 import { useGamePaymentTerms } from "@/hooks/use-game-payment-terms";
 import { payTermsView } from "@/lib/pay-entry-gate";
@@ -156,12 +157,7 @@ import { GameDistance } from "@/components/GameDistance";
 import { SeriesSessionsStrip } from "@/components/SeriesSessionsStrip";
 import { ShareSheet } from "@/components/ShareSheet";
 import { buildGameShare } from "@/lib/social-share";
-import {
-  useHostedGames,
-  fetchHostedGame,
-  updateHostedGame,
-  deleteHostedGame,
-} from "@/lib/hosted-games-store";
+import { useHostedGames, updateHostedGame, deleteHostedGame } from "@/lib/hosted-games-store";
 import { formatSkillValue } from "@/lib/sport-levels";
 import type { Game } from "@/lib/sample-data";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -338,6 +334,11 @@ function joinRequestErrorMessage(e: unknown, game: { allowWaitlist?: boolean | n
 
 /** joinWaitlist's own sentence for a signed-out tap. */
 const WAITLIST_SIGN_IN = "Sign in to join the waitlist.";
+/** The game could not be loaded yet; the page keeps trying (useHostedGameLookup). */
+const GAME_LOOKUP_RETRYING_MESSAGE = "Couldn't load this game yet. Trying again…";
+/** A tap that raced the host's join policy (the button reads "Checking…" until it is known). */
+const JOIN_POLICY_PENDING_MESSAGE =
+  "Still checking this game's join settings. Try again in a moment.";
 
 function GameRoute() {
   const { user, loading } = useAuth();
@@ -364,8 +365,16 @@ function GameDetail() {
   const inviteExpired = !!(isInvite && ((inviteExp && inviteExp < Date.now()) || expInvalid));
 
   const hosted = useHostedGames();
-  const [remoteGame, setRemoteGame] = useState<Game | null>(null);
-  const [lookupComplete, setLookupComplete] = useState(false);
+  // Whether the live list still has this game. When the host hides it the list
+  // drops it (a hidden game is not in the feed), but the host and anyone who
+  // joined may still open it, so that flip must trigger a lookup by id. A failed
+  // lookup is retried, never taken as "Game not found" (useHostedGameLookup).
+  const inLiveList = hosted.some((g) => g.id === gameId);
+  const {
+    remoteGame,
+    lookupComplete,
+    retrying: lookupRetrying,
+  } = useHostedGameLookup(gameId, GAMES.some((g) => g.id === gameId) || inLiveList);
   const game = useMemo<Game | undefined>(
     () => hosted.find((g) => g.id === gameId) ?? remoteGame ?? GAMES.find((g) => g.id === gameId),
     [hosted, remoteGame, gameId],
@@ -402,8 +411,11 @@ function GameDetail() {
   const [settings, setSettings] = useState<GamePaymentSettings | null>(null);
   const refundTerms = useGameRefundTerms(gameId, settings);
   // The full settings row is host-and-linked-only, so a prospective viewer reads
-  // the host's approval setting from the public join-policy RPC instead.
-  const publicRequiresApproval = useGameJoinPolicy(gameId, settings);
+  // the host's approval setting from the public join-policy RPC instead. Until
+  // that answer is in (`known`), no new join or request is offered: the button
+  // reads "Checking…" rather than guessing "Request Spot".
+  const joinPolicy = useGameJoinPolicy(gameId, settings);
+  const publicRequiresApproval = joinPolicy.requiresApproval;
   // The entry fee, deadline and accepted apps a viewer may know before approval or payment (get_game_payment_terms;
   // payTermsView, in pay-entry-gate.ts, decides whether they are shown). Null for a viewer who reads the row.
   // Nothing is asked for the game's own host (they hold the row).
@@ -832,36 +844,6 @@ function GameDetail() {
     }
   };
 
-  // Whether the live list still has this game. When the host hides it the list
-  // drops it (a hidden game is not in the feed), but the host and anyone who
-  // joined may still open it, so that flip must trigger a lookup by id.
-  const inLiveList = hosted.some((g) => g.id === gameId);
-  useEffect(() => {
-    if (GAMES.some((g) => g.id === gameId) || inLiveList) {
-      setLookupComplete(true);
-      return;
-    }
-
-    let cancelled = false;
-    setLookupComplete(false);
-    setRemoteGame(null);
-    fetchHostedGame(gameId)
-      .then((found) => {
-        if (!cancelled) setRemoteGame(found);
-      })
-      .catch(() => {
-        if (!cancelled) setRemoteGame(null);
-      })
-      .finally(() => {
-        if (!cancelled) setLookupComplete(true);
-      });
-
-    return () => {
-      cancelled = true;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [gameId, inLiveList]);
-
   // Re-run status/roster fetches whenever the viewed game OR the signed-in
   // user changes so switching games or accounts always yields fresh data
   // matched to the current view (subscriptions below re-key on the same
@@ -1012,7 +994,12 @@ function GameDetail() {
   ]);
 
   if (!game && !lookupComplete) {
-    return <div className="p-6 text-sm text-muted-foreground">Loading…</div>;
+    // A failed lookup is tried again (useHostedGameLookup), never taken as "Game not found": say so while it is.
+    return (
+      <div className="p-6 text-sm text-muted-foreground" role="status">
+        {lookupRetrying ? GAME_LOOKUP_RETRYING_MESSAGE : "Loading…"}
+      </div>
+    );
   }
 
   if (!game) {
@@ -1105,6 +1092,14 @@ function GameDetail() {
       latestPaymentStatus: latestSub?.status,
       waitingOnParent: !!myWait?.onParent,
     });
+  // Until the host's join policy is known (useGameJoinPolicy is still asking), the page must not act on the approval
+  // default: no new join, request or payment is offered. Exempt are the viewers whose button does not depend on the
+  // policy: confirmed, with a request or payment pending, on the roster of a free game (they can leave), removed by the
+  // host or outside the game's age range (they go through the host whatever the setting says).
+  const joinPolicyPending =
+    !isHost &&
+    !joinPolicy.known &&
+    !(isConfirmed || isPending || (joined && !isPaid) || removedByHost || ageNeedsApproval);
   // The shared flow status knows nothing of a removal: a removed player is not "in", whatever they paid.
   const viewerFlowStatus: typeof myFlowStatus = removedFlowStatus(
     myFlowStatus,
@@ -1139,6 +1134,105 @@ function GameDetail() {
           locked: true,
           waitlistOpen: true,
         };
+
+  // Leave the game: release an approved request, take the roster row and the unreviewed payment claims away, and tell
+  // the host. A confirmed "Leave game" (the dialog behind "You're in · Tap to leave" and "Confirmed · Tap to leave")
+  // runs this directly (runLeave), never through the join path: that path re-derives "is this a leave?" from the
+  // approval rule, which an unknown join policy, an unknown age or a host who turned approval on since can make say
+  // no, and then sent a join request, showed "Before you join", or refused with "This game is full." instead.
+  const leaveThisGame = async () => {
+    const gameHostId = settings?.host_id ?? game.hostUserId ?? null;
+    // Snapshot for rollback on server error.
+    const prevReq = myReq;
+    const prevSubs = mySubs;
+    const wasJoined = joined;
+    // Optimistic: flip UI immediately. Clear ALL of the viewer's local
+    // request/submission state — including verified subs — so the sticky
+    // CTA immediately collapses `isConfirmed` back to false and re-enables
+    // "Request to join" / "Pay to join" without waiting for a refetch.
+    leavingRef.current = true;
+    // The reconcile read below runs once the leave has settled, so a read that
+    // was dropped meanwhile needs no read of its own.
+    const endReqWrite = myReqGuard.beginWrite();
+    const endSubsWrite = mySubsGuard.beginWrite();
+    setMyReq(null);
+    setMySubs([]);
+    // Whether the roster row and the payments have started to go, so a failure before that keeps the spot as it is.
+    let tornDown = false;
+    try {
+      // Release an approved request before anything else goes, and stop the leave if it cannot be released (after
+      // the one retry inside): an approved request left with no roster row would seat the player again on their
+      // next visit (the auto-join in refreshStatus) and hold a place on a paid game.
+      if (prevReq?.status === "approved") await withdrawMyApprovedJoinRequest(game.id);
+      tornDown = true;
+      leaveGame(game.id);
+      if (user) removeRosterLocal(user.id);
+      // Delete the viewer's unreviewed payment claims for this game, so the host's "pending approval" list clears.
+      // Only pending ones: a verified payment is settled by the database when the request or the roster row goes
+      // (settle_on_player_leave turns it into the refund record), and deleting that row would lose the refund.
+      // The same rule as guardian_cancel_child_game.
+      const clearableSubs = prevSubs.filter((s) => s.status === "pending");
+      await Promise.all(clearableSubs.map((s) => deleteMyPendingSubmission(s.id).catch(() => {})));
+      if (prevReq?.status === "pending") {
+        await cancelMyJoinRequest(game.id).catch(() => {});
+      }
+      // Also ensure the participant row is gone server-side before we drop
+      // the guard, so the reconcile refetch sees a fully torn-down state.
+      if (user) {
+        await supabase
+          .from("game_participants")
+          .delete()
+          .eq("game_id", game.id)
+          .eq("user_id", user.id)
+          .then(
+            () => undefined,
+            () => undefined,
+          );
+      }
+      trackEvent("leave_game");
+      toast("You left the game.");
+      // Notify host in real time that a player left. A late leave gets its
+      // own "cancelled late" notice from the database instead.
+      if (
+        gameHostId &&
+        user &&
+        gameHostId !== user.id &&
+        !isLateCancel(game.date, game.cancelCutoffMin)
+      ) {
+        const who = myProfile?.name || emailLocalPart(user.email) || "A player";
+        void createNotification({
+          user_id: gameHostId,
+          type: "participant_left",
+          title: `${who} left ${game.title}`,
+          body: "Their spot is open again.",
+          link: `/games/${game.id}`,
+        }).catch(() => {});
+      }
+    } catch (e: any) {
+      // Rollback optimistic state.
+      setMyReq(prevReq);
+      setMySubs(prevSubs);
+      if (tornDown && wasJoined) void joinGame(game.id, undefined, viewerPolicy);
+      toast.error(
+        userErrorMessage(
+          e,
+          tornDown
+            ? "Couldn't leave this game. Please try again."
+            : "Couldn't leave this game. You still have your spot. Please try again.",
+        ),
+      );
+    } finally {
+      leavingRef.current = false;
+      endReqWrite();
+      endSubsWrite();
+      // Single reconcile pass now that all deletes have committed. The
+      // status strip and banner read the shared flow status, which otherwise
+      // waits on realtime, and a DELETE event does not say which game it was.
+      void refreshStatus();
+      refreshMyFlowStatus(game.id);
+      void refetchRoster();
+    }
+  };
 
   const executeJoinAction = async (preselectedPosition?: string) => {
     // Expired invite → block all join actions and steer to discovery.
@@ -1217,98 +1311,7 @@ function GameDetail() {
     // NOT re-trigger the leave branch when the user taps "Request to join".
     // Predicate extracted for unit-test coverage (see src/lib/leave-branch.ts).
     if (shouldTriggerLeaveBranch({ isConfirmed, joined, requiresApproval, isPaid })) {
-      // Snapshot for rollback on server error.
-      const prevReq = myReq;
-      const prevSubs = mySubs;
-      const wasJoined = joined;
-      // Optimistic: flip UI immediately. Clear ALL of the viewer's local
-      // request/submission state — including verified subs — so the sticky
-      // CTA immediately collapses `isConfirmed` back to false and re-enables
-      // "Request to join" / "Pay to join" without waiting for a refetch.
-      leavingRef.current = true;
-      // The reconcile read below runs once the leave has settled, so a read that
-      // was dropped meanwhile needs no read of its own.
-      const endReqWrite = myReqGuard.beginWrite();
-      const endSubsWrite = mySubsGuard.beginWrite();
-      setMyReq(null);
-      setMySubs([]);
-      // Whether the roster row and the payments have started to go, so a failure before that keeps the spot as it is.
-      let tornDown = false;
-      try {
-        // Release an approved request before anything else goes, and stop the leave if it cannot be released (after
-        // the one retry inside): an approved request left with no roster row would seat the player again on their
-        // next visit (the auto-join in refreshStatus) and hold a place on a paid game.
-        if (prevReq?.status === "approved") await withdrawMyApprovedJoinRequest(game.id);
-        tornDown = true;
-        leaveGame(game.id);
-        if (user) removeRosterLocal(user.id);
-        // Delete the viewer's unreviewed payment claims for this game, so the host's "pending approval" list clears.
-        // Only pending ones: a verified payment is settled by the database when the request or the roster row goes
-        // (settle_on_player_leave turns it into the refund record), and deleting that row would lose the refund.
-        // The same rule as guardian_cancel_child_game.
-        const clearableSubs = prevSubs.filter((s) => s.status === "pending");
-        await Promise.all(
-          clearableSubs.map((s) => deleteMyPendingSubmission(s.id).catch(() => {})),
-        );
-        if (prevReq?.status === "pending") {
-          await cancelMyJoinRequest(game.id).catch(() => {});
-        }
-        // Also ensure the participant row is gone server-side before we drop
-        // the guard, so the reconcile refetch sees a fully torn-down state.
-        if (user) {
-          await supabase
-            .from("game_participants")
-            .delete()
-            .eq("game_id", game.id)
-            .eq("user_id", user.id)
-            .then(
-              () => undefined,
-              () => undefined,
-            );
-        }
-        trackEvent("leave_game");
-        toast("You left the game.");
-        // Notify host in real time that a player left. A late leave gets its
-        // own "cancelled late" notice from the database instead.
-        if (
-          gameHostId &&
-          user &&
-          gameHostId !== user.id &&
-          !isLateCancel(game.date, game.cancelCutoffMin)
-        ) {
-          const who = myProfile?.name || emailLocalPart(user.email) || "A player";
-          void createNotification({
-            user_id: gameHostId,
-            type: "participant_left",
-            title: `${who} left ${game.title}`,
-            body: "Their spot is open again.",
-            link: `/games/${game.id}`,
-          }).catch(() => {});
-        }
-      } catch (e: any) {
-        // Rollback optimistic state.
-        setMyReq(prevReq);
-        setMySubs(prevSubs);
-        if (tornDown && wasJoined) void joinGame(game.id, undefined, viewerPolicy);
-        toast.error(
-          userErrorMessage(
-            e,
-            tornDown
-              ? "Couldn't leave this game. Please try again."
-              : "Couldn't leave this game. You still have your spot. Please try again.",
-          ),
-        );
-      } finally {
-        leavingRef.current = false;
-        endReqWrite();
-        endSubsWrite();
-        // Single reconcile pass now that all deletes have committed. The
-        // status strip and banner read the shared flow status, which otherwise
-        // waits on realtime, and a DELETE event does not say which game it was.
-        void refreshStatus();
-        refreshMyFlowStatus(game.id);
-        void refetchRoster();
-      }
+      await leaveThisGame();
       return;
     }
     // Pending → cancel request / withdraw submission
@@ -1331,6 +1334,12 @@ function GameDetail() {
       } finally {
         endWrite();
       }
+      return;
+    }
+    // Whatever reached here would act on the approval default: wait for the host's join policy (the button reads
+    // "Checking…" meanwhile, so this is only a tap that raced it).
+    if (joinPolicyPending) {
+      toast(JOIN_POLICY_PENDING_MESSAGE);
       return;
     }
     // Signup window: started games, host-closed games and the host's blackout
@@ -1482,6 +1491,15 @@ function GameDetail() {
     setProcessing(true);
     try {
       await executeJoinAction(preselectedPosition);
+    } finally {
+      setProcessing(false);
+    }
+  };
+
+  const runLeave = async () => {
+    setProcessing(true);
+    try {
+      await leaveThisGame();
     } finally {
       setProcessing(false);
     }
@@ -1993,11 +2011,13 @@ function GameDetail() {
                     ? `“${ASK_PARENT_LABEL}”`
                     : removedByHost
                       ? `“${REMOVED_ASK_LABEL}”`
-                      : requiresApproval
-                        ? "“Request Spot”"
-                        : isPaid
-                          ? "“Pay Host”"
-                          : "“Join Game”"}{" "}
+                      : joinPolicyPending
+                        ? "the button"
+                        : requiresApproval
+                          ? "“Request Spot”"
+                          : isPaid
+                            ? "“Pay Host”"
+                            : "“Join Game”"}{" "}
                   below to confirm your spot.
                 </p>
               </div>
@@ -3179,12 +3199,21 @@ function GameDetail() {
                   !lockedForNewJoin &&
                   !consentBlocksNewJoin &&
                   viewerGate.waitlistOpen;
+                // A new join, request or payment waits for the host's join policy (joinPolicyPending): until then the
+                // button reads "Checking…" and does nothing, rather than offering "Request Spot" on a game that may
+                // need no approval. A player on the roster of a paid game waits too: their button depends on it.
+                const policyPendingForNewJoin =
+                  joinPolicyPending &&
+                  !lockedForNewJoin &&
+                  !consentBlocksNewJoin &&
+                  (spotsLeft > 0 || joined);
                 const buttonDisabled =
                   requesting ||
                   processing ||
                   (!canJoinAction && !waitlistCta) ||
                   lockedForNewJoin ||
-                  consentBlocksNewJoin;
+                  consentBlocksNewJoin ||
+                  policyPendingForNewJoin;
                 const hasPaymentAttempt =
                   latestSub?.status === "pending" || latestSub?.status === "rejected";
                 const canEnterPaymentFlow =
@@ -3274,6 +3303,7 @@ function GameDetail() {
                   <motion.button
                     whileTap={{ scale: 0.97 }}
                     onClick={() => {
+                      if (policyPendingForNewJoin) return;
                       if (consentBlocksNewJoin) {
                         toast.error(
                           participationDecision.reason ||
@@ -3357,7 +3387,7 @@ function GameDetail() {
                               ? "Cancelled"
                               : "Signup closed"}
                       </>
-                    ) : spotsLeft <= 0 ? (
+                    ) : spotsLeft <= 0 && !policyPendingForNewJoin ? (
                       <>
                         <span
                           className="inline-block h-2 w-2 rounded-full bg-coral animate-pulse"
@@ -3365,7 +3395,7 @@ function GameDetail() {
                         />
                         Join Waitlist
                       </>
-                    ) : checkingRiskAck ? (
+                    ) : checkingRiskAck || policyPendingForNewJoin ? (
                       <>
                         <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> Checking…
                       </>
@@ -3446,7 +3476,8 @@ function GameDetail() {
                 e.preventDefault();
                 const action = confirmAction;
                 setConfirmAction(null);
-                if (action) void handleJoin();
+                // A confirmed leave leaves (leaveThisGame), whatever the join rules say right now.
+                if (action === "leave") void runLeave();
               }}
               className="bg-destructive-strong text-destructive-foreground hover:bg-destructive-strong/90"
             >

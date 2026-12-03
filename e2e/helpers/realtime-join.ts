@@ -19,6 +19,71 @@
  */
 import { expect, type Locator, type Page } from "@playwright/test";
 
+/**
+ * The sticky CTA's labels (src/routes/games.$gameId.index.tsx), for describeGamePage. The CTA is a button, except
+ * the paid one ("Pay Host", "Payment pending · View status", "Payment rejected · Pay again"), which is a link.
+ */
+const CTA_LABEL =
+  /^(Join Game|You're in|Request|Join Waitlist|Signup closed|Parent approval|Checking|Pay Host|Cancelled|Confirmed|Game ended|In progress|Payment|Waiting for your parent|Ask)/i;
+
+/**
+ * What the game page shows, for a failure message: the path, the first heading
+ * (the game's title, or whatever stands in its place, such as a gate drawn in
+ * place of the page), the CTA-like buttons' and links' labels (marked when they sit inside
+ * aria-hidden content, which role locators skip, as when a modal dialog is
+ * open) and the open dialogs' titles. App copy and fixture names only. Never
+ * throws: a page that is gone says so.
+ */
+export async function describeGamePage(page: Page): Promise<string> {
+  try {
+    if (page.isClosed()) return "(the page is closed)";
+    const shown = await page.evaluate((source) => {
+      const label = new RegExp(source, "i");
+      const text = (el: Element) => (el.textContent ?? "").replace(/\s+/g, " ").trim();
+      const buttons = Array.from(document.querySelectorAll("button, a[href]"))
+        .map((b) => ({ t: text(b), hidden: !!b.closest('[aria-hidden="true"]') }))
+        .filter((b) => label.test(b.t))
+        .map((b) => (b.hidden ? `${b.t} (aria-hidden)` : b.t));
+      const dialogs = Array.from(
+        document.querySelectorAll('[role="dialog"], [role="alertdialog"]'),
+      ).map((d) => text(d.querySelector("h1, h2, h3") ?? d).slice(0, 80));
+      const h1 = document.querySelector("h1");
+      return {
+        path: location.pathname,
+        heading: h1 ? text(h1).slice(0, 80) : null,
+        buttons,
+        dialogs,
+      };
+    }, CTA_LABEL.source);
+    return (
+      `path ${shown.path}; heading ${JSON.stringify(shown.heading)}; ` +
+      `CTA ${JSON.stringify(shown.buttons)}; ` +
+      `dialogs ${JSON.stringify(shown.dialogs)}`
+    );
+  } catch (e) {
+    return `(could not read the page: ${(e as Error).message.split("\n")[0]})`;
+  }
+}
+
+/**
+ * Wait for `locator` to be visible; on failure, add what the page showed instead
+ * (describeGamePage) to the error, so a CI log says which state the page was in.
+ */
+export async function expectCtaVisible(
+  page: Page,
+  locator: Locator,
+  timeout: number,
+  message?: string,
+): Promise<void> {
+  try {
+    await expect(locator, message).toBeVisible({ timeout });
+  } catch (e) {
+    if (e instanceof Error)
+      e.message += `\n\nThe game page showed: ${await describeGamePage(page)}`;
+    throw e;
+  }
+}
+
 /** Sticky CTA once the viewer is on the roster of a free run. */
 export function joinedCta(page: Page): Locator {
   return page.getByRole("button", { name: /you're in · tap to leave/i }).first();
@@ -36,7 +101,7 @@ export function joinCta(page: Page): Locator {
  */
 export async function joinFreeRun(page: Page): Promise<void> {
   const cta = joinCta(page);
-  await expect(cta).toBeVisible({ timeout: 15_000 });
+  await expectCtaVisible(page, cta, 15_000);
   await cta.click();
 
   const confirm = page.getByRole("dialog", { name: /join this game\?/i });
@@ -44,7 +109,7 @@ export async function joinFreeRun(page: Page): Promise<void> {
   await confirm.getByRole("button", { name: /^join game$/i }).click();
   await expect(confirm).toBeHidden({ timeout: 5_000 });
 
-  await expect(joinedCta(page)).toBeVisible({ timeout: 10_000 });
+  await expectCtaVisible(page, joinedCta(page), 10_000);
 }
 
 /**
@@ -58,7 +123,7 @@ export async function joinFreeRun(page: Page): Promise<void> {
  */
 export async function leaveFreeRun(page: Page): Promise<void> {
   const cta = joinedCta(page);
-  await expect(cta).toBeVisible({ timeout: 10_000 });
+  await expectCtaVisible(page, cta, 10_000);
   await cta.click();
 
   const confirm = page.getByRole("alertdialog", { name: /leave this game\?/i });
@@ -71,7 +136,7 @@ export async function leaveFreeRun(page: Page): Promise<void> {
   await confirm.getByRole("button", { name: /^leave game$/i }).click();
   await expect(confirm).toBeHidden({ timeout: 5_000 });
 
-  await expect(joinCta(page)).toBeVisible({ timeout: 10_000 });
+  await expectCtaVisible(page, joinCta(page), 10_000);
 }
 
 /** The signed-in session the page holds (supabase-js keeps it in localStorage). */
@@ -151,11 +216,17 @@ export async function leaveIfJoinedViaApi(page: Page, gameId = "g1"): Promise<vo
  * label before its DELETE lands.
  */
 export async function ensureNotJoined(page: Page, gameId = "g1"): Promise<void> {
-  // The game page may still be loading (the first visit of a run compiles it).
-  const settle = { timeout: 20_000 };
+  // The game page may still be loading (the first visit of a run compiles it), and the shared
+  // sandbox can stall: on 2026-12-02 from 02:16:17 to 02:16:33 UTC its API answered almost
+  // nothing and then 504 (PGRST003, no free database connection), which the page's join-policy
+  // read now retries (useGameJoinPolicy). 30 s covers such a stall and the retry after it.
+  const settle = 30_000;
   if (await onRosterInDb(page, gameId)) {
-    await expect(joinedCta(page), "the page should show this account on the roster").toBeVisible(
+    await expectCtaVisible(
+      page,
+      joinedCta(page),
       settle,
+      "the page should show this account on the roster",
     );
     await leaveFreeRun(page);
     await expect
@@ -165,6 +236,6 @@ export async function ensureNotJoined(page: Page, gameId = "g1"): Promise<void> 
       })
       .toBe(false);
   } else {
-    await expect(joinCta(page)).toBeVisible(settle);
+    await expectCtaVisible(page, joinCta(page), settle);
   }
 }
