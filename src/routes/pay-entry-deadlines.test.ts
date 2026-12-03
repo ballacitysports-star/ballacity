@@ -117,12 +117,14 @@ describe("pay page: the entry reads keep an answer that comes after their deadli
 
   it("the viewer's own writes read their payments with a send number, so an older read cannot undo them", () => {
     expect(pay).toMatch(
-      /const readSubsAfterWrite = useCallback\(\s*async \(forGame: string, forViewer: string = viewerKeyRef\.current\) => \{\s*if \(viewerKeyRef\.current !== forViewer\) return;\s*const readNo = \+\+subsReadOrder\.current\.sent;\s*const subs = await listMySubmissionsForGame\(forGame\);\s*if \(viewerKeyRef\.current !== forViewer\) return;\s*if \(claimNewestRead\(subsReadOrder\.current, readNo\)\) setMySubs\(subs\);\s*\},/,
+      /const readSubsAfterWrite = useCallback\(\s*async \(forGame: string, forViewer: string\) => \{\s*if \(viewerKeyRef\.current !== forViewer\) return;\s*const readNo = \+\+subsReadOrder\.current\.sent;\s*const subs = await listMySubmissionsForGame\(forGame\);\s*if \(viewerKeyRef\.current !== forViewer\) return;\s*if \(claimNewestRead\(subsReadOrder\.current, readNo\)\) setMySubs\(subs\);\s*\},/,
     );
-    expect(pay).toContain("onChanged={() => readSubsAfterWrite(gameId)}");
-    expect(pay).toContain("await Promise.all([readSubsAfterWrite(paidGame), reloadRoster()]);");
+    expect(pay).toContain("onChanged={() => readSubsAfterWrite(gameId, viewerKey)}");
+    expect(pay).toContain(
+      "await Promise.all([readSubsAfterWrite(gameId, viewerKey), reloadRoster()]);",
+    );
     expect(pay).toMatch(
-      /await readSubsAfterWrite\(game\.id, key\);\s*if \(viewerKeyRef\.current !== key\) return;\s*setPicked\(null\);/,
+      /await readSubsAfterWrite\(gameId, key\);\s*if \(viewerKeyRef\.current !== key\) return;\s*setPicked\(null\);/,
     );
     // The list's only other writes: the reset for a new viewer, and the answers of the lookup on load and of
     // refreshSubs, each behind claimNewestRead.

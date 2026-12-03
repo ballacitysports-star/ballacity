@@ -706,19 +706,17 @@ function PayPage() {
   // The viewer's payments read again right after their own write (a proof sent, a PayPal capture, a change from the
   // status timeline). It takes a send number like every other read, so an older read still out cannot answer after it
   // and put back the list from before the write: a poll, or the lookup on load, which is kept past its deadline.
-  // `forViewer` is the game and viewer the write was for (viewerKey), by default the page's now. A write can end after
-  // the player has gone on, in the app, to another game's pay page (a notification's link: this page stays mounted);
-  // that page's list is not this read's to set.
-  const readSubsAfterWrite = useCallback(
-    async (forGame: string, forViewer: string = viewerKeyRef.current) => {
-      if (viewerKeyRef.current !== forViewer) return;
-      const readNo = ++subsReadOrder.current.sent;
-      const subs = await listMySubmissionsForGame(forGame);
-      if (viewerKeyRef.current !== forViewer) return;
-      if (claimNewestRead(subsReadOrder.current, readNo)) setMySubs(subs);
-    },
-    [],
-  );
+  // `forViewer` is the game and viewer the write was for: the viewerKey of the render that started it, never the
+  // page's at the time the write ends. A write can end after the player has gone on, in the app, to another game's pay
+  // page (a notification's link: this page stays mounted), or after a switch of account; that viewer's list is not
+  // this read's to set.
+  const readSubsAfterWrite = useCallback(async (forGame: string, forViewer: string) => {
+    if (viewerKeyRef.current !== forViewer) return;
+    const readNo = ++subsReadOrder.current.sent;
+    const subs = await listMySubmissionsForGame(forGame);
+    if (viewerKeyRef.current !== forViewer) return;
+    if (claimNewestRead(subsReadOrder.current, readNo)) setMySubs(subs);
+  }, []);
 
   const refreshSubsRef = useRef(refreshSubs);
   useEffect(() => {
@@ -1039,7 +1037,7 @@ function PayPage() {
           history={mySubs.slice(1)}
           hostId={setup?.hostId ?? null}
           gameId={gameId}
-          onChanged={() => readSubsAfterWrite(gameId)}
+          onChanged={() => readSubsAfterWrite(gameId, viewerKey)}
         />
       )}
 
@@ -1234,7 +1232,11 @@ function PayPage() {
               manualStep.kind === "paypal_only" ||
               manualStep.paypal) && (
               <div className="mb-4">
+                {/* One checkout per viewer. Its buttons call the onPaid of the render that made them, and the
+                    page also unmounts it while it loads for another game or account; keyed, every onPaid the
+                    buttons can call has the viewerKey of the viewer who paid, whichever render it is from. */}
                 <PayPalCheckoutButton
+                  key={viewerKey}
                   gameId={game.id}
                   clientId={paypalCfg.clientId}
                   merchantId={paypalCfg.merchantId}
@@ -1248,7 +1250,14 @@ function PayPage() {
                     setPaypalPaidFor(paidGame);
                     setRosterReloadFor(paidGame);
                     try {
-                      await Promise.all([readSubsAfterWrite(paidGame), reloadRoster()]);
+                      await Promise.all([readSubsAfterWrite(gameId, viewerKey), reloadRoster()]);
+                    } catch (e) {
+                      // The payment went through (the button said so). A read after it that fails is not its failure:
+                      // the list and the places catch up on the next poll or realtime event.
+                      console.warn(
+                        "[pay] reading payments and places again after a PayPal payment failed",
+                        e,
+                      );
                     } finally {
                       setRosterReloadFor((cur) => (cur === paidGame ? null : cur));
                     }
@@ -1341,7 +1350,12 @@ function PayPage() {
         </div>
       ) : (
         <>
+          {/* One form per viewer. A send calls back the onListed of the form's last render (usePaymentClaimSend), and
+              the form can render once for another game before it closes (the route stays mounted, and the method and
+              the host's setup are cleared in an effect): that render's onListed would report this game's claim under
+              the other game and close the other game's form. */}
           <PaymentInstructionsAndProof
+            key={viewerKey}
             viewerId={user.id}
             submissions={mySubs}
             game_id={game.id}
@@ -1364,7 +1378,7 @@ function PayPage() {
               // link): this page stays mounted, so this game's list and the closing of its form are no longer the
               // page's to apply (the claim itself was reported in, as it should be).
               const key = `${gameId}:${userId ?? ""}`;
-              await readSubsAfterWrite(game.id, key);
+              await readSubsAfterWrite(gameId, key);
               if (viewerKeyRef.current !== key) return;
               setPicked(null);
             }}
@@ -1745,20 +1759,29 @@ function PaymentClaimActions({
   async function run() {
     setBusy(true);
     try {
-      if (mode === "cancel") {
-        await cancelMyPaymentSubmission(submission.id, "player_cancelled");
-        toast.success("Payment claim withdrawn.");
-      } else {
-        await disputeMyPaymentSubmission(submission.id, reason);
-        toast.success("Dispute opened — the host has been notified.");
+      try {
+        if (mode === "cancel") {
+          await cancelMyPaymentSubmission(submission.id, "player_cancelled");
+          toast.success("Payment claim withdrawn.");
+        } else {
+          await disputeMyPaymentSubmission(submission.id, reason);
+          toast.success("Dispute opened — the host has been notified.");
+        }
+      } catch (e: unknown) {
+        // disputeMyPaymentSubmission's own "tell us what went wrong" refusal can't happen: Send is disabled until
+        // there is a reason.
+        toast.error(paymentSubmissionErrorMessage(e));
+        return;
       }
       setMode(null);
       setReason("");
-      await onChanged?.();
-    } catch (e: unknown) {
-      // disputeMyPaymentSubmission's own "tell us what went wrong" refusal can't happen: Send is disabled until
-      // there is a reason.
-      toast.error(paymentSubmissionErrorMessage(e));
+      // The change is saved. A read of the list after it that fails is not its failure (no error toast under the
+      // success one): the list catches up on the next poll or realtime event.
+      try {
+        await onChanged?.();
+      } catch (e: unknown) {
+        console.warn("[pay] reading payments again after a withdrawal or dispute failed", e);
+      }
     } finally {
       setBusy(false);
     }

@@ -35,7 +35,7 @@ describe("pay page: sending the manual claim", () => {
       'import { useHeldPaymentClaimListing, usePaymentClaimSend } from "@/hooks/use-payment-claim-send";',
     );
     expect(pay).toMatch(
-      /<PaymentInstructionsAndProof\s+viewerId=\{user\.id\}\s+submissions=\{mySubs\}/,
+      /<PaymentInstructionsAndProof\s+key=\{viewerKey\}\s+viewerId=\{user\.id\}\s+submissions=\{mySubs\}/,
     );
     expect(form).toMatch(
       /const claim = usePaymentClaimSend\(\{\s*viewerId,\s*gameId: game_id,\s*listed: submissions,\s*onListed: \(listed\) => \{/,
@@ -133,13 +133,66 @@ describe("pay page: sending the manual claim", () => {
     // page's own reads (viewerKey).
     expect(page).toContain('const viewerKey = `${gameId}:${userId ?? ""}`;');
     expect(onSubmitted).toMatch(
-      /const key = `\$\{gameId\}:\$\{userId \?\? ""\}`;\s*await readSubsAfterWrite\(game\.id, key\);\s*if \(viewerKeyRef\.current !== key\) return;\s*setPicked\(null\);/,
+      /const key = `\$\{gameId\}:\$\{userId \?\? ""\}`;\s*await readSubsAfterWrite\(gameId, key\);\s*if \(viewerKeyRef\.current !== key\) return;\s*setPicked\(null\);/,
     );
     const at2 = page.indexOf("const readSubsAfterWrite = useCallback(");
-    const readAfterWrite = page.slice(at2, page.indexOf("[],", at2));
+    const readAfterWrite = page.slice(at2, page.indexOf("}, []);", at2));
     expect(readAfterWrite).toMatch(
       /if \(viewerKeyRef\.current !== forViewer\) return;[\s\S]*await listMySubmissionsForGame\(forGame\);\s*if \(viewerKeyRef\.current !== forViewer\) return;\s*if \(claimNewestRead\(subsReadOrder\.current, readNo\)\) setMySubs\(subs\);/,
     );
+  });
+
+  it("every write's read is for the viewer the write was for, not the page's when it ends", () => {
+    // No default viewer: each caller passes the game and the viewerKey of the render that started its write, both from
+    // the route's gameId (the key's), never game.id, which can still be the last game's for a render.
+    expect(page).toMatch(
+      /const readSubsAfterWrite = useCallback\(\s*async \(forGame: string, forViewer: string\) =>/,
+    );
+    const calls = page.match(/readSubsAfterWrite\([^)]*\)/g) ?? [];
+    expect(calls).toEqual([
+      "readSubsAfterWrite(gameId, viewerKey)",
+      "readSubsAfterWrite(gameId, viewerKey)",
+      "readSubsAfterWrite(gameId, key)",
+    ]);
+    // viewerKey is the render's own: declared once, never assigned or bound again (a `const viewerKey =
+    // viewerKeyRef.current` in a callback would be the page's viewer when the write ends, which is the bug).
+    expect(page.match(/\bviewerKey\s*=(?!=)/g)).toHaveLength(1);
+    expect(page).not.toMatch(/\((?:[^()]*,)?\s*viewerKey\s*(?:,[^()]*)?\)\s*=>/);
+    // The status timeline's change: its handler awaits the write, then calls the onChanged of the render it was
+    // clicked in.
+    expect(page).toMatch(
+      /<PaymentStatusTimeline[\s\S]*?onChanged=\{\(\) => readSubsAfterWrite\(gameId, viewerKey\)\}\s*\/>/,
+    );
+    // PayPal: one checkout per viewer, and its onPaid reads for the render's viewer.
+    const at = page.indexOf("onPaid={async () => {");
+    const onPaid = page.slice(at, page.indexOf("}}", at));
+    expect(page).toMatch(/<PayPalCheckoutButton\s+key=\{viewerKey\}\s+gameId=\{game\.id\}/);
+    expect(onPaid).toContain(
+      "await Promise.all([readSubsAfterWrite(gameId, viewerKey), reloadRoster()]);",
+    );
+    expect(onPaid).not.toContain("viewerKeyRef");
+    // The proof form: one per viewer, so the onListed a send calls back is from a render for the same game and viewer.
+    expect(page).toMatch(
+      /<PaymentInstructionsAndProof\s+key=\{viewerKey\}\s+viewerId=\{user\.id\}/,
+    );
+  });
+
+  it("a read after a write that went through never reports the write as failed", () => {
+    // PayPal: onApprove calls onPaid without awaiting it, so a read that fails after the payment is caught here, not an
+    // unhandled rejection.
+    const at = page.indexOf("onPaid={async () => {");
+    const onPaid = page.slice(at, page.indexOf("}}", at));
+    expect(onPaid).toMatch(
+      /try \{\s*await Promise\.all\(\[readSubsAfterWrite\(gameId, viewerKey\), reloadRoster\(\)\]\);\s*\} catch \(e\) \{\s*(?:\/\/[^\n]*\n\s*)*console\.warn\([^;]*\);\s*\} finally \{\s*setRosterReloadFor/,
+    );
+    // Withdraw and dispute: the error toast is the write's only; the read after it has its own catch.
+    const actions = pay.slice(pay.indexOf("function PaymentClaimActions("));
+    const at2 = actions.indexOf("  async function run() {");
+    const run = actions.slice(at2, actions.indexOf("\n  }\n", at2));
+    expect(run).toMatch(
+      /\} catch \(e: unknown\) \{[\s\S]*?toast\.error\(paymentSubmissionErrorMessage\(e\)\);\s*return;\s*\}\s*setMode\(null\);\s*setReason\(""\);[\s\S]*?try \{\s*await onChanged\?\.\(\);\s*\} catch \(e: unknown\) \{\s*console\.warn\(/,
+    );
+    expect(run.match(/toast\.error\(/g)).toHaveLength(1);
   });
 
   it("says a slow send is still going and an unconfirmed one may not have landed, and locks a recorded one", () => {
