@@ -1,11 +1,13 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, renderHook } from "@testing-library/react";
+import { createElement } from "react";
+import { act, cleanup, render as renderTree, renderHook } from "@testing-library/react";
 import { PaymentClaimUnconfirmedError, type PaymentClaim } from "@/lib/payment-claim";
 import {
   forgetHeldPaymentClaims,
   PAYMENT_CLAIM_OTHER_SEND_WAIT_MS,
   PAYMENT_CLAIM_SLOW_NOTICE_MS,
+  useHeldPaymentClaimListing,
   usePaymentClaimSend,
 } from "./use-payment-claim-send";
 
@@ -13,10 +15,12 @@ import {
  * Contract: one send at a time; every send of one viewer's proof for one game goes under one claim id until that
  * claim is known to be in (a send recorded it, or the page lists it in any status), even across a closed and
  * reopened form; a refused send leaves the id as sent as it was; a form whose claim the page lists after an unknown
- * outcome (or a refusal of a claim sent before) is `sent`, and `onListed` is called once; so is a later form's, when
- * the page lists a claim a closed form sent and no form reported; one send of a claim at a time across forms (a form
- * that taps while a closed form's send is out waits for it, and a claim that send got in is in for it too); a recorded
- * claim locks the form; `slow` says a send has been out for PAYMENT_CLAIM_SLOW_NOTICE_MS.
+ * outcome (or a refusal of a claim sent before) is `sent`, and `onListed` is called once; a held claim no open form
+ * sent (a closed form's) is the page's to report once listed (useHeldPaymentClaimListing), whatever form is open, or
+ * none; one send of a claim at a time across forms (a tap while another form's send is out waits for it, and for any
+ * send that starts meanwhile, then sends that claim again under the same id, so a claim already in is read back and
+ * compared with this tap's proof); a listing seen while a send is out is looked at again when it ends; a recorded claim
+ * locks the form; `slow` says a send has been out for PAYMENT_CLAIM_SLOW_NOTICE_MS.
  */
 
 type Row = { id: string; status: string };
@@ -49,6 +53,26 @@ function controlledWrite() {
   };
 }
 
+/** The page's side: reports a held claim it lists that no open form sent. */
+const renderPage = (initial: Row[] = [], onListed = vi.fn(), viewerId: string | null = "me") => {
+  const hook = renderHook(
+    (p: { listed: Row[]; viewerId: string | null }) =>
+      useHeldPaymentClaimListing<Row>({
+        viewerId: p.viewerId,
+        gameId: "g1",
+        listed: p.listed,
+        onListed,
+      }),
+    { initialProps: { listed: initial, viewerId } },
+  );
+  return {
+    ...hook,
+    list: (listed: Row[], who: string | null = viewerId) =>
+      hook.rerender({ listed, viewerId: who }),
+    onListed,
+  };
+};
+
 type Hook = ReturnType<typeof render>;
 /** One whole send: starts it, settles it as `outcome`, returns what send answered. */
 async function sendOnce(
@@ -72,7 +96,11 @@ beforeEach(() => {
   forgetHeldPaymentClaims();
   vi.useFakeTimers();
 });
-afterEach(() => vi.useRealTimers());
+afterEach(() => {
+  // Every form and page still mounted goes, so none of them acts on the next test's sends.
+  cleanup();
+  vi.useRealTimers();
+});
 
 describe("usePaymentClaimSend", () => {
   it("sends once for two taps in one tick, and reports the recorded claim with the write's value", async () => {
@@ -204,8 +232,8 @@ describe("usePaymentClaimSend", () => {
       await sendOnce(first, w, "unknown");
       first.unmount();
       // The page, with no form open, lists the claim.
-      const page = render({ listed: [{ id: w.claims[0]!.id, status }] });
-      page.unmount();
+      const page = renderPage([{ id: w.claims[0]!.id, status }]);
+      expect(page.onListed, status).toHaveBeenCalledTimes(1);
       const next = render({ listed: [{ id: w.claims[0]!.id, status }] });
       act(() => {
         void next.result.current.send(w.write);
@@ -215,6 +243,7 @@ describe("usePaymentClaimSend", () => {
         sentBefore: false,
       });
       next.unmount();
+      page.unmount();
     }
   });
 
@@ -244,39 +273,44 @@ describe("usePaymentClaimSend", () => {
     }
   });
 
-  it("a claim a closed form sent, listed while the next form is open, is in for that form: onListed once, no second claim", async () => {
-    // The player closed the form after an unknown outcome (or with one method the page opened a fresh one), or left the
-    // page and came back. The id is held, as sent, for the next form.
-    for (const listedAt of ["mount", "later"] as const) {
-      forgetHeldPaymentClaims();
-      ids = 0;
-      const first = render();
-      const w = controlledWrite();
-      await sendOnce(first, w, "unknown");
-      first.unmount();
-      const row = { id: "id-1", status: "pending" };
-      const next = render({ listed: listedAt === "mount" ? [row] : [] });
-      if (listedAt === "later") {
-        expect(next.result.current.phase).toBe("idle");
-        next.list([row]);
+  it("a claim a closed form sent is the page's to report once listed, whatever form is open: once, and that form stays open", async () => {
+    // The player closed the form after an unknown outcome (with one method the page opens a fresh one; with more, the
+    // picker shows), or left the page and came back. The id is held, as sent.
+    for (const openForm of ["none", "fresh"] as const) {
+      for (const listedAt of ["mount", "later"] as const) {
+        const label = `${openForm}/${listedAt}`;
+        forgetHeldPaymentClaims();
+        ids = 0;
+        const first = render();
+        const w = controlledWrite();
+        await sendOnce(first, w, "unknown");
+        first.unmount();
+        const row = { id: "id-1", status: "pending" };
+        const listed = listedAt === "mount" ? [row] : [];
+        const next = openForm === "fresh" ? render({ listed }) : null;
+        const page = renderPage(listed);
+        if (listedAt === "later") {
+          expect(page.onListed, label).not.toHaveBeenCalled();
+          next?.list([row]);
+          page.list([row]);
+        }
+        expect(page.onListed, label).toHaveBeenCalledTimes(1);
+        expect(page.onListed, label).toHaveBeenCalledWith(row);
+        page.list([{ ...row }]);
+        expect(page.onListed, label).toHaveBeenCalledTimes(1);
+        // An open form did not send the claim: it says nothing of it, and stays as it was.
+        if (next) {
+          expect(next.onListed, label).not.toHaveBeenCalled();
+          expect(next.result.current.phase, label).toBe("idle");
+          // The claim is in and reported: this form's proof is a new claim.
+          act(() => {
+            void next.result.current.send(w.write);
+          });
+          expect(w.claims[1], label).toEqual({ id: "id-2", sentBefore: false });
+          next.unmount();
+        }
+        page.unmount();
       }
-      expect(next.result.current.phase, listedAt).toBe("sent");
-      expect(next.onListed, listedAt).toHaveBeenCalledTimes(1);
-      expect(next.onListed, listedAt).toHaveBeenCalledWith(row);
-      next.list([row]);
-      expect(next.onListed, listedAt).toHaveBeenCalledTimes(1);
-      let again: unknown;
-      await act(async () => {
-        again = await next.result.current.send(w.write);
-      });
-      expect(again, listedAt).toBeNull();
-      expect(w.claims, listedAt).toHaveLength(1);
-      // Reported once: the form after this one starts a new claim, and has nothing to report.
-      next.unmount();
-      const after = render({ listed: [row] });
-      expect(after.onListed, listedAt).not.toHaveBeenCalled();
-      expect(after.result.current.phase, listedAt).toBe("idle");
-      after.unmount();
     }
   });
 
@@ -285,6 +319,8 @@ describe("usePaymentClaimSend", () => {
     const w = controlledWrite();
     await sendOnce(first, w, refusal());
     first.unmount();
+    const page = renderPage([{ id: "id-1", status: "pending" }]);
+    expect(page.onListed).not.toHaveBeenCalled();
     const next = render({ listed: [{ id: "id-1", status: "pending" }] });
     expect(next.onListed).not.toHaveBeenCalled();
     expect(next.result.current.phase).toBe("idle");
@@ -323,48 +359,268 @@ describe("usePaymentClaimSend", () => {
         else w.reject(outcome === "unknown" ? new PaymentClaimUnconfirmedError() : refusal());
         await firstOut;
       });
-      if (outcome === "ok") {
-        // The first send got the claim in (and its form reported it): this tap's claim is in, sent once.
-        await expect(out, outcome).resolves.toEqual({ kind: "listed", id: "id-1" });
-        expect(next.result.current.phase, outcome).toBe("sent");
-        expect(w2.claims, outcome).toHaveLength(0);
-        expect(next.onListed, outcome).not.toHaveBeenCalled();
-      } else {
-        // Unknown, or refused: this tap sends the same claim, as sent as the first send left it.
-        expect(w2.claims, outcome).toEqual([{ id: "id-1", sentBefore: outcome === "unknown" }]);
-        await act(async () => {
-          w2.resolve();
-          await out;
-        });
-        await expect(out, outcome).resolves.toMatchObject({ kind: "recorded", id: "id-1" });
-      }
+      // Then this tap sends the same claim: one the first send got in (and its caller reported) is read back and
+      // compared with this tap's proof; unknown or refused, it goes as sent as the first send left it.
+      expect(w2.claims, outcome).toEqual([{ id: "id-1", sentBefore: outcome !== "refused" }]);
+      expect(next.onListed, outcome).not.toHaveBeenCalled();
+      await act(async () => {
+        w2.resolve();
+        await out;
+      });
+      await expect(out, outcome).resolves.toMatchObject({ kind: "recorded", id: "id-1" });
       next.unmount();
     }
   });
 
-  it("an open form leaves a listing to a closed form's send that is still out: reported once, by the send", async () => {
-    const first = render();
-    const w = controlledWrite();
-    let firstOut!: Promise<unknown>;
+  it("the page leaves a listing to a send of the claim that is out, and looks again when it ends", async () => {
+    for (const outcome of ["ok", "unknown"] as const) {
+      forgetHeldPaymentClaims();
+      ids = 0;
+      const first = render();
+      const w = controlledWrite();
+      let firstOut!: Promise<unknown>;
+      act(() => {
+        firstOut = first.result.current.send(w.write);
+      });
+      first.unmount();
+      // The page lists the claim while the closed form's send is out, and then not again.
+      const row = { id: "id-1", status: "pending" };
+      const page = renderPage([row]);
+      expect(page.onListed, outcome).not.toHaveBeenCalled();
+      await act(async () => {
+        if (outcome === "ok") w.resolve();
+        else w.reject(new PaymentClaimUnconfirmedError());
+        await firstOut;
+      });
+      if (outcome === "ok") {
+        // Recorded: the send's caller reports it, and the id is let go with nothing left for the page.
+        await expect(firstOut).resolves.toMatchObject({ kind: "recorded", id: "id-1" });
+        expect(page.onListed, outcome).not.toHaveBeenCalled();
+      } else {
+        // Unknown: the listing the page already has shows the claim in, with no new listing needed.
+        await expect(firstOut).resolves.toEqual({ kind: "unconfirmed" });
+        expect(page.onListed, outcome).toHaveBeenCalledTimes(1);
+        expect(page.onListed, outcome).toHaveBeenCalledWith(row);
+      }
+      page.list([{ ...row }]);
+      expect(page.onListed, outcome).toHaveBeenCalledTimes(outcome === "ok" ? 0 : 1);
+      page.unmount();
+    }
+  });
+
+  it("a send waited out holds up no listing: a form's own claim listed then is in at once, and reported once", async () => {
+    // A's send never ends in time; B's tap goes after the wait, and ends unknown while A's is still out.
+    const a = render();
+    const wa = controlledWrite();
+    let aOut!: Promise<unknown>;
     act(() => {
-      firstOut = first.result.current.send(w.write);
+      aOut = a.result.current.send(wa.write);
     });
-    first.unmount();
-    // The next form is open, with no tap, and the page lists the claim while the closed form's send is out.
-    const next = render();
-    const row = { id: "id-1", status: "pending" };
-    next.list([row]);
-    expect(next.onListed).not.toHaveBeenCalled();
-    expect(next.result.current.phase).toBe("idle");
-    // The send records it (and the closed form's page reports it); the claim is let go, with nothing left to report.
+    a.unmount();
+    const b = render();
+    const page = renderPage();
+    const wb = controlledWrite();
+    let bOut!: Promise<unknown>;
+    act(() => {
+      bOut = b.result.current.send(wb.write);
+    });
     await act(async () => {
-      w.resolve();
-      await firstOut;
+      await vi.advanceTimersByTimeAsync(PAYMENT_CLAIM_OTHER_SEND_WAIT_MS);
     });
-    await expect(firstOut).resolves.toMatchObject({ kind: "recorded", id: "id-1" });
-    next.list([{ ...row }]);
-    expect(next.onListed).not.toHaveBeenCalled();
-    expect(next.result.current.phase).toBe("idle");
+    expect(wb.claims).toEqual([{ id: "id-1", sentBefore: true }]);
+    await act(async () => {
+      wb.reject(new PaymentClaimUnconfirmedError());
+      await bOut;
+    });
+    expect(b.result.current.phase).toBe("unconfirmed");
+    const row = { id: "id-1", status: "pending" };
+    b.list([row]);
+    expect(b.onListed).toHaveBeenCalledTimes(1);
+    expect(b.onListed).toHaveBeenCalledWith(row);
+    expect(b.result.current.phase).toBe("sent");
+    // A's send ends after all, refused: nothing more is reported, by the form or the page.
+    page.list([row]);
+    await act(async () => {
+      wa.reject(refusal());
+      await aOut;
+    });
+    page.list([{ ...row }]);
+    expect(b.onListed).toHaveBeenCalledTimes(1);
+    expect(page.onListed).not.toHaveBeenCalled();
+  });
+
+  it("a send waited out holds up no listing: the page reports a closed form's claim at once", async () => {
+    // A's send never ends in time; B's goes after the wait and ends unknown; B is closed, and the page lists the claim.
+    const a = render();
+    const wa = controlledWrite();
+    act(() => {
+      void a.result.current.send(wa.write);
+    });
+    a.unmount();
+    const b = render();
+    const wb = controlledWrite();
+    let bOut!: Promise<unknown>;
+    act(() => {
+      bOut = b.result.current.send(wb.write);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(PAYMENT_CLAIM_OTHER_SEND_WAIT_MS);
+    });
+    await act(async () => {
+      wb.reject(new PaymentClaimUnconfirmedError());
+      await bOut;
+    });
+    b.unmount();
+    const row = { id: "id-1", status: "pending" };
+    const page = renderPage([row]);
+    expect(page.onListed).toHaveBeenCalledTimes(1);
+    expect(page.onListed).toHaveBeenCalledWith(row);
+  });
+
+  it("taps waiting on one send go one at a time, every one under the same claim id", async () => {
+    for (const ending of ["ends", "never ends"] as const) {
+      forgetHeldPaymentClaims();
+      ids = 0;
+      // A is closed mid-send; B and C (two forms the player opened since, or two tabs' worth of taps) wait on it.
+      const a = render();
+      const wa = controlledWrite();
+      let aOut!: Promise<unknown>;
+      act(() => {
+        aOut = a.result.current.send(wa.write);
+      });
+      a.unmount();
+      const b = render();
+      const c = render();
+      const wb = controlledWrite();
+      const wc = controlledWrite();
+      act(() => {
+        void b.result.current.send(wb.write);
+        void c.result.current.send(wc.write);
+      });
+      if (ending === "ends") {
+        await act(async () => {
+          wa.reject(new PaymentClaimUnconfirmedError());
+          await aOut;
+        });
+      } else {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(PAYMENT_CLAIM_OTHER_SEND_WAIT_MS);
+        });
+      }
+      // One of them sends; the other waits for that send.
+      expect(wb.claims.length + wc.claims.length, ending).toBe(1);
+      const [firstGo, secondGo] = wb.claims.length ? [wb, wc] : [wc, wb];
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(PAYMENT_CLAIM_OTHER_SEND_WAIT_MS - 1);
+      });
+      expect(secondGo.claims, ending).toHaveLength(0);
+      await act(async () => firstGo.resolve());
+      expect(firstGo.claims, ending).toEqual([{ id: "id-1", sentBefore: true }]);
+      expect(secondGo.claims, ending).toEqual([{ id: "id-1", sentBefore: true }]);
+      expect(ids, ending).toBe(1);
+      b.unmount();
+      c.unmount();
+    }
+  });
+
+  it("a tap does not wait again for a send another tap waited out", async () => {
+    const a = render();
+    const wa = controlledWrite();
+    act(() => {
+      void a.result.current.send(wa.write);
+    });
+    a.unmount();
+    const b = render();
+    const wb = controlledWrite();
+    act(() => {
+      void b.result.current.send(wb.write);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(PAYMENT_CLAIM_OTHER_SEND_WAIT_MS);
+    });
+    await act(async () => wb.reject(new PaymentClaimUnconfirmedError()));
+    b.unmount();
+    const c = render();
+    const wc = controlledWrite();
+    act(() => {
+      void c.result.current.send(wc.write);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(wc.claims).toEqual([{ id: "id-1", sentBefore: true }]);
+  });
+
+  it("a form's claim sent with no answer goes again under its id after another send of it got it in", async () => {
+    // A's send never ends in time; B's goes after the wait and ends unknown; then A's lands (and lets the id go).
+    const a = render();
+    const wa = controlledWrite();
+    let aOut!: Promise<unknown>;
+    act(() => {
+      aOut = a.result.current.send(wa.write);
+    });
+    a.unmount();
+    const b = render();
+    const wb = controlledWrite();
+    let bOut!: Promise<unknown>;
+    act(() => {
+      bOut = b.result.current.send(wb.write);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(PAYMENT_CLAIM_OTHER_SEND_WAIT_MS);
+    });
+    await act(async () => {
+      wb.reject(new PaymentClaimUnconfirmedError());
+      await bOut;
+    });
+    await act(async () => {
+      wa.resolve();
+      await aOut;
+    });
+    // B's next tap is the same claim, read back: not a second one.
+    act(() => {
+      void b.result.current.send(wb.write);
+    });
+    expect(wb.claims).toEqual([
+      { id: "id-1", sentBefore: true },
+      { id: "id-1", sentBefore: true },
+    ]);
+  });
+
+  it("a send refused after a later send of the claim went out leaves the claim as sent", async () => {
+    // A (the first send) never ends in time; B's goes after the wait; A's is then refused (its upload failed), and B's
+    // ends unknown. B's may be in: the next form re-sends it as sent before.
+    const a = render();
+    const wa = controlledWrite();
+    let aOut!: Promise<unknown>;
+    act(() => {
+      aOut = a.result.current.send(wa.write);
+    });
+    a.unmount();
+    const b = render();
+    const wb = controlledWrite();
+    let bOut!: Promise<unknown>;
+    act(() => {
+      bOut = b.result.current.send(wb.write);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(PAYMENT_CLAIM_OTHER_SEND_WAIT_MS);
+    });
+    await act(async () => {
+      wa.reject(refusal());
+      await aOut;
+    });
+    await act(async () => {
+      wb.reject(new PaymentClaimUnconfirmedError());
+      await bOut;
+    });
+    b.unmount();
+    const d = render();
+    const wd = controlledWrite();
+    act(() => {
+      void d.result.current.send(wd.write);
+    });
+    expect(wd.claims).toEqual([{ id: "id-1", sentBefore: true }]);
   });
 
   it("waits for a closed form's send that never ends only so long, then sends the claim itself", async () => {
@@ -395,7 +651,7 @@ describe("usePaymentClaimSend", () => {
     expect(next.result.current.phase).toBe("sent");
   });
 
-  it("a form waiting on a closed form's unknown send, whose own list shows the claim, takes it as in", async () => {
+  it("a form waiting on a closed form's unknown send, whose list shows the claim, sends it again to compare", async () => {
     const first = render();
     const w = controlledWrite();
     let firstOut!: Promise<unknown>;
@@ -415,11 +671,15 @@ describe("usePaymentClaimSend", () => {
       w.reject(new PaymentClaimUnconfirmedError());
       await firstOut;
     });
-    await expect(out).resolves.toEqual({ kind: "listed", id: "id-1" });
-    expect(next.result.current.phase).toBe("sent");
-    expect(next.onListed).toHaveBeenCalledTimes(1);
-    expect(next.onListed).toHaveBeenCalledWith(row);
-    expect(w2.claims).toHaveLength(0);
+    // Read back under the same id (createPaymentSubmission finds it), so this tap's own proof is compared with it.
+    expect(w2.claims).toEqual([{ id: "id-1", sentBefore: true }]);
+    expect(next.onListed).not.toHaveBeenCalled();
+    await act(async () => {
+      w2.resolve();
+      await out;
+    });
+    await expect(out).resolves.toMatchObject({ kind: "recorded", id: "id-1" });
+    expect(next.onListed).not.toHaveBeenCalled();
   });
 
   it("a claim sent before and then refused is in once listed, too", async () => {
@@ -495,5 +755,88 @@ describe("usePaymentClaimSend", () => {
     await act(async () => w.reject(new PaymentClaimUnconfirmedError()));
     expect(h.result.current.slow).toBe(false);
     expect(PAYMENT_CLAIM_SLOW_NOTICE_MS).toBe(6000);
+  });
+});
+
+describe("useHeldPaymentClaimListing", () => {
+  it("reports a held, sent claim once it is listed, in any status, then lets it go", async () => {
+    for (const status of ["pending", "verified", "rejected", "cancelled"]) {
+      forgetHeldPaymentClaims();
+      ids = 0;
+      const form = render();
+      const w = controlledWrite();
+      await sendOnce(form, w, "unknown");
+      form.unmount();
+      const page = renderPage([{ id: "older-claim", status: "verified" }]);
+      expect(page.onListed, status).not.toHaveBeenCalled();
+      page.list([{ id: "id-1", status }]);
+      expect(page.onListed, status).toHaveBeenCalledTimes(1);
+      expect(page.onListed, status).toHaveBeenCalledWith({ id: "id-1", status });
+      page.list([{ id: "id-1", status }]);
+      expect(page.onListed, status).toHaveBeenCalledTimes(1);
+      page.unmount();
+    }
+  });
+
+  it("does nothing for another viewer's held claim, or until it has a viewer (the page waits for its game)", async () => {
+    const form = render();
+    const w = controlledWrite();
+    await sendOnce(form, w, "unknown");
+    form.unmount();
+    const row = { id: "id-1", status: "pending" };
+    const someoneElse = renderPage([row], vi.fn(), "you");
+    expect(someoneElse.onListed).not.toHaveBeenCalled();
+    // No viewer yet: the held claim is kept, and reported once there is one.
+    const page = renderPage([row], vi.fn(), null);
+    page.list([{ ...row }], null);
+    expect(page.onListed).not.toHaveBeenCalled();
+    page.list([row], "me");
+    expect(page.onListed).toHaveBeenCalledTimes(1);
+    expect(page.onListed).toHaveBeenCalledWith(row);
+  });
+
+  it("leaves an open form's own claim to that form: reported once, by the form", async () => {
+    // The page and its proof form see the same list; the form's effect runs first, as a child's does.
+    const pageListed = vi.fn();
+    const formListed = vi.fn();
+    let send!: ReturnType<typeof usePaymentClaimSend<Row>>["send"];
+    function Form({ listed }: { listed: Row[] }) {
+      send = usePaymentClaimSend<Row>({
+        viewerId: "me",
+        gameId: "g1",
+        listed,
+        onListed: formListed,
+        newId,
+      }).send;
+      return null;
+    }
+    function Page({ listed }: { listed: Row[] }) {
+      useHeldPaymentClaimListing<Row>({
+        viewerId: "me",
+        gameId: "g1",
+        listed,
+        onListed: pageListed,
+      });
+      return createElement(Form, { listed });
+    }
+    const tree = renderTree(createElement(Page, { listed: [] }));
+    const w = controlledWrite();
+    let out!: Promise<unknown>;
+    act(() => {
+      out = send(w.write);
+    });
+    await act(async () => {
+      w.reject(new PaymentClaimUnconfirmedError());
+      await out;
+    });
+    const row = { id: "id-1", status: "pending" };
+    tree.rerender(createElement(Page, { listed: [row] }));
+    expect(formListed).toHaveBeenCalledTimes(1);
+    expect(formListed).toHaveBeenCalledWith(row);
+    expect(pageListed).not.toHaveBeenCalled();
+    tree.rerender(createElement(Page, { listed: [{ ...row }] }));
+    expect(formListed).toHaveBeenCalledTimes(1);
+    expect(pageListed).not.toHaveBeenCalled();
+    tree.unmount();
   });
 });

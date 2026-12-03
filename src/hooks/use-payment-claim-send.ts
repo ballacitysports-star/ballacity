@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useWaitDeadline } from "@/hooks/use-wait-deadline";
 import { PaymentClaimUnconfirmedError, type PaymentClaim } from "@/lib/payment-claim";
 
@@ -10,7 +10,7 @@ import { PaymentClaimUnconfirmedError, type PaymentClaim } from "@/lib/payment-c
 export const PAYMENT_CLAIM_SLOW_NOTICE_MS = 6000;
 
 /**
- * How long a tap waits for a closed form's send of the same claim before sending it anyway: longer than any send takes
+ * How long a tap waits for another form's send of the same claim before sending it anyway: longer than any send takes
  * once its proof is uploaded (src/lib/payments.ts: the session read's 6 s, the wording reads' 4 s together, the
  * insert's 15 s and the look-up's 6 s). Only an inline proof upload with no end keeps a send out longer; past this the
  * claim goes again under the same id, and the primary key still allows one row.
@@ -19,7 +19,7 @@ export const PAYMENT_CLAIM_OTHER_SEND_WAIT_MS = 35_000;
 
 /**
  * - idle: nothing out, or the last send was refused (nothing written by it).
- * - sending: a send is out.
+ * - sending: a send is out (or this tap waits for another form's send of the claim).
  * - unconfirmed: the last send's outcome is unknown; the next tap sends the same claim again.
  * - sent: the claim is recorded (a send said so, or the page lists it). For good on this form: it never sends again.
  */
@@ -27,7 +27,7 @@ export type PaymentClaimPhase = "idle" | "sending" | "unconfirmed" | "sent";
 
 /**
  * - recorded: this send recorded the claim; the caller reports it.
- * - listed: the claim is in and already reported (`onListed`, or the closed form whose send recorded it).
+ * - listed: the page listed the claim after this send's outcome was unknown; `onListed` reported it.
  * - unconfirmed: the outcome is unknown.
  * - refused: nothing was written by this send.
  */
@@ -47,13 +47,37 @@ export type PaymentClaimSendResult<T> =
  */
 const heldClaims = new Map<string, { id: string; sent: boolean }>();
 /**
- * The send that is out for each viewer and game, settled (never rejected) when it ends. A form left mid-send keeps
- * sending, so the next form waits for it: one send of a claim at a time, and its outcome is that send's to report.
+ * The sends that are out for each viewer and game, each settled (never rejected) when it ends. A form left mid-send
+ * keeps sending, so a tap on another form waits for it: one send of a claim at a time, and its outcome is that send's.
+ * A send a tap has waited PAYMENT_CLAIM_OTHER_SEND_WAIT_MS for is `waitedOut`: no tap waits for it again, and a listing
+ * is not held up for it.
  */
-const sendsOut = new Map<string, Promise<void>>();
+type SendOut = { done: Promise<void>; waitedOut: boolean };
+const sendsOut = new Map<string, Set<SendOut>>();
 const heldClaimKey = (viewerId: string, gameId: string) => `${viewerId}\u0000${gameId}`;
+/** A send of the claim that is out and has not been waited out. */
+function liveSend(key: string): SendOut | undefined {
+  for (const out of sendsOut.get(key) ?? []) if (!out.waitedOut) return out;
+  return undefined;
+}
 
-/** Test-only: forget every held claim id. */
+/** Bumped whenever a send ends, so a listing skipped while it was out is looked at again. */
+let sendsEnded = 0;
+const sendEndListeners = new Set<() => void>();
+const onSendEnded = (listener: () => void) => {
+  sendEndListeners.add(listener);
+  return () => {
+    sendEndListeners.delete(listener);
+  };
+};
+const readSendsEnded = () => sendsEnded;
+const noSendsEnded = () => 0;
+function sendEnded() {
+  sendsEnded += 1;
+  for (const listener of sendEndListeners) listener();
+}
+
+/** Test-only: forget every held claim id and every send out. */
 export function forgetHeldPaymentClaims(): void {
   heldClaims.clear();
   sendsOut.clear();
@@ -73,21 +97,24 @@ function settledWithin(p: Promise<void>, ms: number): Promise<boolean> {
 }
 
 /**
- * Sends one viewer's manual claim for one game, at most one send at a time, every send of the proof under one claim
- * id (see heldClaims). `listed` is the page's list of the viewer's claims for the game.
+ * Sends one viewer's manual claim for one game from a proof form, at most one send at a time, every send of the proof
+ * under one claim id (see heldClaims). `listed` is the page's list of the viewer's claims for the game.
  *
- * `send(write)` calls `write` with the claim to send and returns null when a send is already out or this form's claim
- * is recorded. `write` resolves once the claim is recorded (its value is passed back), throws a
+ * `send(write)` calls `write` with the claim to send and returns null when a send is already out on this form or its
+ * claim is recorded. `write` resolves once the claim is recorded (its value is passed back), throws a
  * PaymentClaimUnconfirmedError when the outcome is unknown, and throws anything else when the claim was refused
  * (nothing written by this send).
  *
- * When the page lists this form's claim while its outcome is unknown (or after a refusal of a claim sent before), the
- * claim is in: the form turns to `sent` and `onListed` is called once with the listed row. So does a held claim a
- * closed form sent (it was never reported). A send that ends unknown while the page already lists its claim does the
- * same, and returns `listed`.
+ * When the page lists this form's own claim while its outcome is unknown (or after a refusal of a claim sent before),
+ * the claim is in: the form turns to `sent` and `onListed` is called once with the listed row. A send that ends unknown
+ * while the page already lists its claim does the same, and returns `listed`. A held claim another form sent is the
+ * page's to report (useHeldPaymentClaimListing), not a newly opened form's: that form stays as it is.
  *
- * A tap while a closed form's send for the same viewer and game is out waits for that send. If it got the claim in, the
- * claim is in for this form too (`listed`, reported by that send); otherwise this form sends the claim as usual.
+ * A tap while another form's send for the same viewer and game is out (the player left the page mid-send and came
+ * back) waits for it, and for any send that starts meanwhile, each for at most PAYMENT_CLAIM_OTHER_SEND_WAIT_MS (a send
+ * still out then is waited out: no tap waits for it again). Then it
+ * sends that claim again, whatever became of it: a claim already in is read back and compared with this tap's proof
+ * (createPaymentSubmission), so a proof the player changed meanwhile is never dropped without a word.
  *
  * `slow` is true while a send has been out for PAYMENT_CLAIM_SLOW_NOTICE_MS.
  */
@@ -132,7 +159,7 @@ export function usePaymentClaimSend<L extends { id: string; status: string }>(in
     [viewerId, gameId],
   );
 
-  /** `row`, the listed claim this form sent or took over, is in: the form is sent, and it is reported once. */
+  /** `row`, the listed claim this form sent, is in: the form is sent, and it is reported once. */
   const claimListed = useCallback((row: L) => {
     mine.current = null;
     busy.current = true;
@@ -141,18 +168,14 @@ export function usePaymentClaimSend<L extends { id: string; status: string }>(in
   }, []);
 
   useEffect(() => {
-    const key = heldClaimKey(viewerId, gameId);
-    // While a send is out (this form's or a closed form's), what the page lists is that send's to settle.
-    if (busy.current || sendsOut.has(key)) return;
-    const held = heldClaims.get(key);
-    // This form's own claim, last sent with no answer or refused; else a held claim a closed form sent, never reported.
-    const id = mine.current ?? (held?.sent ? held.id : null);
-    // Any other held id that is listed is in, so a new proof is a new claim.
-    if (held && held.id !== id) listedClaim(held.id, listed);
+    // While this form's send is out, its outcome comes first (a send that ends unknown looks at the list itself).
+    if (busy.current) return;
+    // This form's own claim, last sent with no answer or refused, is listed: it landed.
+    const id = mine.current;
     if (!id) return;
     const row = listedClaim(id, listed);
     if (row) claimListed(row);
-  }, [listed, viewerId, gameId, listedClaim, claimListed]);
+  }, [listed, listedClaim, claimListed]);
 
   const send = useCallback(
     async <T>(
@@ -162,34 +185,32 @@ export function usePaymentClaimSend<L extends { id: string; status: string }>(in
       busy.current = true;
       const key = heldClaimKey(viewerId, gameId);
       setPhase("sending");
-      // A closed form's send of this claim is still out (the player left mid-send and came back): wait for it, for at
-      // most PAYMENT_CLAIM_OTHER_SEND_WAIT_MS.
-      const other = sendsOut.get(key);
-      const theirs = heldClaims.get(key)?.id;
-      if (other && (await settledWithin(other, PAYMENT_CLAIM_OTHER_SEND_WAIT_MS))) {
-        const now = heldClaims.get(key);
-        // That send got the claim in (recorded or listed), and reported it.
-        if (theirs && now?.id !== theirs) {
-          mine.current = null;
-          setPhase("sent");
-          return { kind: "listed", id: theirs };
-        }
-        // Its outcome is unknown, and this form's list shows the claim: it is in, and never reported.
-        const row = now?.sent ? listedClaim(now.id, latest.current.listed) : undefined;
-        if (row) {
-          claimListed(row);
-          return { kind: "listed", id: row.id };
-        }
+      // Another form's send of this claim is out: wait for it, and for any send that starts meanwhile (another waiting
+      // tap's), so one send of a claim is out at a time. A send still out past the wait's bound is waited out: go anyway.
+      const theirs = liveSend(key) ? heldClaims.get(key)?.id : undefined;
+      for (let other = liveSend(key); other; other = liveSend(key)) {
+        if (!(await settledWithin(other.done, PAYMENT_CLAIM_OTHER_SEND_WAIT_MS)))
+          other.waitedOut = true;
       }
       let settle!: () => void;
-      const out = new Promise<void>((resolve) => (settle = resolve));
-      sendsOut.set(key, out);
+      const out: SendOut = {
+        done: new Promise<void>((resolve) => (settle = resolve)),
+        waitedOut: false,
+      };
+      const outs = sendsOut.get(key) ?? new Set<SendOut>();
+      outs.add(out);
+      sendsOut.set(key, outs);
       try {
-        const prior = heldClaims.get(key);
+        // The claim a waited-for send had out is this tap's claim too: still held (its outcome unknown, or refused), or
+        // let go because it is in. So is this form's own claim, sent with no answer, when another send of it got it in
+        // meanwhile. Either way it goes again, and a claim already in is read back.
+        const lastOut = theirs ?? mine.current;
+        const prior = heldClaims.get(key) ?? (lastOut ? { id: lastOut, sent: true } : undefined);
         const claim: PaymentClaim = { id: prior?.id ?? newId(), sentBefore: prior?.sent ?? false };
         mine.current = claim.id;
         // Held, as sent, before the write starts: a form closed mid-send leaves the id for the next one.
-        heldClaims.set(key, { id: claim.id, sent: true });
+        const held = { id: claim.id, sent: true };
+        heldClaims.set(key, held);
         let value: T;
         try {
           value = await write(claim);
@@ -205,8 +226,9 @@ export function usePaymentClaimSend<L extends { id: string; status: string }>(in
             setPhase("unconfirmed");
             return { kind: "unconfirmed" };
           }
-          // Refused: this send wrote nothing, so the id is as sent as it was before it.
-          if (heldClaims.get(key)?.id === claim.id) {
+          // Refused: this send wrote nothing, so the id is as sent as it was before it, unless another send of it went
+          // out meanwhile (this one was waited out), which may have landed.
+          if (heldClaims.get(key) === held) {
             heldClaims.set(key, { id: claim.id, sent: prior?.sent ?? false });
           }
           busy.current = false;
@@ -218,12 +240,46 @@ export function usePaymentClaimSend<L extends { id: string; status: string }>(in
         setPhase("sent");
         return { kind: "recorded", id: claim.id, value };
       } finally {
-        if (sendsOut.get(key) === out) sendsOut.delete(key);
+        outs.delete(out);
+        if (outs.size === 0 && sendsOut.get(key) === outs) sendsOut.delete(key);
         settle();
+        sendEnded();
       }
     },
     [viewerId, gameId, newId, listedClaim, claimListed],
   );
 
   return { phase, slow, send };
+}
+
+/**
+ * The page's side of a held claim, whatever proof form is open, or none (the player closed the form after an unknown
+ * outcome, or left the page mid-send and came back). Once the page lists the held claim, it is in: a sent one was
+ * never reported (the paths that report a claim let its id go), so `onListed` is called once with the listed row; a
+ * never-sent one is let go with nothing to report. While a send of the claim is out (and not waited out), its outcome
+ * comes first: this looks again when it ends. A claim an open proof form sent is that form's to report
+ * (usePaymentClaimSend): the form's effect runs before the page's, as a child's does, and lets the id go.
+ */
+export function useHeldPaymentClaimListing<L extends { id: string }>(input: {
+  viewerId: string | null;
+  gameId: string;
+  listed: readonly L[];
+  onListed: (claim: L) => void;
+}): void {
+  const { viewerId, gameId, listed } = input;
+  const onListed = useRef(input.onListed);
+  useEffect(() => {
+    onListed.current = input.onListed;
+  });
+  const ended = useSyncExternalStore(onSendEnded, readSendsEnded, noSendsEnded);
+  useEffect(() => {
+    if (!viewerId) return;
+    const key = heldClaimKey(viewerId, gameId);
+    if (liveSend(key)) return;
+    const held = heldClaims.get(key);
+    const row = held ? listed.find((s) => s.id === held.id) : undefined;
+    if (!held || !row) return;
+    heldClaims.delete(key);
+    if (held.sent) onListed.current(row);
+  }, [listed, viewerId, gameId, ended]);
 }

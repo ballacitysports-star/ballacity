@@ -78,13 +78,12 @@ import { useLiveParticipantCount } from "@/lib/game-participants-store";
 // joinGame no longer called here — player is added to roster only after host verifies payment.
 import { useHostedGames } from "@/lib/hosted-games-store";
 import { useGameLookup } from "@/hooks/use-game-lookup";
-import { usePaymentClaimSend } from "@/hooks/use-payment-claim-send";
+import { useHeldPaymentClaimListing, usePaymentClaimSend } from "@/hooks/use-payment-claim-send";
 import {
-  PAYMENT_CLAIM_ALREADY_SETTLED_MESSAGE,
-  PAYMENT_CLAIM_EARLIER_PROOF_MESSAGE,
   PAYMENT_CLAIM_SLOW_MESSAGE,
   PAYMENT_CLAIM_UNCONFIRMED_MESSAGE,
 } from "@/lib/payments-policy";
+import { reportPaymentClaimIn } from "@/lib/payment-claim-report";
 import { reloadRoster, retryRosterLoad, useIsJoined, useRosterLoadState } from "@/lib/games-store";
 import { hasPaymentIn } from "@/lib/spots-urgency";
 import { useMyFlowStatus, FLOW_STEPS, FLOW_META } from "@/lib/game-flow-status";
@@ -255,6 +254,12 @@ export const Route = createFileRoute("/games/$gameId/pay")({
   component: PayPage,
 });
 
+/**
+ * The proof last sent under each claim id, for this page session, by any proof form: a closed form's claim may be
+ * listed with no form open, or another one. A claim the page lists is compared with it, as a claim a look-up finds is
+ * with the proof just sent, so a listed claim that holds an earlier version is reported as one.
+ */
+const proofSentUnder = new Map<string, PaymentClaimInput>();
 function PayPage() {
   const { gameId, game: loaderGame } = Route.useLoaderData();
   const hostedGames = useHostedGames();
@@ -748,6 +753,34 @@ function PayPage() {
       document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [gameId, userId]);
+
+  // A claim a closed proof form sent with no answer (the player closed the form, or left the page mid-send and came
+  // back), now listed, is in: the page reports it, whatever form is open, or none, and leaves that form as it is
+  // (useHeldPaymentClaimListing). Not before the game is known: its title goes in the host alert.
+  useHeldPaymentClaimListing({
+    viewerId: game ? userId : null,
+    gameId: game?.id ?? gameId,
+    listed: mySubs,
+    onListed: (row) => {
+      const sent = proofSentUnder.get(row.id);
+      const paymentType =
+        row.payment_type ?? methods.find((m) => m.id === row.payment_method_id)?.payment_type;
+      reportPaymentClaimIn(row.id, row, sent !== undefined && !claimMatchesProof(row, sent), {
+        hostId: row.host_id,
+        gameId: row.game_id,
+        gameTitle: game?.title ?? "",
+        typeName: paymentTypeMeta(paymentType ?? "").name,
+      });
+      if (!row.payment_method_id) return;
+      try {
+        window.sessionStorage.removeItem(
+          externalPaymentResumeKey(row.game_id, row.payment_method_id),
+        );
+      } catch {
+        /* ignore */
+      }
+    },
+  });
 
   // Decided before any payment option is drawn. Fails closed: until the child-status policy and the guardian check
   // have answered, the page shows "Loading payment options…" (or a retry), never the host's handles.
@@ -1818,13 +1851,6 @@ function PaymentReportLink({ hostId, gameId }: { hostId: string; gameId: string 
   );
 }
 
-/**
- * The proof last sent under each claim id, for this page session, by any proof form: a closed form's claim may be
- * listed while a later form is open. A claim the page lists is compared with it, as a claim a look-up finds is with
- * the proof just sent, so a listed claim that holds an earlier version is reported as one.
- */
-const proofSentUnder = new Map<string, PaymentClaimInput>();
-
 function PaymentInstructionsAndProof({
   viewerId,
   submissions,
@@ -1880,41 +1906,21 @@ function PaymentInstructionsAndProof({
   // Persist "opened" across the round-trip so a hard refresh, a webview
   // relaunch, or a mobile OS backgrounding still resumes at the proof step.
   const resumeKey = externalPaymentResumeKey(game_id, method.id);
-  /** Alert the host (in-app + push, and email) about a claim waiting for review, without blocking the player. */
-  const alertHost = (amount: number | null, paymentType: string | null) => {
-    void (async () => {
-      try {
-        const { createNotification } = await import("@/lib/notifications");
-        await createNotification({
-          user_id: host_id,
-          type: "payment_submitted",
-          title: "Payment proof to review",
-          body: `$${amount ?? ""} via ${paymentTypeMeta(paymentType ?? method.payment_type).name} for ${game_title}`,
-          link: `/games/${game_id}`,
-        });
-        const { emailHostPaymentSubmitted } = await import("@/lib/payment-alerts.functions");
-        await emailHostPaymentSubmitted({ data: { gameId: game_id } });
-      } catch (e) {
-        console.warn("host payment alert failed", e);
-      }
-    })();
-  };
   /**
-   * The claim is in. Waiting for review: say so (or that an earlier version of the proof is the one on file) and tell
-   * the host what is on file. Already reviewed or cancelled: nothing new was sent, so no host alert. Then the page
-   * closes the form and shows the claim.
+   * Claim `id` is in, holding `recorded`: reported once (reportPaymentClaimIn), with the amount and method on file. Then the
+   * page closes the form and shows the claim.
    */
   const claimIsIn = (
+    id: string,
     recorded: Pick<PaymentSubmission, "status" | "paid_amount" | "payment_type">,
     earlierProof: boolean,
   ) => {
-    if (recorded.status !== "pending") {
-      toast.info(PAYMENT_CLAIM_ALREADY_SETTLED_MESSAGE);
-    } else {
-      if (earlierProof) toast.info(PAYMENT_CLAIM_EARLIER_PROOF_MESSAGE);
-      else toast.success("Submitted — host will verify shortly.");
-      alertHost(recorded.paid_amount, recorded.payment_type);
-    }
+    reportPaymentClaimIn(id, recorded, earlierProof, {
+      hostId: host_id,
+      gameId: game_id,
+      gameTitle: game_title,
+      typeName: paymentTypeMeta(recorded.payment_type ?? method.payment_type).name,
+    });
     try {
       window.sessionStorage.removeItem(resumeKey);
     } catch {
@@ -1930,7 +1936,7 @@ function PaymentInstructionsAndProof({
     listed: submissions,
     onListed: (listed) => {
       const sent = proofSentUnder.get(listed.id);
-      claimIsIn(listed, sent !== undefined && !claimMatchesProof(listed, sent));
+      claimIsIn(listed.id, listed, sent !== undefined && !claimMatchesProof(listed, sent));
     },
   });
   const submitting = claim.phase === "sending";
@@ -2153,9 +2159,10 @@ function PaymentInstructionsAndProof({
     }
     const { proof, outcome } = result.value;
     if (outcome.kind === "found") {
-      claimIsIn(outcome.claim, !claimMatchesProof(outcome.claim, proof));
+      claimIsIn(result.id, outcome.claim, !claimMatchesProof(outcome.claim, proof));
     } else {
       claimIsIn(
+        result.id,
         { status: "pending", paid_amount: proof.paid_amount, payment_type: proof.payment_type },
         false,
       );

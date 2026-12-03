@@ -445,6 +445,26 @@ export async function upsertGamePaymentSettings(input: {
 }
 
 // ----- Submissions -----
+
+/**
+ * The SHA-256 of each proof screenshot uploaded in this page session, by its storage path. Every upload goes to a new
+ * path, so a player who reopens the form and attaches the same picture again sends it under another path: it is still
+ * the same picture (claimMatchesProof). Best effort: a picture whose digest could not be taken matches only its own
+ * path.
+ */
+const proofScreenshotDigests = new Map<string, string>();
+
+async function sha256Hex(file: Blob): Promise<string | null> {
+  try {
+    const subtle = globalThis.crypto?.subtle;
+    if (!subtle) return null;
+    const digest = new Uint8Array(await subtle.digest("SHA-256", await file.arrayBuffer()));
+    return Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("");
+  } catch {
+    return null;
+  }
+}
+
 export async function uploadProofScreenshot(file: File): Promise<string> {
   const userId = await getCurrentUserId();
   if (!userId) throw new Error("Sign in to upload proof.");
@@ -457,12 +477,16 @@ export async function uploadProofScreenshot(file: File): Promise<string> {
   // G3: proofs go straight to storage with no server step, so a phone photo's location and camera tags come off
   // here. A file that cannot be cleaned is not sent.
   const clean = await requireStrippedImageFile(file);
+  // The digest of what is stored, taken while it uploads.
+  const digest = sha256Hex(clean);
   const { error } = await supabase.storage.from("payment-proofs").upload(path, clean, {
     cacheControl: "3600",
     upsert: false,
     contentType: file.type,
   });
   if (error) throw error;
+  const hex = await digest;
+  if (hex) proofScreenshotDigests.set(path, hex);
   return path;
 }
 
@@ -622,15 +646,24 @@ const sameNumber = (a: unknown, b: unknown) =>
 const sameInstant = (a: string | null | undefined, b: string | null | undefined) =>
   !a || !b ? !a && !b : Date.parse(a) === Date.parse(b);
 
+/** Whether two proof screenshot paths hold the same picture: the same path, or the same bytes uploaded twice. */
+function sameScreenshot(a: string | null | undefined, b: string | null | undefined): boolean {
+  if (sameText(a, b)) return true;
+  if (!a || !b) return false;
+  const digest = proofScreenshotDigests.get(a);
+  return digest !== undefined && digest === proofScreenshotDigests.get(b);
+}
+
 /**
- * Whether a recorded claim holds this proof: the same method, screenshot, reference, amount, date and note. A claim a
- * look-up found for a re-send may hold the version sent first, before the player changed the form.
+ * Whether a recorded claim holds this proof: the same method, screenshot (the same path, or the same picture uploaded
+ * again in this page session), reference, amount, date and note. A claim a look-up found for a re-send may hold the
+ * version sent first, before the player changed the form.
  */
 export function claimMatchesProof(claim: RecordedPaymentClaim, proof: PaymentClaimInput): boolean {
   return (
     sameText(claim.payment_method_id, proof.payment_method_id) &&
     sameText(claim.payment_type, proof.payment_type) &&
-    sameText(claim.screenshot_path, proof.screenshot_path) &&
+    sameScreenshot(claim.screenshot_path, proof.screenshot_path) &&
     sameText(claim.transaction_reference, proof.transaction_reference) &&
     sameText(claim.notes, proof.notes) &&
     sameNumber(claim.paid_amount, proof.paid_amount) &&

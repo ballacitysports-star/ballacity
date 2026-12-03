@@ -1,4 +1,5 @@
 import { test, expect, type Page, type Request, type Route } from "@playwright/test";
+import sharp from "sharp";
 import { toJSONAsync } from "seroval";
 import { PAY_FIXTURE_HOST_ID, servePayEntryReads } from "./helpers/pay-fixtures";
 import { serverFnId } from "./helpers/server-fn";
@@ -9,12 +10,12 @@ import { answerSessionChecks } from "./helpers/signed-in";
  * E2E: "I have paid" on a slow or broken network (docs/paid-path-gates.md section 3e). The page never hangs on the
  * reads that word a refusal, a claim whose answer was lost is read back instead of being sent twice, a send with no
  * answer says it could not confirm, then sends the same claim again on the next tap, a claim the page's own list
- * shows meanwhile is in (even after the player closed the form it was sent from), and a claim found or listed that
- * holds an earlier version of the proof is said to be that version. The host is told once per claim, with what is on
- * file.
+ * shows meanwhile is in (even after the player closed the form it was sent from, with the method picker showing), and
+ * a claim found or listed that holds an earlier version of the proof is said to be that version (the same picture
+ * attached again is not a change). The host is told once per claim, with what is on file.
  *
- * The pay page is served as pay-submission-confirmation.spec.ts serves it (one Venmo method, a stateful
- * payment_submissions); only the claim's own requests are held or broken here.
+ * The pay page is served as pay-submission-confirmation.spec.ts serves it (one Venmo method, or Venmo and Cash App, a
+ * stateful payment_submissions, proof uploads answered here); only the claim's own requests are held or broken.
  *
  * Auto-skips when no signed-in Supabase session is available.
  */
@@ -30,6 +31,7 @@ test.skip(
 const GAME_ID = "g2";
 const HOST_ID = PAY_FIXTURE_HOST_ID;
 const METHOD_ID = "mock-method-venmo-1";
+const CASH_METHOD_ID = "mock-method-cashapp-1";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const tableUrl = (url: string | URL, table: string) => String(url).includes(`/rest/v1/${table}`);
@@ -62,7 +64,39 @@ type ServeOpts = {
   lookupFails?: (n: number) => boolean;
   /** Whether the page's own list of claims shows the recorded ones yet (read-after-write lag when false). */
   listShows?: () => boolean;
+  /** Venmo and Cash App, so the page shows the method picker (no form opens by itself); Venmo is picked to start. */
+  twoMethods?: boolean;
 };
+
+/** The pay page's methods, as get_game_host_payment_methods answers. */
+const methodRows = (two: boolean) => [
+  {
+    id: METHOD_ID,
+    host_id: HOST_ID,
+    payment_type: "venmo",
+    label: "Venmo",
+    username: "e2e-host",
+    payment_url: null,
+    contact_info: null,
+    instructions: null,
+    is_enabled: true,
+  },
+  ...(two
+    ? [
+        {
+          id: CASH_METHOD_ID,
+          host_id: HOST_ID,
+          payment_type: "cashapp",
+          label: "Cash App",
+          username: "e2e-cash",
+          payment_url: null,
+          contact_info: null,
+          instructions: null,
+          is_enabled: true,
+        },
+      ]
+    : []),
+];
 
 async function servePayPage(page: Page, onClaimPost: ClaimPost, opts: ServeOpts = {}) {
   const userId = (JSON.parse(SESSION_JSON!) as { user?: { id?: string } })?.user?.id;
@@ -81,7 +115,7 @@ async function servePayPage(page: Page, onClaimPost: ClaimPost, opts: ServeOpts 
               game_id: GAME_ID,
               host_id: HOST_ID,
               entry_fee: 15,
-              accepted_method_ids: [METHOD_ID],
+              accepted_method_ids: opts.twoMethods ? [METHOD_ID, CASH_METHOD_ID] : [METHOD_ID],
               payment_deadline: null,
               refund_policy: null,
               payment_instructions: null,
@@ -102,21 +136,7 @@ async function servePayPage(page: Page, onClaimPost: ClaimPost, opts: ServeOpts 
       String(url).includes("/rest/v1/rpc/get_game_host_payment_methods"),
     async (route) => {
       if (!["GET", "POST"].includes(route.request().method())) return route.fallback();
-      await route.fulfill(
-        json([
-          {
-            id: METHOD_ID,
-            host_id: HOST_ID,
-            payment_type: "venmo",
-            label: "Venmo",
-            username: "e2e-host",
-            payment_url: null,
-            contact_info: null,
-            instructions: null,
-            is_enabled: true,
-          },
-        ]),
-      );
+      await route.fulfill(json(methodRows(!!opts.twoMethods)));
     },
   );
   await page.route(
@@ -147,6 +167,19 @@ async function servePayPage(page: Page, onClaimPost: ClaimPost, opts: ServeOpts 
       body: JSON.stringify(payload.t),
     });
   });
+  // Proof screenshots: every upload is stored, under the path the page chose.
+  const uploads: string[] = [];
+  await page.route(
+    (url) => String(url).includes("/storage/v1/object/payment-proofs/"),
+    async (route) => {
+      if (route.request().method() !== "POST") return route.fallback();
+      const path = decodeURIComponent(
+        new URL(route.request().url()).pathname.split("/storage/v1/object/payment-proofs/")[1]!,
+      );
+      uploads.push(path);
+      await route.fulfill(json({ Key: `payment-proofs/${path}`, Id: `upload-${uploads.length}` }));
+    },
+  );
   await page.route(
     (url) => tableUrl(url, "game_participants"),
     async (route) => {
@@ -229,14 +262,39 @@ async function servePayPage(page: Page, onClaimPost: ClaimPost, opts: ServeOpts 
     [STORAGE_KEY!, SESSION_JSON!],
   );
   await page.goto(`/games/${GAME_ID}/pay`, { waitUntil: "domcontentloaded" });
+  if (opts.twoMethods)
+    await page.getByRole("button", { name: /e2e-host/ }).click({ timeout: 10_000 });
   await expect(page.getByRole("heading", { name: /i have paid — submit proof/i })).toBeVisible({
     timeout: 10_000,
   });
   await page.getByRole("checkbox", { name: /refund terms/i }).check();
   const submitBtn = page.getByRole("button", { name: /i have paid/i });
   await expect(submitBtn).toBeEnabled();
-  return { submissions, submitBtn, alerts };
+  return { submissions, submitBtn, alerts, uploads };
 }
+
+/** A small JPEG of one colour: the same colour twice is the same picture, byte for byte. */
+const screenshotOf = async (background: string) =>
+  sharp({ create: { width: 48, height: 48, channels: 3, background } })
+    .jpeg()
+    .toBuffer();
+
+/** Attaches a screenshot to the open proof form and waits for its upload. */
+async function attachScreenshot(page: Page, uploads: string[], bytes: Buffer, name: string) {
+  const before = uploads.length;
+  await page
+    .locator('input[type="file"]')
+    .setInputFiles({ name, mimeType: "image/jpeg", buffer: bytes });
+  await expect.poll(() => uploads.length, { timeout: 10_000 }).toBe(before + 1);
+  await expect(page.getByRole("button", { name: /i have paid/i })).toBeEnabled();
+}
+
+const DUPLICATE_ID = {
+  code: "23505",
+  message: 'duplicate key value violates unique constraint "payment_submissions_pkey"',
+  details: "Key (id) already exists.",
+  hint: null,
+};
 
 async function expectConfirmation(page: Page) {
   const timeline = page.getByTestId("payment-status-timeline");
@@ -523,4 +581,145 @@ test("a claim sent from a form the player then closed is in once the page lists 
   expect(alerts[0]).toContain("$15 via Venmo");
   expect(ids).toHaveLength(1);
   expect(submissions).toHaveLength(1);
+  // The page reported it; the fresh form did not send it, and stays as it is.
+  await expect(page.getByRole("heading", { name: /i have paid — submit proof/i })).toBeVisible();
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await page.waitForTimeout(1_000);
+  expect(alerts).toHaveLength(1);
+});
+
+test("with two methods, a closed form's claim the page lists is in while the picker shows; the next method's form stays open", async ({
+  page,
+}) => {
+  // No form opens by itself with two methods (and no payment app opened from the page): after X the picker shows. The
+  // page's list then shows the claim: the page reports it, once. Tapping the other method opens its form, which is
+  // left alone: no toast, no alert, not closed.
+  let listShows = false;
+  const { submissions, submitBtn, alerts } = await servePayPage(
+    page,
+    async (route, record) => {
+      record();
+      await route.abort("failed");
+    },
+    { lookupFails: () => true, listShows: () => listShows, twoMethods: true },
+  );
+  const ids: string[] = [];
+  page.on("request", (req) => {
+    if (isClaimPost(req)) ids.push(claimIdOf(req) ?? "");
+  });
+  const proofHeading = page.getByRole("heading", { name: /i have paid — submit proof/i });
+
+  await submitBtn.click();
+  await expect(page.getByTestId("pay-claim-unconfirmed")).toBeVisible({ timeout: 15_000 });
+  await page.getByRole("button", { name: "Close Venmo" }).click();
+  await expect(proofHeading).toHaveCount(0);
+  await expect(page.getByRole("button", { name: /e2e-cash/ })).toBeVisible();
+  expect(alerts).toHaveLength(0);
+
+  listShows = true;
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(page.getByText(SUCCESS_TOAST)).toBeVisible({ timeout: 10_000 });
+  await expectConfirmation(page);
+  await expect.poll(() => alerts.length).toBe(1);
+  expect(alerts[0]).toContain("$15 via Venmo");
+  // Reported with the picker showing, and it still shows.
+  await expect(proofHeading).toHaveCount(0);
+  await expect(page.getByRole("button", { name: /e2e-cash/ })).toBeVisible();
+
+  await page.getByRole("button", { name: /e2e-cash/ }).click();
+  await expect(proofHeading).toBeVisible();
+  await expect(page.getByRole("button", { name: "Close Cash App" })).toBeVisible();
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await page.waitForTimeout(1_500);
+  await expect(proofHeading).toBeVisible();
+  await expect(page.getByRole("button", { name: "Close Cash App" })).toBeVisible();
+  await expect(page.getByText(SUCCESS_TOAST)).toHaveCount(1);
+  expect(alerts).toHaveLength(1);
+  expect(ids).toHaveLength(1);
+  expect(submissions).toHaveLength(1);
+});
+
+test("a re-send from a reopened form with the same screenshot attached again is the same proof: Submitted", async ({
+  page,
+}) => {
+  // The first send (with a screenshot) landed, its answer and look-up were lost, and the player closed the form. The
+  // fresh form uploads the same picture again, to a new path; the re-send finds the claim holding the first path.
+  let listShows = false;
+  const { submissions, submitBtn, alerts, uploads } = await servePayPage(
+    page,
+    async (route, record, n) => {
+      if (n === 1) {
+        record();
+        return route.abort("failed");
+      }
+      listShows = true;
+      await route.fulfill(json(DUPLICATE_ID, 409));
+    },
+    { lookupFails: (n) => n === 1, listShows: () => listShows },
+  );
+  const ids: string[] = [];
+  page.on("request", (req) => {
+    if (isClaimPost(req)) ids.push(claimIdOf(req) ?? "");
+  });
+  const picture = await screenshotOf("#336699");
+
+  await attachScreenshot(page, uploads, picture, "proof.jpg");
+  await submitBtn.click();
+  await expect(page.getByTestId("pay-claim-unconfirmed")).toBeVisible({ timeout: 15_000 });
+  await page.getByRole("button", { name: "Close Venmo" }).click();
+  await expect(page.getByRole("heading", { name: /i have paid — submit proof/i })).toBeVisible();
+  await page.getByRole("checkbox", { name: /refund terms/i }).check();
+  await attachScreenshot(page, uploads, picture, "proof.jpg");
+  expect(uploads).toHaveLength(2);
+  expect(uploads[1]).not.toBe(uploads[0]);
+  await page.getByRole("button", { name: /i have paid/i }).click();
+
+  await expect(page.getByText(SUCCESS_TOAST)).toBeVisible({ timeout: 10_000 });
+  await expect(page.getByText(EARLIER_PROOF)).toHaveCount(0);
+  await expectConfirmation(page);
+  await expect.poll(() => alerts.length).toBe(1);
+  expect(ids).toHaveLength(2);
+  expect(ids[1]).toBe(ids[0]);
+  expect(submissions).toHaveLength(1);
+  expect(submissions[0]!.screenshot_path).toBe(uploads[0]);
+});
+
+test("a re-send from a reopened form with another screenshot is a changed proof: the earlier one is on file", async ({
+  page,
+}) => {
+  // As above, but the player attaches a different picture: that change was not sent, and the page says so.
+  let listShows = false;
+  const { submissions, submitBtn, alerts, uploads } = await servePayPage(
+    page,
+    async (route, record, n) => {
+      if (n === 1) {
+        record();
+        return route.abort("failed");
+      }
+      listShows = true;
+      await route.fulfill(json(DUPLICATE_ID, 409));
+    },
+    { lookupFails: (n) => n === 1, listShows: () => listShows },
+  );
+  const ids: string[] = [];
+  page.on("request", (req) => {
+    if (isClaimPost(req)) ids.push(claimIdOf(req) ?? "");
+  });
+
+  await attachScreenshot(page, uploads, await screenshotOf("#336699"), "proof.jpg");
+  await submitBtn.click();
+  await expect(page.getByTestId("pay-claim-unconfirmed")).toBeVisible({ timeout: 15_000 });
+  await page.getByRole("button", { name: "Close Venmo" }).click();
+  await expect(page.getByRole("heading", { name: /i have paid — submit proof/i })).toBeVisible();
+  await page.getByRole("checkbox", { name: /refund terms/i }).check();
+  await attachScreenshot(page, uploads, await screenshotOf("#993366"), "other.jpg");
+  await page.getByRole("button", { name: /i have paid/i }).click();
+
+  await expect(page.getByText(EARLIER_PROOF)).toBeVisible({ timeout: 10_000 });
+  await expect(page.getByText(SUCCESS_TOAST)).toHaveCount(0);
+  await expectConfirmation(page);
+  await expect.poll(() => alerts.length).toBe(1);
+  expect(ids[1]).toBe(ids[0]);
+  expect(submissions).toHaveLength(1);
+  expect(submissions[0]!.screenshot_path).toBe(uploads[0]);
 });
