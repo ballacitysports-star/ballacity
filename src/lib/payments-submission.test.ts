@@ -35,6 +35,7 @@ import {
   PAYMENT_PRECHECK_DEADLINE_MS,
 } from "./payments";
 import { PaymentClaimUnconfirmedError } from "./payment-claim";
+import { PAYMENT_CLAIM_OTHER_SEND_WAIT_MS } from "@/hooks/use-payment-claim-send";
 import {
   CLAIM_REFUSED_REFUND_STEP,
   PAYMENTS_AGE_REQUIRED_MESSAGE,
@@ -397,6 +398,16 @@ describe("createPaymentSubmission never hangs and never makes a second claim", (
     return out;
   }
 
+  it("a tap waits for a closed form's send longer than a send can take once its proof is uploaded", () => {
+    // usePaymentClaimSend: past this wait the claim goes again under the same id; before it, the send that was out
+    // has ended whatever happened (session read, wording reads, insert, look-up).
+    expect(PAYMENT_CLAIM_OTHER_SEND_WAIT_MS).toBeGreaterThan(
+      2 * PAYMENT_CLAIM_LOOKUP_DEADLINE_MS +
+        PAYMENT_PRECHECK_DEADLINE_MS +
+        PAYMENT_CLAIM_WRITE_DEADLINE_MS,
+    );
+  });
+
   it("has the deadlines the docs give", () => {
     expect(PAYMENT_PRECHECK_DEADLINE_MS).toBe(4000);
     expect(PAYMENT_CLAIM_WRITE_DEADLINE_MS).toBe(15_000);
@@ -426,21 +437,54 @@ describe("createPaymentSubmission never hangs and never makes a second claim", (
     expect(insert).toHaveBeenCalledTimes(2);
   });
 
-  it("a false in time writes nothing, and an age check with no answer in the time left is the general refusal", async () => {
+  it("a false in time and an age check with no answer in the time left: the claim goes, and the database words the refusal", async () => {
     rpc.mockImplementation((fn: string) =>
       fn === "game_payments_allowed"
         ? new Promise((r) => setTimeout(() => r({ data: false }), 3000))
         : never(),
     );
+    // enforce_game_payment_cohort (20261111120000) on the insert: no date of birth, nothing written.
+    insert.mockResolvedValue({
+      error: {
+        message: "AGE_VERIFICATION_REQUIRED: add your date of birth before paying for a game.",
+        code: "P0001",
+        details: null,
+        hint: null,
+      },
+      status: 400,
+    });
     const out = track(createPaymentSubmission(claim, first));
     await vi.advanceTimersByTimeAsync(3999);
     expect(out.done).toBe(false);
     expect(rpc).toHaveBeenCalledWith("age_verified", { _user: "me" });
-    // One budget for both reads: the age check gets the 1 s left, not 4 s of its own.
-    await vi.advanceTimersByTimeAsync(1);
-    expect(out.done).toBe(true);
-    expect((out.error as Error).message).toBe(PAYMENTS_BLOCKED_MESSAGE);
     expect(insert).not.toHaveBeenCalled();
+    // One budget for both reads: the age check gets the 1 s left, not 4 s of its own. Past it, the age check has said
+    // nothing, so the general refusal would be a guess: the database says which.
+    await vi.advanceTimersByTimeAsync(1);
+    expect(insert).toHaveBeenCalledTimes(1);
+    expect(out.done).toBe(true);
+    expect((out.error as Error).message).toBe(PAYMENTS_AGE_REQUIRED_MESSAGE);
+    expect(lookup).not.toHaveBeenCalled();
+  });
+
+  it("an age check that fails words nothing either: the claim goes and the database decides", async () => {
+    rpc.mockImplementation(async (fn: string) =>
+      fn === "game_payments_allowed"
+        ? { data: false, error: null }
+        : { data: null, error: { message: "upstream timeout", code: "57014" } },
+    );
+    insert.mockResolvedValue({
+      error: {
+        message:
+          "PAYMENTS_NOT_AVAILABLE: payment coordination is not available for this account yet.",
+        code: "P0001",
+        details: null,
+        hint: null,
+      },
+      status: 400,
+    });
+    await expect(createPaymentSubmission(claim, first)).rejects.toThrow(PAYMENTS_BLOCKED_MESSAGE);
+    expect(insert).toHaveBeenCalledTimes(1);
     expect(lookup).not.toHaveBeenCalled();
   });
 
@@ -628,6 +672,33 @@ describe("createPaymentSubmission never hangs and never makes a second claim", (
       kind: "found",
       claim: reviewed,
     });
+  });
+
+  it("a session read that fails (a refresh error) is not 'signed out': not saved for a first send, still unknown for one sent before", async () => {
+    // auth-js keeps a failed refresh's error and answers getSession with it at once, with no session.
+    getSession.mockResolvedValue({
+      data: { session: null },
+      error: Object.assign(new Error("Failed to fetch"), { name: "AuthRetryableFetchError" }),
+    });
+    await expect(createPaymentSubmission(claim, first)).rejects.toThrow(
+      PAYMENT_SAVE_FAILED_MESSAGE,
+    );
+    await expect(createPaymentSubmission(claim, again)).rejects.toBeInstanceOf(
+      PaymentClaimUnconfirmedError,
+    );
+    getSession.mockRejectedValue(new Error("storage unavailable"));
+    await expect(createPaymentSubmission(claim, first)).rejects.toThrow(
+      PAYMENT_SAVE_FAILED_MESSAGE,
+    );
+    await expect(createPaymentSubmission(claim, again)).rejects.toBeInstanceOf(
+      PaymentClaimUnconfirmedError,
+    );
+    expect(rpc).not.toHaveBeenCalled();
+    expect(insert).not.toHaveBeenCalled();
+    // Only no session at all, with no error, is signed out.
+    getSession.mockResolvedValue({ data: { session: null }, error: null });
+    await expect(createPaymentSubmission(claim, again)).rejects.toThrow("Sign in to submit proof.");
+    expect(insert).not.toHaveBeenCalled();
   });
 
   it("a session read with no answer sends nothing: not saved for a first send, still unknown for one sent before", async () => {

@@ -639,6 +639,20 @@ export function claimMatchesProof(claim: RecordedPaymentClaim, proof: PaymentCla
 }
 
 /**
+ * The signed-in player's id from the stored session, for a claim: null when there is no session (signed out), and
+ * undefined when the read failed (a refresh that errored or threw), which says neither.
+ */
+async function claimSessionUserId(): Promise<string | null | undefined> {
+  try {
+    const { data, error } = await supabase.auth.getSession();
+    if (error) return undefined;
+    return data.session?.user?.id ?? null;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * Sends a manual claim ("I have paid") under `claim.id`. Resolves once the claim is recorded: the insert succeeded
  * (`written`), or a look-up by id found it (`found`, with the recorded row). Throws the player-facing refusal when the database refused it (nothing written), or a
  * PaymentClaimUnconfirmedError when the outcome is unknown. Never hangs: the session read and the look-up have
@@ -649,19 +663,20 @@ export async function createPaymentSubmission(
   input: PaymentClaimInput,
   claim: PaymentClaim,
 ): Promise<PaymentClaimResult> {
-  // The stored session, which goes to the network only to refresh the access token. A refresh that does not answer
-  // sends nothing: "not saved" for a first send, still unknown for an id sent before.
+  // The stored session, which goes to the network only to refresh the access token. A refresh that does not answer, or
+  // fails (auth-js keeps a failed refresh's error for a while and answers with it at once), sends nothing and says
+  // nothing about the player being signed out: "not saved" for a first send, still unknown for an id sent before.
   const session = await answerWithin(
-    getCurrentUserId(),
+    claimSessionUserId(),
     PAYMENT_CLAIM_LOOKUP_DEADLINE_MS,
     "session read",
   );
-  if (!session) {
+  const userId = session ? session.value : undefined;
+  if (userId === undefined) {
     if (claim.sentBefore) throw new PaymentClaimUnconfirmedError();
     throw new Error(PAYMENT_SAVE_FAILED_MESSAGE);
   }
-  const userId = session.value;
-  if (!userId) throw new Error("Sign in to submit proof.");
+  if (userId === null) throw new Error("Sign in to submit proof.");
   // A refusal of an id sent before may be refusing a second copy of a claim that is already in: look it up first.
   const refuse = async (message: string): Promise<PaymentClaimResult> => {
     if (claim.sentBefore) {
@@ -682,16 +697,17 @@ export async function createPaymentSubmission(
     "game_payments_allowed",
   );
   if (allowed?.value?.data === false) {
-    // No date of birth on file is the one refusal the player can fix themselves: say so. Any other answer, or none in
-    // the time left, is the general refusal, and nothing is written either way.
+    // No date of birth on file is the one refusal the player can fix themselves: say so. A date of birth on file is the
+    // general refusal. Nothing is written either way. No answer in the time left, or an error, words nothing: the claim
+    // goes, and enforce_game_payment_cohort refuses it with the right words (AGE_VERIFICATION_REQUIRED or
+    // PAYMENTS_NOT_AVAILABLE), writing nothing.
     const verified = await answerWithin<{ data: unknown }>(
       supabase.rpc("age_verified", { _user: userId }),
       until - Date.now(),
       "age_verified",
     );
-    return refuse(
-      verified?.value?.data === false ? PAYMENTS_AGE_REQUIRED_MESSAGE : PAYMENTS_BLOCKED_MESSAGE,
-    );
+    if (verified?.value?.data === false) return refuse(PAYMENTS_AGE_REQUIRED_MESSAGE);
+    if (verified?.value?.data === true) return refuse(PAYMENTS_BLOCKED_MESSAGE);
   }
   // player_id after the spread, so the input can never set it.
   const sent = await answerWithin(

@@ -27,7 +27,13 @@ describe("pay page: sending the manual claim", () => {
       /<PaymentInstructionsAndProof\s+viewerId=\{user\.id\}\s+submissions=\{mySubs\}/,
     );
     expect(form).toMatch(
-      /const claim = usePaymentClaimSend\(\{\s*viewerId,\s*gameId: game_id,\s*listed: submissions,\s*onListed: \(listed\) => claimIsIn\(listed, false\),\s*\}\);/,
+      /const claim = usePaymentClaimSend\(\{\s*viewerId,\s*gameId: game_id,\s*listed: submissions,\s*onListed: \(listed\) => \{/,
+    );
+    // A listed claim is compared with the proof last sent under its id (by this form or a closed one), as a found
+    // claim is with the proof just sent: an earlier version on file is said to be one.
+    expect(pay).toContain("const proofSentUnder = new Map<string, PaymentClaimInput>();");
+    expect(form).toMatch(
+      /onListed: \(listed\) => \{\s*const sent = proofSentUnder\.get\(listed\.id\);\s*claimIsIn\(listed, sent !== undefined && !claimMatchesProof\(listed, sent\)\);\s*\},\s*\}\);/,
     );
     expect(form).toContain('const submitting = claim.phase === "sending";');
     // The busy flag is the hook's: nothing else sets it.
@@ -39,8 +45,8 @@ describe("pay page: sending the manual claim", () => {
       'if (claim.phase === "sending" || claim.phase === "sent") return;',
     );
     expect(submitProof).toContain("const result = await claim.send(async (attempt) => {");
-    expect(submitProof).toContain(
-      "return { proof, outcome: await createPaymentSubmission(proof, attempt) };",
+    expect(submitProof).toMatch(
+      /proofSentUnder\.set\(attempt\.id, proof\);\s*return \{ proof, outcome: await createPaymentSubmission\(proof, attempt\) \};/,
     );
     expect(pay.match(/createPaymentSubmission\(/g)).toHaveLength(1);
     // An inline upload keeps its path, so a second send of this claim does not upload again.

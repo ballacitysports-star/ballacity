@@ -9,8 +9,9 @@ import { answerSessionChecks } from "./helpers/signed-in";
  * E2E: "I have paid" on a slow or broken network (docs/paid-path-gates.md section 3e). The page never hangs on the
  * reads that word a refusal, a claim whose answer was lost is read back instead of being sent twice, a send with no
  * answer says it could not confirm, then sends the same claim again on the next tap, a claim the page's own list
- * shows meanwhile is in, and a re-send that finds an earlier version of the proof says that version is on file. The
- * host is told once per claim, with what is on file.
+ * shows meanwhile is in (even after the player closed the form it was sent from), and a claim found or listed that
+ * holds an earlier version of the proof is said to be that version. The host is told once per claim, with what is on
+ * file.
  *
  * The pay page is served as pay-submission-confirmation.spec.ts serves it (one Venmo method, a stateful
  * payment_submissions); only the claim's own requests are held or broken here.
@@ -430,4 +431,96 @@ test("a re-send that finds an earlier version of the proof says that one is on f
   expect(ids[1]).toBe(ids[0]);
   expect(submissions).toHaveLength(1);
   expect(submissions[0]!.paid_amount).toBe(15);
+});
+
+test("a claim the page lists after a changed re-send also went unanswered is said to be the earlier version", async ({
+  page,
+}) => {
+  // As above, but the re-send's look-up is lost too: the page's own list is what shows the $15 claim.
+  let listShows = false;
+  const { submissions, submitBtn, alerts } = await servePayPage(
+    page,
+    async (route, record, n) => {
+      if (n === 1) {
+        record();
+        return route.abort("failed");
+      }
+      await route.fulfill(
+        json(
+          {
+            code: "23505",
+            message: 'duplicate key value violates unique constraint "payment_submissions_pkey"',
+            details: "Key (id) already exists.",
+            hint: null,
+          },
+          409,
+        ),
+      );
+    },
+    { lookupFails: () => true, listShows: () => listShows },
+  );
+  const ids: string[] = [];
+  page.on("request", (req) => {
+    if (isClaimPost(req)) ids.push(claimIdOf(req) ?? "");
+  });
+  const unconfirmed = page.getByTestId("pay-claim-unconfirmed");
+
+  await submitBtn.click();
+  await expect(unconfirmed).toBeVisible({ timeout: 15_000 });
+  const amount = page.locator("#paid-amount");
+  if (!(await amount.isVisible()))
+    await page.locator("summary", { hasText: /add details/i }).click();
+  await amount.fill("20");
+  await submitBtn.click();
+  await expect.poll(() => ids.length).toBe(2);
+  await expect(unconfirmed).toBeVisible({ timeout: 15_000 });
+  expect(alerts).toHaveLength(0);
+
+  listShows = true;
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(page.getByText(EARLIER_PROOF)).toBeVisible({ timeout: 10_000 });
+  await expect(page.getByText(SUCCESS_TOAST)).toHaveCount(0);
+  await expectConfirmation(page);
+  await expect.poll(() => alerts.length).toBe(1);
+  expect(alerts[0]).toContain("$15 via Venmo");
+  expect(alerts[0]).not.toContain("$20");
+  expect(ids[1]).toBe(ids[0]);
+  expect(submissions).toHaveLength(1);
+  expect(submissions[0]!.paid_amount).toBe(15);
+});
+
+test("a claim sent from a form the player then closed is in once the page lists it: no tap, one host alert", async ({
+  page,
+}) => {
+  // The send landed, its answer and look-up were lost, and the player closed the form. With one method the page opens
+  // a fresh form at once; the page's list then shows the claim.
+  let listShows = false;
+  const { submissions, submitBtn, alerts } = await servePayPage(
+    page,
+    async (route, record) => {
+      record();
+      await route.abort("failed");
+    },
+    { lookupFails: () => true, listShows: () => listShows },
+  );
+  const ids: string[] = [];
+  page.on("request", (req) => {
+    if (isClaimPost(req)) ids.push(claimIdOf(req) ?? "");
+  });
+
+  await submitBtn.click();
+  await expect(page.getByTestId("pay-claim-unconfirmed")).toBeVisible({ timeout: 15_000 });
+  await page.getByRole("button", { name: "Close Venmo" }).click();
+  await expect(page.getByTestId("pay-claim-unconfirmed")).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: /i have paid — submit proof/i })).toBeVisible();
+  expect(alerts).toHaveLength(0);
+
+  listShows = true;
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(page.getByText(SUCCESS_TOAST)).toBeVisible({ timeout: 10_000 });
+  await expectConfirmation(page);
+  await expect.poll(() => alerts.length).toBe(1);
+  expect(alerts[0]).toContain("$15 via Venmo");
+  expect(ids).toHaveLength(1);
+  expect(submissions).toHaveLength(1);
 });

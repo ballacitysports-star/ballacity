@@ -30,6 +30,7 @@ import {
   type GamePaymentSettings,
   type GamePaymentTerms,
   type PaymentMethod,
+  type PaymentClaimInput,
   type PaymentSubmission,
   type JoinRequest,
   paymentTypeMeta,
@@ -1817,6 +1818,13 @@ function PaymentReportLink({ hostId, gameId }: { hostId: string; gameId: string 
   );
 }
 
+/**
+ * The proof last sent under each claim id, for this page session, by any proof form: a closed form's claim may be
+ * listed while a later form is open. A claim the page lists is compared with it, as a claim a look-up finds is with
+ * the proof just sent, so a listed claim that holds an earlier version is reported as one.
+ */
+const proofSentUnder = new Map<string, PaymentClaimInput>();
+
 function PaymentInstructionsAndProof({
   viewerId,
   submissions,
@@ -1915,12 +1923,15 @@ function PaymentInstructionsAndProof({
     onSubmitted();
   };
   // One claim id per proof: a re-send uses it, so the primary key allows one row (usePaymentClaimSend). A claim whose
-  // outcome was unknown and that the page then lists is in, as the version the player sent.
+  // outcome was unknown and that the page then lists is in, as what is on file.
   const claim = usePaymentClaimSend({
     viewerId,
     gameId: game_id,
     listed: submissions,
-    onListed: (listed) => claimIsIn(listed, false),
+    onListed: (listed) => {
+      const sent = proofSentUnder.get(listed.id);
+      claimIsIn(listed, sent !== undefined && !claimMatchesProof(listed, sent));
+    },
   });
   const submitting = claim.phase === "sending";
   const [opened, setOpened] = useState<boolean>(() => {
@@ -2131,6 +2142,7 @@ function PaymentInstructionsAndProof({
         paid_at: paidAtIso,
         notes: parsed.data.notes || null,
       };
+      proofSentUnder.set(attempt.id, proof);
       return { proof, outcome: await createPaymentSubmission(proof, attempt) };
     });
     // Unknown (the line under the button), or listed meanwhile (handled as the page's listing: claimIsIn).
@@ -2170,6 +2182,7 @@ function PaymentInstructionsAndProof({
             type="button"
             onClick={onCancel}
             disabled={submitting}
+            aria-label={`Close ${meta.name}`}
             className="ml-auto text-muted-foreground disabled:opacity-50"
           >
             <X className="h-4 w-4" />

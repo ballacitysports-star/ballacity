@@ -115,14 +115,28 @@ No database change: what it relies on is in 3b (the triggers decide) and `supaba
   `age_verified`, only to word a refusal (`PAYMENTS_BLOCKED_MESSAGE`, `PAYMENTS_AGE_REQUIRED_MESSAGE`):
   `enforce_game_payment_cohort` asks the same on the insert and refuses the same accounts. The two reads share one
   budget, `PAYMENT_PRECHECK_DEADLINE_MS` (4 s). No answer in time, an error or a rejected call means "send it and let
-  the trigger decide", as an RPC error always did; a `false` in time still writes nothing, and when the age read does
-  not answer in the time left the general refusal is shown. Before this, a stalled read (a token refresh held inside
-  the supabase-js fetch wrapper, which no abort signal reaches) kept the button on "Submitting…" for good.
+  the trigger decide", as an RPC error always did. A `false` in time writes nothing when the age read answers too
+  (`false`: add a date of birth; `true`: the general refusal); when the age read does not answer in the time left, or
+  fails, the claim goes and the trigger words the refusal (AGE_VERIFICATION_REQUIRED or PAYMENTS_NOT_AVAILABLE),
+  writing nothing, so a slow network never hides the date-of-birth step behind the general refusal. Before this, a
+  stalled read (a token refresh held inside the supabase-js fetch wrapper, which no abort signal reaches) kept the
+  button on "Submitting…" for good.
+- **The session read has a deadline, and a failed one says nothing about signing in.** The player's id comes from the
+  stored session (`supabase.auth.getSession()`, `PAYMENT_CLAIM_LOOKUP_DEADLINE_MS`). No answer, an error (auth-js keeps
+  a failed token refresh's error for a while and answers with it at once) or a throw sends nothing: "We couldn't save
+  this payment" for a first send, still unknown for a claim sent before. Only no session at all is "Sign in to submit
+  proof."
 - **One claim id per proof.** The app chooses the claim's `id` (`crypto.randomUUID()`) and every send of the same
   proof uses it, so the primary key holds a proof to one row (RLS allows the player to choose the id: the INSERT check
   is `player_id = auth.uid()`). The id is kept per viewer and game for the page session, so closing the form after an
   unknown outcome and opening it again still sends the same claim; it is let go once a send records it, or once the
   page lists that claim, in any status. A reload starts afresh: by then the page lists any claim that landed.
+- **One send of a claim at a time, across forms.** A form the player leaves mid-send keeps sending. A tap on the next
+  form for the same viewer and game waits for that send (at most `PAYMENT_CLAIM_OTHER_SEND_WAIT_MS`, 35 s, longer than
+  any send takes once its proof is uploaded; only an inline upload with no end keeps a send out longer, and past the
+  wait the claim goes again under the same id, which the primary key still holds to one row). If that send got the
+  claim in, it reported it, and the claim is in for this form too, with no second toast or host alert; otherwise this
+  form sends the claim as usual.
 - **The insert has a deadline, and an unknown outcome is looked up.** `PAYMENT_CLAIM_WRITE_DEADLINE_MS` (15 s). When the
   insert does not answer in time or its call throws; fails as a request (postgrest-js answers status 0 with the fetch
   error's own code, `""` or one such as `EPIPE`); reports a lost connection, which may come after the commit (SQLSTATE
@@ -150,10 +164,14 @@ No database change: what it relies on is in 3b (the triggers decide) and `supaba
   arrived. Its status is shown on this page."), and no host alert, since nothing new was sent.
 - **The page's own list counts.** After an unknown outcome, the page's list of the player's claims (realtime, its 15 s
   poll, focus and visibility) may show this form's claim: then the claim is in, with no tap needed. The form ends as
-  sent, with the same toast and host alert as above (`onListed`, called once), and the line under the button goes. A
-  listing that arrives while a send is out waits for the send; a send that ends unknown while the page already lists
-  its claim ends as listed.
-- **The page.** One send at a time (taps while a send is out send nothing, and the form cannot be closed mid-send);
+  sent, with the same toast and host alert as above (`onListed`, called once), and the line under the button goes. The
+  listed claim is compared with the proof last sent under its id, as a found one is, so an earlier version on file gets
+  the earlier-proof message. The same holds for a claim a closed form sent (the player closed the form after an unknown
+  outcome, or left the page and came back): the next form takes it over, so it is reported once, by that form. A
+  listing that arrives while a send is out, this form's or a closed form's, waits for the send; a send that ends
+  unknown while the page already lists its claim ends as listed.
+- **The page.** One send at a time (taps while a send is out send nothing, and the form cannot be closed mid-send; its
+  close button is named "Close" and the method, for screen readers);
   after `PAYMENT_CLAIM_SLOW_NOTICE_MS` (6 s) the button says "Still sending your proof. Keep this page open."; a
   recorded claim locks the form ("Submitted") until the page closes it (with one method, the page then opens a fresh
   form, as it always has). The proof upload the form had to finish inline is part of the send and keeps its path, so a
@@ -1322,24 +1340,33 @@ Review round 1 (same branch, reviewer verdict "approve", three low findings, all
 
 ### Sending a claim on a slow network (branch claude/pay-submit-precheck-deadline, 2026-12-03)
 
-- App only, no database change (section 3e). Unit tests: `src/lib/payments-submission.test.ts` (46, 19 new: each
-  deadline and what happens past it, the shared budget of the two wording reads, the look-up by id and player and its
+- App only, no database change (section 3e). Unit tests: `src/lib/payments-submission.test.ts` (49, 22 new: each
+  deadline and what happens past it, the shared budget of the two wording reads, an age read with no answer in the
+  time left or an error sending the claim for the trigger to word, a failed session read never taken as signed out,
+  the wait for another form's send longer than a send, the look-up by id and player and its
   outcomes, a failed request whatever its code, a lost connection (PGRST001, 57P01, 08006) or a gateway page looked
   up, coded refusals and PGRST000/002/003 not, a throwing insert call looked up, the primary key read back and never
   success on its own, a found claim returned with its status, a claim sent before looked up on a refusal, the session
   read's deadline, `claimMatchesProof` on the stored forms of an amount and a date and on each changed field),
-  `src/hooks/use-payment-claim-send.test.tsx` (14: one send at a time, the id kept after an unknown outcome, a refusal
+  `src/hooks/use-payment-claim-send.test.tsx` (20: one send at a time, the id kept after an unknown outcome, a refusal
   leaving it as sent as it was, across a closed form, per viewer and game, let go when recorded or listed in any
   status, this form's claim listed after an unknown outcome or a refusal of a re-send making it sent with `onListed`
-  once and no second claim, a listing during a send waiting for it, a send ending unknown while listed ending as
-  listed, the slow notice) and `src/routes/pay-claim-send-wiring.test.ts` (5, the page's wiring, read from the
+  once and no second claim, a closed form's claim listed while the next form is open (at mount or later) reported once
+  by that form, a never-sent held id let go with nothing to report, a listing during a send waiting for it, an open
+  form leaving a listing to a closed form's send that is still out, a tap waiting for a closed form's send (recorded:
+  in, with no second send or report; unknown or refused: the same claim sent), the wait's bound, a waiting form whose
+  own list shows the claim taking it as in, a send ending unknown while listed ending as listed, the slow notice) and `src/routes/pay-claim-send-wiring.test.ts` (5, the page's wiring, read from the
   source). `supabase/tests/990_payment_claim_same_id.test.sql` (13, with a control: no chosen id, two claims).
 - Mutation checks: 11 mutants of `usePaymentClaimSend` (no single flight, the id not held before the write, a refusal
   marking the id as sent, only reviewed listings letting the id go, a listing never making the form sent, a listing
   acted on during a send, an unknown send ignoring the listing, a recorded claim keeping its id, `sentBefore` lost, a
   closed form's listed id kept, `onListed` more than once): 10 fail a named test; the last survives because the busy
-  flag already stops a second call, so it changes nothing observable.
-- E2E on the local stack, `e2e/pay-claim-slow-network.spec.ts` (5): `game_payments_allowed` held for good, the claim
+  flag already stops a second call, so it changes nothing observable. After the second review, 11 more, of the hook
+  and `createPaymentSubmission` (no wait for a closed form's send, a listing acted on while it is out, a claim it got
+  in sent again, the waiting form's own listing ignored, a closed form's claim not taken over, a never-sent held id
+  reported, a finished send left marked as out, the wait unbounded, a failed or throwing session read taken as signed
+  out, an age read with no answer taken as the general refusal): all 11 fail a named test.
+- E2E on the local stack, `e2e/pay-claim-slow-network.spec.ts` (7): `game_payments_allowed` held for good, the claim
   still goes out and the page reaches "Payment sent"; the POST lands but its answer is lost (aborted), the claim is read
   back by id and player, the success toast, one POST, one claim, one host alert; the first POST held for good, "Still
   sending…" at 6 s, "We couldn't confirm…" after the insert's 15 s and the look-up, then the next tap sends the same id
@@ -1347,7 +1374,12 @@ Review round 1 (same branch, reviewer verdict "approve", three low findings, all
   are lost, then the page's list shows the claim: the success toast and "Payment sent" with no tap, one POST, one host
   alert with the amount on file; the same, then the player changes the amount from $15 to $20 and taps again: 23505,
   the look-up finds the $15 version, the earlier-proof message (not the success toast), one claim at $15 and one host
-  alert saying $15. Negative controls: against origin/main's app code the first 3 fail (no POST while the check is
-  held; no look-up after a lost answer; no slow notice); with the page's `onListed` removed the fourth fails; with a
-  found claim always reported as this proof, or with the host alert taking the form's amount, the fifth fails.
+  alert saying $15; the same, but the re-send's look-up is lost too and the page's list shows the $15 claim: the
+  earlier-proof message, one host alert saying $15; the POST lands, its answer and look-up are lost, the player
+  closes the form and the page opens a fresh one, then the list shows the claim: the success toast and one host alert
+  with no tap, one POST. Negative controls: against origin/main's app code the first 3 fail (no POST while the check
+  is held; no look-up after a lost answer; no slow notice); with the page's `onListed` removed the fourth fails; with
+  a found claim always reported as this proof, or with the host alert taking the form's amount, the fifth fails; with
+  a listed claim always reported as this proof the sixth fails; with a closed form's claim not taken over the seventh
+  fails.
 
