@@ -1,5 +1,6 @@
 import { test, expect, type Page } from "@playwright/test";
 import { restoreSession } from "./helpers/signed-in";
+import { expectCtaVisible } from "./helpers/realtime-join";
 
 /**
  * E2E: when a game deep-link carries fallback/invalid invite params, the app
@@ -26,6 +27,12 @@ test.skip(
 
 const GAME_ID = "g1";
 const FAKE_HOST_ID = "11111111-2222-3333-4444-555555555555";
+
+// The "Join" label needs the game's join policy, a live sandbox read the page retries until it answers
+// (useGameJoinPolicy, PR #500; "Checking…" until then). The shared sandbox has stalled for 12 to 16 s at a time
+// (main runs 46792464918 and 47024500095), so the CTA gets the same 30 s as ensureNotJoined in
+// helpers/realtime-join.ts, and a failure prints what the page showed instead.
+const CTA_SETTLE_MS = 30_000;
 
 async function assertNoInviteBanner(page: Page) {
   const banner = page.getByRole("status").filter({ hasText: /you're invited to this game/i });
@@ -56,7 +63,7 @@ test("invite=0 with `from` → fallback: no banner, no error, normal Join CTA", 
 
   // Normal CTA renders (g1 is free + no-approval → "Join").
   const cta = page.getByRole("button", { name: /^join(\s|·|$)/i }).first();
-  await expect(cta).toBeVisible({ timeout: 10_000 });
+  await expectCtaVisible(page, cta, CTA_SETTLE_MS);
 
   // validateSearch drops `invite=0` (only "1"/1/true count). `from` alone
   // may or may not survive per implementation — either way, invite mode is off.
@@ -78,7 +85,7 @@ test("`from` param alone (no invite) → fallback: no banner, no error", async (
   await assertNoTamperToast(page);
 
   const cta = page.getByRole("button", { name: /^join(\s|·|$)/i }).first();
-  await expect(cta).toBeVisible({ timeout: 10_000 });
+  await expectCtaVisible(page, cta, CTA_SETTLE_MS);
 
   const url = new URL(page.url());
   expect(url.searchParams.get("invite")).not.toBe("1");
@@ -107,7 +114,7 @@ test("invite=bogus with junk `from` → fallback: params stripped, no banner", a
   expect(url.searchParams.get("invite")).not.toBe("1");
 
   const cta = page.getByRole("button", { name: /^join(\s|·|$)/i }).first();
-  await expect(cta).toBeVisible({ timeout: 10_000 });
+  await expectCtaVisible(page, cta, CTA_SETTLE_MS);
 
   await ctx.close();
 });
