@@ -14,10 +14,12 @@ import { stubRiskAcknowledged } from "./helpers/risk-ack";
  * no "Game not found") OR surface the retry/error affordance
  * ("Couldn't reach the payment service" + Retry button).
  *
- * Covers both branches:
+ * Covers both branches, and the way from one to the other:
  *   1. Happy path — backend responds fast, pay screen renders ready.
  *   2. Backend hang — game_payment_settings never resolves on the pay screen;
  *      within the client's timeout the retry UI appears.
+ *   3. Slow backend — game_payment_settings answers after the client's deadline:
+ *      the retry UI appears, then gives way to the ready screen with no tap.
  *
  * Auto-skips when no signed-in Supabase session is available in env.
  */
@@ -33,9 +35,9 @@ test.skip(
 const GAME_ID = "g2";
 const FAKE_HOST_ID = PAY_FIXTURE_HOST_ID;
 const ENTRY_FEE = 10;
-// The pay screen gives up on its reads after 6s (withTimeout in
-// src/routes/games.$gameId.pay.tsx, and PAYPAL_CONFIG_DEADLINE_MS for the PayPal
-// config); give it a comfortable margin.
+// The pay screen shows its Retry once a read has taken 6s (PAY_ENTRY_READ_DEADLINE_MS
+// in src/lib/pay-entry-reads.ts, and PAYPAL_CONFIG_DEADLINE_MS for the PayPal
+// config); give it a comfortable margin. The read goes on: a later answer is used.
 const OUTCOME_TIMEOUT_MS = 15_000;
 
 function tableUrl(url: string | URL, table: string) {
@@ -118,6 +120,29 @@ async function mockPaidSettingsHangOnPay(page: Page) {
   return {
     hang: () => {
       hanging = true;
+    },
+  };
+}
+
+/**
+ * Like mockPaidSettingsHangOnPay, but the settings GET answers after `delayMs` once `slow()` is called: past the pay
+ * screen's 6 s deadline, so it shows its Retry first.
+ */
+async function mockPaidSettingsSlowOnPay(page: Page, delayMs: number) {
+  let slow = false;
+  await mockPaidSettingsOk(page);
+  await page.route(
+    (url) => tableUrl(url, "game_payment_settings"),
+    async (route) => {
+      if (route.request().method() !== "GET" || !slow) return route.fallback();
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      // To mockPaidSettingsOk's answer. The page may be gone by then (the test ended): nothing to answer.
+      await route.fallback().catch(() => {});
+    },
+  );
+  return {
+    slow: () => {
+      slow = true;
     },
   };
 }
@@ -209,6 +234,45 @@ test("Pay CTA surfaces retry affordance when the payment service hangs", async (
   expect(outcome).toBe("retry");
   await expect(page.getByText(/couldn't reach the payment service/i).first()).toBeVisible();
   await expect(page.getByRole("button", { name: /^retry$/i }).first()).toBeVisible();
+
+  await ctx.close();
+});
+
+test("Pay CTA's retry gives way to the ready pay screen when a slow answer comes", async ({
+  browser,
+}) => {
+  const ctx = await browser.newContext();
+  const page = await ctx.newPage();
+
+  // 6 s deadline, answer at 10 s: the Retry is up for about 4 s.
+  const settings = await mockPaidSettingsSlowOnPay(page, 10_000);
+  await mockEmptyLists(page);
+  await stubRiskAcknowledged(page);
+  await restoreSession(page);
+
+  await page.goto(`/games/${GAME_ID}`, { waitUntil: "domcontentloaded" });
+
+  const cta = page.getByRole("link", { name: /pay host/i }).first();
+  await expect(cta).toBeVisible({ timeout: 10_000 });
+  settings.slow();
+  await cta.click();
+
+  await page.waitForURL((u) => u.pathname === `/games/${GAME_ID}/pay`, {
+    timeout: 10_000,
+  });
+
+  const serviceCard = page.getByText(/couldn't reach the payment service/i);
+  await expect(serviceCard.first()).toBeVisible({ timeout: OUTCOME_TIMEOUT_MS });
+  // Nothing is tapped: the late answer alone takes the card away and draws the ready screen (the host's methods come
+  // back empty, as in the happy path above).
+  await expect(
+    page.getByText(
+      /^(host hasn't set up payment yet|or pay another way|how do you want to pay\?)$/i,
+    ),
+  ).toBeVisible({ timeout: OUTCOME_TIMEOUT_MS });
+  await expect(serviceCard).toHaveCount(0);
+  await expect(page.getByRole("button", { name: /^retry$/i })).toHaveCount(0);
+  await expect(page.getByText(/game not found/i)).toHaveCount(0);
 
   await ctx.close();
 });

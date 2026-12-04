@@ -60,3 +60,77 @@ describe("pay page: the guardian checks' deadline", () => {
     expect(pay).toContain('data-testid="pay-manual-check-failed"');
   });
 });
+
+describe("pay page: the entry reads keep an answer that comes after their deadline", () => {
+  // From the entry fetch's effect to the end of the viewer lookups' effect.
+  const start = pay.indexOf("void loadPayEntry({");
+  const end = pay.indexOf(
+    "}, [hasGame, gameId, userId, fetchAttempt, viewerAttempt, markLookup]);",
+  );
+  const reads = pay.slice(start, end);
+
+  it("gives no read up: nothing on the page races a read against a timer any more", () => {
+    expect(start).toBeGreaterThan(0);
+    expect(end).toBeGreaterThan(start);
+    expect(pay).not.toContain("withTimeout");
+    expect(pay).not.toContain("Promise.race");
+    expect(pay).not.toContain("Promise.allSettled");
+  });
+
+  it("settings, policy and methods: past the deadline the Retry shows, and a late answer takes it away", () => {
+    expect(reads).toMatch(
+      /onStalled: \(read\) => \{\s*console\.warn\([\s\S]*?\);\s*setFetchTimedOut\(true\);\s*setFetching\(false\);\s*\},/,
+    );
+    expect(reads).toMatch(
+      /onLoaded: \(loaded\) => \{\s*setSettings\(loaded\.settings\);\s*setSetup\(loaded\.setup\);\s*setMethodsHeld\(loaded\.held\);\s*setMethods\(loaded\.methods\);[^}]*setFetchTimedOut\(false\);\s*setFetching\(false\);\s*\},/,
+    );
+    expect(reads).toMatch(
+      /onFailed: \(e\) => \{\s*const msg = [^;]*;\s*console\.warn\(`\[pay\] fetch failed: \$\{msg\}`\);\s*setFetchTimedOut\(true\);\s*setFetching\(false\);/,
+    );
+    // A Retry, another game or the page going away drops the answers still out.
+    expect(reads).toContain("signal: controller.signal,");
+    expect(pay).toMatch(
+      /return \(\) => controller\.abort\(\);\s*\}, \[hasGame, gameId, gameHostId, userId, fetchAttempt\]\);/,
+    );
+  });
+
+  it("the viewer's payments and request: past the deadline the lookup fails, and a late answer makes it ready", () => {
+    expect(reads).toMatch(
+      /readPastDeadline\(listMySubmissionsForGame\(gameId\), \{\s*signal,\s*onAnswer: \(subs\) => \{\s*if \(claimNewestRead\(subsReadOrder\.current, subsReadNo\)\) \{\s*setMySubs\(subs\);\s*markLookup\(key, "subs", true\);/,
+    );
+    expect(reads).toMatch(
+      /onFailure: \(why\) => \{\s*console\.warn\([\s\S]*?\);\s*markLookup\(key, "subs", false\);\s*\},/,
+    );
+    expect(reads).toMatch(
+      /readPastDeadline\(getMyJoinRequest\(gameId\), \{\s*signal,\s*onAnswer: \(req\) => \{\s*reqAnsweredForRef\.current = key;\s*if \(claimNewestRead\(reqReadOrder\.current, reqReadNo\)\) \{\s*setMyReq\(req\);\s*markLookup\(key, "req", true\);/,
+    );
+    expect(reads).toMatch(
+      /onFailure: \(why\) => \{\s*reqAnsweredForRef\.current = key;\s*console\.warn\([\s\S]*?\);\s*markLookup\(key, "req", false\);\s*\},/,
+    );
+  });
+
+  it("the removal: a late answer is used, and an unanswered read changes nothing", () => {
+    expect(reads).toMatch(
+      /readPastDeadline\(getMyGameRemoval\(gameId\), \{\s*signal,\s*onAnswer: setMyRemoved,\s*onFailure: \(\) => \{\},\s*\}\);\s*return \(\) => controller\.abort\(\);/,
+    );
+  });
+
+  it("the viewer's own writes read their payments with a send number, so an older read cannot undo them", () => {
+    expect(pay).toMatch(
+      /const readSubsAfterWrite = useCallback\(async \(forGame: string\) => \{\s*const key = viewerKeyRef\.current;\s*const readNo = \+\+subsReadOrder\.current\.sent;\s*const subs = await listMySubmissionsForGame\(forGame\);\s*if \(viewerKeyRef\.current !== key\) return;\s*if \(claimNewestRead\(subsReadOrder\.current, readNo\)\) setMySubs\(subs\);/,
+    );
+    expect(pay).toContain("onChanged={() => readSubsAfterWrite(gameId)}");
+    expect(pay).toContain("await Promise.all([readSubsAfterWrite(paidGame), reloadRoster()]);");
+    expect(pay).toMatch(/await readSubsAfterWrite\(game\.id\);\s*setPicked\(null\);/);
+    // The list's only other writes: the reset for a new viewer, and the answers of the lookup on load and of
+    // refreshSubs, each behind claimNewestRead.
+    expect(pay.match(/setMySubs\(/g) ?? []).toHaveLength(4);
+    expect(pay).not.toMatch(/setMySubs\(await /);
+  });
+
+  it("the payment-service card's Retry still asks again", () => {
+    expect(pay).toMatch(
+      /Couldn't reach the payment service\.<\/div>\s*<button\s*type="button"\s*onClick=\{\(\) => setFetchAttempt\(\(n\) => n \+ 1\)\}/,
+    );
+  });
+});

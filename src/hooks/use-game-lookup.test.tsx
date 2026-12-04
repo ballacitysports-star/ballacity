@@ -74,6 +74,40 @@ describe("useGameLookup", () => {
     expect(result.current.lookupDone).toBe(true);
   });
 
+  it("still returns a game the lookup finds after the timeout", async () => {
+    vi.useFakeTimers();
+    let answer!: (g: Game | null) => void;
+    const fetchGame = vi.fn(() => new Promise<Game | null>((r) => (answer = r)));
+    const { result } = renderHook(() =>
+      useGameLookup("g2", false, { fetchGame, timeoutMs: 8_000 }),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(8_000);
+    });
+    // The page renders without it ("Game not found.")...
+    expect(result.current).toEqual({ remoteGame: null, lookupDone: true });
+    // ...and draws the game when the slow answer comes, with no second lookup.
+    await act(async () => answer(G2));
+    expect(result.current).toEqual({ remoteGame: G2, lookupDone: true });
+    expect(fetchGame).toHaveBeenCalledTimes(1);
+  });
+
+  it("drops a late answer once the page moved to another game", async () => {
+    vi.useFakeTimers();
+    const answers: Record<string, (g: Game | null) => void> = {};
+    const fetchGame = vi.fn((id: string) => new Promise<Game | null>((r) => (answers[id] = r)));
+    const { result, rerender } = renderHook(
+      ({ id }: { id: string }) => useGameLookup(id, false, { fetchGame, timeoutMs: 8_000 }),
+      { initialProps: { id: "g1" } },
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(8_000);
+    });
+    rerender({ id: "g2" });
+    await act(async () => answers.g1!({ id: "g1" } as Game));
+    expect(result.current).toEqual({ remoteGame: null, lookupDone: false });
+  });
+
   it("treats a failed lookup as settled", async () => {
     const fetchGame = vi.fn(async () => {
       throw new Error("network");
