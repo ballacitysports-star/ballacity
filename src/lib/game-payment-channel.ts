@@ -1,5 +1,6 @@
-import type { RealtimeChannel } from "@supabase/supabase-js";
+import type { RealtimeChannel, RealtimeChannelOptions } from "@supabase/supabase-js";
 import { supabase } from "@/integrations/supabase/client";
+import { liveChannelOptions, onLive } from "@/lib/realtime-channel";
 
 /**
  * P2-6: one realtime channel per game for the host's roster payment chips.
@@ -9,12 +10,17 @@ import { supabase } from "@/integrations/supabase/client";
  * game held 20 open channels, each re-subscribed on every mount. Rows now share one
  * channel per game, filtered by game_id, and each row is told only about its own
  * player's rows. The channel opens with the first row and closes with the last.
+ *
+ * The channel holds SUBSCRIBED until the changes are live (liveChannelOptions), and every row on the game
+ * hears again on every SUBSCRIBED, the first included, so each reads its payment again: a row's read on mount
+ * may have been answered before the changes were live, and changes made while the channel was down are not
+ * replayed. payment_submissions is in the supabase_realtime publication, so the join can wait.
  */
 export type PaymentChangeRow = { game_id?: string; player_id?: string } | null;
 type Listener = () => void;
 
 type ChannelClient = {
-  channel: (name: string) => RealtimeChannel;
+  channel: (name: string, opts?: RealtimeChannelOptions) => RealtimeChannel;
   removeChannel: (channel: RealtimeChannel) => unknown;
 };
 
@@ -27,7 +33,8 @@ export function gamePaymentChannelName(gameId: string): string {
 }
 
 /**
- * Call `listener` when a payment submission for (`gameId`, `playerId`) changes.
+ * Call `listener` when a payment submission for (`gameId`, `playerId`) changes, and on every SUBSCRIBED of the
+ * game's channel. The listener must read the player's payment again, not apply a delta.
  * Returns the unsubscribe function; the shared channel is removed with its last listener.
  */
 export function subscribeGamePaymentChanges(
@@ -46,7 +53,7 @@ export function subscribeGamePaymentChanges(
   if (!entry) {
     const byPlayer = new Map<string, Set<Listener>>();
     const channel = client
-      .channel(gamePaymentChannelName(gameId))
+      .channel(gamePaymentChannelName(gameId), liveChannelOptions())
       .on(
         "postgres_changes" as never,
         {
@@ -64,7 +71,11 @@ export function subscribeGamePaymentChanges(
           for (const set of targets) for (const fn of set ?? []) fn();
         },
       )
-      .subscribe();
+      .subscribe(
+        onLive(() => {
+          for (const set of [...byPlayer.values()]) for (const fn of [...set]) fn();
+        }),
+      );
     entry = { channel, byPlayer };
     games.set(gameId, entry);
   }
