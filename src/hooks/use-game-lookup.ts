@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import type { Game } from "@/lib/sample-data";
 import { fetchHostedGame } from "@/lib/hosted-games-store";
 
-/** How long a lookup by id may take before the page gives up and renders without it. */
+/** How long a lookup by id may take before the page renders without it (a later answer is still used). */
 export const GAME_LOOKUP_TIMEOUT_MS = 8_000;
 
 /**
@@ -18,6 +18,7 @@ export const GAME_LOOKUP_TIMEOUT_MS = 8_000;
  *
  * `lookupDone` turns true once the game is known, the lookup answered (found or
  * not), or the timeout passed, and stays true while the inputs stay the same.
+ * A game the lookup finds after the timeout is still returned in `remoteGame`.
  */
 export function useGameLookup(
   gameId: string,
@@ -38,13 +39,15 @@ export function useGameLookup(
     }
 
     let cancelled = false;
-    let timer: number | undefined;
     setLookupDone(false);
     setRemoteGame(null);
-    const timeout = new Promise<null>((resolve) => {
-      timer = window.setTimeout(() => resolve(null), timeoutMs);
-    });
-    Promise.race([fetchGame(gameId), timeout])
+    // Past the timeout the page renders without the game, but the lookup is not given up: a game it finds later is
+    // still returned (the page then draws it). Usually the page has it already, since readHostedGame keeps the row in
+    // the store the page reads; this covers a game the read answers without keeping (see readHostedGame).
+    const timer = window.setTimeout(() => {
+      if (!cancelled) setLookupDone(true);
+    }, timeoutMs);
+    fetchGame(gameId)
       .then((found) => {
         if (!cancelled) setRemoteGame(found ?? null);
       })
@@ -52,13 +55,13 @@ export function useGameLookup(
         if (!cancelled) setRemoteGame(null);
       })
       .finally(() => {
-        if (timer !== undefined) window.clearTimeout(timer);
+        window.clearTimeout(timer);
         if (!cancelled) setLookupDone(true);
       });
 
     return () => {
       cancelled = true;
-      if (timer !== undefined) window.clearTimeout(timer);
+      window.clearTimeout(timer);
     };
     // fetchGame is a dependency in name only: callers pass a stable function.
     // eslint-disable-next-line react-hooks/exhaustive-deps
