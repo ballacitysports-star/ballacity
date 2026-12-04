@@ -6,11 +6,13 @@ import { requesterAgeLabel } from "@/lib/game-age";
 import { UserAvatar } from "@/components/UserAvatar";
 import { toast } from "sonner";
 import { useEffect, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { reviewJoinRequest, type JoinRequest } from "@/lib/payments";
 import { HOST_APPROVE_NOTE, hostBadge } from "@/lib/join-guardian-status";
 import { supabase } from "@/integrations/supabase/client";
 import { fetchProfileNameBits } from "@/lib/managed-profile-names";
 import { userErrorMessage } from "@/lib/user-error";
+import { invalidateGameRemovals } from "@/lib/game-removals-query";
 import {
   blockConfirmText,
   blockPlayer,
@@ -35,6 +37,7 @@ export function HostRequestRow({
   guardian?: { needsGuardian: boolean; guardianApproved: boolean };
 }) {
   const badge = guardian ? hostBadge(guardian) : null;
+  const qc = useQueryClient();
   const [busy, setBusy] = useState(false);
   const [name, setName] = useState<string>("Player");
   const [age, setAge] = useState<number | null>(null);
@@ -48,6 +51,12 @@ export function HostRequestRow({
   }, [req.player_id]);
   const ageLabel = requesterAgeLabel(age, ageReq);
 
+  // The "Removed from this game" list (RemovedPlayersSection): approving a removed player's ask lifts the record (on a
+  // paid game she is approved but not on the roster, so the list's roster key does not change), a decline cancels her
+  // pending invitation, and a block leaves her out of the list, so the list and its invitations are re-read once the
+  // answer is saved.
+  const refreshRemovals = () => void invalidateGameRemovals(qc, req.game_id);
+
   /** Resolves true only when the review itself was saved. */
   const act = async (status: "approved" | "rejected", reason?: string | null): Promise<boolean> => {
     setBusy(true);
@@ -60,6 +69,7 @@ export function HostRequestRow({
       setBusy(false);
       return false;
     }
+    refreshRemovals();
     // The decision is saved; a failed heads-up to the player must not undo it on screen.
     const heardBack = await notifyJoinReview(
       req.player_id,
@@ -138,7 +148,12 @@ export function HostRequestRow({
                 if (!confirm(blockConfirmText(name))) return;
                 // Only block once the decline actually went through.
                 if (!(await act("rejected", "Blocked by host"))) return;
-                await blockPlayer(req.player_id, name);
+                try {
+                  await blockPlayer(req.player_id, name);
+                } finally {
+                  // Again after the block has been tried: the list reads the host's blocks and leaves the player out.
+                  refreshRemovals();
+                }
               }}
               className="grid h-10 px-2 place-items-center rounded-xl border border-coral/60 bg-coral/10 text-coral text-[11px] font-bold disabled:opacity-50"
               title="Decline and block this player"
@@ -193,6 +208,7 @@ export function HostPendingChip({
   index: number;
 }) {
   const [open, setOpen] = useState(false);
+  const qc = useQueryClient();
   const [busy, setBusy] = useState(false);
   const [name, setName] = useState<string>("Player");
   const [initials, setInitials] = useState<string>("?");
@@ -209,6 +225,12 @@ export function HostPendingChip({
     })();
   }, [req.player_id]);
 
+  // The "Removed from this game" list (RemovedPlayersSection): approving a removed player's ask lifts the record (on a
+  // paid game she is approved but not on the roster, so the list's roster key does not change), a decline cancels her
+  // pending invitation, and a block leaves her out of the list, so the list and its invitations are re-read once the
+  // answer is saved.
+  const refreshRemovals = () => void invalidateGameRemovals(qc, req.game_id);
+
   /** Resolves true only when the review itself was saved. */
   const act = async (status: "approved" | "rejected", reason?: string | null): Promise<boolean> => {
     setBusy(true);
@@ -222,6 +244,7 @@ export function HostPendingChip({
       setBusy(false);
       return false;
     }
+    refreshRemovals();
     // The decision is saved; a failed heads-up to the player must not undo it on screen.
     const heardBack = await notifyJoinReview(
       req.player_id,
@@ -327,7 +350,12 @@ export function HostPendingChip({
                 if (!confirm(blockConfirmText(name))) return;
                 // Only block once the decline actually went through.
                 if (!(await act("rejected", "Blocked by host"))) return;
-                await blockPlayer(req.player_id, name);
+                try {
+                  await blockPlayer(req.player_id, name);
+                } finally {
+                  // Again after the block has been tried: the list reads the host's blocks and leaves the player out.
+                  refreshRemovals();
+                }
               }}
               className="inline-flex items-center justify-center gap-1 rounded-xl border border-coral/60 bg-coral/10 text-coral py-1.5 text-xs font-semibold disabled:opacity-50"
             >

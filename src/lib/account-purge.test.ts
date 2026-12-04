@@ -12,6 +12,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
  */
 
 const log = vi.hoisted(() => [] as string[]);
+// What the stand-in auth.admin.deleteUser answers; null means it deleted the user.
+const deleteUserError = vi.hoisted(() => ({ current: null as { message: string } | null }));
 
 vi.mock("@/integrations/supabase/client.server", () => {
   const table = (name: string) => ({
@@ -38,7 +40,7 @@ vi.mock("@/integrations/supabase/client.server", () => {
         admin: {
           deleteUser: async (id: string) => {
             log.push(`auth.deleteUser ${id}`);
-            return { error: null };
+            return { error: deleteUserError.current };
           },
         },
       },
@@ -62,6 +64,7 @@ const NOT_CASCADED = [
 describe("purgeUserAccount", () => {
   beforeEach(() => {
     log.length = 0;
+    deleteUserError.current = null;
   });
 
   it.each(NOT_CASCADED)("removes the account's %s rows itself", async (table) => {
@@ -69,14 +72,32 @@ describe("purgeUserAccount", () => {
     expect(log).toContain(`delete ${table}.user_id=${USER}`);
   });
 
-  it("removes them before it deletes the auth user, and deletes that last", async () => {
+  it("removes them before it deletes the auth user; only the join requests come after", async () => {
     await purgeUserAccount(USER);
-    const last = log.indexOf(`auth.deleteUser ${USER}`);
-    expect(last).toBe(log.length - 1);
+    const auth = log.indexOf(`auth.deleteUser ${USER}`);
+    expect(log.slice(auth + 1)).toEqual([`delete join_requests.player_id=${USER}`]);
     for (const table of NOT_CASCADED) {
       expect(log.indexOf(`delete ${table}.user_id=${USER}`)).toBeGreaterThanOrEqual(0);
-      expect(log.indexOf(`delete ${table}.user_id=${USER}`)).toBeLessThan(last);
+      expect(log.indexOf(`delete ${table}.user_id=${USER}`)).toBeLessThan(auth);
     }
+  });
+
+  it("removes the account's own join requests (by player), last, once the auth user is deleted", async () => {
+    await purgeUserAccount(USER);
+    const requests = log.indexOf(`delete join_requests.player_id=${USER}`);
+    expect(requests).toBe(log.length - 1);
+    expect(requests).toBeGreaterThan(log.indexOf(`auth.deleteUser ${USER}`));
+    // Only the account's own: never the requests to games it hosts.
+    expect(log).not.toContain(`delete join_requests.host_id=${USER}`);
+  });
+
+  it("leaves the join requests of an account whose deletion fails", async () => {
+    // A refused or failed delete (a key that refuses, a GoTrue error, a deadlock) leaves the account
+    // live: its approved places, pending asks and the host's decisions on them must still be there.
+    deleteUserError.current = { message: "Database error deleting user" };
+    await expect(purgeUserAccount(USER)).rejects.toThrow("Database error deleting user");
+    expect(log).toContain(`auth.deleteUser ${USER}`);
+    expect(log.some((entry) => entry.startsWith("delete join_requests."))).toBe(false);
   });
 
   it("only ever erases rows belonging to the account it was given", async () => {

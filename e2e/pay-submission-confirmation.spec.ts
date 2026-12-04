@@ -1,5 +1,5 @@
 import { test, expect, type Page, type Route } from "@playwright/test";
-import { PAY_FIXTURE_HOST_ID, payFixtureGameRow, serveFixtureGame } from "./helpers/pay-fixtures";
+import { PAY_FIXTURE_HOST_ID, servePayEntryReads } from "./helpers/pay-fixtures";
 import { stubRiskAcknowledged } from "./helpers/risk-ack";
 import { answerSessionChecks } from "./helpers/signed-in";
 
@@ -23,7 +23,7 @@ test.skip(
   "Requires a signed-in Supabase session (LOVABLE_BROWSER_SUPABASE_* env vars).",
 );
 
-// g2: served by serveFixtureGame below (see helpers/pay-fixtures.ts).
+// g2: served by servePayEntryReads below (see helpers/pay-fixtures.ts).
 const GAME_ID = "g2";
 const HOST_ID = PAY_FIXTURE_HOST_ID;
 const METHOD_ID = "mock-method-venmo-1";
@@ -122,7 +122,8 @@ test("submitting mocked payment shows the post-payment confirmation UI", async (
   // The game itself: src/lib/sample-data.ts ships no games any more, so the pay
   // page looks g2 up in hosted_games. Answering that with [] rendered "Game not
   // found."; serve the row instead, hosted by the same mocked host.
-  await serveFixtureGame(page, payFixtureGameRow(GAME_ID));
+  // Entry reads too: a slow sandbox read passed the pay page's client deadline (PR #501, run 46971321660).
+  await servePayEntryReads(page, GAME_ID);
 
   // Swallow best-effort game_participants writes triggered by joinGame().
   await page.route(

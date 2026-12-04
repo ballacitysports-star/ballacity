@@ -139,15 +139,195 @@ the commit after that. No database change.
 
 `payEntryView(...)` decides what the pay page may show before any payment option is drawn. It returns one of:
 
-| View           | When                                                                                                                                                                                                                                                                     | What the page shows                                                                                                                                                                                                                                                                                                                                                                                            |
-| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `checking`     | the child-status policy (`useMyChildStatus`) or the guardian check (`game_payment_guardian_ready`) has not answered yet; or the viewer's own flow state (their request, their payments, the roster store) has not loaded and the only block is one that state could lift | "Loading payment options…". Never the handles, links, PayPal or proof form, and never "You can't pay" to a player who may be approved or on the roster.                                                                                                                                                                                                                                                        |
-| `check_failed` | any of those failed before it ever answered (a later refresh failure keeps the last answer)                                                                                                                                                                              | "We couldn't check whether this account can pay for this game." with Retry (`data-testid="pay-entry-check-failed"`), which re-asks whatever failed. Never the handles.                                                                                                                                                                                                                                         |
-| `blocked`      | `payEntryBlock` answers a block (below)                                                                                                                                                                                                                                  | "You can't pay for this game" card (`data-testid="pay-entry-blocked"`, `data-block=<kind>`) with the reason, "Don't send the host any money for it." (plus "If you already paid, message the host to ask for a refund." for a viewer who already started paying) and "Back to game", in place of PayPal, the handles and deep links, the proof form, the stepper and the "arrange payment with the host" card. |
-| `clear`        | nothing blocks                                                                                                                                                                                                                                                           | the page as before.                                                                                                                                                                                                                                                                                                                                                                                            |
+| View           | When                                                                                                                                                                                                                                                                                           | What the page shows                                                                                                                                                                                                                                                                                                                                                                                            |
+| -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `checking`     | the child-status policy (`useMyChildStatus`) or the guardian check (`game_payment_guardian_ready`) has not answered yet (within its deadline); or the viewer's own flow state (their request, their payments, the roster store) has not loaded and the only block is one that state could lift | "Loading payment options…". Never the handles, links, PayPal or proof form, and never "You can't pay" to a player who may be approved or on the roster.                                                                                                                                                                                                                                                        |
+| `check_failed` | any of those failed before it ever answered, or the guardian check or the roster count did not answer within its 6 s deadline ("Bounded waits" below; a later refresh failure keeps the last answer)                                                                                           | "We couldn't check whether this account can pay for this game." with Retry (`data-testid="pay-entry-check-failed"`), which re-asks whatever failed. Never the handles.                                                                                                                                                                                                                                         |
+| `blocked`      | `payEntryBlock` answers a block (below)                                                                                                                                                                                                                                                        | "You can't pay for this game" card (`data-testid="pay-entry-blocked"`, `data-block=<kind>`) with the reason, "Don't send the host any money for it." (plus "If you already paid, message the host to ask for a refund." for a viewer who already started paying) and "Back to game", in place of PayPal, the handles and deep links, the proof form, the stepper and the "arrange payment with the host" card. |
+| `clear`        | nothing blocks                                                                                                                                                                                                                                                                                 | the page as before.                                                                                                                                                                                                                                                                                                                                                                                            |
 
 So the page now fails closed for minor safety: before, `can()` answered "allowed" while the child status loaded and,
 permanently, when it errored.
+
+**Bounded waits (2026-11-28, branch claude/pay-checks-deadline).** A read that never answers is `check_failed`, not
+`checking` for good. The viewer's request and payments, the host's payment settings and methods and the PayPal config
+already stopped waiting at 6 s each, per read (since 2026-12-02 none of them drops a later answer: "Late answers"
+below); the guardian checks (`GUARDIAN_CHECK_DEADLINE_MS`,
+src/hooks/use-game-payment-guardian-ready.ts, through `useWaitDeadline`) and the roster count
+(`ROSTER_COUNT_DEADLINE_MS` and `rosterCountState`, src/lib/pay-entry-gate.ts, through `usePayRosterCount`,
+src/hooks/use-pay-roster-count.ts) now do too, at the same 6 s per request. Each of these is a small read keyed by the
+game or the viewer: the roster count no longer rests on the hosted-games store's full read of every game alone, since
+each wait for it also reads this game's row by id (`readHostedGame`, past this browser's saved copy, which
+`fetchHostedGame` answers from without a read). A late answer is still used, so a deadline a little short for a slow
+backend costs a brief Retry card, not a dead end, while a long one leaves the viewer on "Loading payment options…" with
+nothing to press.
+
+The bound is per request, not one time for the whole card. A guardian check's clock starts when the check for the
+viewer's current request goes out, and a new request key starts a new one (so do a new try after a failure and a Retry).
+The key changes once the viewer's request read lands (from `none::` to the request's id, status and guardian stamp),
+which sends a new check and aborts the one out, so with both hung the card comes up to the request read's own 6 s plus 6
+s after the page draws (about 12 s), as the settings, join policy and methods reads, one after the other, already can
+for the payment-service retry. That figure holds when the request read answers, or times out, within its own 6 s. The
+page reads the request again later with no deadline of its own (the join-request channel's catch-up on each join, a
+focus or visibility change, the 15 s poll), and an answer from one of those that changes the key starts a new 6 s wait:
+a "We couldn't check…" card already shown gives way to "Loading payment options…" and comes back 6 s after that answer,
+past 12 s in all. The roster count's clock starts when the page has the game and the viewer and the store has no count,
+and again whenever the count is lost later (a full read that left the game out) and on a Retry, each time with a new
+read by id. Past it the check reads as failed: the "We couldn't check…" card with Retry (for the manual-claim check, the
+manual-methods card with Retry, PayPal beside it as before), never a payment option, a handle or the proof form. The
+count is also 'error' at once when nothing still out can bring it (the store's load failed, or finished without it, and
+the read by id settled without it). A store whose load failed still reports the failure while its own re-load after its
+15 s pause is out, so the count can read 'error' then, though that re-load may still bring it.
+
+A guardian check's previous answer for the same viewer stands in while a new request's answer loads for one stretch only
+(`useWindowClosed`, src/hooks/use-wait-deadline.ts): from when it first stood in until the first of the new answer, a
+failure, or 6 s in all (the first try's own deadline). A Retry, a new try after a failure or a later request key gives
+it no more time, so once the stretch is over a check with no answer of its own is "Loading payment options…" and then
+the card, never the old answer (an unanswered check is never an answer); only a new answer has a stretch of its own. An
+unknown roster still counts as full. The 15 s re-ask while the answer is no is unchanged, and a re-ask of an answer
+already loaded has no deadline: its last answer stands, as on a failed refresh. So does an answer react-query still
+holds for the same key from an earlier visit within its gcTime (5 min): /games/A/pay to /games/B/pay and back to A with
+the route still mounted, or the page mounted again, the `none::` key used before the viewer's request read lands
+included. That answer is the query's own data, not a stand-in, so it is shown while its refetch is out, with no
+deadline, as on main. The deadline and the one-stretch rule cover a check with no answer of its own for the current key:
+"an unanswered check is never an answer" means an answer this key never had, not one it had on an earlier visit. The
+reads are not given up: an answer that comes after the deadline is used and the card moves on. Retry sends a new
+guardian request (react-query cancels and aborts the one still out first; without that, a refetch with nothing loaded
+would wait on the same request), reads the game's row by id again, and reads the hosted-games store again
+(`retryHostedGames`) while the store reports its load failed. That can be beside a full read still out: after a failure
+the store sends its own re-load once its 15 s pause has passed (on the next read of the store) and still reports the
+failure while that is out, so a Retry then sends a second full read beside it, as main's Retry does. Two full reads of
+the store can be out at once that way, and on an auth change while the first load is out, so the store drops an answer
+older than one it already applied, and only the newest read's failure says the load failed, and not once an earlier
+read has loaded the store.
+
+The store's order rule (hosted-games-store.ts, `readsSent`). Every read of the store, a full read or a read by id,
+takes its number from one counter when it is sent, and for each game the read sent later wins, whichever answers
+first: an answer never replaces what a read sent after it has already put in the cache. So:
+
+- A full read keeps the row of a game read by id only when that read by id was sent after the full read (as it keeps
+  a realtime change that arrived after it went out), also when it left the game out: an older full read never
+  replaces the count the read by id brought (10 of 10 back to 9 of 10).
+- A full read sent after a read by id replaces that row, or removes it when it left the game out, whichever of the two
+  answers first: a count the read by id brought from before a join (9 of 10 on a game now full) does not stand over
+  the channel's catch-up on each join, an auth event's reload or a Retry sent after it.
+- A read by id sent before a full read whose answer is already applied, or before another read by id whose row is
+  already in, keeps nothing: it answers what the cache holds for the game, or no game when the newer full read left it
+  out, and it does not bring the game back. A read by id sent after a full read wins over it when it answers, before or
+  after that full read. "Left it out, so no game" holds only for a row a full read can list (`hidden_at` null, the full
+  read's only filter; `fullReadCanList`): a full read never lists a hidden game, so its leaving one out says nothing
+  about it. A hidden game that its host or players open by id (the game page's lookup, the pay page's lookup and roster
+  count) is answered and kept as when no newer full read was applied, also over a hidden copy that a read by id sent
+  before it kept, unless the cache holds a copy that a full read sent after it listed (the game shown again): that
+  copy is answered. When a read by id sent after it brought the game's row and a full read sent after that one removed
+  it, the game is answered and nothing is kept, so its older count does not come back over that newer one. The
+  realtime and identity rules below still apply to it.
+- A read by id during which a realtime change deleted or hid the game answers no game, and puts nothing back into the
+  cache, the feed or this browser's saved copy. A realtime change applies as it arrives.
+- A read sent as one identity (a user id, or signed out) never applies after the identity changed: the store's auth
+  handler sees another user id (on any auth event whose session names one, not only a SIGNED_IN: supabase-js emits
+  only TOKEN_REFRESHED when `setSession` refreshes an expired token, as for a parked guardian session restored to
+  revoke it on sign-out or to switch back, and passes on another tab's TOKEN_REFRESHED also after this tab signed out),
+  a sign-out or a sign-in, or `resetPerUserClientState` runs (before a sign-out, on a switch into a managed child's
+  profile and back, after a handover). A read by id then answers no game and keeps nothing, a full read is dropped
+  (and does not count as the new identity's load, nor does its failure), and a delete that fails puts nothing back.
+  When the identity left was signed in, its games also leave the cache, the feed and the saved copy at once (games
+  hosted on this device that no account holds yet stay, as a full read keeps them) and the store reports loading until
+  the new identity's full read answers: no later write, in this tab or in another whose reset cleared the saved copy,
+  puts them back, and a failed new read leaves none of them. From signed out nothing is dropped, since those reads only
+  ever showed games anyone may list. The first auth event the store sees is not a change (supabase-js holds every
+  request until it has restored its session, so the reads before it went out as whoever it names), nor is a
+  USER_UPDATED for the same user, which reloads as before.
+- An event naming another user than the one the store has seen, after the first event it sees, does not say that this
+  tab holds that user's session, whether `trackIdentity` counts it (SIGNED_IN, USER_UPDATED) or not (TOKEN_REFRESHED,
+  PASSWORD_RECOVERY, MFA_CHALLENGE_VERIFIED, INITIAL_SESSION): auth-js passes another tab's events on without storing
+  them (that tab's SIGNED_IN, which auth-js emits on every page load and every time the tab becomes visible again, among
+  them), so an event that tab sent before this one signed out or switched arrives naming a session this tab no longer
+  holds. So on such an event the store does not take the event's user as the one it reads as. It forgets the previous
+  user's games and leaves the channel at once, as above, then reads the session this tab holds (auth-js's `getSession`,
+  which reads storage) before anything else goes out; the new identity's full read and the fresh channel's token read
+  wait until that read has answered, so both go out as that session (or a later one, whose own auth event the store then
+  sees as a change), and the store remembers that session's user, or signed out. Until the read answers, and for good
+  when it fails or answers an error, the store has seen no one: the next event naming any user, or a sign-out, is a
+  change, and it forgets what was read meanwhile. A read that answers after a later change of identity (or a reset) sets
+  nothing and lets nothing go. So after an event naming a session this tab does not hold, the store shows loading (when
+  a user was signed in) until its read as the session it holds answers, and that session's own next refresh or SIGNED_IN
+  is no change; after a sign-out, a sign-in as the user such an event named reloads and rejoins; and a later sign-in as
+  that user leaves none of the previous user's private games. A real sign-in, in this tab or in another one (the session
+  in storage is the same for every tab), is such an event too: the read answers that user, so the store reloads and
+  rejoins once, as that user, after the read has answered. A SIGNED_OUT, and a USER_UPDATED for the user seen, take the
+  path in the bullet above, as before. The first event the store sees is taken as it names, as before, but this tab's
+  own INITIAL_SESSION (auth-js reads it from storage) follows it, and when it names another user it is such an event: so
+  another tab's SIGNED_IN that arrives first, while auth-js is still restoring this tab's session at page load, is
+  corrected by it.
+- The realtime channel is joined as one identity too (owner decision 2026-11-29, PR #494). On every change of identity
+  above, the store leaves its `hosted_games` channel and opens a fresh one under a new topic (`hosted_games:all:2` and
+  on: supabase-js hands back a channel still in its list for a topic until the server acknowledges the leave). It joins
+  the fresh one only once its own read of the session's token (the signed-in user's access token, or the publishable key
+  when signed out: supabase-js's token callback for realtime) has answered and it has handed that token to the client;
+  after an event naming a user this tab may not hold, that token read goes out only once the read of the session this
+  tab holds has answered (above). It fails closed: while that read fails, or handing the token over throws, the channel
+  stays unjoined, because the client may still hold the previous identity's token (realtime-js keeps the token it holds
+  when its own read fails, and supabase-js's read after a sign-out is the same read); it reads again after 1 s, doubling
+  up to 30 s, for as long as the channel is the store's. So the join carries the token of the session supabase-js held
+  when the read answered (realtime-js rewrites an unsent join with any newer token), never one left over from the
+  identity before the change. A change or a status that arrives on a dropped channel is ignored, however late, including
+  a change the server sent under the previous token before the switch, or under a token supabase-js moved the old
+  channel to: user A's private game never reaches the cache, the feed or the saved copy after A signs out, nor does a
+  guardian's private game after a sign-out that revoked their parked session. The fresh channel's SUBSCRIBED catches up
+  with a full read as the new identity, at once even while the old channel's catch-up is still out (that one is dropped
+  when it answers). A token read that answers after a later change, or after the page unloads, joins nothing, and no
+  further read is tried for that channel; a page unloading, or a later change, while the read of the session this tab
+  holds is out leaves the fresh channel unjoined without reading a token for it. Before this the channel stayed joined
+  across identities and supabase-js moved it to the new token on the auth event, so a change the server sent under the
+  previous token just before that was applied like any other.
+- Not covered (low): realtime-js's heartbeat (every 25 s) also re-reads the session in storage and moves every joined
+  channel to that token. If another tab has meanwhile put a different user's session there and this tab has not yet
+  received that tab's auth event, the channel carries that session's token, and receives what it may see, until the
+  event arrives and the store rejoins. auth-js posts the event to the other tabs right after storing the session, so
+  the window is the gap between the two; the store's reads in that window go out as the stored session too (every
+  read in the app does). `org-store` and the root query cache use the same `trackIdentity` rule, which does not count
+  a TOKEN_REFRESHED naming another user. The tab that runs the sign-out and switch-back paths that emit one ends in a
+  page load, but auth-js passes that TOKEN_REFRESHED on to every other open tab, and those do not reload: there
+  `org-store` and the root query cache keep the signed-out identity, while the tab holds the guardian's session, until
+  that tab's next SIGNED_IN or SIGNED_OUT (no leak found: a SIGNED_OUT always counts, and a SIGNED_IN later, such as the
+  one auth-js emits when the tab becomes visible again, resets them).
+- Not covered (pre-existing, outside the hosted games store and not changed here): `org-store` and the root query cache
+  still take the user a SIGNED_IN or USER_UPDATED names as the identity seen (`trackIdentity`), also when it is another
+  tab's event, passed on without being stored, naming a session this tab does not hold. Holding B, such an event for A
+  makes them reload as B (every read goes out as the session in storage) while remembering A, so a real sign-in as A
+  afterwards is no change there: `org-store` keeps what it read as B, and the root query cache is not invalidated,
+  until their next counted change. This is the sequence review round 3 fixed for the hosted games store.
+
+**Late answers (2026-12-02, branch claude/pay-entry-late-answers).** The deadlines above say when the page shows its
+Retry, not when it stops listening. Every entry read now keeps its answer however late it comes, as the guardian checks,
+the roster count and the PayPal config already did:
+
+- The host's payment settings, the public join policy and the host's methods (`loadPayEntry`,
+  src/lib/pay-entry-reads.ts) are still read one after the other with 6 s each (`PAY_ENTRY_READ_DEADLINE_MS`). Past a
+  read's deadline the page shows "Couldn't reach the payment service." with Retry, as before, but the read goes on:
+  when it answers, the next one is sent, and when all have answered the card gives way to what they loaded. Before,
+  each read raced a 6 s timer and its answer was dropped, so a slow but working backend left the card up until Retry
+  was tapped. A failed read is still the card, and nothing more comes; a failed join-policy read is never "no approval
+  needed". Retry, another game, a change of host or viewer, or leaving the page drops the reads still out.
+- The payment terms (fee, deadline and accepted apps by name, for a viewer who cannot read the settings row) have no
+  deadline any more: they were dropped after 4 s, and now show whenever they come. Off the critical path as before:
+  never awaited, never a Retry, a failed read is no terms.
+- The viewer's own payments and join request (`readPastDeadline`) count as failed at 6 s, the "We couldn't check…"
+  card, as before; an answer that comes later is applied (unless a newer read already was) and marks the lookup ready,
+  as a later poll's answer already did. The removal read's late answer is used too, so a removed player's late "yes"
+  now shows the removed card; until it answers the page keeps what it had (not removed, on a first read), where a
+  timeout used to count as not removed.
+- The lookup of the game by id (`useGameLookup`, 8 s) renders "Game not found." at its timeout as before. A game the
+  read finds later usually reached the page already, since `readHostedGame` keeps the row in the hosted-games store
+  the page reads; the hook now also returns it, which covers a game the read answers without keeping (a hidden game
+  whose newer row a later full read removed).
+- The viewer's own writes (a proof sent, a PayPal capture, a change from the status timeline) read their payments
+  again with a send number (`readSubsAfterWrite`), so an older read still out, such as the lookup on load now that it
+  is kept past its deadline, or a poll, cannot answer after it and put back the list from before the write.
+
+No gate changes: every gate in this document decides on the same answers as before, and the page only stops dropping
+the ones that come late.
 
 **The viewer's flow state (round 4).** `holdsPlace` (useIsJoined), `paymentIn` (their submissions) and `approved`
 (their request) only ever lift a block (a unit test checks this over every join state, participation and guardian
@@ -196,8 +376,8 @@ the game page's own source and rule, which is that read (`useMyAge`). See sectio
 - Calls `game_payment_guardian_ready` through `useGamePaymentGuardianReady` (src/hooks/use-game-payment-guardian-ready.ts;
   react-query, keyed on the game, the viewer and the request's id/status/guardian stamp, so it asks again when the
   request changes; polls every 15s while the answer is false; keeps the previous answer for the same game and viewer
-  while re-asking, never another viewer's). The function exists in 20261111100000 and is granted to `authenticated`
-  only; it reads `auth.uid()`, so it answers for the caller.
+  while re-asking, never another viewer's, and for one stretch of at most 6 s: see "Bounded waits" in 5a). The function
+  exists in 20261111100000 and is granted to `authenticated` only; it reads `auth.uid()`, so it answers for the caller.
 - Order of the body: the block card (when `blockOutranksApproval`) → checking → check failed → "Waiting on host
   approval" → the block card (a lock the host's approval would lift, while the request is pending) → the usual
   loading / retry / empty / picker / proof. So a 13-15, a consent-locked account, a guardian block or a cancelled or
@@ -681,8 +861,8 @@ guardian rule unchanged, (e) a full game blocked on the pay page on branch claud
     follows the terms' fee too. After approval or any entitlement the viewer reads the row and the existing view
     appears unchanged. **Fails closed:** the terms are best effort and **off the critical path**: the function not
     there yet (the migration not applied) or an error is "no terms". The pay page starts the read beside the rest
-    and does not wait for it (it gives up after 4 s, and the page never shows "Loading payment options" because of
-    it); the game page's hook has no timeout and keeps showing today's view until, and unless, the read answers.
+    and does not wait for it (it has no deadline: the terms show when the read answers, however late, and the page
+    never shows "Loading payment options" or a Retry because of it); the game page's hook has no timeout and keeps showing today's view until, and unless, the read answers.
     The answer is kept per signed-in account and game (the user id is part of the key), dropped on sign-out, and
     never read for the game's own host. The pages show what they showed before (the game's price, no
     deadline, no apps), never a Retry for this read, never raw error text, never invented terms. The app works with
@@ -915,3 +1095,201 @@ Review round 1 (same branch, reviewer verdict "approve", three low findings, all
   (3461|07a451c6) equals a full replay with the file; a second run stopped on the ledger key.
 - App: `npx tsc --noEmit -p .` clean; `npx vitest run` (full) 465 files passed, 4949 passed, 22 skipped. E2E not run by
   the session that wrote it (shared stack, serial phase).
+
+### Bounded waits (branch claude/pay-checks-deadline, 2026-11-28)
+
+- App only, no database change. Unit tests: `src/hooks/use-game-payment-guardian-ready.test.tsx` (33: the deadline,
+  a late yes and a late no, Retry cancelling the held request and asking again with a new deadline, Retry after a
+  failure, react-query's own new try getting its own deadline, never another viewer's answer, the 15 s re-ask while
+  no, the clock per request key, and for both checks the same viewer's previous answer standing in for one stretch of
+  at most the deadline: never again on Retry, on a new try after a failure or for a later request key, however often
+  Retry is pressed; a new answer has a stretch of its own), `src/hooks/use-pay-roster-count.test.tsx` (19: the
+  deadline, the read of the game's row by id each wait sends, Retry reading the row again and the store only once its
+  load failed, Retry when the store loaded without the count, a late count, a count lost later after it came in time
+  or late), `src/hooks/use-wait-deadline.test.tsx` (8, `useWindowClosed` included),
+  `src/lib/hosted-games-store.retry.test.tsx` (6: two full reads out at once),
+  `src/lib/hosted-games-store.read-by-id.test.tsx` (8: `readHostedGame` past the saved copy, its count answering while
+  the full read is out and after a full read left the game out, the row kept over the answer of a full read sent before
+  it, also when that read left the game out, and given up to a full read sent after it),
+  `src/lib/hosted-games-store.realtime.test.tsx` (5 new: a read by id answering no game, and putting nothing back into
+  the cache, the feed or the saved copy, for a game hidden or deleted while it was out, the game page's lookup by id
+  likewise, that answer not counting as a read of the game, and a read sent after a hide still answering with its row),
+  `src/lib/hosted-games-store.send-order.test.tsx` (39; 27 of the send-order round: a full read sent after a read by id
+  replacing its row or removing it whichever answers first, as the channel's catch-up, an auth event's reload and a
+  Retry; a read by id sent before an applied full read keeping nothing and answering the newer row or no game; a read
+  by id sent after a full read still winning over it; two reads by id out at once; and a change of identity: a read by
+  id or a full read sent before it never applying, the signed-in user's games leaving the feed and the saved copy at
+  once, also before anything read the store, after another tab's reset and when the signed-out read fails, this
+  device's unclaimed games kept, reporting loading and loading at once also within the pause after a failure, nothing
+  dropped from signed out, the first auth event and a USER_UPDATED for the same user not a change,
+  `resetPerUserClientState` a change too, and a delete failing after a change putting nothing back; 12 of the
+  hidden-game round: a hidden game read by id, which no full read lists, answered and kept after a full read sent after
+  it left it out, as the game page's lookup, a game a full read can list still no game then, a newer read replacing the
+  hidden copy an older one kept, the copy a newer full read listed answered, an older read answering the game and
+  keeping nothing after a full read removed a newer read's row, its count answering while the first load is out, and
+  the realtime and identity rules holding for it),
+  `src/lib/game-participants-store.test.tsx` (one expectation changed: a game read by id while the first full load was
+  out keeps that read's count when the load answers), `src/lib/pay-entry-gate.deadlines.test.ts` (17: payEntryView and
+  payManualMethodsStep past each deadline, over every flow state, join state and in-flow case, and `rosterCountState`
+  over every store and read state) and `src/routes/pay-entry-deadlines.test.ts` (5, the page's wiring, read from the
+  source as pay-terms-wiring.test.ts does). `npx vitest run` (full): 528 files passed, 5699 passed, 22 skipped.
+  `npx tsc --noEmit -p .`, `npx vite build` and `npx vite build --mode development`: clean.
+- Mutation checks: 66 app-code mutants of the hooks, the gate, the store and the page's wiring, each failing a named
+  test, and 14 more of the store's by-id rules from the final review (a read by id never bringing back a game a change
+  removed while it was out, a full read keeping a row read by id after it went out), each failing a named test, and 39
+  more of the send-order round (the one send counter, a full read against a read by id either way round, two reads by
+  id, and every part of the change of identity), each failing a named test, and 20 more of the hidden-game round
+  (`fullReadCanList`, when a newer full read counts for a hidden row, its answer with no copy in the cache, the
+  realtime, order and identity checks, its send number and its read-by-id mark), each failing a named test; one more
+  (`=== null` for `== null` in `fullReadCanList`) changes nothing for a database row, which always carries `hidden_at`.
+- E2E on the local stack (probe specs kept out of the repo; every read the screen waits on mocked but auth, only the
+  held one never answered, realtime blocked): with `game_payment_guardian_ready` held, the "We couldn't check…" card
+  came 6.0 s after the loading card (5.94 s after the request), with Retry and no payment option, handle or proof form
+  ever drawn; after the hold was lifted, Retry aborted the held request, sent a new one and reached the payment options
+  in 79 ms. Left held, a late answer (8.2 s) moved the card on in 25 ms with no second request. The manual-claim check
+  held: the manual-methods Retry card at 6.0 s, PayPal beside it; Retry reached the methods. The roster count's reads
+  held (the game from this browser's saved copy, so no lookup of the game itself; the store's full read and the
+  count's read by id both held): the Retry card at 6.0 s; Retry read the row by id again, sent no second full read, and
+  reached the payment options in 52 ms; a late full read moved the card on. The full read held but the row answered:
+  the payment options 1.7 s after the reload, the card never drawn. A guardian approval withdrawn while on the page
+  (the request's stamp cleared) with the new check held, for each check: the old yes stood in for 6.0 s, then the card;
+  two Retry presses each drew no payment option, handle or proof form, and the card again about 6.05 s after the
+  press; with the hold lifted, Retry reached the payment options. Negative controls: origin/main stays on "Loading
+  payment options…" 15 s after the loading card, no Retry card, for all three holds; d7dbc50 (before review round 1)
+  drew the payment buttons again 43-136 ms after each Retry press, showed the Retry card at 6.0 s with only the full
+  read slow though the row would have answered, and on Retry sent a second full read and no read by id. All 25
+  `e2e/*pay*.spec.ts` files on the new code: 58 passed, and invite-deeplink-to-pay, the run's first test, timed out on
+  the game page's cold "Loading…" before any pay-page code ran; it passed 3 of 3 on a re-run.
+- The realtime channel follows the identity (owner decision 2026-11-29, closing the gap "Not covered" listed here
+  before; section 5a). App only. `src/lib/hosted-games-store.rejoin.test.tsx` (18 in the first commit, 28 after the
+  review round below, 41 after the second, 51 after the third): for a sign-out, a switch of account and
+  `resetPerUserClientState`, an UPDATE to user A's private game arriving on the old channel after the change never
+  reaches the cache, the feed or `openrun.hostedGames.v1`, and the fresh channel works for the new identity; signing out
+  (the reset, then the sign-out) leaves one channel, joined with the publishable key; the join waits until the client
+  carries the new session's token, also when a token read the client starts meanwhile would leave the old one, when a
+  read answers after a later change (nothing handed over) or fails (the first commit still joined; since the review
+  round below it does not); no channel leaks across repeated switches; the page unloading while a join waits leaves it
+  unjoined; the fresh channel's catch-up goes out at once beside the old one's, and the old one answering late leaves
+  the new one's catch-ups one at a time; no channel before anything read the store; a first channel opened after a
+  sign-out waits for the token too; the channel kept when the identity did not change. Against the branch head before
+  this change, 15 of the first 17 fail. `e2e/helpers/realtime-game-row.ts` delivers a pushed change to the store's
+  newest channel only.
+- Mutation checks for it: 28 app-code mutants of the store's channel handling (`openChannel`, `dropChannel`,
+  `rejoinChannel`, `joinAsCurrentSession`, `channelTopic`, `ensureRealtime`, the identity checks on changes, statuses
+  and the catch-up, `startNewIdentity`), run in a copy of the tree; 27 fail a named test. The one left declares
+  `joinedAs` with `let` instead of `const`, which changes nothing at run time.
+- Review round on 703bbcc91 (the realtime rejoin). Fixed: (1, medium) an auth event naming another user that
+  `trackIdentity` does not count (TOKEN_REFRESHED from `setSession` with an expired token, as when sign-out revokes a
+  parked guardian session or a guardian switches back; another tab's TOKEN_REFRESHED arriving after this tab signed
+  out; PASSWORD_RECOVERY) left the channel joined while supabase-js moved it to that user's token, so that user's
+  private games reached the signed-out cache and the saved copy. The store's auth handler now counts any event whose
+  session names another user than the one seen as a change of identity (forgetting the previous user's games when
+  one was signed in, and rejoining). (2, low) a failed read of the session's token joined the fresh channel with the
+  token the client held, which after a sign-out could still be the previous user's: the join now fails closed and
+  reads again (1 s, doubling to 30 s) while the channel is the store's. Recorded: the heartbeat gap and the other
+  `trackIdentity` users ("Not covered" in 5a); the test double's header now says where it differs from realtime-js
+  (the join's token is recorded at subscribe, removal comes a microtask later), neither of which the store relies on;
+  the `e2e/helpers/realtime-game-row.ts` selector (newest `hosted_games:all(:N)` channel) is run by no spec that
+  changes identity on the page, the one caller signs in before the page loads. The first commit's message counted 7
+  hosted-games-store test files; there are 6.
+- Tests for it, in the same file: from signed out, a TOKEN_REFRESHED for a guardian drops the channel, the guardian's
+  change on the old channel never lands, and the sign-out after it forgets the guardian's games also when the
+  signed-out read fails; a TOKEN_REFRESHED, PASSWORD_RECOVERY or MFA_CHALLENGE_VERIFIED for another user forgets
+  user A's games and joins a fresh channel with that user's token (handed to the client also where supabase-js did not
+  move it); another tab's TOKEN_REFRESHED for A after this tab signed out lands nothing and the fresh channel joins
+  with the publishable key; the join stays unjoined while the token read fails (also when supabase-js's own read
+  failed and the client still holds A's token) or handing the token over throws, and joins once a later read answers;
+  reads wait 1, 2, 4, 8, 16 s, then 30 s; no further read once the page unloads or a later change drops the channel; a
+  client with no token callback joins with the token it holds and is handed none; and the first events (nothing seen)
+  and same-user events keep the channel and send no extra load. Against 703bbcc91's store, 10 of the 28 fail (the
+  no-callback test pins a branch that commit already had right). The store against the real supabase-js, realtime-js
+  and auth-js 2.116 (fake WebSocket and fetch, a probe kept out of the repo): the app's `signOut()` as a child with an
+  expired parked guardian session ends with the cache and saved copy holding only the public game; from signed out,
+  `setSession` with an expired guardian session then a sign-out leaves none of the guardian's games, with the
+  signed-out read failing or answering; a late TOKEN_REFRESHED for A after a sign-out joins the fresh channel with the
+  publishable key and A's change lands nowhere; with the session read failing during a sign-out the fresh channel
+  never joins (it joined as A before).
+- Mutation checks for it: 25 app-code mutants (the new auth-handler rule and each of its guards, the fail-closed join:
+  its checks before and after the read, the retry, its timing and cap, the token hand-over; and the earlier channel
+  mutants touching the join), run in a copy of the tree against the 6 hosted-games-store test files and
+  game-participants-store; 24 fail a named test. The one left reads `supabase.realtime.accessToken` without `?.`,
+  which changes nothing with supabase-js (it always has a realtime client); it only keeps test doubles that have no
+  realtime client joining after a change.
+- Review round 2 (on ef7ef4037). Fixed, for the events `trackIdentity` does not count only (review round 3 below
+  extends it to SIGNED_IN and USER_UPDATED): (1, medium) the first round's rule took the event's user as the identity
+  seen, also when this tab does not hold that session (another tab's TOKEN_REFRESHED, which auth-js passes on without
+  storing it, arriving after this tab signed out or switched). A later real change to that user was then no change:
+  after a sign-out and such an event for A, a sign-in as A neither reloaded nor rejoined; holding B, such an event for
+  A and then a sign-in as A kept B's private game in the cache, the feed and the saved copy, with the channel still
+  joined as B; and holding B, B's own next TOKEN_REFRESHED counted as another change. The store now reads the session
+  this tab holds before the new identity's full read and token read go out, and remembers that session's user; until
+  that read answers, and for good if it fails, it has seen no one (section 5a). It still forgets the previous user's
+  games and leaves the channel at once on such an event, since supabase-js has moved the channel to the event's token,
+  so on an event this tab does not hold it shows loading until its read as the session it holds answers. (2, low) the
+  "Not covered" sentence on `org-store` and the root query cache said the sign-out and switch-back paths that emit a
+  TOKEN_REFRESHED naming another user end in a full page load; only the tab that runs them does, and other open tabs
+  keep the signed-out identity there until their next SIGNED_IN or SIGNED_OUT (reworded in 5a).
+- Tests for it, in the same file (the test double's auth client now has `getSession`, answering the session in storage
+  as it stood when the read was made): after a sign-out, another tab's TOKEN_REFRESHED for A that this tab does not
+  hold, then a sign-in as A, reloads and rejoins as A; holding B, such an event for A rejoins and reloads as B, and B's
+  own next refresh changes nothing; holding B, such an event and then a sign-in as A leaves none of B's games in the
+  cache, the feed or the saved copy; the new identity's full read (also on a Retry) and the fresh channel's token read
+  wait for the read of the session, which goes out first; the page unloading while it is out leaves the channel
+  unjoined and reads no token; a second such event while the first read is out waits for its own read; a first
+  channel opened while it is out waits too; when the read fails or answers an error, the store still reads and joins,
+  a sign-in (also back as A) forgets what was read, and the next event naming the held user is a change; a read that
+  answers after a later change, or after a reset, sets nothing and lets nothing go. Against ef7ef4037's store, all 13
+  new tests fail and the 28 earlier ones pass. The store against the real supabase-js, realtime-js and auth-js 2.116
+  (fake WebSocket and fetch, a probe kept out of the repo, the event passed on as auth-js's BroadcastChannel handler
+  does): after a sign-out and such an event for A, `setSession` as A joins a fresh channel as A and loads A's private
+  game (ef7ef4037: no join and no load); holding B, such an event for A joins as B, and B's `refreshSession` then joins
+  nothing (ef7ef4037: one more join); holding B, such an event and then `setSession` as A with A's read failing leaves
+  none of B's games (ef7ef4037: B's private game in the cache and the saved copy, the channel still joined as B). The
+  earlier probe scenarios (the app's `signOut()` as a child with an expired parked guardian session, `setSession` with
+  an expired guardian session then a sign-out, a late TOKEN_REFRESHED after a sign-out, a failing session read during
+  a sign-out, a switch of account, two switches while a token read is slow) still leave no other user's games.
+- Mutation checks for it: 20 app-code mutants of the new code (taking the event's user, on the read's answer or on its
+  failure; taking signed out or the user seen before on a failure; ignoring an error answer; the identity checks on
+  the read's answer and before the full read goes; the waits in the full read and the join, and the channel check
+  after the join's wait; setting, clearing and resetting the wait; the held path's conditions and what it forgets),
+  run in a copy of the tree against the 6 hosted-games-store test files and game-participants-store; all 20 fail a
+  named test.
+- Review round 3 (on 947186341). Fixed: (1, medium) round 2 read the session this tab holds only for an event naming
+  another user that `trackIdentity` does not count. A SIGNED_IN or USER_UPDATED naming another user still set the
+  identity seen to that user, also when it was another tab's event, which auth-js passes on without storing it (every
+  other tab sends SIGNED_IN on each page load and each time it becomes visible again), so the same two failures
+  happened through the more common event: holding B, such an event for A and then a real sign-in as A kept B's private
+  game in the cache, the feed and `openrun.hostedGames.v1`, with no reload and the channel joined as B moved to A's
+  token; after a sign-out, such an event for A and then a sign-in as A neither reloaded nor rejoined; and holding B,
+  B's own next SIGNED_IN after one counted as another change. This was there at ef7ef4037 too. Now every event naming
+  another user than the one seen, after the first event, takes the held-session path (section 5a); a SIGNED_OUT, and a
+  USER_UPDATED for the user seen, are handled as before. A legitimate sign-in reads that user, so it reloads and
+  rejoins once, after that read. Recorded under "Not covered" in 5a: `org-store` and the root query cache keep the
+  `trackIdentity` rule, so the same sequence leaves what they read as B there (pre-existing, not changed here).
+- Tests for it, in the same file (10 new; 6 earlier ones now let a sign-in's read of the session answer before they
+  look, where they held the session reads or counted token or full reads right after the event, and they still pass
+  against 947186341's store): holding B, another tab's SIGNED_IN or USER_UPDATED for A rejoins and reloads as B, and a
+  sign-in as A then leaves none of B's games in the cache, the feed or the saved copy and rejoins as A; after a
+  sign-out, such an event for A and then a sign-in as A reloads and rejoins as A; holding B, B's own SIGNED_IN after
+  such an event changes nothing; while the store does not know whose session it holds (a failed read), another tab's
+  SIGNED_IN for A is read as the session too; a sign-in as A while such an event's read is out is a change with its own
+  read, and the older read's answer sets nothing; a sign-in's full read and fresh channel wait for the read of the
+  session; another tab's SIGNED_IN seen first is corrected by this tab's INITIAL_SESSION (this one also passes against
+  947186341's store: it pins the sentence in 5a). `src/lib/hosted-games-store.send-order.test.tsx`'s test double now has
+  `getSession` too. Against 947186341's store 9 of the 10 new tests fail and the other 115 in the 6 hosted-games-store
+  files and game-participants-store pass; the same 9 fail against ef7ef4037's store. The store against the real
+  supabase-js, realtime-js and auth-js 2.116 (fake WebSocket and fetch, a probe kept out of the repo, the event passed
+  on as auth-js's BroadcastChannel handler does), for SIGNED_IN and for USER_UPDATED: holding B, such an event for A and
+  then `setSession` as A leaves A's game and the public one in the cache and the saved copy, joins one fresh channel as
+  A, sends both reads as A, and B's change lands nowhere (947186341: B's private game in the cache and the saved copy,
+  no join, no read, the channel joined as B moved to A's token); after a sign-out, such an event and then `setSession`
+  as A joins as A and loads A's game (947186341: no join, no load); holding B, another tab's SIGNED_IN for B after such
+  an event joins nothing and reads nothing (947186341: one more join and reload). A sign-in in this tab, one in another
+  tab (the session in storage changed, then its SIGNED_IN), and one from signed out each join one fresh channel as the
+  new user and read as that user, as at 947186341. The round-2 probe scenarios still leave no other user's games.
+- Mutation checks for it: 11 app-code mutants of the change (the round-2 condition back; USER_UPDATED, or SIGNED_IN,
+  left out of the held path; the held path also for the user seen; for a counted event, from signed out or while not
+  knowing whose session it holds, the event's user taken; the read's answer ignored for the event's user; no wait for
+  the read; nothing forgotten; the event's user taken until the read answers; a USER_UPDATED for the user seen sent the
+  held path), run in a copy of the tree against the 6 hosted-games-store test files and game-participants-store; all
+  11 fail a named test.

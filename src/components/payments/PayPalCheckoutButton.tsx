@@ -2,30 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { createGamePayPalOrder, captureGamePayPalOrder } from "@/lib/paypal.functions";
 import { CHECKOUT_UNCONFIRMED_MESSAGE, paymentPolicyMessageOf } from "@/lib/payments-policy";
-
-declare global {
-  interface Window {
-    paypal?: any;
-  }
-}
-
-let sdkPromise: Promise<void> | null = null;
-function loadSdk(clientId: string, merchantId: string): Promise<void> {
-  if (window.paypal?.Buttons) return Promise.resolve();
-  if (!sdkPromise) {
-    sdkPromise = new Promise((resolve, reject) => {
-      const s = document.createElement("script");
-      s.src = `https://www.paypal.com/sdk/js?client-id=${encodeURIComponent(clientId)}&currency=USD&intent=capture&merchant-id=${encodeURIComponent(merchantId)}&enable-funding=card,venmo&components=buttons`;
-      s.onload = () => resolve();
-      s.onerror = () => {
-        sdkPromise = null;
-        reject(new Error("PayPal failed to load."));
-      };
-      document.head.appendChild(s);
-    });
-  }
-  return sdkPromise;
-}
+import { loadPayPalSdk, type PayPalButtons } from "@/lib/paypal-sdk";
 
 /**
  * Renders PayPal's own checkout button. Money goes straight to the host's
@@ -44,55 +21,64 @@ export function PayPalCheckoutButton(props: {
 
   useEffect(() => {
     let cancelled = false;
+    let buttons: PayPalButtons | null = null;
     // Why the server refused to start a checkout (say, a guardian has to approve the game first). PayPal reports a
     // failed createOrder only through onError, with its own generic error.
     let startRefusal: string | null = null;
-    loadSdk(props.clientId, props.merchantId)
-      .then(() => {
-        if (cancelled || !ref.current || !window.paypal) return;
+    // The SDK loaded for this game's host: PayPal refuses an order whose payee is not the merchant its SDK was loaded
+    // for, and the next pay page can be another host's (paypal-sdk).
+    loadPayPalSdk(props.clientId, props.merchantId)
+      .then((paypal) => {
+        if (cancelled || !ref.current) return;
         ref.current.innerHTML = "";
-        window.paypal
-          .Buttons({
-            style: { layout: "vertical", shape: "pill", label: "pay" },
-            createOrder: async () => {
-              startRefusal = null;
-              try {
-                const { orderId } = await createGamePayPalOrder({ data: { gameId: props.gameId } });
-                return orderId;
-              } catch (e) {
-                startRefusal = paymentPolicyMessageOf(e);
-                throw e;
-              }
-            },
-            onApprove: async (data: { orderID: string }) => {
-              try {
-                const res = await captureGamePayPalOrder({ data: { orderId: data.orderID } });
-                // "You're in" only when the server says the player is on the roster; null means it could not tell.
-                toast.success(
-                  res.rostered === true
-                    ? "Payment confirmed — you're in!"
-                    : res.rostered === false
-                      ? "Payment confirmed. The host will confirm your spot on the roster."
-                      : "Payment confirmed. Check the game page for your spot on the roster.",
-                );
-                props.onPaid();
-              } catch (e) {
-                // Only messages written for the player; never PayPal's own error text.
-                toast.error(paymentPolicyMessageOf(e) ?? CHECKOUT_UNCONFIRMED_MESSAGE);
-              }
-            },
-            onError: (err: unknown) => {
-              console.error("[paypal] button error", err);
-              toast.error(startRefusal ?? "PayPal checkout hit a problem. Try another method.");
-              startRefusal = null;
-            },
-          })
-          .render(ref.current);
+        buttons = paypal.Buttons({
+          style: { layout: "vertical", shape: "pill", label: "pay" },
+          createOrder: async () => {
+            startRefusal = null;
+            try {
+              const { orderId } = await createGamePayPalOrder({ data: { gameId: props.gameId } });
+              return orderId;
+            } catch (e) {
+              startRefusal = paymentPolicyMessageOf(e);
+              throw e;
+            }
+          },
+          onApprove: async (data: { orderID: string }) => {
+            try {
+              const res = await captureGamePayPalOrder({ data: { orderId: data.orderID } });
+              // "You're in" only when the server says the player is on the roster; null means it could not tell.
+              toast.success(
+                res.rostered === true
+                  ? "Payment confirmed — you're in!"
+                  : res.rostered === false
+                    ? "Payment confirmed. The host will confirm your spot on the roster."
+                    : "Payment confirmed. Check the game page for your spot on the roster.",
+              );
+              props.onPaid();
+            } catch (e) {
+              // Only messages written for the player; never PayPal's own error text.
+              toast.error(paymentPolicyMessageOf(e) ?? CHECKOUT_UNCONFIRMED_MESSAGE);
+            }
+          },
+          onError: (err: unknown) => {
+            console.error("[paypal] button error", err);
+            toast.error(startRefusal ?? "PayPal checkout hit a problem. Try another method.");
+            startRefusal = null;
+          },
+        });
+        buttons.render(ref.current).catch((e: unknown) => {
+          // Buttons closed before they were drawn (the player left) need nothing.
+          if (!cancelled) console.error("[paypal] buttons failed to render", e);
+        });
         setReady(true);
       })
-      .catch(() => setFailed(true));
+      .catch(() => {
+        if (!cancelled) setFailed(true);
+      });
     return () => {
       cancelled = true;
+      // What PayPal's own React buttons do when they leave the page.
+      buttons?.close?.()?.catch(() => {});
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [props.gameId, props.clientId, props.merchantId]);

@@ -66,6 +66,13 @@ function toParticipant(row: Row, profile: ProfileRow | undefined): LiveParticipa
 }
 
 /**
+ * How long a failed roster read waits before it is sent once more. A degraded server can fail the first read of a
+ * page; without a second one the roster stayed empty until the change stream's SUBSCRIBED reload, which a slow server
+ * can take many seconds to send.
+ */
+export const ROSTER_RETRY_MS = 1500;
+
+/**
  * Live participant list for a single game. Fetches confirmed players from
  * `game_participants`, enriches them with `profiles`, and subscribes to
  * INSERT/DELETE events (any user, any device) so the roster updates in
@@ -94,15 +101,26 @@ export function useLiveParticipants(gameId: string | undefined): {
     let loadsSent = 0;
     let newestLoadApplied = 0;
 
-    const load = async () => {
-      const loadNo = ++loadsSent;
-      const { data, error } = await supabase
+    const read = () =>
+      supabase
         .from("game_participants")
         .select("user_id, created_at, position, attended")
         .eq("game_id", gameId)
         .order("created_at", { ascending: true });
 
+    const load = async () => {
+      const loadNo = ++loadsSent;
+      let { data, error } = await read();
+
       if (cancelled) return;
+      if (error) {
+        // Read once more after a moment, keeping this load's number. A newer load sent meanwhile reads for itself,
+        // and sets loading when it answers, so this one leaves everything to it.
+        await new Promise((resolve) => setTimeout(resolve, ROSTER_RETRY_MS));
+        if (cancelled || loadNo !== loadsSent) return;
+        ({ data, error } = await read());
+        if (cancelled) return;
+      }
       if (error) {
         setLoading(false);
         return;

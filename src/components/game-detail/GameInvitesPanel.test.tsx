@@ -6,7 +6,8 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 /**
  * WP 2.1: the host's invitations on the game page. The invited list with answers and Withdraw; "Invite nearby" lists the
  * players available near the game, with those already invited or on the roster greyed out, and invites the picked ones in
- * one call with an optional note.
+ * one call with an optional note. The players removed from the game are listed below, and their Invite buttons wait for
+ * the invitations to be read: while they load or after a failed read, no button.
  */
 const env = vi.hoisted(() => ({
   invites: [] as Record<string, unknown>[],
@@ -18,18 +19,34 @@ const env = vi.hoisted(() => ({
   regulars: [] as Record<string, unknown>[],
   groups: [] as { id: string; name: string; memberIds: string[] }[],
   deleteGroup: vi.fn(),
+  removals: [] as { user_id: string; removed_at: string }[],
+  inviteOne: vi.fn(),
+  invitesRead: "ok" as "ok" | "loading" | "fail",
 }));
 
 vi.mock("sonner", () => ({ toast: env.toast }));
 vi.mock("@/lib/game-invites", () => ({
-  listGameInvitesForGame: async () => env.invites,
+  listGameInvitesForGame: () =>
+    env.invitesRead === "loading"
+      ? new Promise(() => {})
+      : env.invitesRead === "fail"
+        ? Promise.reject(new Error("invites read failed"))
+        : Promise.resolve(env.invites),
   inviteeNames: async (ids: string[]) =>
     Object.fromEntries(ids.map((id) => [id, id === "u1" ? "Ana" : id === "u2" ? "Ben" : "Player"])),
+  // The removed list's names: only the profiles the host can read.
+  readableProfileNames: async (ids: string[]) =>
+    Object.fromEntries(
+      ids.flatMap((id) => (id === "u1" ? [[id, "Ana"]] : id === "u2" ? [[id, "Ben"]] : [])),
+    ),
   invitePlayersToGame: env.bulk,
   cancelGameInvite: env.cancel,
   gameInviteErrorMessage: () => "nope",
   listRegularPlayers: async () => env.regulars,
+  listGameRemovals: async () => env.removals,
+  inviteToGame: env.inviteOne,
 }));
+vi.mock("@/lib/moderation", () => ({ fetchBlockedUsers: async () => [] }));
 vi.mock("@/lib/host-groups", () => ({
   GROUP_NAME_MAX: 60,
   groupNameError: () => null,
@@ -80,11 +97,14 @@ const person = (user: string, name: string, mi: number) => ({
 
 function show(g = game(), rosterIds: string[] = []) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  return render(
-    <QueryClientProvider client={qc}>
-      <GameInvitesPanel game={g} hostId="host" rosterIds={rosterIds} />
-    </QueryClientProvider>,
-  );
+  return {
+    qc,
+    ...render(
+      <QueryClientProvider client={qc}>
+        <GameInvitesPanel game={g} hostId="host" rosterIds={rosterIds} />
+      </QueryClientProvider>,
+    ),
+  };
 }
 
 beforeEach(() => {
@@ -98,6 +118,9 @@ beforeEach(() => {
   env.regulars = [];
   env.groups = [];
   env.deleteGroup.mockReset();
+  env.removals = [];
+  env.inviteOne.mockReset();
+  env.invitesRead = "ok";
 });
 afterEach(() => cleanup());
 
@@ -168,6 +191,60 @@ describe("GameInvitesPanel", () => {
     expect(
       (screen.getByRole("button", { name: /Invite nearby/ }) as HTMLButtonElement).disabled,
     ).toBe(true);
+  });
+
+  it("lists the players removed from this game, even without a mapped place, and invites one back", async () => {
+    env.removals = [{ user_id: "u2", removed_at: "2026-11-28T18:00:00Z" }];
+    env.inviteOne.mockResolvedValue("inv-9");
+    show(game({ lat: null, lng: null }));
+    const list = await screen.findByRole("list", { name: "Removed from this game" });
+    fireEvent.click(within(list).getByRole("button", { name: "Invite Ben back" }));
+    await waitFor(() => expect(env.inviteOne).toHaveBeenCalledWith("g1", "u2"));
+  });
+
+  it("while the invitations load, a removed player is listed with no Invite button", async () => {
+    env.invitesRead = "loading";
+    env.removals = [{ user_id: "u2", removed_at: "2026-11-28T18:00:00Z" }];
+    show();
+    const list = await screen.findByRole("list", { name: "Removed from this game" });
+    expect(within(list).getByText("Ben")).toBeTruthy();
+    expect(within(list).queryAllByRole("button")).toHaveLength(0);
+  });
+
+  it("when the invitations cannot be read, a removed player gets no Invite button", async () => {
+    // A pending invitation or a decline this week may be among them, and the server would refuse the Invite.
+    env.invitesRead = "fail";
+    env.removals = [{ user_id: "u2", removed_at: "2026-11-28T18:00:00Z" }];
+    show();
+    const list = await screen.findByRole("list", { name: "Removed from this game" });
+    expect(within(list).getByText("Ben")).toBeTruthy();
+    // Give the failed read time to settle; the button must not appear after it either.
+    await waitFor(() => expect(screen.getByText("No one invited yet.")).toBeTruthy());
+    await new Promise((r) => setTimeout(r, 20));
+    expect(within(list).queryAllByRole("button")).toHaveLength(0);
+  });
+
+  it("when a later read of the invitations fails, the Invite button goes away", async () => {
+    // react-query keeps the last invitations after a failed refetch and marks the query failed: the kept list may miss
+    // an invitation sent or declined since, so the button waits for a good read again.
+    env.removals = [{ user_id: "u2", removed_at: "2026-11-28T18:00:00Z" }];
+    const { qc } = show();
+    const list = await screen.findByRole("list", { name: "Removed from this game" });
+    expect(await within(list).findByRole("button", { name: "Invite Ben back" })).toBeTruthy();
+    env.invitesRead = "fail";
+    await qc.invalidateQueries({ queryKey: ["game-invites", "g1"] });
+    await waitFor(() => expect(qc.getQueryState(["game-invites", "g1"])?.status).toBe("error"));
+    // The earlier list is still held, so a gate on the data alone would keep the button.
+    expect(qc.getQueryData(["game-invites", "g1"])).toBeTruthy();
+    await waitFor(() => expect(within(list).queryAllByRole("button")).toHaveLength(0));
+    expect(within(list).getByText("Ben")).toBeTruthy();
+  });
+
+  it("no removed section when the host removed no one", async () => {
+    env.invites = [inv("i1", "u1", "pending")];
+    show();
+    await screen.findByText("1 waiting");
+    expect(screen.queryByText("Removed from this game")).toBeNull();
   });
 
   it("nothing for a game that has started", () => {

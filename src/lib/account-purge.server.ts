@@ -65,6 +65,7 @@ async function assertNoManagedChildren(userId: string): Promise<void> {
  *     (so anything not cascaded is anonymized rather than left identifiable).
  *  2. Remove uploaded media from storage — files are not covered by cascades.
  *  3. Delete the auth user, which cascades the user's own rows.
+ *  4. Only then, the account's own join requests (see below).
  *
  * `profile_birthdays` is deliberately not deleted here: while the auth user
  * still exists `guard_birthday_immutability` refuses the delete with
@@ -145,4 +146,14 @@ export async function purgeUserAccount(userId: string): Promise<void> {
   // 3. Delete the auth user (cascades the user's remaining rows).
   const { error } = await supabaseAdmin.auth.admin.deleteUser(userId);
   if (error) throw new Error(error.message);
+
+  // 4. The account's own join requests, only once the account is gone: a refused
+  // or failed delete above leaves a live account with its places, asks and the
+  // host's decisions as they were. Left behind, an approved one holds a paid
+  // game's place and the host still sees it, with no one to remove. Migration
+  // 20261206100000 makes step 3 delete them (foreign key, cascade), so there
+  // this finds none; it clears them on a database the migration has not reached.
+  // Not checked: the account is already deleted, so a failure here must not
+  // report the deletion as failed. The host's and guardian's notices stay.
+  await supabaseAdmin.from("join_requests").delete().eq("player_id", userId);
 }

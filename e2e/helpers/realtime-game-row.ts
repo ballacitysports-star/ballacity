@@ -107,8 +107,14 @@ export async function serveHostedGame(
 /**
  * Deliver the `hosted_games` UPDATE the database would broadcast for `row`
  * (the game_participants_sync_count trigger rewrites `joined` on every join
- * and leave) to the app-wide `hosted_games:all` channel, the way supabase-js
- * hands a live frame to its listeners. Returns how many listeners ran.
+ * and leave) to the app-wide hosted_games channel, the way supabase-js hands a
+ * live frame to its listeners. Returns how many listeners ran.
+ *
+ * The store's channel is `hosted_games:all`, or `hosted_games:all:N` once a
+ * change of identity in this page has dropped it and joined a fresh one
+ * (channelTopic in src/lib/hosted-games-store.ts). Only the newest is the
+ * store's: a dropped one can still be in the client's list until the server
+ * acknowledges its leave, and the store ignores what arrives on it.
  */
 export async function pushHostedGameUpdate(
   page: Page,
@@ -126,15 +132,17 @@ export async function pushHostedGameUpdate(
       errors: null,
     };
     let count = 0;
-    for (const ch of mod.supabase.getChannels() as Array<{
-      topic?: string;
-      bindings?: Record<string, Array<{ callback: (p: unknown) => void }>>;
-    }>) {
-      if (!ch.topic?.endsWith("hosted_games:all")) continue;
-      for (const b of ch.bindings?.postgres_changes ?? []) {
-        b.callback(payload);
-        count += 1;
-      }
+    const store = (
+      mod.supabase.getChannels() as Array<{
+        topic?: string;
+        bindings?: Record<string, Array<{ callback: (p: unknown) => void }>>;
+      }>
+    )
+      .filter((ch) => /hosted_games:all(:\d+)?$/.test(ch.topic ?? ""))
+      .at(-1);
+    for (const b of store?.bindings?.postgres_changes ?? []) {
+      b.callback(payload);
+      count += 1;
     }
     return count;
   }, row);

@@ -29,7 +29,7 @@ vi.mock("@/integrations/supabase/client", () => ({
   },
 }));
 
-import { liveChannel, onLive } from "./realtime-channel";
+import { liveChannel, liveChannelOptions, onLive } from "./realtime-channel";
 
 beforeEach(() => {
   mocks.opened.length = 0;
@@ -77,6 +77,18 @@ describe("liveChannel", () => {
     const handler = mocks.subscribed[0] as (status: string) => void;
     handler("SUBSCRIBED");
     expect(reload).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("liveChannelOptions", () => {
+  it("is what liveChannel opens with, for a channel opened through another client", () => {
+    const opts = { config: { presence: { key: "u1" } } };
+    liveChannel("x", opts);
+    expect(liveChannelOptions(opts)).toStrictEqual(mocks.opened[0].options);
+    expect(liveChannelOptions()).toStrictEqual({
+      config: { postgres_changes_options: { wait: true } },
+    });
+    expect(opts).toStrictEqual({ config: { presence: { key: "u1" } } });
   });
 });
 

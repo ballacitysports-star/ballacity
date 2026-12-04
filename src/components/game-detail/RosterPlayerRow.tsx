@@ -1,4 +1,5 @@
 import { Link, useNavigate } from "@tanstack/react-router";
+import { useQueryClient } from "@tanstack/react-query";
 import { describeMessagingError } from "@/lib/minor-messaging";
 import {
   CANCELLED_CLAIM_REVIEW_MESSAGE,
@@ -27,11 +28,13 @@ import { reviewPaymentAction } from "@/lib/payments.functions";
 import { PAID_NOT_PLACED_MESSAGE } from "@/lib/payments-policy";
 import { playAttentionPing } from "@/lib/attention-ping";
 import { formatHoldRemaining, holdExpiresAt, useNow } from "@/lib/payment-hold";
+import { claimLocalWrite, claimNewestRead, newReadOrder } from "@/lib/read-order";
 import { getOrCreateDirectConversation } from "@/lib/messages";
 import { createNotification } from "@/lib/notifications";
 import { supabase } from "@/integrations/supabase/client";
 import { fetchProfileNameBits, withManagedProfileNames } from "@/lib/managed-profile-names";
 import { blockPlayer } from "@/components/game-detail/game-player-actions";
+import { invalidateGameRemovals } from "@/lib/game-removals-query";
 import { errorText, paymentSubmissionErrorMessage, userErrorMessage } from "@/lib/user-error";
 
 /** The sentences reviewPaymentAction words itself for a host; shown as they are (WP 4.0). */
@@ -72,6 +75,7 @@ export function RosterPlayerRow({
   gameStartsAt: string;
   onOptimistic: (reqId: string, status: "approved" | "rejected") => () => void;
 }) {
+  const qc = useQueryClient();
   const [busy, setBusy] = useState(false);
   const [reminding, setReminding] = useState(false);
   const [openingChat, setOpeningChat] = useState(false);
@@ -99,12 +103,27 @@ export function RosterPlayerRow({
   >([]);
   const [historyLoading, setHistoryLoading] = useState(false);
   const paymentStatus: PaymentSubmissionStatus | "none" = latestSub?.status ?? "none";
-  // Last status this row rendered, so a realtime flip to "pending" can alert
-  // the host once (not on first load, and not on the host's own actions).
-  const paymentStatusRef = useRef(paymentStatus);
-  paymentStatusRef.current = paymentStatus;
+  // The status the "sent payment proof" alert compares against, set with every change of latestSub rather than on
+  // render (two reads can land before React renders). It is null while the row does not know the status: until a read
+  // the row applies, or the host's own action, sets it, and again after a review failed. A read the row applies while
+  // it is null sets it without alerting; a change or catch-up read that turns a known status into "pending" alerts the
+  // host once. So a claim already there when the row first loaded never alerts, whichever read brings it in, and
+  // neither does the host's own action in this row, except that a Mark unpaid whose call failed but which the server
+  // commits late can, once a read made before the commit has set the status. The cost: a claim whose read is the
+  // first the row applies while the status is null shows without the alert.
+  const shownStatus = useRef<PaymentSubmissionStatus | "none" | null>(null);
   const nameRef = useRef(name);
   nameRef.current = name;
+  // Reads of this player's payment, numbered as they are sent (read-order.ts). The read on mount, one per change
+  // and the catch-up on every SUBSCRIBED can be out at once and answer in any order. The server's answer to the host's
+  // own review is a local write: reads sent before it answer too late to replace it.
+  const paymentReads = useRef(newReadOrder());
+  // True while the host's own review (Verify, Reject, Mark unpaid) is out. A read that answers meanwhile is no answer:
+  // it may have read the row before the review committed, and what follows the review is newer than all of it (the
+  // server's answer, or after a failure a fresh read).
+  const reviewing = useRef(false);
+  // Read this player's payment again, as a change does (set by the effect that loads it).
+  const reloadPayment = useRef<() => void>(() => {});
   const reviews = useReviewsFor(req.player_id);
   const rep = useMemo(() => computeReputation(reviews, "player"), [reviews]);
   const reliability = rep.criteriaAverages.find((c) => c.key === "reliability")?.avg ?? 0;
@@ -112,8 +131,12 @@ export function RosterPlayerRow({
 
   useEffect(() => {
     let cancel = false;
+    const reads = newReadOrder();
+    paymentReads.current = reads;
+    shownStatus.current = null;
     const loadPayment = async (fromRealtime = false) => {
-      const { data } = await supabase
+      const readNo = ++reads.sent;
+      const { data, error } = await supabase
         .from("payment_submissions")
         .select("id, status, screenshot_path")
         .eq("game_id", req.game_id)
@@ -122,11 +145,21 @@ export function RosterPlayerRow({
         .limit(1)
         .maybeSingle();
       if (cancel) return;
+      // A failed read is no answer: the row keeps what it shows (never "none" for a player who paid), and the next
+      // change or SUBSCRIBED reads again.
+      if (error) {
+        console.warn("[roster] reading a player's payment failed", error);
+        return;
+      }
+      if (reviewing.current) return;
+      if (!claimNewestRead(reads, readNo)) return;
+      const before = shownStatus.current;
       const d = data as { id: string; status: string; screenshot_path: string | null } | null;
       // A cancelled claim keeps its own state: "Mark as paid" on it would be refused (DECISION_FINAL).
       const shown = rosterRowClaimStatus(d?.status);
+      shownStatus.current = d && shown ? shown : "none";
       if (d && shown) {
-        if (fromRealtime && d.status === "pending" && paymentStatusRef.current !== "pending") {
+        if (fromRealtime && before !== null && before !== "pending" && shown === "pending") {
           playAttentionPing();
           toast.info(`${nameRef.current} sent payment proof`, {
             description: `${gameTitle} · tap View proof to confirm.`,
@@ -152,8 +185,10 @@ export function RosterPlayerRow({
       await loadPayment();
     })();
 
+    reloadPayment.current = () => void loadPayment(true);
+
     // Realtime: update the paid chip as soon as this player's submission for this game
-    // changes. One channel per game is shared by every roster row (P2-6).
+    // changes, and catch up on every SUBSCRIBED. One channel per game is shared by every roster row (P2-6).
     const unsubscribe = subscribeGamePaymentChanges(req.game_id, req.player_id, () =>
       loadPayment(true),
     );
@@ -164,6 +199,13 @@ export function RosterPlayerRow({
     };
   }, [req.player_id, req.game_id]);
 
+  // The server's answer to the host's own review: newer than any read already out.
+  const showOwnWrite = (sub: NonNullable<typeof latestSub>) => {
+    claimLocalWrite(paymentReads.current);
+    shownStatus.current = sub.status;
+    setLatestSub(sub);
+  };
+
   const setPaymentStatusAction = async (
     next: "verified" | "rejected" | "pending",
     notifyType?: "payment_verified" | "payment_rejected",
@@ -173,6 +215,8 @@ export function RosterPlayerRow({
     const prev = latestSub;
     // Optimistic UI. `expectedFrom` gives server-side optimistic concurrency
     // so a second concurrent click cannot double-apply the transition.
+    reviewing.current = true;
+    shownStatus.current = next;
     setLatestSub({ ...latestSub, status: next });
     try {
       const res = await reviewPaymentAction({
@@ -183,7 +227,8 @@ export function RosterPlayerRow({
           expectedFrom: prev.status,
         },
       });
-      setLatestSub({
+      reviewing.current = false;
+      showOwnWrite({
         id: res.submission.id,
         status: res.submission.status,
         screenshot_path: res.submission.screenshot_path,
@@ -221,9 +266,20 @@ export function RosterPlayerRow({
             : "Marked unpaid.",
       );
     } catch (e: unknown) {
+      // Put back what the row showed, then read what the server has: a refusal usually means something else changed
+      // this payment meanwhile, and the read for that change may have answered while the review was out.
+      // A failed call does not say what the server holds: the write may have gone through with only its answer lost
+      // (Mark unpaid then left the claim pending). So the status is unknown until a read answers, and that first read
+      // sets it without alerting. The undo is a local write too: a read sent before or during the review may have read
+      // the row before the write and must not make the old status known again, or the fresh read would alert on the
+      // host's own Mark unpaid.
+      shownStatus.current = null;
+      claimLocalWrite(paymentReads.current);
       setLatestSub(prev);
+      reloadPayment.current();
       toast.error(paymentReviewErrorMessage(e));
     } finally {
+      reviewing.current = false;
       setBusy(false);
     }
   };
@@ -240,7 +296,7 @@ export function RosterPlayerRow({
           expectedFrom: "none",
         },
       });
-      setLatestSub({
+      showOwnWrite({
         id: res.submission.id,
         status: res.submission.status,
         screenshot_path: res.submission.screenshot_path,
@@ -347,6 +403,10 @@ export function RosterPlayerRow({
   // host_remove_player in one transaction: the roster row, the request ("Removed by host"), the pending invitation and
   // (20261202100000) the removal record that keeps the player out until the host lets them back. One retry on a
   // deadlock (hostRemovePlayer). A payment the player sent is left as it is: a refund stays the host's call.
+  // A player awaiting payment is not on the roster, so the roster in the "Removed from this game" key
+  // (RemovedPlayersSection) does not change when they are removed: once the removal is in, that list is refreshed here.
+  const refreshRemovals = () => void invalidateGameRemovals(qc, req.game_id);
+
   const remove = async () => {
     if (!confirm(`Remove ${name} from ${gameTitle}?`)) return;
     setBusy(true);
@@ -354,6 +414,7 @@ export function RosterPlayerRow({
     try {
       const removeErr = await hostRemovePlayer(req.game_id, req.player_id);
       if (removeErr) throw removeErr;
+      refreshRemovals();
       await createNotification({
         user_id: req.player_id,
         type: "join_declined",
@@ -407,6 +468,8 @@ export function RosterPlayerRow({
         `Removed, but couldn't block ${name}. ${userErrorMessage(e, "Try again from their profile.")}`,
       );
     } finally {
+      // After the block has been tried, so the removed list reads the host's blocks with it and leaves the player out.
+      refreshRemovals();
       setBusy(false);
     }
   };
