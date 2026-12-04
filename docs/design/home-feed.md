@@ -149,7 +149,8 @@ messages. For a post report:
   `moderation_state`, whatever other reports say ("The account stays banned: only this report's notes say its Suspend or
   Ban made it (no audit entry records that), and Restore undoes only what the audit log records. A superadmin lifts the
   suspension on /superadmin, Users & profiles, Restore account, but that leaves its moderation state banned, which some
-  database checks still treat as restricted (game series copies, availability posts, regular invites, invite pushes),
+  database checks still treat as restricted (game series copies, availability posts, regular invites, invites back after
+  a removal, invite pushes),
   and nothing in the app resets that state."). It sets `moderation_state` to 'active' (or back to 'warned' while another
   report's warning stands, or when the state this report's own action replaced was 'warned' and that warning is not this
   report's) only when this report's own action set it: its latest Suspend or Ban that recorded a state wrote exactly the

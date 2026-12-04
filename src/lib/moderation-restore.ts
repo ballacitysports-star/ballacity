@@ -1148,10 +1148,12 @@ export function olderAccountNext(moderationState: string): string | undefined {
 /**
  * The database checks that read moderation_state as well as suspended_at, so a state left 'suspended' or 'banned' after a
  * superadmin's lift still restricts there: private_sec.series_host_still_eligible (20261122100000),
- * private_sec.availability_post_visible (20261114100000), private_sec.regular_invitable (20261123100000) and
+ * private_sec.availability_post_visible (20261114100000), private_sec.regular_invitable (20261123100000),
+ * public.game_invite_player's way back for a player removed from the game (20261207100000) and
  * public.invite_pushes_allowed (20261129100000). Every other gate reads suspended_at alone.
  */
-const OLDER_STATE_CHECKS = "game series copies, availability posts, regular invites, invite pushes";
+const OLDER_STATE_CHECKS =
+  "game series copies, availability posts, regular invites, invites back after a removal, invite pushes";
 
 /**
  * The account Restore keeps when only this report's notes and reviewed_at tie its suspension to this report's Suspend or

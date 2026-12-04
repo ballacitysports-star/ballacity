@@ -916,7 +916,7 @@ describe("the moderation state, once suspended_at is cleared (a superadmin's lif
       // screen resets it), and names the few database checks that still read it, since most gates read suspended_at
       // alone and the lift frees the account there (finding: not "keeps the account restricted")
       expect(keptSentence(olderAction)).toBe(
-        "The account stays banned: only this report's notes say its Suspend or Ban made it (no audit entry records that), and Restore undoes only what the audit log records. A superadmin lifts the suspension on /superadmin, Users & profiles, Restore account, but that leaves its moderation state banned, which some database checks still treat as restricted (game series copies, availability posts, regular invites, invite pushes), and nothing in the app resets that state.",
+        "The account stays banned: only this report's notes say its Suspend or Ban made it (no audit entry records that), and Restore undoes only what the audit log records. A superadmin lifts the suspension on /superadmin, Users & profiles, Restore account, but that leaves its moderation state banned, which some database checks still treat as restricted (game series copies, availability posts, regular invites, invites back after a removal, invite pushes), and nothing in the app resets that state.",
       );
       expect(keptSentence(keptOlderAccount("suspended"))).toContain(
         "but that leaves its moderation state suspended, which some database checks still treat as restricted (",

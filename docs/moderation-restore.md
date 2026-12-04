@@ -215,7 +215,8 @@ Then, by the rule:
   report's notes say its Suspend or Ban made it (no audit entry records that), and Restore undoes only what the audit
   log records. A superadmin lifts the suspension on /superadmin, Users & profiles, Restore account, but that leaves its
   moderation state banned, which some database checks still treat as restricted (game series copies, availability
-  posts, regular invites, invite pushes), and nothing in the app resets that state."; with a state that is not
+  posts, regular invites, invites back after a removal, invite pushes), and nothing in the app resets that state.";
+  with a state that is not
   restricted, the usual superadmin sentence), and the report is left as it is. `moderation_state` is set back only when
   this report owns it (above). It goes to 'warned' while another report's warning stands ("The warning stays: another
   report …"), or when the state this report's own action replaced was 'warned' and that warning is not this report's own
@@ -357,9 +358,10 @@ The superadmin hints:
   the report whose own Suspend or Ban set that state then resets it.) For an older action's suspension with a
   restricted state, which no report's Restore can reset, the sentence says so: "A superadmin lifts the suspension on
   /superadmin, Users & profiles, Restore account, but that leaves its moderation state banned, which some database
-  checks still treat as restricted (game series copies, availability posts, regular invites, invite pushes), and nothing
-  in the app resets that state." Most of the database's gates read `suspended_at` alone, so the lift frees the account
-  there; only `series_host_still_eligible`, `availability_post_visible`, `regular_invitable` and
+  checks still treat as restricted (game series copies, availability posts, regular invites, invites back after a
+  removal, invite pushes), and nothing in the app resets that state." Most of the database's gates read `suspended_at`
+  alone, so the lift frees the account there; only `series_host_still_eligible`, `availability_post_visible`,
+  `regular_invitable`, `game_invite_player` (its way back for a player removed from the game, `20261207100000`) and
   `invite_pushes_allowed` also read `moderation_state`.
 - **Game:** "A superadmin lifts the moderators' hide on /superadmin, Content, Games." (Unhide there clears
   `moderator_hidden_at` only.)
@@ -449,7 +451,8 @@ gets a second audit entry on the user. `putBack` appears only when Restore put s
     `suspended_reason` only, and leaves `moderation_state` 'suspended' or 'banned'. Restore on that report then cannot
     tell its own action set the state ("Restore cannot tell that this report's own Suspend or Ban set it"), so nothing
     in the app resets it. The few database checks that read `moderation_state` as well as `suspended_at` (game series
-    copies, availability posts, regular invites, invite pushes) keep treating the account as restricted; every other
+    copies, availability posts, regular invites, invites back after a removal, invite pushes) keep treating the
+    account as restricted; every other
     gate reads `suspended_at` alone, so the lift frees the account there. A newer report's Restore resets only a
     state its own recorded action set. The card and Restore's summary say so before anyone lifts it (above). Undoing
     it fully waits for the owner: either Restore on that report resets the state once a superadmin has cleared
