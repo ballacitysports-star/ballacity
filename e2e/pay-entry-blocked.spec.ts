@@ -3,6 +3,7 @@ import { restoreSession } from "./helpers/signed-in";
 import { serverFnId, stubServerFn } from "./helpers/server-fn";
 import {
   PAY_FIXTURE_HOST_ID,
+  PAYPAL_SDK_STAND_IN,
   answerPayEntryChecks,
   blockRealtime,
   payFixtureGameRow,
@@ -174,7 +175,7 @@ async function mockPayScreen(
     await route.fulfill({
       status: 200,
       contentType: "application/javascript",
-      body: "window.paypal = { Buttons: function () { return { render: function () { return Promise.resolve(); } }; } };",
+      body: PAYPAL_SDK_STAND_IN,
     });
   });
   await serveFixtureGame(page, payFixtureGameRow(GAME_ID, opts.game));

@@ -4,6 +4,7 @@ import { stubServerFn } from "./helpers/server-fn";
 import { stubRiskAcknowledged } from "./helpers/risk-ack";
 import {
   PAY_FIXTURE_HOST_ID,
+  PAYPAL_SDK_STAND_IN,
   blockRealtime,
   payFixtureGameRow,
   serveFixtureGame,
@@ -154,7 +155,7 @@ async function mockPayScreen(
     await route.fulfill({
       status: 200,
       contentType: "application/javascript",
-      body: "window.paypal = { Buttons: function () { return { render: function () { return Promise.resolve(); } }; } };",
+      body: PAYPAL_SDK_STAND_IN,
     });
   });
   await stubRiskAcknowledged(page);
