@@ -21,16 +21,23 @@ import { supabase } from "@/integrations/supabase/client";
  * live. Pair the channel with onLive and re-read the data on every SUBSCRIBED.
  */
 export function liveChannel(name: string, opts?: RealtimeChannelOptions): RealtimeChannel {
+  return supabase.channel(name, liveChannelOptions(opts));
+}
+
+/**
+ * The options liveChannel opens a channel with: the caller's, with wait forced on. For a channel opened through
+ * another client (one a test injects), as `client.channel(name, liveChannelOptions())`.
+ */
+export function liveChannelOptions(opts?: RealtimeChannelOptions): RealtimeChannelOptions {
   // Build a new object so the caller's options are never changed, and copy only the keys the
   // caller passed, so no-opts gives exactly { config: { postgres_changes_options: { wait: true } } }.
-  const merged: RealtimeChannelOptions = {
+  return {
     ...opts,
     config: {
       ...opts?.config,
       postgres_changes_options: { ...opts?.config?.postgres_changes_options, wait: true },
     },
   };
-  return supabase.channel(name, merged);
 }
 
 /** A subscribe status handler, as realtime-js passes it: the status, and the error when there is one. */
