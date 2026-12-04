@@ -4,6 +4,7 @@ import { stubServerFn } from "./helpers/server-fn";
 import { stubRiskAcknowledged } from "./helpers/risk-ack";
 import {
   PAY_FIXTURE_HOST_ID,
+  PAYPAL_SDK_STAND_IN,
   blockRealtime,
   payFixtureGameRow,
   serveFixtureGame,
@@ -18,8 +19,8 @@ import {
  * PayPal-side check, with its adult exemption) answers true, game_manual_claim_guardian_ready (the manual-claim
  * trigger's own rule, no exemption) answers false. PayPal takes their payment; the trigger would refuse their Venmo
  * proof. Every read that decides the page is answered here (the game, the host's settings and methods, the viewer's
- * request, payments and place, both guardian checks, the "Before you join" acknowledgment, the PayPal config and a
- * stand-in PayPal SDK), so nothing depends on the data where the spec runs.
+ * request, payments, place and removal, both guardian checks, the "Before you join" acknowledgment, the PayPal config
+ * and a stand-in PayPal SDK), so nothing depends on the data where the spec runs.
  *
  * Auto-skips when no signed-in Supabase session is available.
  */
@@ -105,7 +106,13 @@ async function mockPayScreen(
       ]);
     },
   );
-  for (const table of ["join_requests", "payment_submissions", "game_participants"]) {
+  // game_removals too: a slow sandbox read passed the pay page's client deadline (PR #501, run 46971321660).
+  for (const table of [
+    "join_requests",
+    "payment_submissions",
+    "game_participants",
+    "game_removals",
+  ]) {
     await page.route(
       (u) => isTable(u, table),
       async (route) => {
@@ -148,7 +155,7 @@ async function mockPayScreen(
     await route.fulfill({
       status: 200,
       contentType: "application/javascript",
-      body: "window.paypal = { Buttons: function () { return { render: function () { return Promise.resolve(); } }; } };",
+      body: PAYPAL_SDK_STAND_IN,
     });
   });
   await stubRiskAcknowledged(page);
@@ -265,7 +272,7 @@ test("a failed manual-claim check offers a retry, never the handles; the retry t
   await ctx.close();
 });
 
-test("while the manual-claim check has not answered, PayPal is offered and the handles are not", async ({
+test("while the manual-claim check has not answered, PayPal is offered and the handles are not; at its deadline, a retry", async ({
   browser,
 }) => {
   const ctx = await browser.newContext();
@@ -275,12 +282,18 @@ test("while the manual-claim check has not answered, PayPal is offered and the h
   await restoreSession(page);
   await page.goto(`/games/${GAME_ID}/pay`, { waitUntil: "domcontentloaded" });
 
-  await expect(page.locator('[aria-label="Pay with PayPal or card"]')).toHaveCount(1, {
-    timeout: 15_000,
-  });
-  await expect(page.getByText(/loading payment options/i)).toBeVisible();
+  const paypal = page.locator('[aria-label="Pay with PayPal or card"]');
+  await expect(paypal).toHaveCount(1, { timeout: 15_000 });
+  // The manual methods wait for the check: "Loading payment options…" while it is out, and the retry card once its
+  // deadline (GUARDIAN_CHECK_DEADLINE_MS, 6 s) has passed, which a slow load can already be past here. Never the handles.
+  const failed = page.getByTestId("pay-manual-check-failed");
+  await expect(page.getByText(/loading payment options/i).or(failed)).toBeVisible();
   await expectNoManualMethod(page);
   await expect(page.getByTestId("pay-manual-guardian-hold")).toHaveCount(0);
+  // The check never answers: at its deadline the page offers a retry, still without the handles, and PayPal stays.
+  await expect(failed).toBeVisible({ timeout: 15_000 });
+  await expectNoManualMethod(page);
+  await expect(paypal).toHaveCount(1);
 
   await ctx.close();
 });

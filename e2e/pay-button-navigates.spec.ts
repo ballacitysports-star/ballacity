@@ -2,14 +2,14 @@ import { test, expect, type Page, type Route } from "@playwright/test";
 import { restoreSession } from "./helpers/signed-in";
 import { stubRiskAcknowledged } from "./helpers/risk-ack";
 import { stubServerFn } from "./helpers/server-fn";
-import { PAY_FIXTURE_HOST_ID, payFixtureGameRow, serveFixtureGame } from "./helpers/pay-fixtures";
+import { PAY_FIXTURE_HOST_ID, payFixtureGameRow, servePayEntryReads } from "./helpers/pay-fixtures";
 
 /**
  * E2E: tapping the "Pay host" button on the game detail page must
  * navigate to /games/:gameId/pay and successfully render the payment
  * screen (game title as heading, no "Game not found"). Both games are
  * hosted_games rows the spec serves: g2, the pay specs' fixture row
- * (serveFixtureGame), in every test but the last, and a row of the last
+ * (servePayEntryReads), in every test but the last, and a row of the last
  * test's own, answered for every hosted_games read.
  *
  * Auto-skips when no signed-in Supabase session is available in env.
@@ -37,7 +37,7 @@ const HOSTED_GAME_TITLE = "E2E Hosted Paid Game";
 /**
  * How long "Host hasn't set up payment yet" may take once the pay screen is drawn, in the test
  * whose viewer lookups (the viewer's payments and join request) hang. The page gives those lookups
- * 6 s (withTimeout in the pay route's viewer-lookup effect, src/routes/games.$gameId.pay.tsx),
+ * 6 s (readPastDeadline in the pay route's viewer-lookup effect, src/routes/games.$gameId.pay.tsx),
  * starting just after the render that draws the screen. A page that held the payment options until
  * they gave up would draw the empty state at least 5 s into this wait (which starts up to a second
  * after the screen is drawn: a pending expect re-checks at most once a second), so it fails here.
@@ -58,7 +58,8 @@ function tableUrl(url: URL | string, table: string) {
  * before the page loads.
  */
 async function serveCustomGame(page: Page) {
-  await serveFixtureGame(page, payFixtureGameRow(CUSTOM_GAME_ID));
+  // Entry reads too: a slow sandbox read passed the pay page's client deadline (PR #501, run 46971321660).
+  await servePayEntryReads(page, CUSTOM_GAME_ID);
 }
 
 /**

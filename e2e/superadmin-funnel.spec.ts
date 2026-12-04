@@ -21,7 +21,10 @@ test.describe("superadmin funnel card", () => {
     await signInAs(page, "superadmin");
     await page.goto("/superadmin", { waitUntil: "domcontentloaded" });
 
-    await expect(page.getByText("Pilot funnel")).toBeVisible();
+    // The first paint waits on the session, the superadmin check and the admin reads. On the shared sandbox those
+    // have stalled for about 12 s (main run on ba196780, 2026-12-02), past the default 5 s; the other first waits on
+    // a freshly loaded page in the suite allow 10 to 30 s.
+    await expect(page.getByText("Pilot funnel")).toBeVisible({ timeout: 30_000 });
     await expect(
       page.getByRole("table", { name: "Weekly funnel" }).or(page.getByText("Not available yet")),
     ).toBeVisible();

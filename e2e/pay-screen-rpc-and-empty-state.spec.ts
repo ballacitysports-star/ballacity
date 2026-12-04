@@ -1,6 +1,7 @@
 import { test, expect, type Page, type Route } from "@playwright/test";
 import { restoreSession } from "./helpers/signed-in";
 import { stubRiskAcknowledged } from "./helpers/risk-ack";
+import { servePayEntryReads } from "./helpers/pay-fixtures";
 
 /**
  * E2E: the pay screen must fetch host payment options exclusively via
@@ -118,6 +119,8 @@ test("Pay screen uses host-scoped RPC and renders empty state when no methods", 
 
   await mockPaidSettings(page);
   await mockEmptyLists(page);
+  // Entry reads: a slow sandbox read passed the pay page's client deadline (PR #501, run 46971321660).
+  await servePayEntryReads(page, GAME_ID);
   // Not a spec about "Before you join": the viewer has acknowledged it, so the pay page (which asks it
   // before any payment option, docs/paid-path-gates.md section 7) goes straight to the options.
   await stubRiskAcknowledged(page);

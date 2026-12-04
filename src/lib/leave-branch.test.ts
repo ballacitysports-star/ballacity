@@ -1,4 +1,5 @@
 import { describe, it, expect } from "vitest";
+import { readFileSync } from "node:fs";
 import { shouldTriggerLeaveBranch } from "./leave-branch";
 
 describe("shouldTriggerLeaveBranch", () => {
@@ -69,5 +70,44 @@ describe("shouldTriggerLeaveBranch", () => {
         isPaid: true,
       }),
     ).toBe(false);
+  });
+});
+
+describe("a confirmed Leave game on the game page", () => {
+  const src = readFileSync("src/routes/games.$gameId.index.tsx", "utf8");
+  const between = (from: string, to: string) => {
+    const i = src.indexOf(from);
+    const j = src.indexOf(to, i + from.length);
+    expect(i, `${from} not found`).toBeGreaterThanOrEqual(0);
+    expect(j, `${to} not found after ${from}`).toBeGreaterThan(i);
+    return src.slice(i, j);
+  };
+
+  it("runs the leave itself, not the join path (which re-derives a leave from the approval rule)", () => {
+    // The dialog's action ("Leave game" / "Leave anyway") calls runLeave, never handleJoin.
+    const dialogAction = between("const action = confirmAction;", "</AlertDialogAction>");
+    expect(dialogAction).toMatch(/if \(action === "leave"\) void runLeave\(\);/);
+    expect(dialogAction).not.toMatch(/handleJoin\(/);
+    // runLeave runs leaveThisGame and nothing of the join path.
+    const runLeave = between("const runLeave = async () => {", "\n  };");
+    expect(runLeave).toMatch(/await leaveThisGame\(\);/);
+    expect(runLeave).not.toMatch(/executeJoinAction|handleJoin|decideRiskAck|joinTapStep/);
+  });
+
+  it("asks no join question before leaving: no risk acknowledgment, preflight, expired-invite or approval check", () => {
+    const leave = between("const leaveThisGame = async () => {", "const executeJoinAction = async");
+    expect(leave).not.toMatch(
+      /decideRiskAck|joinTapStep|joinPreflightRefusal|INVITE_EXPIRED_MESSAGE|createJoinRequest|requiresApproval/,
+    );
+  });
+
+  it("is still what the join path runs when it decides on a leave", () => {
+    const join = between(
+      "const executeJoinAction = async",
+      "// Pending → cancel request / withdraw submission",
+    );
+    expect(join).toMatch(
+      /if \(shouldTriggerLeaveBranch\(\{ isConfirmed, joined, requiresApproval, isPaid \}\)\) \{\s*await leaveThisGame\(\);\s*return;/,
+    );
   });
 });

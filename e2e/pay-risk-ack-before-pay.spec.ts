@@ -1,6 +1,11 @@
 import { test, expect, type Page, type Route } from "@playwright/test";
 import { restoreSession } from "./helpers/signed-in";
-import { PAY_FIXTURE_HOST_ID, payFixtureGameRow, serveFixtureGame } from "./helpers/pay-fixtures";
+import {
+  PAY_FIXTURE_HOST_ID,
+  answerPayEntryChecks,
+  payFixtureGameRow,
+  serveFixtureGame,
+} from "./helpers/pay-fixtures";
 import {
   currentSafetyAckVersion,
   mockRiskNotAcknowledged,
@@ -32,8 +37,9 @@ import {
  *   - when the acknowledgment read keeps failing, the dialog asks (fail closed), and once the write succeeds the
  *     handles show even though the re-read still fails (the write's own answer lifts the dialog, as on the join path).
  *
- * The game row, the host's settings and methods, the viewer's request, payments and place, and the guardian check are
- * served, and every acknowledgment or payment write is captured, so nothing depends on, or is written to, the backend.
+ * The game row, the host's settings and methods, the viewer's request, payments, place and removal, and both guardian
+ * checks are served, and every acknowledgment or payment write is captured, so nothing depends on, or is written to,
+ * the backend.
  *
  * Auto-skips when no signed-in Supabase session is available.
  */
@@ -159,14 +165,9 @@ async function mockPaidOpenGame(
       await route.fulfill({ status: 403, contentType: "application/json", body: "{}" });
     },
   );
-  // The guardian check, as the database answers it for an adult.
-  await page.route(
-    (u) => String(u).includes("/rest/v1/rpc/game_payment_guardian_ready"),
-    async (route) => {
-      if (route.request().method() !== "POST") return route.fallback();
-      await fulfillJson(route, true);
-    },
-  );
+  // The guardian checks (true, as the database answers them for an adult) and the removal read (none), answered here:
+  // a slow sandbox read passed the pay page's client deadline (PR #501, run 46971321660).
+  await answerPayEntryChecks(page);
   await serveFixtureGame(page, payFixtureGameRow(GAME_ID, { price: ENTRY_FEE }));
   return { paymentWrites, settingsFail };
 }

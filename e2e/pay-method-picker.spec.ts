@@ -1,6 +1,6 @@
 import { test, expect, type Page } from "@playwright/test";
 import { restoreSession } from "./helpers/signed-in";
-import { PAY_FIXTURE_HOST_ID, payFixtureGameRow, serveFixtureGame } from "./helpers/pay-fixtures";
+import { PAY_FIXTURE_HOST_ID, servePayEntryReads } from "./helpers/pay-fixtures";
 import { stubRiskAcknowledged } from "./helpers/risk-ack";
 
 /**
@@ -87,7 +87,8 @@ test("picking one of the host's methods opens its proof step on this tab", async
   await json(page, (url) => tableUrl(url, "join_requests"), []);
   await json(page, (url) => tableUrl(url, "payment_submissions"), []);
   await json(page, (url) => tableUrl(url, "game_participants"), []);
-  await serveFixtureGame(page, payFixtureGameRow(GAME_ID));
+  // Entry reads: a slow sandbox read passed the pay page's client deadline (PR #501, run 46971321660).
+  await servePayEntryReads(page, GAME_ID);
 
   // Not a spec about "Before you join": the viewer has acknowledged it, so the pay page (which asks it
   // before any payment option, docs/paid-path-gates.md section 7) goes straight to the options.
