@@ -24,7 +24,8 @@ import {
 } from "@/lib/moderation.functions";
 import { reportReasonLabel, reportStatusLabel } from "@/lib/moderation";
 import { ReportedPostEvidence } from "@/components/admin/ReportedPostEvidence";
-import { restoreMessageShownAsIs } from "@/lib/post-restore";
+import { RestoreKeeps } from "@/components/admin/RestoreKeeps";
+import { reportRef, restoreMessageShownAsIs } from "@/lib/moderation-restore";
 
 export const Route = createFileRoute("/admin/moderation")({
   head: () =>
@@ -220,8 +221,12 @@ function ReportCard({ report, onDone }: { report: ModerationReport; onDone: () =
       toast.success(res?.summary ?? "Action applied");
       onDone();
     },
-    onError: (e: unknown) =>
-      toast.error(moderationErrorMessage(e, "Couldn't apply that action. Please try again.")),
+    onError: (e: unknown) => {
+      toast.error(moderationErrorMessage(e, "Couldn't apply that action. Please try again."));
+      // An action can fail after it changed something (its report could not be marked resolved): reload, so the card
+      // shows the account, the content and what Restore keeps as they are now.
+      onDone();
+    },
   });
 
   const busy = statusMutation.isPending || actionMutation.isPending;
@@ -240,7 +245,8 @@ function ReportCard({ report, onDone }: { report: ModerationReport; onDone: () =
           </span>
           <span className="text-sm font-medium">{reportReasonLabel(report.reason)}</span>
           <span className="ml-auto text-xs text-muted-foreground">
-            {new Date(report.createdAt).toLocaleString()}
+            {/* The reference Restore's refusals name another report by. */}
+            Report {reportRef(report.id)} · {new Date(report.createdAt).toLocaleString()}
           </span>
         </div>
 
@@ -318,6 +324,7 @@ function ReportCard({ report, onDone }: { report: ModerationReport; onDone: () =
               <dd className="whitespace-pre-wrap">{report.resolutionNotes}</dd>
             </div>
           ) : null}
+          <RestoreKeeps keeps={report.restoreKeeps} />
         </dl>
 
         <Textarea
