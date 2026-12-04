@@ -175,3 +175,13 @@ export async function anyRealtimeChannelJoined(page: Page): Promise<boolean> {
       .some((c: { state: string }) => c.state === "joined" || c.state === "SUBSCRIBED");
   });
 }
+
+/**
+ * Stands in for PayPal's SDK script (fulfil https://www.paypal.com/sdk/js with it). Like the real SDK it puts itself
+ * under its script's data-namespace: the app loads one copy per host under a namespace of its own, never
+ * window.paypal (src/lib/paypal-sdk.ts).
+ */
+export const PAYPAL_SDK_STAND_IN =
+  "(function () { var s = document.currentScript; var ns = (s && s.getAttribute('data-namespace')) || 'paypal'; " +
+  "window[ns] = { Buttons: function () { return { render: function () { return Promise.resolve(); }, " +
+  "close: function () { return Promise.resolve(); } }; } }; })();";
