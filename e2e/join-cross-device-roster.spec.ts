@@ -38,7 +38,7 @@ test.skip(
   "Requires a signed-in Supabase session (LOVABLE_BROWSER_SUPABASE_* env vars).",
 );
 
-// Free, no-approval sample game (src/lib/sample-data.ts → g1).
+// Free, no-approval game seeded by e2e/global-setup.ts (g1).
 const GAME_ID = "g1";
 
 async function restoreSession(ctx: BrowserContext, page: Page) {
