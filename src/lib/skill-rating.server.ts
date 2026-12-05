@@ -7,6 +7,7 @@
 import { runAiCall } from "@/lib/ai/gate.server";
 import { moderateAiFields } from "@/lib/ai/moderation.server";
 import { withAiSession } from "@/lib/ai/session.server";
+import { errorInsteadOf } from "@/lib/error-report";
 import {
   describeSkill,
   estimateSkill,
@@ -19,6 +20,11 @@ import {
 import { parseSportLevels } from "@/lib/sport-levels";
 
 const YEAR = 365 * 86_400_000;
+
+/** What a member reads when the age lookup fails: the age checks' own sentence (age-verification.functions.ts). */
+const SKILL_AGE_CHECK_FAILED = "Could not check your account status. Please try again.";
+/** What a member reads when a read of a rating's evidence fails. */
+const SKILL_READ_FAILED = "Couldn't refresh your rating. Please try again.";
 
 type Gathered = { signals: SkillSignal[]; selfTier: string | null; selfScore: number | null };
 
@@ -39,22 +45,27 @@ export async function sportsWithSignals(admin: any, userId: string): Promise<str
   );
 }
 
+/**
+ * Every piece of evidence for one sport. A failed read throws (the failure stays behind the words for the error
+ * report): a rating built from part of its evidence would be stored over the saved one.
+ */
 export async function gatherSignals(admin: any, userId: string, sport: string): Promise<Gathered> {
   const signals: SkillSignal[] = [];
 
   // 1. Self-chosen level
-  const { data: prof } = await admin
+  const { data: prof, error: profError } = await admin
     .from("profiles")
     .select("sport_levels")
     .eq("id", userId)
     .maybeSingle();
+  if (profError) throw errorInsteadOf(profError, SKILL_READ_FAILED);
   const level = parseSportLevels(prof?.sport_levels)[sport];
   const selfScore = level?.tier ? tierToScore(sport, level.tier) : null;
   if (selfScore != null) signals.push({ kind: "self", value: selfScore });
 
   // 2. Peer votes, each anchored to the typical level of the game it came from
   const since = new Date(Date.now() - YEAR).toISOString();
-  const { data: votes } = await admin
+  const { data: votes, error: votesError } = await admin
     .from("skill_votes")
     .select("game_id, voter_id, vote, created_at")
     .eq("subject_id", userId)
@@ -62,18 +73,21 @@ export async function gatherSignals(admin: any, userId: string, sport: string): 
     .gte("created_at", since)
     .order("created_at", { ascending: false })
     .limit(200);
+  if (votesError) throw errorInsteadOf(votesError, SKILL_READ_FAILED);
   const rows: { game_id: string; voter_id: string; vote: -1 | 0 | 1; created_at: string }[] =
     votes ?? [];
   if (rows.length) {
     const gameIds = Array.from(new Set(rows.map((r) => r.game_id)));
-    const { data: parts } = await admin
+    const { data: parts, error: partsError } = await admin
       .from("game_participants")
       .select("game_id, user_id")
       .in("game_id", gameIds);
+    if (partsError) throw errorInsteadOf(partsError, SKILL_READ_FAILED);
     const people = Array.from(new Set((parts ?? []).map((p: any) => p.user_id as string)));
-    const { data: profs } = people.length
+    const { data: profs, error: profsError } = people.length
       ? await admin.from("profiles").select("id, sport_levels").in("id", people)
-      : { data: [] };
+      : { data: [], error: null };
+    if (profsError) throw errorInsteadOf(profsError, SKILL_READ_FAILED);
     const selfBy = new Map<string, number | null>(
       (profs ?? []).map((p: any) => {
         const l = parseSportLevels(p.sport_levels)[sport];
@@ -87,11 +101,12 @@ export async function gatherSignals(admin: any, userId: string, sport: string): 
         .map((p: any) => selfBy.get(p.user_id));
       byGame.set(g, gameReferenceLevel(others));
     }
-    const { data: voterRatings } = await admin
+    const { data: voterRatings, error: voterRatingsError } = await admin
       .from("skill_ratings")
       .select("user_id, sigma")
       .eq("sport", sport)
       .in("user_id", Array.from(new Set(rows.map((r) => r.voter_id))));
+    if (voterRatingsError) throw errorInsteadOf(voterRatingsError, SKILL_READ_FAILED);
     const sigmaBy = new Map<string, number>(
       (voterRatings ?? []).map((r: any) => [r.user_id, Number(r.sigma)]),
     );
@@ -107,15 +122,19 @@ export async function gatherSignals(admin: any, userId: string, sport: string): 
   }
 
   // 3. Video analysis (only if the member allows AI analysis of their media)
-  const { data: allowed } = await admin.rpc("ai_analysis_allowed", { _user: userId });
+  const { data: allowed, error: allowedError } = await admin.rpc("ai_analysis_allowed", {
+    _user: userId,
+  });
+  if (allowedError) throw errorInsteadOf(allowedError, SKILL_READ_FAILED);
   if (allowed === true) {
-    const { data: reels } = await admin
+    const { data: reels, error: reelsError } = await admin
       .from("highlight_reels")
       .select("ai_sport, ai_advanced_analytics, completed_at, created_at")
       .eq("user_id", userId)
       .not("ai_advanced_analytics", "is", null)
       .order("created_at", { ascending: false })
       .limit(8);
+    if (reelsError) throw errorInsteadOf(reelsError, SKILL_READ_FAILED);
     for (const r of reels ?? []) {
       const a = r.ai_advanced_analytics as {
         sport?: string | null;
@@ -132,13 +151,20 @@ export async function gatherSignals(admin: any, userId: string, sport: string): 
   return { signals, selfTier: level?.tier ?? null, selfScore };
 }
 
-/** Recomputes and stores one sport's rating. Returns null when there is nothing to rate or the player is a minor. */
+/**
+ * Recomputes and stores one sport's rating. Returns null when there is nothing to rate, or when the player is not an
+ * adult (their ratings are then deleted). Throws, and changes nothing, when the age lookup or a read of the evidence
+ * fails.
+ */
 export async function recomputeSkill(
   admin: any,
   userId: string,
   sport: string,
 ): Promise<SkillEstimate | null> {
-  const { data: cohort } = await admin.rpc("age_cohort_of", { _user: userId });
+  const { data: cohort, error: cohortError } = await admin.rpc("age_cohort_of", { _user: userId });
+  // A failed lookup is not an answer. Deleting on it would drop an adult's ratings in every sport, with the
+  // hidden flag and the report they keep. Only an answer that is not "adult" deletes.
+  if (cohortError) throw errorInsteadOf(cohortError, SKILL_AGE_CHECK_FAILED);
   if (cohort !== "adult") {
     await admin.from("skill_ratings").delete().eq("user_id", userId);
     return null;
