@@ -170,7 +170,8 @@ describe("recomputeSkill: the age lookup", () => {
     expect(db.writes).toEqual([]);
   });
 
-  it.each([["minor"], ["teen"], ["unknown"], [null]])(
+  // Every answer age_cohort_of gives that is not "adult" (AGE_COHORTS in child-policy.ts), and no answer at all.
+  it.each([["child_under_13"], ["teen_13_15"], ["teen_16_17"], ["unknown"], [null]])(
     "deletes the player's ratings when the lookup answers %s",
     async (cohort) => {
       const db = fakeAdmin({ cohort });

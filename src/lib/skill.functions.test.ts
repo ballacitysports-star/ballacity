@@ -175,7 +175,7 @@ describe("when a read of an adult's evidence fails", () => {
 
 describe("when the lookup answers that the player is not an adult", () => {
   beforeEach(() => {
-    h.cohort = "minor";
+    h.cohort = "teen_16_17";
   });
 
   it("generateMySkillReport refuses and deletes the player's ratings", async () => {
