@@ -36,6 +36,10 @@ const env = vi.hoisted(() => ({
   getSettings: vi.fn(),
   getPayPal: vi.fn(),
   upsert: vi.fn(async (_input: Record<string, unknown>) => undefined),
+  // For the real getMyGamePaymentSettings: who the session read says is signed in (null: the read failed), and the
+  // settings row the database holds.
+  sessionUserId: "host-1" as string | null,
+  row: null as unknown,
 }));
 
 vi.mock("@tanstack/react-router", () => ({
@@ -62,6 +66,15 @@ vi.mock("@/lib/hosted-games-store", () => ({
   fetchHostedGame: env.fetchGame,
 }));
 vi.mock("@/hooks/use-auth", () => ({ useAuth: () => ({ user: env.user, loading: false }) }));
+vi.mock("@/lib/current-user-id", () => ({ getCurrentUserId: async () => env.sessionUserId }));
+vi.mock("@/integrations/supabase/client", () => {
+  const b: Record<string, unknown> = {
+    select: () => b,
+    eq: () => b,
+    maybeSingle: async () => ({ data: env.row, error: null }),
+  };
+  return { supabase: { from: () => b } };
+});
 vi.mock("@/lib/payments", () => ({
   listMyPaymentMethods: env.listMethods,
   getMyGamePaymentSettings: env.getSettings,
@@ -77,6 +90,7 @@ vi.mock("sonner", () => ({ toast: { error: vi.fn(), success: vi.fn() } }));
 
 const { Route } = await import("@/routes/games.$gameId.payment-setup");
 const { READ_RETRY_FIRST_MS } = await import("@/lib/read-retry");
+const realPayments = await vi.importActual<typeof import("@/lib/payments")>("@/lib/payments");
 const SetupPage = (Route as unknown as { options: { component: () => ReactNode } }).options
   .component;
 
@@ -108,6 +122,8 @@ beforeEach(() => {
   env.getPayPal.mockReset();
   env.getPayPal.mockResolvedValue(PAYPAL);
   env.upsert.mockClear();
+  env.sessionUserId = "host-1";
+  env.row = null;
 });
 afterEach(() => {
   cleanup();
@@ -164,13 +180,41 @@ describe("payment setup: the settings read", () => {
   });
 
   it("does not take a read that cannot tell who is signed in as 'no settings'", async () => {
-    // getMyGamePaymentSettings throws when the session read fails (src/lib/payments-my-settings.test.ts).
-    env.getSettings.mockRejectedValueOnce(new Error("Sign in to configure payments."));
+    // The real getMyGamePaymentSettings, whose session read fails first (getCurrentUserId answers null), then answers.
+    env.getSettings.mockImplementation(realPayments.getMyGamePaymentSettings);
+    env.sessionUserId = null;
+    env.row = SAVED;
     render(<SetupPage />);
     await advance(0);
+    expect(status()).toBe(SETTINGS_RETRYING);
     expect(screen.queryByRole("button", SAVE)).toBeNull();
+    env.sessionUserId = "host-1";
     await advance(READ_RETRY_FIRST_MS);
-    expect(screen.getByRole("button", SAVE)).toBeTruthy();
+    expect(status()).toBeNull();
+    fireEvent.click(screen.getByRole("button", SAVE));
+    await advance(0);
+    expect(env.upsert).toHaveBeenCalledTimes(1);
+    expect(env.upsert.mock.calls[0]![0]).toMatchObject({
+      accepted_method_ids: ["m-venmo"],
+      requires_approval: true,
+    });
+  });
+
+  it("keeps the open form and the host's edits when the auth store hands out a new user object for the same host", async () => {
+    const view = render(<SetupPage />);
+    await advance(0);
+    const reads = env.getSettings.mock.calls.length;
+    // The host turns approval off (saved on), then the auth store replaces the user object.
+    fireEvent.click(screen.getByText("Require my approval to join"));
+    env.user = { id: "host-1" };
+    view.rerender(<SetupPage />);
+    expect(status()).toBeNull();
+    await advance(0);
+    expect(env.getSettings.mock.calls.length).toBe(reads);
+    fireEvent.click(screen.getByRole("button", SAVE));
+    await advance(0);
+    expect(env.upsert).toHaveBeenCalledTimes(1);
+    expect(env.upsert.mock.calls[0]![0]).toMatchObject({ requires_approval: false });
   });
 
   it("opens on the defaults when the read answers that the game has no settings", async () => {

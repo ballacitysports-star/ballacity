@@ -139,8 +139,11 @@ function SetupForm({ game }: { game: Game }) {
     if (!loading && !user) nav({ to: "/auth" });
   }, [loading, user, nav]);
 
+  // Read once per host and game. The auth store hands out a new user object for the same host (a late session answer,
+  // a profile update), and that must not drop the form back to "Loading…" or reset the host's edits.
+  const userId = user?.id;
   useEffect(() => {
-    if (!user) return;
+    if (!userId) return;
     setLoaded(false);
     setLoadRetrying(false);
     return readUntilAnswered(
@@ -180,7 +183,7 @@ function SetupForm({ game }: { game: Game }) {
       },
       () => setLoadRetrying(true),
     );
-  }, [user, game.id]);
+  }, [userId, game.id]);
 
   if (loading) return <div className="p-6 text-sm text-muted-foreground">Loading…</div>;
   if (!user) return null;

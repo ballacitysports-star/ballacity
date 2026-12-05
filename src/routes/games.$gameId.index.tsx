@@ -48,7 +48,7 @@ import { recordSafetyAck, useSafetyAck } from "@/lib/safety-acks";
 import { planRiskAckTap, riskAckReadFrom, settleRiskAckTap } from "@/lib/risk-ack-tap";
 import { createLocalWriteGuard } from "@/lib/local-write-guard";
 import { claimLocalWrite, claimNewestRead, newReadOrder } from "@/lib/read-order";
-import { readUntilAnswered } from "@/lib/read-retry";
+import { useEditorSettingsRead } from "@/hooks/use-editor-settings-read";
 import { markReviewed, undoReview } from "@/lib/optimistic-review";
 import { removePlayerRows, undoRemoval, type RemovedRow } from "@/lib/optimistic-removal";
 import {
@@ -111,7 +111,6 @@ import { toast } from "sonner";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   deleteMyPendingSubmission,
-  getGamePaymentSettings,
   createJoinRequest,
   cancelMyJoinRequest,
   withdrawMyApprovedJoinRequest,
@@ -871,30 +870,18 @@ function GameDetail() {
   }, [game?.id, user?.id, settings?.host_id, hostsThisGame]);
 
   // The status read above swallows a failure, and nothing reads the settings again until a change, a focus or a
-  // reconnect. So while the host's editor is open without them, they are read until a read answers
-  // (src/lib/read-retry.ts), each try numbered like the status reads so an older answer never lands over a newer one.
-  const [settingsRetrying, setSettingsRetrying] = useState(false);
+  // reconnect. So while the host's editor is open without them, they are read until a read answers, each try numbered
+  // like the status reads so an older answer never lands over a newer one (use-editor-settings-read.ts).
   const editorAwaitsSettings = isHost && editOpen && !settingsKnown;
-  useEffect(() => {
-    if (!editorAwaitsSettings || !game || !settingsReadKey) return;
-    const gameId = game.id;
-    const readKey = settingsReadKey;
-    setSettingsRetrying(false);
-    return readUntilAnswered(
-      async () => {
-        const readNo = ++settingsReads.sent;
-        return { readNo, row: await getGamePaymentSettings(gameId) };
-      },
-      ({ readNo, row }) => {
-        if (!claimNewestRead(settingsReads, readNo)) return;
-        setSettings(row);
-        setSettingsReadFor(readKey);
-      },
-      () => setSettingsRetrying(true),
-    );
-    // settingsReads is stable; the game and the viewer are in settingsReadKey.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [editorAwaitsSettings, settingsReadKey]);
+  const settingsRetrying = useEditorSettingsRead({
+    gameId: editorAwaitsSettings && game ? game.id : null,
+    readKey: editorAwaitsSettings ? settingsReadKey : null,
+    reads: settingsReads,
+    onLanded: (row, readKey) => {
+      setSettings(row);
+      setSettingsReadFor(readKey);
+    },
+  });
 
   // Realtime channels for approval, roster, and payment status. Channel keys
   // include gameId AND userId (where user-scoped) so switching games or

@@ -9,7 +9,7 @@ import { normalizeGamePolicy, validateGamePolicy, type GamePolicy } from "@/lib/
 import { toast } from "sonner";
 import { userErrorMessage } from "@/lib/user-error";
 import { IMAGE_FLAGGED_MESSAGE, imageUploadErrorMessage } from "@/lib/image-upload-errors";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { LocationAutocomplete } from "@/components/LocationAutocomplete";
 import {
   getGamePaymentSettings,
@@ -77,15 +77,19 @@ export function EditGameModal(props: EditGameModalProps) {
 }
 
 function SettingsPending({ retrying, onClose }: { retrying: boolean; onClose: () => void }) {
+  const titleId = useId();
   return (
     <div
       className="fixed inset-0 z-50 bg-background/80 backdrop-blur-sm grid place-items-center p-4"
       role="dialog"
       aria-modal="true"
+      aria-labelledby={titleId}
     >
       <div className="w-[min(100%,40rem)] rounded-2xl border border-border bg-surface p-4">
         <div className="flex items-center justify-between">
-          <h2 className="font-display text-lg font-bold">Edit game</h2>
+          <h2 id={titleId} className="font-display text-lg font-bold">
+            Edit game
+          </h2>
           <button
             onClick={onClose}
             className="grid h-9 w-9 place-items-center rounded-full border border-border"

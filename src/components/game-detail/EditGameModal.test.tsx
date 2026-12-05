@@ -118,6 +118,11 @@ describe("EditGameModal before the settings are read", () => {
     expect(env.upsert).not.toHaveBeenCalled();
   });
 
+  it("is a dialog named after its heading", () => {
+    render(modal({ settings: null, settingsLoaded: false }));
+    expect(screen.getByRole("dialog", { name: "Edit game" })).toBeTruthy();
+  });
+
   it("says it is trying again once a read has failed", () => {
     render(modal({ settings: null, settingsLoaded: false, settingsRetrying: true }));
     expect(screen.getByRole("status").textContent).toBe(

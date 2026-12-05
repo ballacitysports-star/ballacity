@@ -7,6 +7,8 @@ import { describe, expect, it } from "vitest";
  * The page's status read swallowed a failure and left `settings` null, which read as "no settings row": the editor
  * opened on the defaults and a Save wiped the saved methods, deadline, refund terms and instructions, and switched
  * approval. These read the route source, as game-page-read-order.test.ts does: the page is too large to render here.
+ * They pin the wiring only. The editor's own read (its retries, read numbers and key) is run in
+ * src/hooks/use-editor-settings-read.test.tsx.
  */
 const page = readFileSync("src/routes/games.$gameId.index.tsx", "utf8");
 
@@ -17,13 +19,13 @@ function refreshStatusBody(): string {
   return m![1];
 }
 
-/** The effect that reads the settings again while the editor waits for them. */
-function editorReadEffect(): string {
+/** The read of the settings while the editor waits for them (useEditorSettingsRead). */
+function editorRead(): string {
   const m = page.match(
-    /const editorAwaitsSettings = ([^;]*);\n {2}useEffect\(\(\) => \{\n([\s\S]*?)\n {2}\}, \[([^\]]*)\]\);/,
+    /const editorAwaitsSettings = ([^;]*);\n {2}const settingsRetrying = useEditorSettingsRead\(\{\n([\s\S]*?)\n {2}\}\);/,
   );
   expect(m).not.toBeNull();
-  return `${m![1]}\n${m![2]}\n[${m![3]}]`;
+  return `${m![1]}\n${m![2]}`;
 }
 
 /** The props the page passes to EditGameModal. */
@@ -66,20 +68,15 @@ describe("game page: the settings the host's editor starts from", () => {
     expect(page.match(/setSettingsReadFor\(/g)).toHaveLength(3);
   });
 
-  it("reads them until a read answers while the editor is open without them", () => {
-    const effect = editorReadEffect();
-    expect(effect).toMatch(/^isHost && editOpen && !settingsKnown\n/);
-    expect(effect).toContain("if (!editorAwaitsSettings || !game || !settingsReadKey) return;");
-    expect(effect).toContain("return readUntilAnswered(");
-    // Each try takes its read number when it is sent, and its answer lands only if no newer read has.
-    expect(effect).toMatch(
-      /async \(\) => \{\s*const readNo = \+\+settingsReads\.sent;\s*return \{ readNo, row: await getGamePaymentSettings\(gameId\) \};\s*\}/,
+  it("reads them while the editor is open without them, numbered with the status reads, and marks what lands", () => {
+    const read = editorRead();
+    expect(read).toMatch(/^isHost && editOpen && !settingsKnown\n/);
+    expect(read).toContain("gameId: editorAwaitsSettings && game ? game.id : null,");
+    expect(read).toContain("readKey: editorAwaitsSettings ? settingsReadKey : null,");
+    expect(read).toContain("reads: settingsReads,");
+    expect(read).toMatch(
+      /onLanded: \(row, readKey\) => \{\s*setSettings\(row\);\s*setSettingsReadFor\(readKey\);\s*\}/,
     );
-    expect(effect).toMatch(
-      /\(\{ readNo, row \}\) => \{\s*if \(!claimNewestRead\(settingsReads, readNo\)\) return;\s*setSettings\(row\);\s*setSettingsReadFor\(readKey\);\s*\}/,
-    );
-    expect(effect).toContain("() => setSettingsRetrying(true),");
-    expect(effect).toMatch(/\[editorAwaitsSettings, settingsReadKey\]$/);
   });
 
   it("tells the editor whether they are read, and whether a read is being tried again", () => {
