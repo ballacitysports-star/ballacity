@@ -81,6 +81,9 @@ function joinedFromHeader(text: string | null): number | null {
 }
 
 test("roster stays consistent across INSERT, DELETE, and reconnect", async ({ browser }) => {
+  // Each device's first load of the game page may take up to 30 s on the shared sandbox; the config's 60 s would
+  // leave the INSERT, DELETE and reconnect polls little room after two slow loads (as invite-accept-roster does).
+  test.setTimeout(90_000);
   // --- Device A: passive observer ---
   const deviceA = await browser.newContext();
   const bootA = await deviceA.newPage();
