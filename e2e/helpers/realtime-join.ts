@@ -31,8 +31,12 @@ const CTA_LABEL =
  * (the game's title, or whatever stands in its place, such as a gate drawn in
  * place of the page), the CTA-like buttons' and links' labels (marked when they sit inside
  * aria-hidden content, which role locators skip, as when a modal dialog is
- * open) and the open dialogs' titles. App copy and fixture names only. Never
- * throws: a page that is gone says so.
+ * open), the open dialogs' titles, the status regions' labels (the loaders:
+ * "Loading…", "Loading game…", "Couldn't load this game yet. Trying again…")
+ * and the start of the page's text, which also names the loaders and gates that
+ * have no status role ("Loading your account…", the account-type picker, the
+ * signed-out preview). App copy and fixture names only. Never throws: a page
+ * that is gone says so.
  */
 export async function describeGamePage(page: Page): Promise<string> {
   try {
@@ -47,18 +51,29 @@ export async function describeGamePage(page: Page): Promise<string> {
       const dialogs = Array.from(
         document.querySelectorAll('[role="dialog"], [role="alertdialog"]'),
       ).map((d) => text(d.querySelector("h1, h2, h3") ?? d).slice(0, 80));
+      const statuses = Array.from(
+        new Set(
+          Array.from(document.querySelectorAll('[role="status"]'))
+            .map((s) => (s.getAttribute("aria-label") || text(s)).trim().slice(0, 80))
+            .filter((s) => s.length > 0),
+        ),
+      );
       const h1 = document.querySelector("h1");
       return {
         path: location.pathname,
         heading: h1 ? text(h1).slice(0, 80) : null,
         buttons,
         dialogs,
+        statuses,
+        body: (document.body?.innerText ?? "").replace(/\s+/g, " ").trim().slice(0, 160),
       };
     }, CTA_LABEL.source);
     return (
       `path ${shown.path}; heading ${JSON.stringify(shown.heading)}; ` +
       `CTA ${JSON.stringify(shown.buttons)}; ` +
-      `dialogs ${JSON.stringify(shown.dialogs)}`
+      `dialogs ${JSON.stringify(shown.dialogs)}; ` +
+      `status ${JSON.stringify(shown.statuses)}; ` +
+      `text ${JSON.stringify(shown.body)}`
     );
   } catch (e) {
     return `(could not read the page: ${(e as Error).message.split("\n")[0]})`;

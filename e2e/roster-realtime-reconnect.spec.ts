@@ -1,7 +1,9 @@
 import { test, expect, type BrowserContext, type Page } from "@playwright/test";
 import { stubRiskAcknowledged } from "./helpers/risk-ack";
+import { answerSessionChecks } from "./helpers/signed-in";
 import {
   ensureNotJoined,
+  expectCtaVisible,
   joinFreeRun,
   leaveFreeRun,
   leaveIfJoinedViaApi,
@@ -33,10 +35,16 @@ test.skip(
   "Requires a signed-in Supabase session (LOVABLE_BROWSER_SUPABASE_* env vars).",
 );
 
-// Free, no-approval sample game (src/lib/sample-data.ts → g1).
+// Free, no-approval game seeded by e2e/global-setup.ts (g1).
 const GAME_ID = "g1";
 
 async function restoreSession(ctx: BrowserContext, page: Page) {
+  // Answer the session checks every load starts (GET /auth/v1/user and the root gate's age, onboarding and
+  // child-status server functions) from the injected session, as the other g1 realtime specs do
+  // (helpers/signed-in.ts): they are not what this spec is about, and on a cold boot they wait on the shared
+  // sandbox's auth server before the page reads anything. The game, roster and participant reads, the join
+  // and leave writes and the realtime sockets still reach the sandbox with the real session.
+  await answerSessionChecks(page);
   if (COOKIES_JSON) {
     try {
       const saved = JSON.parse(COOKIES_JSON) as Parameters<BrowserContext["addCookies"]>[0];
@@ -79,6 +87,7 @@ test("roster stays consistent across INSERT, DELETE, and reconnect", async ({ br
   await restoreSession(deviceA, bootA);
   await bootA.close();
   const aDetail = await deviceA.newPage();
+  await answerSessionChecks(aDetail);
 
   // --- Device B: actor ---
   const deviceB = await browser.newContext();
@@ -86,6 +95,7 @@ test("roster stays consistent across INSERT, DELETE, and reconnect", async ({ br
   await restoreSession(deviceB, bootB);
   await bootB.close();
   const bDetail = await deviceB.newPage();
+  await answerSessionChecks(bDetail);
   await stubRiskAcknowledged(bDetail);
 
   try {
@@ -96,10 +106,15 @@ test("roster stays consistent across INSERT, DELETE, and reconnect", async ({ br
 
     await aDetail.goto(`/games/${GAME_ID}`, { waitUntil: "domcontentloaded" });
 
-    // Wait for A's roster to hydrate.
-    await expect(aDetail.getByText(/Roster \(\d+\/\d+\)/).first()).toBeVisible({
-      timeout: 15_000,
-    });
+    // Wait for A's roster header. This is A's first load of the game page, so it gets the 30 s that B's first
+    // load gets (helpers/realtime-join.ts): it waits on the shared sandbox's game read. On failure the error
+    // says what A showed instead.
+    await expectCtaVisible(
+      aDetail,
+      aDetail.getByText(/Roster \(\d+\/\d+\)/).first(),
+      30_000,
+      "Device A's game page should draw its roster header",
+    );
     const baselineHeader = await readRosterHeader(aDetail);
     const baseline = joinedFromHeader(baselineHeader);
     expect(baseline).not.toBeNull();
