@@ -194,6 +194,18 @@ describe.each([
     expect(h.steps).toEqual(["own age_cohort", "my_platform_status"]);
   });
 
+  it("throws the same retryable error, never ADULT_REQUIRED, when the profile column answers a teen and my_platform_status then fails", async () => {
+    // The column can lag behind the birthday on file, so a teen there is not the final answer: the call still decides.
+    h.ownCohort = { data: { age_cohort: "teen_16_17" }, error: null };
+    h.status = { data: null, error: timeout };
+    const e = await rejection(act());
+    expect(e).toBeInstanceOf(Error);
+    expect((e as Error).message).toBe(STATUS_CHECK_FAILED);
+    expect((e as Error).message).not.toBe(USER_ERROR_MESSAGES.ADULT_REQUIRED);
+    expect(failureBehind(e)).toBe(timeout);
+    expect(h.steps).toEqual(["own age_cohort", "my_platform_status"]);
+  });
+
   it.each([
     ["a teen", [{ cohort: "teen_16_17" }]],
     ["a child", { cohort: "child_under_13" }],
