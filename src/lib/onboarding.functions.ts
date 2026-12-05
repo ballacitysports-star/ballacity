@@ -1,5 +1,6 @@
 import { createServerFn } from "@tanstack/react-start";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
+import { errorInsteadOf } from "@/lib/error-report";
 
 const ALLOWED_TYPES = new Set(["player", "team", "trainer", "gym"]);
 const SOCIAL_PROVIDERS = new Set(["google", "apple"]);
@@ -68,6 +69,20 @@ export function resolveOnboardingStatus(input: {
 }
 
 /**
+ * The account type from getOnboardingStatus's profiles read. A failed read is not "no type": it throws, so the root
+ * gate falls back to its own client read (then lets the member through and checks again) instead of rendering the
+ * picker for a member who already has a type, where choosing again would overwrite it. No row is no type. The thrown
+ * error carries the read's failure for error-report-middleware.ts (errorInsteadOf), not its words.
+ */
+export function accountTypeFromProfileRead(read: {
+  data: { account_type?: string | null } | null;
+  error: unknown;
+}): string | null {
+  if (read.error) throw errorInsteadOf(read.error, "Couldn't read the profile's account type");
+  return read.data?.account_type ?? null;
+}
+
+/**
  * Authoritative server-side onboarding guard.
  *
  * Even if the browser session lost `app_metadata.provider` (some OAuth return
@@ -82,12 +97,9 @@ export const getOnboardingStatus = createServerFn({ method: "GET" })
   .handler(async ({ context }): Promise<OnboardingStatus> => {
     const { userId, supabase } = context;
 
-    const { data: profile } = await supabase
-      .from("profiles")
-      .select("account_type")
-      .eq("id", userId)
-      .maybeSingle();
-    const accountType = (profile as { account_type?: string | null } | null)?.account_type ?? null;
+    const accountType = accountTypeFromProfileRead(
+      await supabase.from("profiles").select("account_type").eq("id", userId).maybeSingle(),
+    );
 
     let identities: Array<{ provider: string }> = [];
     let appMetadataProvider: string | null = null;

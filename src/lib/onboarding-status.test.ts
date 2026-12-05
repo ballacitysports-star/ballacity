@@ -11,8 +11,14 @@
  * Run:
  *   bunx vitest run src/lib/onboarding-status.test.ts
  */
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { resolveOnboardingStatus, type OnboardingStatus } from "./onboarding.functions";
+import { failureBehind } from "./error-report";
+import {
+  accountTypeFromProfileRead,
+  resolveOnboardingStatus,
+  type OnboardingStatus,
+} from "./onboarding.functions";
 
 const base: OnboardingStatus = {
   needsOnboarding: true,
@@ -139,5 +145,47 @@ describe("resolveOnboardingStatus", () => {
         appMetadataProvider: null,
       }),
     ).toEqual({ ...base, isSocial: true, provider: "apple" });
+  });
+});
+
+/**
+ * The profiles read the server fn takes the type from. A failed read used to be dropped and answered as "no type"
+ * (needsOnboarding: true), which sent a member who has a type to the picker, where choosing again overwrites it.
+ */
+describe("accountTypeFromProfileRead", () => {
+  it("takes the type from the row", () => {
+    expect(accountTypeFromProfileRead({ data: { account_type: "team" }, error: null })).toBe(
+      "team",
+    );
+  });
+
+  it("answers no type for no row, or a row without one", () => {
+    expect(accountTypeFromProfileRead({ data: null, error: null })).toBeNull();
+    expect(accountTypeFromProfileRead({ data: { account_type: null }, error: null })).toBeNull();
+  });
+
+  it("throws on a failed read instead of answering no type, carrying the failure for error reporting", () => {
+    const failure = {
+      code: "PGRST003",
+      message: "Timed out acquiring connection from connection pool.",
+    };
+    let thrown: unknown;
+    try {
+      accountTypeFromProfileRead({ data: null, error: failure });
+    } catch (e) {
+      thrown = e;
+    }
+    expect(thrown).toBeInstanceOf(Error);
+    expect((thrown as Error).message).toBe("Couldn't read the profile's account type");
+    expect(failureBehind(thrown)).toBe(failure);
+  });
+
+  it("is what getOnboardingStatus takes the type through, and its read keeps the error", () => {
+    const src = readFileSync(new URL("./onboarding.functions.ts", import.meta.url), "utf8");
+    const handler = src.slice(src.indexOf("export const getOnboardingStatus"));
+    expect(handler).toMatch(
+      /const accountType = accountTypeFromProfileRead\(\s*await supabase\.from\("profiles"\)\.select\("account_type"\)\.eq\("id", userId\)\.maybeSingle\(\),\s*\);/,
+    );
+    expect(handler.match(/\.from\("profiles"\)/g)).toHaveLength(1);
   });
 });
