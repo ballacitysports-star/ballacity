@@ -18,13 +18,17 @@ import {
   type ConsentLookup,
 } from "@/lib/child-safety.functions";
 import { Button } from "@/components/ui/button";
+import { ErrorState } from "@/components/ui/error-state";
 import { CHILD_CONSENT_ROUTE, needsAgeGate, useMyAgeStatus } from "@/lib/age-verification";
 import { AgeGateScreen } from "@/components/onboarding/AgeGateScreen";
+import { isValidationError } from "@/lib/error-report";
 import { errorText, userErrorMessage } from "@/lib/user-error";
 
 /** approveConsentAsGuardian's own refusal for an account that isn't a known adult; shown as it is. */
 const ADULT_APPROVER_REQUIRED =
   "Only an adult account can approve a child account. Add your birthday to your profile first.";
+/** lookupConsentRequest's own sentence for a lookup that failed: the link may still be good. */
+const CONSENT_LINK_CHECK_FAILED = "Couldn't check this link right now. Please try again.";
 
 export const Route = createFileRoute("/parent/consent/$token")({
   head: () =>
@@ -75,6 +79,10 @@ function ConsentApprovalPage() {
     queryFn: () => lookup({ data: { token } }) as Promise<ConsentLookup>,
   });
   const info = query.data;
+  // A lookup that failed is not an invalid link: the guardian is offered a retry, and only a real answer (or a link
+  // that is malformed, which the server refuses as bad input) shows the "no longer valid" text. An answer already on
+  // screen stays when a later refetch fails.
+  const lookupFailed = query.isError && !info && !isValidationError(query.error);
 
   // `/parent/*` is an account-setup escape (see age-verification.ts) so a
   // brand-new guardian reaches this page straight after signing up, without
@@ -143,8 +151,14 @@ function ConsentApprovalPage() {
         Approve {info?.childDisplayName ?? "a child"}&rsquo;s BallaCity account
       </h1>
 
-      {query.isLoading ? (
+      {query.isLoading || (lookupFailed && query.isFetching) ? (
         <p className="mt-4 text-sm text-muted-foreground">Checking this link…</p>
+      ) : lookupFailed ? (
+        <ErrorState
+          className="mt-4"
+          description={userErrorMessage(query.error, CONSENT_LINK_CHECK_FAILED)}
+          onRetry={() => void query.refetch()}
+        />
       ) : !info?.valid ? (
         <div className="mt-4 rounded-2xl border border-destructive/30 bg-destructive/10 p-4 text-sm">
           {info?.reason ?? "This approval link is no longer valid."}

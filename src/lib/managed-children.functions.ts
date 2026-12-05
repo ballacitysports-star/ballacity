@@ -3,6 +3,7 @@ import { z } from "zod";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { Database } from "@/integrations/supabase/types";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
+import { errorInsteadOf } from "@/lib/error-report";
 import {
   checkChildUsername,
   cohortFromBirthday,
@@ -42,6 +43,9 @@ type Ctx = {
 const MAX_MANAGED = 10;
 const MAX_MANAGED_PER_DAY = 5;
 
+/** What a guardian reads when the adult check could not be made: the age checks' own sentence. */
+const ACCOUNT_STATUS_CHECK_FAILED = "Could not check your account status. Please try again.";
+
 /** A managed child's session may not create, delete or manage other accounts. */
 function refuseManagedCaller(context: Ctx) {
   if (isManagedUser({ app_metadata: context.claims?.app_metadata ?? {} })) {
@@ -53,6 +57,10 @@ function refuseManagedCaller(context: Ctx) {
  * The caller's authoritative cohort. profiles.age_cohort can lag behind the
  * private birthday table, so fall back to my_platform_status() as
  * approveConsentAsGuardian does.
+ *
+ * The signed-in role may not be able to read profiles.age_cohort at all, so a failed read of it falls through to
+ * my_platform_status(). A failed my_platform_status() call is not an answer: it throws a retryable error (the failure
+ * stays behind it for the error report), so only a real non-adult answer reaches ADULT_REQUIRED.
  */
 async function callerCohort(context: Ctx): Promise<AgeCohort> {
   const { data: me } = await context.supabase
@@ -62,7 +70,8 @@ async function callerCohort(context: Ctx): Promise<AgeCohort> {
     .maybeSingle();
   let cohort = parseCohort((me as { age_cohort?: string } | null)?.age_cohort);
   if (cohort !== "adult") {
-    const { data: status } = await context.supabase.rpc("my_platform_status");
+    const { data: status, error } = await context.supabase.rpc("my_platform_status");
+    if (error) throw errorInsteadOf(error, ACCOUNT_STATUS_CHECK_FAILED);
     const row = (Array.isArray(status) ? status[0] : status) as Record<string, unknown> | null;
     cohort = parseCohort(row?.["cohort"]);
   }
