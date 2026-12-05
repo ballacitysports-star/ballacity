@@ -62,7 +62,8 @@ export const myProfilesKey = (userId: string | null | undefined) => [
  * looks deleted (the saved active profile would be reset to the player one), and a registered
  * team, trainer or gym with no profile looks like an unfinished registration (the tabs would send
  * the member to the finish-setup screen, whose button turns the account into a player account).
- * Thrown, React Query keeps the last answer it had and tries again.
+ * Thrown, React Query keeps the last answer it had and tries again. That kept answer can be from
+ * before a write, so the tabs only act on pendingKind once a read has answered (readSinceMount).
  */
 export async function fetchMyProfiles(userId: string): Promise<MyProfilesResult> {
   const [rowsRes, meRes, myTeamsRes, myOrgsRes] = await Promise.all([
@@ -315,6 +316,13 @@ export function useMyProfiles() {
     activeId: query.data?.activeId ?? null,
     defaultId: query.data?.defaultId ?? null,
     pendingKind: query.data?.pendingKind ?? null,
+    /**
+     * True once a read made since this component mounted has answered, and the latest read did not
+     * fail. A failed refetch keeps the previous answer, which can be from before a write (a profile
+     * just created, or "Continue as a player"), so code that acts on pendingKind by itself waits
+     * for this.
+     */
+    readSinceMount: query.isSuccess && query.isFetchedAfterMount,
     loading: loading || query.isLoading,
     refetch: query.refetch,
   };

@@ -13,6 +13,7 @@ const state = vi.hoisted(() => ({
   teamsByRef: null as unknown,
   orgsByRef: null as unknown,
   updates: [] as Record<string, unknown>[],
+  inserts: [] as Record<string, unknown>[],
 }));
 
 vi.mock("@/integrations/supabase/client", () => {
@@ -36,7 +37,10 @@ vi.mock("@/integrations/supabase/client", () => {
       c.then = (resolve: (r: Res) => unknown) => resolve(result());
       return c;
     },
-    insert: () => ({ select: () => ({ maybeSingle: async () => ok({ id: "new-row" }) }) }),
+    insert: (row: Record<string, unknown>) => {
+      state.inserts.push(row);
+      return { select: () => ({ maybeSingle: async () => ok({ id: "new-row" }) }) };
+    },
     update: (patch: Record<string, unknown>) => ({
       eq: async () => {
         state.updates.push(patch);
@@ -135,6 +139,7 @@ async function settle(): Promise<{ answer: MyProfilesResult | null; error: unkno
 
 beforeEach(() => {
   state.updates = [];
+  state.inserts = [];
   actingAs("trainer");
 });
 
@@ -163,7 +168,21 @@ describe("fetchMyProfiles keeps the profile you chose", () => {
     fail(key);
     await expect(fetchMyProfiles("u1")).rejects.toMatchObject({ message: "network down" });
     expect(state.updates).toEqual([]);
+    expect(state.inserts).toEqual([]);
   });
+
+  // The rows read comes back empty when it fails, so every profile the account owns would look like it
+  // has no row yet, and the player row would look missing too.
+  it.each(KINDS)(
+    "a %s whose profile rows fail to read gets no profile rows added",
+    async (kind) => {
+      actingAs(kind);
+      fail("accountProfiles");
+      await expect(fetchMyProfiles("u1")).rejects.toMatchObject({ message: "network down" });
+      expect(state.inserts).toEqual([]);
+      expect(state.updates).toEqual([]);
+    },
+  );
 
   it("a trainer listing that really is gone still falls back to player and repairs the row", async () => {
     state.teamsByRef = ok([]);
