@@ -58,6 +58,12 @@ type EditGameModalProps = {
   settingsRetrying?: boolean;
   onClose: () => void;
   onSettingsSaved: (s: GamePaymentSettings) => void;
+  /**
+   * Save sent the payment settings but did not get the saved row back: the read after it failed or answered nothing,
+   * or the save itself failed and may still have landed. The settings the page holds are from before the save, so it
+   * must stop treating them as read; the next open of the editor then waits for a fresh read.
+   */
+  onSettingsUnknown: () => void;
 };
 
 /** The settings are not read yet and a try has failed: the page is reading them again. */
@@ -106,7 +112,14 @@ function SettingsPending({ retrying, onClose }: { retrying: boolean; onClose: ()
   );
 }
 
-function EditGameForm({ game, hostId, settings, onClose, onSettingsSaved }: EditGameModalProps) {
+function EditGameForm({
+  game,
+  hostId,
+  settings,
+  onClose,
+  onSettingsSaved,
+  onSettingsUnknown,
+}: EditGameModalProps) {
   const { user } = useAuth();
   const [title, setTitle] = useState(game.title);
   const [sport, setSport] = useState<Game["sport"]>(game.sport);
@@ -354,7 +367,11 @@ function EditGameForm({ game, hostId, settings, onClose, onSettingsSaved }: Edit
         });
         const next = await getGamePaymentSettings(game.id);
         if (next) onSettingsSaved(next);
+        else onSettingsUnknown();
       } catch (err: unknown) {
+        // The settings may have changed all the same: the save landed and the read after it failed, or the save
+        // failed after it landed. Reopening on the page's copy from before the save would write it back over them.
+        onSettingsUnknown();
         toast.error(
           userErrorMessage(
             err,

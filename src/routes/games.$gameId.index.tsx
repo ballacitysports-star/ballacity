@@ -3473,6 +3473,13 @@ function GameDetail() {
             claimLocalWrite(settingsReads);
             setSettings(s);
           }}
+          onSettingsUnknown={() => {
+            // The save may have changed the settings and their row did not come back, so the copy held here is from
+            // before it. It stops counting as read, and the editor next opens on a fresh read. A read sent before the
+            // save could still answer with the old row; the claim keeps it from landing and marking it read again.
+            claimLocalWrite(settingsReads);
+            setSettingsReadFor(null);
+          }}
         />
       )}
 

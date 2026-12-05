@@ -15,6 +15,8 @@ const env = vi.hoisted(() => ({
   upsert: vi.fn(async (_input: Record<string, unknown>) => undefined),
   getSettings: vi.fn(async (_gameId: string): Promise<unknown> => null),
   updateGame: vi.fn(async (_id: string, _patch: unknown): Promise<unknown> => ({ id: "g1" })),
+  saved: vi.fn((_row: unknown) => undefined),
+  unknown: vi.fn(() => undefined),
 }));
 
 vi.mock("@/hooks/use-auth", () => ({ useAuth: () => ({ user: env.user, loading: false }) }));
@@ -47,6 +49,7 @@ vi.mock("@/components/PositionsPicker", () => ({
 vi.mock("sonner", () => ({ toast: { error: vi.fn(), success: vi.fn() } }));
 
 const { EditGameModal } = await import("@/components/game-detail/EditGameModal");
+const { toast } = await import("sonner");
 
 // A week ahead, on the minute, so the end time the editor shows is the saved one and nothing is sent to players.
 const START = new Date(Date.now() + 7 * 24 * 3600_000);
@@ -90,7 +93,8 @@ function modal(props: { settings: unknown; settingsLoaded: boolean; settingsRetr
       settingsLoaded={props.settingsLoaded}
       settingsRetrying={props.settingsRetrying}
       onClose={() => {}}
-      onSettingsSaved={() => {}}
+      onSettingsSaved={env.saved}
+      onSettingsUnknown={env.unknown}
     />
   ) as ReactNode;
 }
@@ -100,6 +104,9 @@ beforeEach(() => {
   env.getSettings.mockReset();
   env.getSettings.mockResolvedValue(SAVED);
   env.updateGame.mockClear();
+  env.saved.mockClear();
+  env.unknown.mockClear();
+  vi.mocked(toast.error).mockClear();
 });
 afterEach(cleanup);
 
@@ -167,5 +174,53 @@ describe("EditGameModal once the settings are read", () => {
       accepted_method_ids: [],
       requires_approval: true,
     });
+  });
+});
+
+/**
+ * After Save, the editor reads the settings back and hands the row to the page. When that read failed, the page kept
+ * the settings from before the save, still marked read: the editor reopened on the old values, and a second Save wrote
+ * them back over the save that landed. Now the editor tells the page its copy is no longer known (`onSettingsUnknown`),
+ * and the page reads the settings again before the editor next opens.
+ */
+describe("EditGameModal after a save", () => {
+  const PAYMENT_TOAST =
+    "Saved the game, but couldn't update its payment settings. Please try again.";
+
+  it("hands the page the row the read after the save answered", async () => {
+    render(modal({ settings: SAVED, settingsLoaded: true }));
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(env.saved).toHaveBeenCalledTimes(1));
+    expect(env.saved).toHaveBeenCalledWith(SAVED);
+    expect(env.unknown).not.toHaveBeenCalled();
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it("tells the page its settings are no longer known when the read after the save fails, and keeps the toast", async () => {
+    env.getSettings.mockRejectedValue(new Error("network down"));
+    render(modal({ settings: SAVED, settingsLoaded: true }));
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(env.unknown).toHaveBeenCalledTimes(1));
+    expect(env.upsert).toHaveBeenCalledTimes(1);
+    expect(env.saved).not.toHaveBeenCalled();
+    expect(toast.error).toHaveBeenCalledWith(PAYMENT_TOAST);
+  });
+
+  it("tells the page too when the read after the save answers nothing", async () => {
+    env.getSettings.mockResolvedValue(null);
+    render(modal({ settings: SAVED, settingsLoaded: true }));
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(env.unknown).toHaveBeenCalledTimes(1));
+    expect(env.saved).not.toHaveBeenCalled();
+  });
+
+  it("tells the page too when the save of the settings fails, since it may have landed", async () => {
+    env.upsert.mockRejectedValueOnce(new Error("connection lost"));
+    render(modal({ settings: SAVED, settingsLoaded: true }));
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(env.unknown).toHaveBeenCalledTimes(1));
+    expect(env.getSettings).not.toHaveBeenCalled();
+    expect(env.saved).not.toHaveBeenCalled();
+    expect(toast.error).toHaveBeenCalledWith(PAYMENT_TOAST);
   });
 });

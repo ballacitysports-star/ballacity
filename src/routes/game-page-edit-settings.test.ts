@@ -64,8 +64,14 @@ describe("game page: the settings the host's editor starts from", () => {
     const catchAt = body.lastIndexOf("} catch");
     expect(catchAt).toBeGreaterThan(0);
     expect(body.slice(catchAt)).not.toContain("setSettingsReadFor");
-    // Marked in three places only: the status read's settings, the editor's own read, and a save.
-    expect(page.match(/setSettingsReadFor\(/g)).toHaveLength(3);
+    // Set in these four places only, in this order: marked read by the status read's settings, the editor's own read
+    // and a save that handed back its row; marked unread by a save whose row could not be read back.
+    expect(page.match(/setSettingsReadFor\([^)]*\)/g)).toEqual([
+      "setSettingsReadFor(settingsReadKeyNow)",
+      "setSettingsReadFor(readKey)",
+      "setSettingsReadFor(settingsReadKey)",
+      "setSettingsReadFor(null)",
+    ]);
   });
 
   it("reads them while the editor is open without them, numbered with the status reads, and marks what lands", () => {
@@ -88,6 +94,15 @@ describe("game page: the settings the host's editor starts from", () => {
   it("marks them read when a save hands back the saved row", () => {
     expect(editorProps()).toMatch(
       /onSettingsSaved=\{\(s\) => \{[^}]*?setSettingsReadFor\(settingsReadKey\);\s*claimLocalWrite\(settingsReads\);\s*setSettings\(s\);\s*\}\}/,
+    );
+  });
+
+  it("marks them unread when a save's row could not be read back, so the editor next opens on a fresh read", () => {
+    // The save may have changed them, and the page's copy is from before it. A read sent before the save must not land
+    // after and mark that copy read again, so the page first claims a read number, as a save that handed back its row
+    // does.
+    expect(editorProps()).toMatch(
+      /onSettingsUnknown=\{\(\) => \{[^}]*?claimLocalWrite\(settingsReads\);\s*setSettingsReadFor\(null\);\s*\}\}/,
     );
   });
 });
