@@ -54,6 +54,17 @@ export const myProfilesKey = (userId: string | null | undefined) => [
   userId ?? "anon",
 ];
 
+/**
+ * The account's profiles, built from four reads plus a lookup of each linked team, trainer and gym.
+ *
+ * If any read fails, this throws that read's error instead of answering. A failed read comes back
+ * empty, and an answer built on it is wrong in ways the app acts on: a profile missing from it
+ * looks deleted (the saved active profile would be reset to the player one), and a registered
+ * team, trainer or gym with no profile looks like an unfinished registration (the tabs would send
+ * the member to the finish-setup screen, whose button turns the account into a player account).
+ * Thrown, React Query keeps the last answer it had and tries again. That kept answer can be from
+ * before a write, so the tabs only act on pendingKind once a read has answered (readSinceMount).
+ */
 export async function fetchMyProfiles(userId: string): Promise<MyProfilesResult> {
   const [rowsRes, meRes, myTeamsRes, myOrgsRes] = await Promise.all([
     supabase
@@ -71,14 +82,13 @@ export async function fetchMyProfiles(userId: string): Promise<MyProfilesResult>
     supabase.from("teams").select("id, kind").eq("owner_id", userId),
     supabase.from("trainer_orgs").select("id").eq("owner_id", userId),
   ]);
+  // An empty answer from a read that failed is not "this profile is gone" or "never created".
+  const readError = rowsRes.error || meRes.error || myTeamsRes.error || myOrgsRes.error;
+  if (readError) throw readError;
   const { data: rows } = rowsRes;
   const { data: me } = meRes;
   const { data: myTeams } = myTeamsRes;
   const { data: myOrgs } = myOrgsRes;
-  // An empty answer from a read that failed is not "this profile is gone". Below, a profile that
-  // is missing from the result is repaired in the database (the active profile is reset to the
-  // player one), so a failed read must never reach that step.
-  let readFailed = !!(rowsRes.error || meRes.error || myTeamsRes.error || myOrgsRes.error);
 
   const list = (rows ?? []) as {
     id: string;
@@ -126,9 +136,9 @@ export async function fetchMyProfiles(userId: string): Promise<MyProfilesResult>
       : Promise.resolve({ data: [] as unknown[] }),
   ]);
 
-  if ((teamsRes as { error?: unknown }).error || (orgsRes as { error?: unknown }).error) {
-    readFailed = true;
-  }
+  const lookupError =
+    (teamsRes as { error?: unknown }).error || (orgsRes as { error?: unknown }).error;
+  if (lookupError) throw lookupError;
 
   const teams = new Map(
     (
@@ -246,6 +256,7 @@ export async function fetchMyProfiles(userId: string): Promise<MyProfilesResult>
   // A starred default (or the active profile) can disappear when the linked
   // team/trainer/gym is deleted. Fall back to the player profile so no page
   // ends up rendering with a dangling profile id, and repair the account row.
+  // Every read answered (a failed one threw above), so a missing profile is really gone.
   const fallback = profiles.find((p) => p.kind === "player") ?? profiles[0] ?? null;
   const defaultId = exists(profile?.default_profile_id) ? profile!.default_profile_id! : null;
   const activeId = exists(profile?.active_profile_id)
@@ -255,7 +266,7 @@ export async function fetchMyProfiles(userId: string): Promise<MyProfilesResult>
 
   const staleDefault = !!profile?.default_profile_id && !defaultId;
   const staleActive = !!profile?.active_profile_id && profile.active_profile_id !== activeId;
-  if ((staleDefault || staleActive) && active && !readFailed) {
+  if ((staleDefault || staleActive) && active) {
     const patch: {
       default_profile_id?: string | null;
       active_profile_id?: string | null;
@@ -292,7 +303,8 @@ export function useMyProfiles() {
     // tab render, so it must never be served from a stale window: refetch on
     // every mount and when the tab regains focus (a switch can happen on
     // another device or in another tab). Cached data still renders instantly,
-    // so this only trades a background request for correctness.
+    // so this only trades a background request for correctness. A refetch
+    // whose read fails throws, so the last answer stays and is tried again.
     staleTime: 0,
     refetchOnMount: "always",
     refetchOnWindowFocus: true,
@@ -304,6 +316,13 @@ export function useMyProfiles() {
     activeId: query.data?.activeId ?? null,
     defaultId: query.data?.defaultId ?? null,
     pendingKind: query.data?.pendingKind ?? null,
+    /**
+     * True once a read made since this component mounted has answered, and the latest read did not
+     * fail. A failed refetch keeps the previous answer, which can be from before a write (a profile
+     * just created, or "Continue as a player"), so code that acts on pendingKind by itself waits
+     * for this.
+     */
+    readSinceMount: query.isSuccess && query.isFetchedAfterMount,
     loading: loading || query.isLoading,
     refetch: query.refetch,
   };

@@ -9,17 +9,19 @@ import { addProfileRoute, useMyProfiles } from "@/lib/account-profiles";
  * screen (which offers "Continue as a player instead").
  */
 export function PendingSetupRedirect() {
-  const { pendingKind, loading } = useMyProfiles();
+  const { pendingKind, readSinceMount, loading } = useMyProfiles();
   const navigate = useNavigate();
 
   useEffect(() => {
-    if (loading || !pendingKind) return;
+    // Only an answer read since the tabs mounted: the cached one can be from before the profile
+    // was created or the member chose to continue as a player, and kept there by a failed read.
+    if (loading || !readSinceMount || !pendingKind) return;
     navigate({
       to: addProfileRoute(pendingKind),
       search: { finish: 1 },
       replace: true,
     } as never);
-  }, [pendingKind, loading, navigate]);
+  }, [pendingKind, readSinceMount, loading, navigate]);
 
   return null;
 }
