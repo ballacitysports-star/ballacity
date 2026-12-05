@@ -399,11 +399,16 @@ export async function getGamePaymentTerms(gameId: string): Promise<GamePaymentTe
   return gamePaymentTermsFrom(data?.[0] ?? null);
 }
 
+/**
+ * The signed-in host's settings row for a game; null when they have none. The payment setup form starts from it and
+ * saves every field back, so a read that could not tell who is signed in (getCurrentUserId answers null when the
+ * session read fails) throws rather than answer "no settings".
+ */
 export async function getMyGamePaymentSettings(
   gameId: string,
 ): Promise<GamePaymentSettings | null> {
   const userId = await getCurrentUserId();
-  if (!userId) return null;
+  if (!userId) throw new Error("Sign in to configure payments.");
   const { data, error } = await supabase
     .from("game_payment_settings")
     .select("*")

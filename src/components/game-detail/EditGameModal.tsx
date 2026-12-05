@@ -45,19 +45,64 @@ import { finalizeImageUpload } from "@/lib/image-uploads.functions";
 import { useBlockedUsersList } from "@/lib/moderation";
 import { Field, formatEndsAt } from "@/components/game-detail/GameDetailBits";
 
-export function EditGameModal({
-  game,
-  hostId,
-  settings,
-  onClose,
-  onSettingsSaved,
-}: {
+type EditGameModalProps = {
   game: Game;
   hostId: string;
   settings: GamePaymentSettings | null;
+  /**
+   * Whether `settings` is what a read of this game's settings answered (null is then "no settings row"). Before a read
+   * has answered, and after reads that failed, null means nothing.
+   */
+  settingsLoaded: boolean;
+  /** A read of the settings failed or ran long and is being tried again. */
+  settingsRetrying?: boolean;
   onClose: () => void;
   onSettingsSaved: (s: GamePaymentSettings) => void;
-}) {
+};
+
+/** The settings are not read yet and a try has failed: the page is reading them again. */
+const SETTINGS_RETRYING_MESSAGE = "Couldn't load this game's payment settings yet. Trying again…";
+
+/**
+ * The host's game editor. Its payment fields start from the game's settings when it opens, and Save sends every one of
+ * them back (methods, deadline, hold, refund terms, instructions, approval). So the form opens only once the settings
+ * are read: fields left on their defaults after a failed read would overwrite the saved settings with blanks, and
+ * turn approval on or off. Until then it says it is loading (or trying again) and offers no Save.
+ */
+export function EditGameModal(props: EditGameModalProps) {
+  if (!props.settingsLoaded) {
+    return <SettingsPending retrying={!!props.settingsRetrying} onClose={props.onClose} />;
+  }
+  return <EditGameForm {...props} />;
+}
+
+function SettingsPending({ retrying, onClose }: { retrying: boolean; onClose: () => void }) {
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-background/80 backdrop-blur-sm grid place-items-center p-4"
+      role="dialog"
+      aria-modal="true"
+    >
+      <div className="w-[min(100%,40rem)] rounded-2xl border border-border bg-surface p-4">
+        <div className="flex items-center justify-between">
+          <h2 className="font-display text-lg font-bold">Edit game</h2>
+          <button
+            onClick={onClose}
+            className="grid h-9 w-9 place-items-center rounded-full border border-border"
+            aria-label="Close"
+          >
+            <XIcon className="h-4 w-4" />
+          </button>
+        </div>
+        <p className="mt-3 text-sm text-muted-foreground" role="status">
+          {retrying ? SETTINGS_RETRYING_MESSAGE : "Loading…"}
+        </p>
+      </div>
+    </div>
+  );
+}
+
+function EditGameForm({ game, hostId, settings, onClose, onSettingsSaved }: EditGameModalProps) {
   const { user } = useAuth();
   const [title, setTitle] = useState(game.title);
   const [sport, setSport] = useState<Game["sport"]>(game.sport);

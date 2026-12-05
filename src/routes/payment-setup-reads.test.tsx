@@ -1,0 +1,207 @@
+// @vitest-environment jsdom
+import type { ReactNode } from "react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+
+/**
+ * /games/:id/payment-setup when a read fails. The form starts from the host's saved settings and Save sends every
+ * field back (upsertGamePaymentSettings), so a failed read must never leave the form on its defaults: those overwrote
+ * the saved methods, deadline, refund terms and instructions, and turned host approval off. And a failed game lookup
+ * must not read as "Game not found" for the host's own live game. Both are now tried again until they answer
+ * (src/lib/read-retry.ts). Rendered, with the stores stubbed.
+ */
+const GAME = { id: "g1", title: "Friday Night Run", price: 0, cancelCutoffMin: 120 };
+const SAVED = {
+  id: "s1",
+  game_id: "g1",
+  host_id: "host-1",
+  entry_fee: 0,
+  accepted_method_ids: ["m-venmo"],
+  payment_deadline: null,
+  refund_rule: "cutoff",
+  late_refund_pct: 0,
+  refund_policy: "Rain-outs are refunded in full.",
+  payment_instructions: null,
+  requires_approval: true,
+};
+const PAYPAL = { host_id: "host-1", merchant_id: "ABC123DEF456G", email: null, connected_at: "" };
+
+const env = vi.hoisted(() => ({
+  user: { id: "host-1" } as { id: string } | null,
+  hosted: [] as unknown[],
+  loader: { gameId: "g1", game: null as unknown },
+  navigate: vi.fn(),
+  fetchGame: vi.fn(),
+  listMethods: vi.fn(),
+  getSettings: vi.fn(),
+  getPayPal: vi.fn(),
+  upsert: vi.fn(async (_input: Record<string, unknown>) => undefined),
+}));
+
+vi.mock("@tanstack/react-router", () => ({
+  createFileRoute: () => (opts: Record<string, unknown>) => ({
+    options: opts,
+    useLoaderData: () => env.loader,
+  }),
+  useNavigate: () => env.navigate,
+  Link: ({ children }: { children: ReactNode }) => <a href="#">{children}</a>,
+}));
+vi.mock("@/components/layout/RouteFallback", () => ({
+  FALLBACK_ACTION_CLASS: "",
+  RouteFallback: ({ title, message }: { title: string; message: string }) => (
+    <div>
+      <h1>{title}</h1>
+      <p>{message}</p>
+    </div>
+  ),
+}));
+vi.mock("@/lib/seo", () => ({ pageHead: () => ({}) }));
+vi.mock("@/lib/sample-data", () => ({ GAMES: [] }));
+vi.mock("@/lib/hosted-games-store", () => ({
+  useHostedGames: () => env.hosted,
+  fetchHostedGame: env.fetchGame,
+}));
+vi.mock("@/hooks/use-auth", () => ({ useAuth: () => ({ user: env.user, loading: false }) }));
+vi.mock("@/lib/payments", () => ({
+  listMyPaymentMethods: env.listMethods,
+  getMyGamePaymentSettings: env.getSettings,
+  getMyPayPalAccount: env.getPayPal,
+  upsertGamePaymentSettings: env.upsert,
+  saveMyPayPalAccount: vi.fn(),
+  disconnectMyPayPalAccount: vi.fn(),
+  paymentTypeMeta: () => ({ emoji: "$", name: "Venmo" }),
+}));
+vi.mock("@/components/LegalNotice", () => ({ LegalNotice: () => null }));
+vi.mock("@/components/RefundPolicyFields", () => ({ RefundPolicyFields: () => null }));
+vi.mock("sonner", () => ({ toast: { error: vi.fn(), success: vi.fn() } }));
+
+const { Route } = await import("@/routes/games.$gameId.payment-setup");
+const { READ_RETRY_FIRST_MS } = await import("@/lib/read-retry");
+const SetupPage = (Route as unknown as { options: { component: () => ReactNode } }).options
+  .component;
+
+const SETTINGS_RETRYING = "Couldn't load this game's payment settings yet. Trying again…";
+const GAME_RETRYING = "Couldn't load this game yet. Trying again…";
+const SAVE = { name: "Save payment settings" };
+
+async function advance(ms: number) {
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(ms);
+  });
+}
+
+const status = () => screen.queryByRole("status")?.textContent ?? null;
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  env.user = { id: "host-1" };
+  env.hosted = [GAME];
+  env.loader = { gameId: "g1", game: null };
+  env.navigate.mockReset();
+  env.fetchGame.mockReset();
+  env.listMethods.mockReset();
+  env.listMethods.mockResolvedValue([
+    { id: "m-venmo", payment_type: "venmo", label: "Venmo", username: "@host", is_enabled: true },
+  ]);
+  env.getSettings.mockReset();
+  env.getSettings.mockResolvedValue(SAVED);
+  env.getPayPal.mockReset();
+  env.getPayPal.mockResolvedValue(PAYPAL);
+  env.upsert.mockClear();
+});
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
+
+describe("payment setup: the settings read", () => {
+  it("shows no form and no Save while the read fails, says it is trying again, and writes nothing", async () => {
+    env.getSettings.mockRejectedValue(new Error("504 PGRST003"));
+    render(<SetupPage />);
+    expect(status()).toBe("Loading…");
+    await advance(0);
+    expect(status()).toBe(SETTINGS_RETRYING);
+    expect(screen.queryByRole("button", SAVE)).toBeNull();
+    // Not the approval switch on its default (off), and not "Connect PayPal" for a connected account.
+    expect(screen.queryByText("Require my approval to join")).toBeNull();
+    expect(screen.queryByText("Connect PayPal")).toBeNull();
+    await advance(READ_RETRY_FIRST_MS * 4);
+    expect(env.getSettings.mock.calls.length).toBeGreaterThan(1);
+    expect(screen.queryByRole("button", SAVE)).toBeNull();
+    expect(env.upsert).not.toHaveBeenCalled();
+  });
+
+  it("opens on the saved settings once a retry answers, and Save keeps approval on", async () => {
+    env.getSettings.mockRejectedValueOnce(new Error("Failed to fetch"));
+    render(<SetupPage />);
+    await advance(0);
+    expect(status()).toBe(SETTINGS_RETRYING);
+    await advance(READ_RETRY_FIRST_MS);
+    expect(status()).toBeNull();
+    expect(screen.getByText("Connected")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", SAVE));
+    await advance(0);
+    expect(env.upsert).toHaveBeenCalledTimes(1);
+    expect(env.upsert.mock.calls[0]![0]).toMatchObject({
+      game_id: "g1",
+      accepted_method_ids: ["m-venmo"],
+      refund_policy: "Rain-outs are refunded in full.",
+      requires_approval: true,
+    });
+  });
+
+  it("holds the form when the methods or the PayPal read fails too", async () => {
+    env.listMethods.mockRejectedValueOnce(new Error("Failed to fetch"));
+    env.getPayPal.mockRejectedValueOnce(new Error("Failed to fetch"));
+    render(<SetupPage />);
+    await advance(0);
+    expect(status()).toBe(SETTINGS_RETRYING);
+    expect(screen.queryByText("Connect PayPal")).toBeNull();
+    expect(screen.queryByRole("button", SAVE)).toBeNull();
+    await advance(READ_RETRY_FIRST_MS);
+    expect(screen.getByText("Connected")).toBeTruthy();
+    expect(screen.getByRole("button", SAVE)).toBeTruthy();
+  });
+
+  it("does not take a read that cannot tell who is signed in as 'no settings'", async () => {
+    // getMyGamePaymentSettings throws when the session read fails (src/lib/payments-my-settings.test.ts).
+    env.getSettings.mockRejectedValueOnce(new Error("Sign in to configure payments."));
+    render(<SetupPage />);
+    await advance(0);
+    expect(screen.queryByRole("button", SAVE)).toBeNull();
+    await advance(READ_RETRY_FIRST_MS);
+    expect(screen.getByRole("button", SAVE)).toBeTruthy();
+  });
+
+  it("opens on the defaults when the read answers that the game has no settings", async () => {
+    env.getSettings.mockResolvedValue(null);
+    render(<SetupPage />);
+    await advance(0);
+    expect(status()).toBeNull();
+    expect(screen.getByRole("button", SAVE)).toBeTruthy();
+  });
+});
+
+describe("payment setup: the game lookup", () => {
+  it("does not take a failed lookup as 'Game not found': it says it is trying again and asks again", async () => {
+    env.hosted = [];
+    env.fetchGame.mockRejectedValueOnce(new Error("504 PGRST003")).mockResolvedValueOnce(GAME);
+    render(<SetupPage />);
+    expect(status()).toBe("Loading…");
+    await advance(0);
+    expect(screen.queryByText("Game not found")).toBeNull();
+    expect(status()).toBe(GAME_RETRYING);
+    await advance(READ_RETRY_FIRST_MS);
+    expect(screen.queryByText("Game not found")).toBeNull();
+    expect(screen.getByRole("button", SAVE)).toBeTruthy();
+    expect(env.fetchGame).toHaveBeenCalledTimes(2);
+  });
+
+  it("says 'Game not found' when the lookup answers that there is no such game", async () => {
+    env.hosted = [];
+    env.fetchGame.mockResolvedValue(null);
+    render(<SetupPage />);
+    await advance(0);
+    expect(screen.getByText("Game not found")).toBeTruthy();
+  });
+});
