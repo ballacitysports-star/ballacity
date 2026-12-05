@@ -19,6 +19,7 @@ import {
 } from "@/lib/account-type";
 import { useMyAgeStatus } from "@/lib/age-verification";
 import { trackEvent } from "@/lib/analytics";
+import { readUntilAnswered } from "@/lib/read-retry";
 import { userErrorMessage } from "@/lib/user-error";
 
 /** How long the cards wait for the age answer before showing without Parent / Guardian. */
@@ -59,29 +60,34 @@ export function AccountTypeScreen({
   }, []);
   const [busy, setBusy] = useState(false);
   const [checked, setChecked] = useState(false);
+  const [checkRetrying, setCheckRetrying] = useState(false);
 
-  // If the user already has an account_type, bounce out to the app.
+  // If the user already has an account_type, bounce out to the app. A failed read is not "no type": the cards would
+  // let a member who has one choose again, which overwrites it. It is tried until it answers (src/lib/read-retry.ts).
   useEffect(() => {
     if (loading || !user) return;
-    let cancelled = false;
-    (async () => {
-      const { data } = await supabase
-        .from("profiles")
-        .select("account_type")
-        .eq("id", user.id)
-        .maybeSingle();
-      if (cancelled) return;
-      const t = (data as { account_type?: string } | null)?.account_type;
-      if (isAccountType(t)) {
-        if (onAlreadySet) onAlreadySet();
-        else navigate({ to: "/feed", replace: true });
-      } else {
-        setChecked(true);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
+    const uid = user.id;
+    return readUntilAnswered(
+      async (signal) => {
+        const { data, error } = await supabase
+          .from("profiles")
+          .select("account_type")
+          .eq("id", uid)
+          .abortSignal(signal)
+          .maybeSingle();
+        if (error) throw error;
+        return (data as { account_type?: string } | null)?.account_type;
+      },
+      (t) => {
+        if (isAccountType(t)) {
+          if (onAlreadySet) onAlreadySet();
+          else navigate({ to: "/feed", replace: true });
+        } else {
+          setChecked(true);
+        }
+      },
+      () => setCheckRetrying(true),
+    );
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [user, loading, navigate]);
 
@@ -124,7 +130,13 @@ export function AccountTypeScreen({
   if (loading || !user || !checked || (agePending && !ageWaitOver)) {
     return (
       <div className="flex min-h-dvh items-center justify-center bg-background">
-        <LoadingState label="Loading your account…" />
+        <LoadingState
+          label={
+            checkRetrying && !checked
+              ? "Couldn't check your account yet. Trying again…"
+              : "Loading your account…"
+          }
+        />
       </div>
     );
   }
