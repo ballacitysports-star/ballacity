@@ -21,9 +21,17 @@ import { parseSportLevels } from "@/lib/sport-levels";
 
 const YEAR = 365 * 86_400_000;
 
-/** What a member reads when the age lookup fails: the age checks' own sentence (age-verification.functions.ts). */
+/**
+ * What the server sends when the age lookup fails: the age checks' own sentence (age-verification.functions.ts).
+ * It is not in user-error.ts VETTED, so SkillRatingCard shows its own fallback instead: "Couldn't refresh your
+ * rating. Please try again." for Refresh, "Couldn't write the report. Please try again." for the report.
+ */
 const SKILL_AGE_CHECK_FAILED = "Could not check your account status. Please try again.";
-/** What a member reads when a read of a rating's evidence fails. */
+/**
+ * What the server sends when a read of a rating's evidence fails. Not in VETTED either: SkillRatingCard shows its
+ * own fallback, which is this same sentence for Refresh and "Couldn't write the report. Please try again." for the
+ * report.
+ */
 const SKILL_READ_FAILED = "Couldn't refresh your rating. Please try again.";
 
 type Gathered = { signals: SkillSignal[]; selfTier: string | null; selfScore: number | null };
