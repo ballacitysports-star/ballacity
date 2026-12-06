@@ -1,4 +1,5 @@
 import { supabase } from "@/integrations/supabase/client";
+import type { TablesUpdate } from "@/integrations/supabase/types";
 import { getCurrentUserId } from "@/lib/current-user-id";
 import { validateImageMeta } from "@/lib/image-validation";
 import { requireStrippedImageFile } from "@/lib/image-metadata-file";
@@ -47,6 +48,13 @@ export type GamePaymentSettings = {
   requires_approval: boolean;
   /** `direct_host` today; `ballacity_processed` is reserved for a future processor. */
   payment_mode?: PaymentMode;
+  created_at: string;
+  /**
+   * When the row was last written: every UPDATE sets it (trigger trg_game_payment_settings_updated, even one that
+   * changes nothing). saveGamePaymentSettingsIfUnchanged sends it back to find the row unchanged, so keep the exact
+   * string the read gave: it has microseconds, and a trip through Date cuts them to milliseconds, which never matches.
+   */
+  updated_at: string;
 };
 
 export type JoinRequest = {
@@ -430,7 +438,8 @@ export async function getMyGamePaymentSettings(
   return (data as GamePaymentSettings) ?? null;
 }
 
-export async function upsertGamePaymentSettings(input: {
+/** The settings a host's save sends. Fields left undefined are not sent, so the stored value stays. */
+export type GamePaymentSettingsInput = {
   game_id: string;
   entry_fee: number;
   accepted_method_ids: string[];
@@ -447,17 +456,181 @@ export async function upsertGamePaymentSettings(input: {
    * schema redesign, and the database rejects it until one is wired.
    */
   payment_mode?: PaymentMode;
-}) {
+};
+
+/**
+ * What a save did: wrote the settings (`row` is what is stored now), or wrote nothing because the stored settings are
+ * not the ones it was given to start from.
+ */
+export type GamePaymentSettingsWrite =
+  { kind: "written"; row: GamePaymentSettings } | { kind: "changed" };
+
+/** The fields a save may send. Nothing else from the input reaches the database (no id, host or timestamps). */
+const SETTINGS_INPUT_FIELDS = [
+  "entry_fee",
+  "accepted_method_ids",
+  "payment_deadline",
+  "payment_hold_minutes",
+  "refund_rule",
+  "late_refund_pct",
+  "refund_policy",
+  "payment_instructions",
+  "requires_approval",
+] as const;
+
+/** What a settings row holds: every column but the row's id and timestamps (src/lib/payment-settings-writes.test.ts). */
+export const SETTINGS_CONTENT_COLUMNS = [
+  "game_id",
+  "host_id",
+  ...SETTINGS_INPUT_FIELDS,
+  "payment_mode",
+] as const;
+/** The columns a save hands back and reads again: the row's content, its id and its timestamps. */
+const SETTINGS_ROW_COLUMNS = ["id", ...SETTINGS_CONTENT_COLUMNS, "created_at", "updated_at"].join(
+  ", ",
+);
+
+/**
+ * Whether two reads of a settings row hold the same settings: every content column, as stored (an accepted-methods
+ * list in another order counts as different; a column missing on one side counts as null).
+ */
+export function sameSettingsContent(a: GamePaymentSettings, b: GamePaymentSettings): boolean {
+  const ra = a as unknown as Record<string, unknown>;
+  const rb = b as unknown as Record<string, unknown>;
+  return SETTINGS_CONTENT_COLUMNS.every(
+    (key) => JSON.stringify(ra[key] ?? null) === JSON.stringify(rb[key] ?? null),
+  );
+}
+
+/** A save tried at most this many times while saves elsewhere keep writing the same settings (see below). */
+const SAME_SETTINGS_TRIES = 3;
+
+/**
+ * Whether a stored row holds every value a save sent. The deadline is compared as an instant: the API hands it back in
+ * its own format ("+00:00", not the "Z" a form sends).
+ */
+function holdsSent(row: GamePaymentSettings, sent: TablesUpdate<"game_payment_settings">): boolean {
+  const stored = row as unknown as Record<string, unknown>;
+  return Object.entries(sent).every(([key, value]) => {
+    const have = stored[key];
+    if (key === "payment_deadline" && typeof value === "string" && typeof have === "string") {
+      return Date.parse(value) === Date.parse(have);
+    }
+    return JSON.stringify(value ?? null) === JSON.stringify(have ?? null);
+  });
+}
+
+/**
+ * Write the signed-in host's settings for a game, but only over the row they were read from: nothing is ever written
+ * over settings the caller has not seen.
+ *
+ * - `readFrom` is the row the caller's form was set from, as read (its `updated_at` unchanged), or null when the read
+ *   answered that the game has no settings row. Never pass null for a read that failed.
+ * - With a row, the write is an UPDATE of that row that matches only while its `updated_at` is the one read. When it
+ *   matches nothing, the row is read again. Different settings, no row, or another row: `changed`, and nothing is
+ *   written. The same settings with a newer `updated_at` (a save elsewhere that wrote them unchanged): tried again on
+ *   that row, up to SAME_SETTINGS_TRIES writes in all. The same `updated_at`: the row was there and unchanged but the
+ *   write matched nothing, so it was refused (not a conflict); that throws.
+ * - A row written since that already holds every value this save sends is `written`, with that row: an earlier try of
+ *   this save landed and its answer was lost (the caller still holds the old row), or a save elsewhere stored the same.
+ *   Nothing is written over it.
+ * - With null, the write is an INSERT only; a row made since (another tab, the series job) is a unique violation. The
+ *   row is then read: `written` if it holds what this save sends, as above, else (or if it cannot be read) `changed`.
+ *   It never falls back to writing over a row it did not read.
+ * - Read policy: an UPDATE that hands back its row also needs the row to be readable. A host who stops being the game's
+ *   payee can neither read nor write it, so the write matches nothing and the read again finds no row: `changed`.
+ *   (No payee change exists today; supabase/tests/342_payment_settings_cas.test.sql pins this.)
+ * - Errors (a refused write, a CHECK, a failed read after a miss) throw: the outcome is not known, or not a conflict.
+ */
+export async function saveGamePaymentSettingsIfUnchanged(
+  input: GamePaymentSettingsInput,
+  readFrom: GamePaymentSettings | null,
+): Promise<GamePaymentSettingsWrite> {
   const userId = await getCurrentUserId();
   if (!userId) throw new Error("Sign in to configure payments.");
   const payment_mode = input.payment_mode ?? "direct_host";
   if (payment_mode !== "direct_host") {
     throw new Error("BallaCity does not process game payments yet — hosts collect directly.");
   }
-  const { error } = await supabase
-    .from("game_payment_settings")
-    .upsert({ ...input, payment_mode, host_id: userId }, { onConflict: "game_id,host_id" });
-  if (error) throw error;
+  const patch: TablesUpdate<"game_payment_settings"> = { payment_mode };
+  for (const field of SETTINGS_INPUT_FIELDS) {
+    if (input[field] !== undefined) (patch as Record<string, unknown>)[field] = input[field];
+  }
+
+  // This host's row for the game, as stored now.
+  const readStored = () =>
+    supabase
+      .from("game_payment_settings")
+      .select(SETTINGS_ROW_COLUMNS)
+      .eq("game_id", input.game_id)
+      .eq("host_id", userId)
+      .maybeSingle();
+
+  if (readFrom === null) {
+    const { data, error } = await supabase
+      .from("game_payment_settings")
+      .insert({ ...patch, game_id: input.game_id, host_id: userId })
+      .select(SETTINGS_ROW_COLUMNS);
+    if (error?.code === "23505") {
+      // Nothing was written. A row that cannot be read counts as changed: this save wrote nothing either way.
+      const { data: there, error: readError } = await readStored();
+      const current = readError ? null : ((there as unknown as GamePaymentSettings | null) ?? null);
+      if (
+        current &&
+        current.game_id === input.game_id &&
+        current.host_id === userId &&
+        holdsSent(current, patch)
+      ) {
+        return { kind: "written", row: current };
+      }
+      return { kind: "changed" };
+    }
+    if (error) throw error;
+    const row = (data as unknown as GamePaymentSettings[] | null)?.[0];
+    if (!row) throw new Error("The saved payment settings were not returned.");
+    return { kind: "written", row };
+  }
+
+  if (readFrom.game_id !== input.game_id) {
+    throw new Error("These payment settings are for another game.");
+  }
+  if (readFrom.host_id !== userId) {
+    // Not this host's row: only the game's host writes its settings (the same refusal the database gives).
+    throw Object.assign(new Error("Only the game's host can change its payment settings."), {
+      code: "42501",
+    });
+  }
+  if (!readFrom.updated_at) throw new Error("The payment settings read had no updated_at.");
+
+  let expected = readFrom;
+  for (let tries = 0; tries < SAME_SETTINGS_TRIES; tries++) {
+    const { data, error } = await supabase
+      .from("game_payment_settings")
+      .update(patch)
+      .eq("id", expected.id)
+      .eq("game_id", input.game_id)
+      .eq("host_id", userId)
+      .eq("updated_at", expected.updated_at)
+      .select(SETTINGS_ROW_COLUMNS);
+    if (error) throw error;
+    const row = (data as unknown as GamePaymentSettings[] | null)?.[0];
+    if (row) return { kind: "written", row };
+
+    const { data: again, error: readError } = await readStored();
+    if (readError) throw readError;
+    const current = (again as unknown as GamePaymentSettings | null) ?? null;
+    if (!current || current.id !== readFrom.id) return { kind: "changed" };
+    // Written since, and already holding what this save sends (its earlier try landed, the answer lost): it stands.
+    if (current.updated_at !== expected.updated_at && holdsSent(current, patch)) {
+      return { kind: "written", row: current };
+    }
+    if (!sameSettingsContent(current, readFrom)) return { kind: "changed" };
+    if (current.updated_at === expected.updated_at) {
+      throw new Error("The payment settings write was refused.");
+    }
+    expected = current;
+  }
+  return { kind: "changed" };
 }
 
 // ----- Submissions -----

@@ -25,6 +25,8 @@ const SAVED = {
   refund_policy: "Rain-outs are refunded in full.",
   payment_instructions: null,
   requires_approval: true,
+  created_at: "2026-12-01T09:00:00.000001+00:00",
+  updated_at: "2026-12-06T17:42:20.123456+00:00",
 };
 const PAYPAL = { host_id: "host-1", merchant_id: "ABC123DEF456G", email: null, connected_at: "" };
 
@@ -37,7 +39,10 @@ const env = vi.hoisted(() => ({
   listMethods: vi.fn(),
   getSettings: vi.fn(),
   getPayPal: vi.fn(),
-  upsert: vi.fn(async (_input: Record<string, unknown>) => undefined),
+  // saveGamePaymentSettingsIfUnchanged: the settings sent, and the row they may be written over (null: none).
+  write: vi.fn(
+    async (_input: Record<string, unknown>, _readFrom: unknown): Promise<unknown> => undefined,
+  ),
   // For the real getMyGamePaymentSettings: who the session read says is signed in (null: the read failed), and the
   // settings row the database holds.
   sessionUserId: "host-1" as string | null,
@@ -81,7 +86,7 @@ vi.mock("@/lib/payments", () => ({
   listMyPaymentMethods: env.listMethods,
   getMyGamePaymentSettings: env.getSettings,
   getMyPayPalAccount: env.getPayPal,
-  upsertGamePaymentSettings: env.upsert,
+  saveGamePaymentSettingsIfUnchanged: env.write,
   saveMyPayPalAccount: vi.fn(),
   disconnectMyPayPalAccount: vi.fn(),
   paymentTypeMeta: () => ({ emoji: "$", name: "Venmo" }),
@@ -91,6 +96,7 @@ vi.mock("@/components/RefundPolicyFields", () => ({ RefundPolicyFields: () => nu
 vi.mock("sonner", () => ({ toast: { error: vi.fn(), success: vi.fn() } }));
 
 const { Route } = await import("@/routes/games.$gameId.payment-setup");
+const { toast } = await import("sonner");
 const { READ_RETRY_FIRST_MS } = await import("@/lib/read-retry");
 const realPayments = await vi.importActual<typeof import("@/lib/payments")>("@/lib/payments");
 const SetupPage = (Route as unknown as { options: { component: () => ReactNode } }).options
@@ -126,7 +132,13 @@ beforeEach(() => {
   env.getSettings.mockResolvedValue(SAVED);
   env.getPayPal.mockReset();
   env.getPayPal.mockResolvedValue(PAYPAL);
-  env.upsert.mockClear();
+  vi.mocked(toast.error).mockClear();
+  vi.mocked(toast.success).mockClear();
+  env.write.mockReset();
+  env.write.mockImplementation(async () => ({
+    kind: "written",
+    row: { ...SAVED, updated_at: "2026-12-06T17:50:01.654321+00:00" },
+  }));
   env.sessionUserId = "host-1";
   env.row = null;
 });
@@ -149,7 +161,7 @@ describe("payment setup: the settings read", () => {
     await advance(READ_RETRY_FIRST_MS * 4);
     expect(env.getSettings.mock.calls.length).toBeGreaterThan(1);
     expect(screen.queryByRole("button", SAVE)).toBeNull();
-    expect(env.upsert).not.toHaveBeenCalled();
+    expect(env.write).not.toHaveBeenCalled();
   });
 
   it("opens on the saved settings once a retry answers, and Save keeps approval on", async () => {
@@ -162,8 +174,8 @@ describe("payment setup: the settings read", () => {
     expect(screen.getByText("Connected")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", SAVE));
     await advance(0);
-    expect(env.upsert).toHaveBeenCalledTimes(1);
-    expect(env.upsert.mock.calls[0]![0]).toMatchObject({
+    expect(env.write).toHaveBeenCalledTimes(1);
+    expect(env.write.mock.calls[0]![0]).toMatchObject({
       game_id: "g1",
       accepted_method_ids: ["m-venmo"],
       refund_policy: "Rain-outs are refunded in full.",
@@ -184,8 +196,8 @@ describe("payment setup: the settings read", () => {
     expect(screen.queryByText("No payment methods yet")).toBeNull();
     fireEvent.click(screen.getByRole("button", SAVE));
     await advance(0);
-    expect(env.upsert).toHaveBeenCalledTimes(1);
-    expect(env.upsert.mock.calls[0]![0]).toMatchObject({
+    expect(env.write).toHaveBeenCalledTimes(1);
+    expect(env.write.mock.calls[0]![0]).toMatchObject({
       accepted_method_ids: ["m-venmo"],
       requires_approval: true,
     });
@@ -234,8 +246,8 @@ describe("payment setup: the settings read", () => {
     expect(status()).toBeNull();
     fireEvent.click(screen.getByRole("button", SAVE));
     await advance(0);
-    expect(env.upsert).toHaveBeenCalledTimes(1);
-    expect(env.upsert.mock.calls[0]![0]).toMatchObject({
+    expect(env.write).toHaveBeenCalledTimes(1);
+    expect(env.write.mock.calls[0]![0]).toMatchObject({
       accepted_method_ids: ["m-venmo"],
       requires_approval: true,
     });
@@ -254,8 +266,8 @@ describe("payment setup: the settings read", () => {
     expect(env.getSettings.mock.calls.length).toBe(reads);
     fireEvent.click(screen.getByRole("button", SAVE));
     await advance(0);
-    expect(env.upsert).toHaveBeenCalledTimes(1);
-    expect(env.upsert.mock.calls[0]![0]).toMatchObject({ requires_approval: false });
+    expect(env.write).toHaveBeenCalledTimes(1);
+    expect(env.write.mock.calls[0]![0]).toMatchObject({ requires_approval: false });
   });
 
   it("opens on the defaults, approval on, when the read answers that the game has no settings", async () => {
@@ -266,8 +278,8 @@ describe("payment setup: the settings read", () => {
     expect(status()).toBeNull();
     fireEvent.click(screen.getByRole("button", SAVE));
     await advance(0);
-    expect(env.upsert).toHaveBeenCalledTimes(1);
-    expect(env.upsert.mock.calls[0]![0]).toMatchObject({
+    expect(env.write).toHaveBeenCalledTimes(1);
+    expect(env.write.mock.calls[0]![0]).toMatchObject({
       accepted_method_ids: [],
       requires_approval: true,
     });
@@ -288,8 +300,10 @@ describe("payment setup: a switch to another game", () => {
     await advance(0);
     fireEvent.click(screen.getByRole("button", SAVE));
     await advance(0);
-    expect(env.upsert).toHaveBeenCalledTimes(1);
-    expect(env.upsert.mock.calls[0]![0]).toMatchObject({
+    expect(env.write).toHaveBeenCalledTimes(1);
+    // The next game has no row, so its settings are only created: never written over the last game's row.
+    expect(env.write.mock.calls[0]![1]).toBeNull();
+    expect(env.write.mock.calls[0]![0]).toMatchObject({
       game_id: "g2",
       entry_fee: 0,
       accepted_method_ids: [],
@@ -298,6 +312,164 @@ describe("payment setup: a switch to another game", () => {
       payment_instructions: null,
       requires_approval: true,
     });
+  });
+});
+
+/**
+ * Save writes only over the row the form was set from (saveGamePaymentSettingsIfUnchanged). Before, it wrote over
+ * whatever was stored: settings saved on another tab or device while this page was open were lost without a word.
+ */
+describe("payment setup: Save writes only over the settings it read", () => {
+  const CHANGED =
+    "This game's payment settings were just saved somewhere else, so yours weren't saved. The form now shows them: check them and save again.";
+  const fee = () => screen.getByRole("spinbutton") as HTMLInputElement;
+
+  it("sends the row the form was set from, as read", async () => {
+    render(<SetupPage />);
+    await advance(0);
+    fireEvent.click(screen.getByRole("button", SAVE));
+    await advance(0);
+    expect(env.write).toHaveBeenCalledTimes(1);
+    expect(env.write.mock.calls[0]![1]).toBe(SAVED);
+    expect(env.navigate).toHaveBeenCalledTimes(1);
+  });
+
+  it("sends null, so the row is only created, when the read answered that the game has none", async () => {
+    env.getSettings.mockResolvedValue(null);
+    render(<SetupPage />);
+    await advance(0);
+    fireEvent.click(screen.getByRole("button", SAVE));
+    await advance(0);
+    expect(env.write.mock.calls[0]![1]).toBeNull();
+  });
+
+  it("when they were saved somewhere else: says so, stays, reads only the settings again and shows them", async () => {
+    const newer = { ...SAVED, entry_fee: 12, updated_at: "2026-12-06T17:55:00.000002+00:00" };
+    render(<SetupPage />);
+    await advance(0);
+    fireEvent.change(fee(), { target: { value: "7" } });
+    env.write.mockResolvedValueOnce({ kind: "changed" });
+    env.getSettings.mockResolvedValue(newer);
+    fireEvent.click(screen.getByRole("button", SAVE));
+    await advance(0);
+    expect(toast.error).toHaveBeenCalledWith(CHANGED);
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(env.navigate).not.toHaveBeenCalled();
+    // The settings are read again (and only they): the form shows the newer fee, not the one typed over the old.
+    expect(env.getSettings).toHaveBeenCalledTimes(2);
+    expect(env.listMethods).toHaveBeenCalledTimes(1);
+    expect(env.getPayPal).toHaveBeenCalledTimes(1);
+    expect(fee().value).toBe("12");
+    // The next Save goes over the newer row.
+    fireEvent.click(screen.getByRole("button", SAVE));
+    await advance(0);
+    expect(env.write).toHaveBeenCalledTimes(2);
+    expect(env.write.mock.calls[1]![1]).toBe(newer);
+    expect(env.write.mock.calls[1]![0]).toMatchObject({ entry_fee: 12 });
+  });
+
+  it("keeps the form and the host's edits when the write fails, with no read again", async () => {
+    render(<SetupPage />);
+    await advance(0);
+    fireEvent.change(fee(), { target: { value: "7" } });
+    env.write.mockRejectedValueOnce(new Error("Failed to fetch"));
+    fireEvent.click(screen.getByRole("button", SAVE));
+    await advance(0);
+    expect(toast.error).toHaveBeenCalledTimes(1);
+    expect(env.navigate).not.toHaveBeenCalled();
+    expect(env.getSettings).toHaveBeenCalledTimes(1);
+    expect(fee().value).toBe("7");
+  });
+
+  it("saves on the next Save after a write that failed, over the same row read", async () => {
+    render(<SetupPage />);
+    await advance(0);
+    fireEvent.change(fee(), { target: { value: "7" } });
+    env.write.mockRejectedValueOnce(new Error("Failed to fetch"));
+    fireEvent.click(screen.getByRole("button", SAVE));
+    await advance(0);
+    // The failed write may have landed (its answer lost); the helper answers `written` when the row holds this save.
+    fireEvent.click(screen.getByRole("button", SAVE));
+    await advance(0);
+    expect(env.write).toHaveBeenCalledTimes(2);
+    expect(env.write.mock.calls[1]![1]).toBe(SAVED);
+    expect(env.write.mock.calls[1]![0]).toMatchObject({ entry_fee: 7 });
+    expect(toast.success).toHaveBeenCalledWith("Settings saved");
+    expect(env.navigate).toHaveBeenCalledTimes(1);
+  });
+
+  it("sends one write for two Saves fired before the first is answered", async () => {
+    let answer: (v: unknown) => void = () => {};
+    env.write.mockImplementationOnce(() => new Promise((r) => (answer = r)));
+    render(<SetupPage />);
+    await advance(0);
+    const form = screen.getByRole("button", SAVE).closest("form")!;
+    fireEvent.submit(form);
+    fireEvent.submit(form);
+    await advance(0);
+    expect(env.write).toHaveBeenCalledTimes(1);
+    await act(async () => answer({ kind: "written", row: SAVED }));
+    expect(env.write).toHaveBeenCalledTimes(1);
+    expect(env.navigate).toHaveBeenCalledTimes(1);
+  });
+});
+
+/**
+ * The same form stays mounted when the route's game changes. A Save sent for one game and answered after the page moved
+ * to another must not reset that game's form, read its settings again, or make the row it was read from the first
+ * game's (its next Save would then go over the wrong row).
+ */
+describe("payment setup: a Save answered after a switch to another game", () => {
+  const OTHER = { id: "g2", title: "Sunday Pickup", price: 0, cancelCutoffMin: 120 };
+  const OTHER_SAVED = {
+    ...SAVED,
+    id: "s2",
+    game_id: "g2",
+    entry_fee: 4,
+    updated_at: "2026-12-06T18:01:00.000003+00:00",
+  };
+  const fee = () => screen.getByRole("spinbutton") as HTMLInputElement;
+
+  async function saveThenSwitch(answer: unknown) {
+    env.hosted = [GAME, OTHER];
+    env.getSettings.mockReset();
+    env.getSettings.mockImplementation(async (gameId: string) =>
+      gameId === "g1" ? SAVED : OTHER_SAVED,
+    );
+    let reply: (v: unknown) => void = () => {};
+    env.write.mockImplementationOnce(() => new Promise((r) => (reply = r)));
+    const view = render(<SetupPage />);
+    await advance(0);
+    fireEvent.click(screen.getByRole("button", SAVE));
+    await advance(0);
+    env.loader = { gameId: "g2", game: null };
+    view.rerender(<SetupPage />);
+    await advance(0);
+    fireEvent.change(fee(), { target: { value: "9" } });
+    await act(async () => reply(answer));
+    await advance(0);
+  }
+
+  it("on `changed`: keeps the shown game's form and edits, reads nothing again, and says the save failed", async () => {
+    await saveThenSwitch({ kind: "changed" });
+    expect(env.getSettings.mock.calls.map((c) => c[0])).toEqual(["g1", "g2"]);
+    expect(fee().value).toBe("9");
+    expect(toast.error).toHaveBeenCalledWith(
+      "Couldn't save your payment settings. Please try again.",
+    );
+    expect(toast.error).not.toHaveBeenCalledWith(expect.stringContaining("saved somewhere else"));
+  });
+
+  it("on `written`: the shown game's next Save still goes over its own row", async () => {
+    await saveThenSwitch({
+      kind: "written",
+      row: { ...SAVED, updated_at: "2026-12-06T18:02:00.000004+00:00" },
+    });
+    fireEvent.click(screen.getByRole("button", SAVE));
+    await advance(0);
+    expect(env.write).toHaveBeenCalledTimes(2);
+    expect(env.write.mock.calls[1]![0]).toMatchObject({ game_id: "g2", entry_fee: 9 });
+    expect(env.write.mock.calls[1]![1]).toBe(OTHER_SAVED);
   });
 });
 
@@ -341,8 +513,8 @@ describe("payment setup: the payment deadline", () => {
     expect(screen.getByDisplayValue("2030-01-01T13:00")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", SAVE));
     await advance(0);
-    expect(env.upsert).toHaveBeenCalledTimes(1);
-    expect(env.upsert.mock.calls[0]![0]).toMatchObject({
+    expect(env.write).toHaveBeenCalledTimes(1);
+    expect(env.write.mock.calls[0]![0]).toMatchObject({
       payment_deadline: "2030-01-01T18:00:00.000Z",
     });
   });
@@ -355,7 +527,7 @@ describe("payment setup: the payment deadline", () => {
     expect(screen.getByDisplayValue("2030-11-03T01:30")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", SAVE));
     await advance(0);
-    expect(env.upsert.mock.calls[0]![0]).toMatchObject({
+    expect(env.write.mock.calls[0]![0]).toMatchObject({
       payment_deadline: "2030-11-03T06:30:00.000Z",
     });
   });

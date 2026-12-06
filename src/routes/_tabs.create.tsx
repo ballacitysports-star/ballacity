@@ -49,7 +49,7 @@ import { useDefaultSports } from "@/lib/default-sports";
 import { useAuth } from "@/hooks/use-auth";
 import { useAvailabilityGate } from "@/lib/availability-gate";
 import { AvailabilityPromptBanner } from "@/components/availability/AvailabilityPromptDialog";
-import { upsertGamePaymentSettings } from "@/lib/payments";
+import { saveGamePaymentSettingsIfUnchanged } from "@/lib/payments";
 import { knownErrorMessage, userErrorMessage } from "@/lib/user-error";
 import { ImageUploader } from "@/components/ImageUploader";
 import {
@@ -732,28 +732,31 @@ function Create() {
         // Record the host's responsibility acknowledgment for this game.
         void recordSafetyAck({ gameId: game.id, kind: "host_responsibility" }).catch(() => {});
 
-        // Persist host ownership + approval/fee preferences so the host & players see them on the detail page
+        // Persist host ownership + approval/fee preferences so the host & players see them on the detail page.
+        // The game is new, so its settings row is created, never written over: a row there already was saved by
+        // something else, and it stays.
+        const settingsNotSaved =
+          "Your game was saved, but its approval and fee settings weren't. Check them on the game page.";
         try {
-          await upsertGamePaymentSettings({
-            game_id: game.id,
-            entry_fee: price,
-            accepted_method_ids: [],
-            requires_approval: requiresApproval,
-            refund_policy: effectivePolicy.refundPolicy || null,
-            ...(price > 0
-              ? {
-                  refund_rule: effectivePolicy.refundRule,
-                  late_refund_pct: effectivePolicy.lateRefundPct,
-                }
-              : {}),
-          });
-        } catch (err) {
-          toast.error(
-            userErrorMessage(
-              err,
-              "Your game was saved, but its approval and fee settings weren't. Check them on the game page.",
-            ),
+          const result = await saveGamePaymentSettingsIfUnchanged(
+            {
+              game_id: game.id,
+              entry_fee: price,
+              accepted_method_ids: [],
+              requires_approval: requiresApproval,
+              refund_policy: effectivePolicy.refundPolicy || null,
+              ...(price > 0
+                ? {
+                    refund_rule: effectivePolicy.refundRule,
+                    late_refund_pct: effectivePolicy.lateRefundPct,
+                  }
+                : {}),
+            },
+            null,
           );
+          if (result.kind === "changed") toast.error(settingsNotSaved);
+        } catch (err) {
+          toast.error(userErrorMessage(err, settingsNotSaved));
         }
       }
 

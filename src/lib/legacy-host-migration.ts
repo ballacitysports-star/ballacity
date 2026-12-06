@@ -1,5 +1,5 @@
 import { listUnclaimedHostedGames, claimHostedGame } from "@/lib/hosted-games-store";
-import { getGamePaymentSettings, upsertGamePaymentSettings } from "@/lib/payments";
+import { getGamePaymentSettings, saveGamePaymentSettingsIfUnchanged } from "@/lib/payments";
 const RUN_KEY = "openrun.legacyHostMigration.v1";
 let inFlight: Promise<MigrationResult> | null = null;
 
@@ -87,7 +87,7 @@ export async function runLegacyHostMigration(
             }
             continue;
           }
-          plan.push({
+          const entry: PlanEntry = {
             gameId: game.id,
             title: game.title ?? game.id,
             action: "claim-new-settings",
@@ -95,14 +95,31 @@ export async function runLegacyHostMigration(
             newHostUserId: userId,
             currentSettingsHostId: null,
             newSettingsHostId: userId,
-          });
+          };
+          plan.push(entry);
           if (!opts.dryRun) {
-            await upsertGamePaymentSettings({
-              game_id: game.id,
-              entry_fee: Number(game.price ?? 0),
-              accepted_method_ids: [],
-              requires_approval: false,
-            });
+            // Only creates the row: one made since the read above (another tab, another device) is never written over.
+            const result = await saveGamePaymentSettingsIfUnchanged(
+              {
+                game_id: game.id,
+                entry_fee: Number(game.price ?? 0),
+                accepted_method_ids: [],
+                requires_approval: false,
+              },
+              null,
+            );
+            if (result.kind === "changed") {
+              // Claimed only if the row now there is this user's, as for a row found by the read.
+              const now = await getGamePaymentSettings(game.id);
+              entry.currentSettingsHostId = now?.host_id ?? null;
+              entry.newSettingsHostId = now?.host_id ?? null;
+              if (now?.host_id !== userId) {
+                entry.action = "skip-other-host";
+                entry.newHostUserId = currentHostUserId;
+                continue;
+              }
+              entry.action = "claim-matching-settings";
+            }
             claimHostedGame(game.id, userId);
             claimed++;
           } else {
