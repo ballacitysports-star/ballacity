@@ -137,7 +137,11 @@ export function EditGameModal({
   const [maxPlayers, setMaxPlayers] = useState<number>(
     Math.max(2, Math.min(30, Number(game.maxPlayers) || 10)),
   );
-  const [price, setPrice] = useState<number>(Math.max(0, Number(game.price) || 0));
+  // The entry fee as the settings hold it (the game's price when it has no settings row). The payment setup page saves
+  // the fee to the settings alone, so the game's price can be behind it; starting from the price wrote the old fee back.
+  const [price, setPrice] = useState<number>(() =>
+    Math.max(0, paymentFieldsFrom(settings, game).entryFee),
+  );
   const [indoor, setIndoor] = useState(!!game.indoor);
   const [isPrivate, setIsPrivate] = useState(!!game.isPrivate);
   const [image, setImage] = useState(game.image ?? "");
@@ -211,8 +215,8 @@ export function EditGameModal({
       lateRefundPct: from.lateRefundPct,
       refundPolicy: from.refundPolicy.trim(),
     }));
-    // The price was not editable while they were closed; it starts from the game again, as on open.
-    setPrice(Math.max(0, Number(game.price) || 0));
+    // The price was not editable while they were closed; it starts from the fee that was read, as on open.
+    setPrice(Math.max(0, from.entryFee));
     setPaymentOpen(true);
   }, [settingsLoaded, settings, game, paymentOpen]);
   const [myMethods, setMyMethods] = useState<PaymentMethod[]>([]);

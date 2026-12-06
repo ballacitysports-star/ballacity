@@ -184,6 +184,15 @@ function SetupForm({ game }: { game: Game }) {
             ) {
               setAdvancedOpen(true);
             }
+          } else {
+            // Every field, not only approval: after a switch to another game, the form still holds the last one's.
+            setFee(String(game.price || 0));
+            setSelected(new Set());
+            setDeadline("");
+            setRefundRule({ rule: DEFAULT_REFUND_RULE, latePct: 0 });
+            setRefundPolicy("");
+            setInstructions("");
+            setAdvancedOpen(false);
           }
           setLoaded(true);
         },

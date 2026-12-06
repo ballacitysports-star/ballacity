@@ -3456,10 +3456,10 @@ function GameDetail() {
 
       {isHost && editOpen && (
         <EditGameModal
-          // The editor seeds its fields from `settings` on mount; remount once
-          // they finish loading so a slow fetch can't leave the host's saved
-          // refund terms blank (and then overwrite them on save).
-          key={settings ? "settings-loaded" : "settings-pending"}
+          // One editor per game: its fields start from that game. It is not remounted when the settings arrive,
+          // which threw away what the host had typed: it keeps its payment fields closed until they are read, then
+          // opens them on what was read (EditGameModal).
+          key={game.id}
           game={game}
           hostId={settings?.host_id ?? game.hostUserId ?? user?.id ?? ""}
           settings={settings}

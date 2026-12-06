@@ -41,9 +41,22 @@ vi.mock("@/lib/moderation", () => ({
 }));
 vi.mock("@/components/LocationAutocomplete", () => ({ LocationAutocomplete: () => null }));
 vi.mock("@/components/games/GamePolicyFields", () => ({
-  // Shows whether the editor asked for the policy's payment and refund part.
-  GamePolicyFields: ({ showPayment }: { showPayment?: boolean }) => (
-    <div data-testid="policy-fields" data-show-payment={String(showPayment ?? true)} />
+  // Shows whether the editor asked for the policy's payment and refund part, and lets a test edit one of the game's
+  // own policy fields (the minimum to play).
+  GamePolicyFields: ({
+    value,
+    onChange,
+    showPayment,
+  }: {
+    value: Record<string, unknown>;
+    onChange: (next: Record<string, unknown>) => void;
+    showPayment?: boolean;
+  }) => (
+    <div data-testid="policy-fields" data-show-payment={String(showPayment ?? true)}>
+      <button type="button" onClick={() => onChange({ ...value, minPlayers: 4 })}>
+        Set minimum to 4
+      </button>
+    </div>
   ),
 }));
 vi.mock("@/components/games/AgeRequirementFields", () => ({ AgeRequirementFields: () => null }));
@@ -133,6 +146,10 @@ describe("EditGameModal before the settings are read", () => {
     expect(screen.queryByText("Require my approval to join")).toBeNull();
     expect(screen.queryByText("Paid game")).toBeNull();
     expect(screen.queryByText("Accepted payment methods")).toBeNull();
+    // The game is paid (price 10): its deadline, hold and instructions would show on blank defaults.
+    expect(screen.queryByText("Payment deadline (optional)")).toBeNull();
+    expect(screen.queryByText("Hold approved spots for")).toBeNull();
+    expect(screen.queryByText("Payment instructions (optional)")).toBeNull();
     expect(screen.getByTestId("policy-fields").dataset.showPayment).toBe("false");
     // The game's own fields, Save and Close are offered.
     expect(screen.getByDisplayValue("Friday Night Run")).toBeTruthy();
@@ -178,6 +195,8 @@ describe("EditGameModal before the settings are read", () => {
     fireEvent.change(screen.getByDisplayValue("Friday Night Run"), {
       target: { value: "Friday Night Run (moved)" },
     });
+    // The form wraps each field in a <label>, which names the button after the field; find it by its text.
+    fireEvent.click(screen.getByText("Set minimum to 4"));
     view.rerender(modal({ settings: SAVED, settingsLoaded: true }));
     expect(screen.queryByRole("status")).toBeNull();
     expect(screen.getByText("Require my approval to join")).toBeTruthy();
@@ -185,7 +204,7 @@ describe("EditGameModal before the settings are read", () => {
     expect(screen.getByDisplayValue("Friday Night Run (moved)")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", SAVE));
     await waitFor(() => expect(env.upsert).toHaveBeenCalledTimes(1));
-    expect(patch()).toMatchObject({ title: "Friday Night Run (moved)", price: 10 });
+    expect(patch()).toMatchObject({ title: "Friday Night Run (moved)", minPlayers: 4, price: 10 });
     expect(env.upsert.mock.calls[0]![0]).toMatchObject({
       entry_fee: 10,
       accepted_method_ids: ["m-venmo"],
@@ -245,6 +264,25 @@ describe("EditGameModal once the settings are read", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
     await waitFor(() => expect(env.upsert).toHaveBeenCalledTimes(1));
     expect(env.upsert.mock.calls[0]![0]).toMatchObject({ requires_approval: false });
+  });
+
+  it("starts the entry fee from the settings, not the game's price, so Save keeps the fee the host set", async () => {
+    // The payment setup page saves the fee to the settings alone; the game's price can still be the old one.
+    render(modal({ settings: { ...SAVED, entry_fee: 15 }, settingsLoaded: true }));
+    expect(screen.getByDisplayValue("15")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(env.upsert).toHaveBeenCalledTimes(1));
+    expect(env.upsert.mock.calls[0]![0]).toMatchObject({ entry_fee: 15 });
+    expect(patch()).toMatchObject({ price: 15 });
+  });
+
+  it("opens the entry fee on the fee that was read when the read answers while the form is open", async () => {
+    const view = render(modal({ settings: null, settingsLoaded: false }));
+    view.rerender(modal({ settings: { ...SAVED, entry_fee: 15 }, settingsLoaded: true }));
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(env.upsert).toHaveBeenCalledTimes(1));
+    expect(env.upsert.mock.calls[0]![0]).toMatchObject({ entry_fee: 15 });
+    expect(patch()).toMatchObject({ price: 15 });
   });
 
   it("starts a game with no settings row (a read answered none) on the defaults, approval on", async () => {

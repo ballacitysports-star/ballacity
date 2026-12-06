@@ -85,6 +85,12 @@ describe("game page: the settings the host's editor starts from", () => {
     );
   });
 
+  it("keeps the editor mounted when the settings arrive, so the host's typing is not thrown away", () => {
+    // A key that changes with `settings` remounted the editor from the game when a read landed.
+    expect(editorProps()).toContain("key={game.id}");
+    expect(editorProps()).not.toMatch(/key=\{[^}]*settings/);
+  });
+
   it("tells the editor whether they are read, and whether a read is being tried again", () => {
     const props = editorProps();
     expect(props).toContain("settingsLoaded={settingsKnown}");

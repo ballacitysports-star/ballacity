@@ -274,6 +274,33 @@ describe("payment setup: the settings read", () => {
   });
 });
 
+describe("payment setup: a switch to another game", () => {
+  it("starts every field on the defaults when the next game's read answers that it has no settings", async () => {
+    // The same form stays mounted when the route's game changes; the last game's fields must not be saved onto this one.
+    const OTHER = { id: "g2", title: "Sunday Pickup", price: 0, cancelCutoffMin: 120 };
+    env.hosted = [GAME, OTHER];
+    env.getSettings.mockReset();
+    env.getSettings.mockImplementation(async (gameId: string) => (gameId === "g1" ? SAVED : null));
+    const view = render(<SetupPage />);
+    await advance(0);
+    env.loader = { gameId: "g2", game: null };
+    view.rerender(<SetupPage />);
+    await advance(0);
+    fireEvent.click(screen.getByRole("button", SAVE));
+    await advance(0);
+    expect(env.upsert).toHaveBeenCalledTimes(1);
+    expect(env.upsert.mock.calls[0]![0]).toMatchObject({
+      game_id: "g2",
+      entry_fee: 0,
+      accepted_method_ids: [],
+      payment_deadline: null,
+      refund_policy: null,
+      payment_instructions: null,
+      requires_approval: true,
+    });
+  });
+});
+
 describe("payment setup: the game lookup", () => {
   it("does not take a failed lookup as 'Game not found': it says it is trying again and asks again", async () => {
     env.hosted = [];

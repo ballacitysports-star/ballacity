@@ -27,7 +27,12 @@ vi.mock("@/integrations/supabase/client", () => {
   return { supabase: { from: builder } };
 });
 
-const { getMyGamePaymentSettings, getMyPayPalAccount } = await import("@/lib/payments");
+const {
+  getMyGamePaymentSettings,
+  getMyPayPalAccount,
+  listMyPaymentMethods,
+  disconnectMyPayPalAccount,
+} = await import("@/lib/payments");
 
 beforeEach(() => {
   env.userId = "host-1";
@@ -98,6 +103,25 @@ describe("getMyPayPalAccount", () => {
   it("throws, reading nothing, when it cannot tell who is signed in", async () => {
     env.userId = null;
     await expect(getMyPayPalAccount()).rejects.toThrow("Sign in to connect PayPal.");
+    expect(env.reads).toEqual([]);
+  });
+});
+
+/**
+ * The other helpers payment setup calls for the signed-in host. Without a known user they throw: the methods read must
+ * not answer "no methods" (the page would settle on "No payment methods yet" and stop trying), and Disconnect must not
+ * report a removal it never made.
+ */
+describe("the host's methods and PayPal disconnect without a known user", () => {
+  it("listMyPaymentMethods throws, reading nothing", async () => {
+    env.userId = null;
+    await expect(listMyPaymentMethods()).rejects.toThrow("Sign in to see your payment methods.");
+    expect(env.reads).toEqual([]);
+  });
+
+  it("disconnectMyPayPalAccount throws, deleting nothing", async () => {
+    env.userId = null;
+    await expect(disconnectMyPayPalAccount()).rejects.toThrow("Sign in to connect PayPal.");
     expect(env.reads).toEqual([]);
   });
 });
