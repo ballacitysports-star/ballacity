@@ -27,7 +27,12 @@ vi.mock("@/integrations/supabase/client", () => {
   return { supabase: { from: builder } };
 });
 
-const { getMyGamePaymentSettings } = await import("@/lib/payments");
+const {
+  getMyGamePaymentSettings,
+  getMyPayPalAccount,
+  listMyPaymentMethods,
+  disconnectMyPayPalAccount,
+} = await import("@/lib/payments");
 
 beforeEach(() => {
   env.userId = "host-1";
@@ -65,6 +70,58 @@ describe("getMyGamePaymentSettings", () => {
   it("throws, reading nothing, when it cannot tell who is signed in", async () => {
     env.userId = null;
     await expect(getMyGamePaymentSettings("g1")).rejects.toThrow("Sign in to configure payments.");
+    expect(env.reads).toEqual([]);
+  });
+});
+
+/**
+ * getMyPayPalAccount: the host's PayPal connection. Payment setup offers "Connect PayPal" when it answers none, and
+ * connecting writes over the saved connection, so a read that cannot tell who is signed in throws rather than answer
+ * "not connected".
+ */
+describe("getMyPayPalAccount", () => {
+  it("answers the host's connection", async () => {
+    env.answer = { data: { host_id: "host-1", merchant_id: "ABC123DEF456G" }, error: null };
+    await expect(getMyPayPalAccount()).resolves.toEqual({
+      host_id: "host-1",
+      merchant_id: "ABC123DEF456G",
+    });
+    expect(env.reads).toEqual([
+      { table: "host_paypal_accounts", filters: [["eq", "host_id", "host-1"]] },
+    ]);
+  });
+
+  it("answers null when the host has no connection", async () => {
+    await expect(getMyPayPalAccount()).resolves.toBeNull();
+  });
+
+  it("throws on a failed read", async () => {
+    env.answer = { data: null, error: { code: "PGRST003", message: "timeout" } };
+    await expect(getMyPayPalAccount()).rejects.toMatchObject({ code: "PGRST003" });
+  });
+
+  it("throws, reading nothing, when it cannot tell who is signed in", async () => {
+    env.userId = null;
+    await expect(getMyPayPalAccount()).rejects.toThrow("Sign in to connect PayPal.");
+    expect(env.reads).toEqual([]);
+  });
+});
+
+/**
+ * The other helpers payment setup calls for the signed-in host. Without a known user they throw: the methods read must
+ * not answer "no methods" (the page would settle on "No payment methods yet" and stop trying), and Disconnect must not
+ * report a removal it never made.
+ */
+describe("the host's methods and PayPal disconnect without a known user", () => {
+  it("listMyPaymentMethods throws, reading nothing", async () => {
+    env.userId = null;
+    await expect(listMyPaymentMethods()).rejects.toThrow("Sign in to see your payment methods.");
+    expect(env.reads).toEqual([]);
+  });
+
+  it("disconnectMyPayPalAccount throws, deleting nothing", async () => {
+    env.userId = null;
+    await expect(disconnectMyPayPalAccount()).rejects.toThrow("Sign in to connect PayPal.");
     expect(env.reads).toEqual([]);
   });
 });

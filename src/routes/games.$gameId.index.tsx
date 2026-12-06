@@ -412,7 +412,7 @@ function GameDetail() {
   const [settings, setSettings] = useState<GamePaymentSettings | null>(null);
   // Which game and viewer `settings` was last read for. Null settings mean "this game has no settings row" only after a
   // read of them has answered; before that, or after reads that failed, they mean nothing. The host's editor saves
-  // every payment setting back, so it waits for this (EditGameModal).
+  // every payment setting back, so its payment fields stay closed until this (EditGameModal).
   const [settingsReadFor, setSettingsReadFor] = useState<string | null>(null);
   const settingsReadKey = game && user ? `${game.id}:${user.id}` : null;
   const settingsKnown = settingsReadKey !== null && settingsReadFor === settingsReadKey;
@@ -696,7 +696,7 @@ function GameDetail() {
       }
     } catch {
       // A failed read is not "no settings": settings it did not bring stay unread (settingsKnown), and the host's
-      // editor waits for a read that answers.
+      // editor keeps its payment fields closed until a read answers.
     }
   };
 
@@ -3456,10 +3456,10 @@ function GameDetail() {
 
       {isHost && editOpen && (
         <EditGameModal
-          // The editor seeds its fields from `settings` on mount; remount once
-          // they finish loading so a slow fetch can't leave the host's saved
-          // refund terms blank (and then overwrite them on save).
-          key={settings ? "settings-loaded" : "settings-pending"}
+          // One editor per game: its fields start from that game. It is not remounted when the settings arrive,
+          // which threw away what the host had typed: it keeps its payment fields closed until they are read, then
+          // opens them on what was read (EditGameModal).
+          key={game.id}
           game={game}
           hostId={settings?.host_id ?? game.hostUserId ?? user?.id ?? ""}
           settings={settings}
@@ -3479,6 +3479,10 @@ function GameDetail() {
             // save could still answer with the old row; the claim keeps it from landing and marking it read again.
             claimLocalWrite(settingsReads);
             setSettingsReadFor(null);
+            // The claim also drops a read already out that may carry the newer row, and the editor's own read runs
+            // only while it is open. The host may have closed it during the Save, so the page reads them again now.
+            // This read takes its number when it is sent, after the claim, so it can land.
+            void refreshStatus();
           }}
         />
       )}

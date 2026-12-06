@@ -203,9 +203,14 @@ export function resolvePaymentDeepLink(
 }
 
 // ----- Host payment methods -----
+/**
+ * The signed-in host's payment methods. A read that could not tell who is signed in (getCurrentUserId answers null when
+ * the session read fails) throws rather than answer "no methods", so a page shows it is trying again, not "No payment
+ * methods yet".
+ */
 export async function listMyPaymentMethods(): Promise<PaymentMethod[]> {
   const userId = await getCurrentUserId();
-  if (!userId) return [];
+  if (!userId) throw new Error("Sign in to see your payment methods.");
   const { data, error } = await supabase
     .from("host_payment_methods")
     .select("*")
@@ -257,9 +262,14 @@ export type HostPayPalAccount = {
   connected_at: string;
 };
 
+/**
+ * The signed-in host's PayPal connection; null when they have none. Payment setup offers "Connect PayPal" on null, and
+ * connecting writes over the saved connection, so a read that could not tell who is signed in (getCurrentUserId answers
+ * null when the session read fails) throws rather than answer "not connected".
+ */
 export async function getMyPayPalAccount(): Promise<HostPayPalAccount | null> {
   const userId = await getCurrentUserId();
-  if (!userId) return null;
+  if (!userId) throw new Error("Sign in to connect PayPal.");
   const { data, error } = await supabase
     .from("host_paypal_accounts")
     .select("*")
@@ -286,9 +296,10 @@ export async function saveMyPayPalAccount(merchantId: string, email?: string | n
   if (error) throw error;
 }
 
+/** Removes the signed-in host's PayPal connection. Without a known user it throws: it must not report a removal it did not make. */
 export async function disconnectMyPayPalAccount() {
   const userId = await getCurrentUserId();
-  if (!userId) return;
+  if (!userId) throw new Error("Sign in to connect PayPal.");
   const { error } = await supabase.from("host_paypal_accounts").delete().eq("host_id", userId);
   if (error) throw error;
 }

@@ -1,8 +1,34 @@
+import { useId } from "react";
 import { formatGameEnds } from "@/lib/format";
 import { gameEndsAt } from "@/lib/game-time";
 import type { Game } from "@/lib/sample-data";
 
-export function Field({ label, children }: { label: string; children: React.ReactNode }) {
+/**
+ * A form field under a small heading. The heading is a <label> for the one control inside it. Pass `group` for a set of
+ * controls (switches, a list of choices, notes between them): a <label> hands a tap on its text to the first control
+ * inside, so tapping a note or the heading flipped a switch the host never touched. A group is a <div role="group">
+ * named by the heading.
+ */
+export function Field({
+  label,
+  children,
+  group = false,
+}: {
+  label: string;
+  children: React.ReactNode;
+  group?: boolean;
+}) {
+  const headingId = useId();
+  if (group) {
+    return (
+      <div role="group" aria-labelledby={headingId} className="block">
+        <div id={headingId} className="micro-label text-muted-foreground mb-1">
+          {label}
+        </div>
+        {children}
+      </div>
+    );
+  }
   return (
     <label className="block">
       <div className="micro-label text-muted-foreground mb-1">{label}</div>
