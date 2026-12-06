@@ -2,6 +2,7 @@ import { createServerFn } from "@tanstack/react-start";
 import { createHash } from "crypto";
 import { z } from "zod";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
+import { errorInsteadOf } from "@/lib/error-report";
 import {
   DEFAULT_AGE_POLICY,
   parseAgePolicy,
@@ -29,6 +30,11 @@ function newToken(): string {
 }
 
 const CONSENT_TOKEN_TTL_HOURS = 72;
+
+/** What a guardian reads when the approval link could not be looked up: the link may still be good. */
+const CONSENT_LINK_CHECK_FAILED = "Couldn't check this link right now. Please try again.";
+/** What a guardian reads when the adult check could not be made: the age checks' own sentence. */
+const ACCOUNT_STATUS_CHECK_FAILED = "Could not check your account status. Please try again.";
 
 /* ------------------------------------------------------------------ */
 /* Shared shapes                                                      */
@@ -290,11 +296,13 @@ export const lookupConsentRequest = createServerFn({ method: "POST" })
   )
   .handler(async ({ data }): Promise<ConsentLookup> => {
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-    const { data: row } = await supabaseAdmin
+    const { data: row, error } = await supabaseAdmin
       .from("parental_consents")
       .select("status, parent_email, requested_at, token_expires_at, child_user_id")
       .eq("verification_token_hash", hashToken(data.token))
       .maybeSingle();
+    // A failed read is not an invalid link: the guardian is asked to try again, and the failure is reported.
+    if (error) throw errorInsteadOf(error, CONSENT_LINK_CHECK_FAILED);
     if (!row) {
       return {
         valid: false,
@@ -370,6 +378,8 @@ export const approveConsentAsGuardian = createServerFn({ method: "POST" })
   )
   .handler(async ({ context, data }) => {
     const { supabase, userId } = context;
+    // The signed-in role may not be able to read this column at all, so a failed read is not an answer: it falls
+    // through to my_platform_status below, never to a refusal.
     const { data: me } = await supabase
       .from("profiles")
       .select("age_cohort")
@@ -379,7 +389,9 @@ export const approveConsentAsGuardian = createServerFn({ method: "POST" })
     if (cohort !== "adult") {
       // The profile column can lag behind (or never be set) because the real
       // date of birth lives in a private table. Ask the authoritative routine.
-      const { data: status } = await supabase.rpc("my_platform_status");
+      // A failed call is not "not an adult" either: it approves nothing and asks the guardian to try again.
+      const { data: status, error: statusError } = await supabase.rpc("my_platform_status");
+      if (statusError) throw errorInsteadOf(statusError, ACCOUNT_STATUS_CHECK_FAILED);
       const row = (Array.isArray(status) ? status[0] : status) as Record<string, unknown> | null;
       cohort = parseCohort(row?.["cohort"]);
     }

@@ -18,13 +18,17 @@ import {
   type ConsentLookup,
 } from "@/lib/child-safety.functions";
 import { Button } from "@/components/ui/button";
+import { ErrorState } from "@/components/ui/error-state";
 import { CHILD_CONSENT_ROUTE, needsAgeGate, useMyAgeStatus } from "@/lib/age-verification";
 import { AgeGateScreen } from "@/components/onboarding/AgeGateScreen";
-import { errorText, userErrorMessage } from "@/lib/user-error";
+import { isValidationError } from "@/lib/error-report";
+import { errorText, GENERIC_ERROR_MESSAGES, userErrorMessage } from "@/lib/user-error";
 
 /** approveConsentAsGuardian's own refusal for an account that isn't a known adult; shown as it is. */
 const ADULT_APPROVER_REQUIRED =
   "Only an adult account can approve a child account. Add your birthday to your profile first.";
+/** lookupConsentRequest's own sentence for a lookup that failed: the link may still be good. */
+const CONSENT_LINK_CHECK_FAILED = "Couldn't check this link right now. Please try again.";
 
 export const Route = createFileRoute("/parent/consent/$token")({
   head: () =>
@@ -75,6 +79,13 @@ function ConsentApprovalPage() {
     queryFn: () => lookup({ data: { token } }) as Promise<ConsentLookup>,
   });
   const info = query.data;
+  // Only an answer shows the "no longer valid" text: the lookup's own reply, or a link so malformed that the server
+  // refuses it as bad input. With no answer and none on the way, the guardian gets a retry. That covers a lookup that
+  // failed, and one React Query holds ("paused") while the browser is offline or the tab is hidden between retries.
+  // A held lookup goes on by itself when the connection or the tab comes back; until then it shows the connection
+  // sentence (a hidden tab is not on screen). An answer already on screen stays when a later refetch fails.
+  const malformedLink = !info && query.isError && isValidationError(query.error);
+  const lookupFailed = !info && !query.isFetching && !malformedLink;
 
   // `/parent/*` is an account-setup escape (see age-verification.ts) so a
   // brand-new guardian reaches this page straight after signing up, without
@@ -145,6 +156,16 @@ function ConsentApprovalPage() {
 
       {query.isLoading ? (
         <p className="mt-4 text-sm text-muted-foreground">Checking this link…</p>
+      ) : lookupFailed ? (
+        <ErrorState
+          className="mt-4"
+          description={
+            query.isPaused
+              ? GENERIC_ERROR_MESSAGES.offline
+              : userErrorMessage(query.error, CONSENT_LINK_CHECK_FAILED)
+          }
+          onRetry={() => void query.refetch()}
+        />
       ) : !info?.valid ? (
         <div className="mt-4 rounded-2xl border border-destructive/30 bg-destructive/10 p-4 text-sm">
           {info?.reason ?? "This approval link is no longer valid."}
