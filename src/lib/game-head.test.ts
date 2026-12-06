@@ -147,7 +147,9 @@ describe("loadGameSeoWithin", () => {
   });
 
   it("returns null when the read fails", async () => {
-    await expect(loadGameSeoWithin(() => Promise.reject(new Error("503")), 1000)).resolves.toBeNull();
+    await expect(
+      loadGameSeoWithin(() => Promise.reject(new Error("503")), 1000),
+    ).resolves.toBeNull();
   });
 
   it("returns null at the deadline when the read never answers", async () => {

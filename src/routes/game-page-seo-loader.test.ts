@@ -8,7 +8,10 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const seoRead = vi.hoisted(() => ({ next: (): Promise<unknown> => Promise.resolve(null), calls: 0 }));
+const seoRead = vi.hoisted(() => ({
+  next: (): Promise<unknown> => Promise.resolve(null),
+  calls: 0,
+}));
 vi.mock("@/lib/city-pages.functions", async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
   getPublicGameSeo: () => {
