@@ -48,6 +48,7 @@ import { recordSafetyAck, useSafetyAck } from "@/lib/safety-acks";
 import { planRiskAckTap, riskAckReadFrom, settleRiskAckTap } from "@/lib/risk-ack-tap";
 import { createLocalWriteGuard } from "@/lib/local-write-guard";
 import { claimLocalWrite, claimNewestRead, newReadOrder } from "@/lib/read-order";
+import { useEditorSettingsRead } from "@/hooks/use-editor-settings-read";
 import { markReviewed, undoReview } from "@/lib/optimistic-review";
 import { removePlayerRows, undoRemoval, type RemovedRow } from "@/lib/optimistic-removal";
 import {
@@ -409,6 +410,12 @@ function GameDetail() {
   const participationDecision = canChildFeature("game_participation");
   const messagingDecision = canChildFeature("direct_messaging");
   const [settings, setSettings] = useState<GamePaymentSettings | null>(null);
+  // Which game and viewer `settings` was last read for. Null settings mean "this game has no settings row" only after a
+  // read of them has answered; before that, or after reads that failed, they mean nothing. The host's editor saves
+  // every payment setting back, so it waits for this (EditGameModal).
+  const [settingsReadFor, setSettingsReadFor] = useState<string | null>(null);
+  const settingsReadKey = game && user ? `${game.id}:${user.id}` : null;
+  const settingsKnown = settingsReadKey !== null && settingsReadFor === settingsReadKey;
   const refundTerms = useGameRefundTerms(gameId, settings);
   // The full settings row is host-and-linked-only, so a prospective viewer reads
   // the host's approval setting from the public join-policy RPC instead. Until
@@ -645,6 +652,7 @@ function GameDetail() {
     const reqTicket = myReqGuard.beginRead();
     const subsTicket = mySubsGuard.beginRead();
     const settingsReadNo = ++settingsReads.sent;
+    const settingsReadKeyNow = settingsReadKey;
     const removedReadNo = ++removedReads.sent;
     try {
       // The settings decide the join button, so they land as soon as they arrive;
@@ -657,6 +665,7 @@ function GameDetail() {
       } = await loadGameViewerStatus(game.id, (early) => {
         if (!leavingRef.current && claimNewestRead(settingsReads, settingsReadNo)) {
           setSettings(early);
+          setSettingsReadFor(settingsReadKeyNow);
         }
       });
       if (leavingRef.current) return;
@@ -685,7 +694,10 @@ function GameDetail() {
           void joinGame(game.id, undefined, viewerPolicy);
         }
       }
-    } catch {}
+    } catch {
+      // A failed read is not "no settings": settings it did not bring stay unread (settingsKnown), and the host's
+      // editor waits for a read that answers.
+    }
   };
 
   /**
@@ -856,6 +868,20 @@ function GameDetail() {
   useEffect(() => {
     refreshHostRequests();
   }, [game?.id, user?.id, settings?.host_id, hostsThisGame]);
+
+  // The status read above swallows a failure, and nothing reads the settings again until a change, a focus or a
+  // reconnect. So while the host's editor is open without them, they are read until a read answers, each try numbered
+  // like the status reads so an older answer never lands over a newer one (use-editor-settings-read.ts).
+  const editorAwaitsSettings = isHost && editOpen && !settingsKnown;
+  const settingsRetrying = useEditorSettingsRead({
+    gameId: editorAwaitsSettings && game ? game.id : null,
+    readKey: editorAwaitsSettings ? settingsReadKey : null,
+    reads: settingsReads,
+    onLanded: (row, readKey) => {
+      setSettings(row);
+      setSettingsReadFor(readKey);
+    },
+  });
 
   // Realtime channels for approval, roster, and payment status. Channel keys
   // include gameId AND userId (where user-scoped) so switching games or
@@ -3437,12 +3463,22 @@ function GameDetail() {
           game={game}
           hostId={settings?.host_id ?? game.hostUserId ?? user?.id ?? ""}
           settings={settings}
+          settingsLoaded={settingsKnown}
+          settingsRetrying={settingsRetrying}
           onClose={() => setEditOpen(false)}
           onSettingsSaved={(s) => {
             // The saved settings are newer than any settings read already out, so the save claims
             // a read number of its own and a read sent before it cannot answer after and undo it.
+            setSettingsReadFor(settingsReadKey);
             claimLocalWrite(settingsReads);
             setSettings(s);
+          }}
+          onSettingsUnknown={() => {
+            // The save may have changed the settings and their row did not come back, so the copy held here is from
+            // before it. It stops counting as read, and the editor next opens on a fresh read. A read sent before the
+            // save could still answer with the old row; the claim keeps it from landing and marking it read again.
+            claimLocalWrite(settingsReads);
+            setSettingsReadFor(null);
           }}
         />
       )}

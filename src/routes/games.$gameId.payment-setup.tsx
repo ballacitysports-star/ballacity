@@ -5,7 +5,9 @@ import { useEffect, useState } from "react";
 import { ArrowLeft, Check, ShieldAlert } from "lucide-react";
 import { toast } from "sonner";
 import { GAMES, type Game } from "@/lib/sample-data";
-import { fetchHostedGame, useHostedGames } from "@/lib/hosted-games-store";
+import { useHostedGames } from "@/lib/hosted-games-store";
+import { useHostedGameLookup } from "@/hooks/use-hosted-game-lookup";
+import { readUntilAnswered } from "@/lib/read-retry";
 import { useAuth } from "@/hooks/use-auth";
 import {
   type PaymentMethod,
@@ -65,6 +67,11 @@ export const Route = createFileRoute("/games/$gameId/payment-setup")({
   component: SetupPage,
 });
 
+/** The game could not be loaded yet; the page keeps trying (useHostedGameLookup). The game page's sentence. */
+const GAME_LOOKUP_RETRYING_MESSAGE = "Couldn't load this game yet. Trying again…";
+/** The host's payment settings could not be read yet; the page keeps trying. */
+const SETTINGS_RETRYING_MESSAGE = "Couldn't load this game's payment settings yet. Trying again…";
+
 function GameNotFound() {
   return (
     <RouteFallback
@@ -82,33 +89,19 @@ function GameNotFound() {
 function SetupPage() {
   const { gameId, game: loaderGame } = Route.useLoaderData();
   const hostedGames = useHostedGames();
-  const [remoteGame, setRemoteGame] = useState<Game | null>(null);
-  const [lookedUp, setLookedUp] = useState(false);
-  const game = hostedGames.find((g) => g.id === gameId) ?? remoteGame ?? loaderGame ?? null;
-
-  useEffect(() => {
-    if (game) return;
-    let cancelled = false;
-    fetchHostedGame(gameId)
-      .then((found) => {
-        if (!cancelled) setRemoteGame(found);
-      })
-      .catch(() => {})
-      .finally(() => {
-        if (!cancelled) setLookedUp(true);
-      });
-    return () => {
-      cancelled = true;
-    };
-    // Only look up once per game id; `game` is the thing being looked for.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [gameId]);
+  const held = hostedGames.find((g) => g.id === gameId) ?? loaderGame ?? null;
+  // A failed lookup is tried again, never taken as "Game not found": the host's own live game read as wrapped up or
+  // cancelled after one dropped connection.
+  const { remoteGame, lookupComplete, retrying } = useHostedGameLookup(gameId, !!held);
+  const game: Game | null = held ?? remoteGame;
 
   if (!game) {
-    return lookedUp ? (
+    return lookupComplete ? (
       <GameNotFound />
     ) : (
-      <div className="p-6 text-sm text-muted-foreground">Loading…</div>
+      <div className="p-6 text-sm text-muted-foreground" role="status">
+        {retrying ? GAME_LOOKUP_RETRYING_MESSAGE : "Loading…"}
+      </div>
     );
   }
   return <SetupForm game={game} />;
@@ -136,49 +129,71 @@ function SetupForm({ game }: { game: Game }) {
   const [paypalMerchantId, setPaypalMerchantId] = useState("");
   const [paypalEmail, setPaypalEmail] = useState("");
   const [paypalSaving, setPaypalSaving] = useState(false);
+  // The form shows only once the host's methods, this game's settings and the PayPal connection are read. Save sends
+  // every setting, so a form left on its defaults after a failed read would overwrite the saved ones, approval included.
+  // A failed read is tried again until it answers (src/lib/read-retry.ts).
+  const [loaded, setLoaded] = useState(false);
+  const [loadRetrying, setLoadRetrying] = useState(false);
 
   useEffect(() => {
     if (!loading && !user) nav({ to: "/auth" });
   }, [loading, user, nav]);
 
+  // Read once per host and game. The auth store hands out a new user object for the same host (a late session answer,
+  // a profile update), and that must not drop the form back to "Loading…" or reset the host's edits.
+  const userId = user?.id;
   useEffect(() => {
-    if (!user) return;
-    (async () => {
-      const [m, s, pp] = await Promise.all([
-        listMyPaymentMethods(),
-        getMyGamePaymentSettings(game.id),
-        getMyPayPalAccount(),
-      ]);
-      if (pp) {
-        setPaypal(pp);
-        setPaypalMerchantId(pp.merchant_id);
-        setPaypalEmail(pp.email ?? "");
-      }
-      setMethods(m.filter((x) => x.is_enabled));
-      if (s) {
-        setFee(String(s.entry_fee));
-        setSelected(new Set(s.accepted_method_ids));
-        setDeadline(s.payment_deadline ? s.payment_deadline.slice(0, 16) : "");
-        setRefundRule(normalizeRefundPolicy(s.refund_rule, s.late_refund_pct));
-        setRefundPolicy(s.refund_policy ?? "");
-        setInstructions(s.payment_instructions ?? "");
-        setRequiresApproval(!!s.requires_approval);
-        const policy = normalizeRefundPolicy(s.refund_rule, s.late_refund_pct);
-        if (
-          s.payment_deadline ||
-          s.refund_policy ||
-          s.payment_instructions ||
-          policy.rule !== DEFAULT_REFUND_RULE ||
-          policy.latePct !== 0
-        ) {
-          setAdvancedOpen(true);
+    if (!userId) return;
+    setLoaded(false);
+    setLoadRetrying(false);
+    return readUntilAnswered(
+      () =>
+        Promise.all([
+          listMyPaymentMethods(),
+          getMyGamePaymentSettings(game.id),
+          getMyPayPalAccount(),
+        ]),
+      ([m, s, pp]) => {
+        if (pp) {
+          setPaypal(pp);
+          setPaypalMerchantId(pp.merchant_id);
+          setPaypalEmail(pp.email ?? "");
         }
-      }
-    })();
-  }, [user, game.id]);
+        setMethods(m.filter((x) => x.is_enabled));
+        if (s) {
+          setFee(String(s.entry_fee));
+          setSelected(new Set(s.accepted_method_ids));
+          setDeadline(s.payment_deadline ? s.payment_deadline.slice(0, 16) : "");
+          setRefundRule(normalizeRefundPolicy(s.refund_rule, s.late_refund_pct));
+          setRefundPolicy(s.refund_policy ?? "");
+          setInstructions(s.payment_instructions ?? "");
+          setRequiresApproval(!!s.requires_approval);
+          const policy = normalizeRefundPolicy(s.refund_rule, s.late_refund_pct);
+          if (
+            s.payment_deadline ||
+            s.refund_policy ||
+            s.payment_instructions ||
+            policy.rule !== DEFAULT_REFUND_RULE ||
+            policy.latePct !== 0
+          ) {
+            setAdvancedOpen(true);
+          }
+        }
+        setLoaded(true);
+      },
+      () => setLoadRetrying(true),
+    );
+  }, [userId, game.id]);
 
   if (loading) return <div className="p-6 text-sm text-muted-foreground">Loading…</div>;
   if (!user) return null;
+  if (!loaded) {
+    return (
+      <div className="p-6 text-sm text-muted-foreground" role="status">
+        {loadRetrying ? SETTINGS_RETRYING_MESSAGE : "Loading…"}
+      </div>
+    );
+  }
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();

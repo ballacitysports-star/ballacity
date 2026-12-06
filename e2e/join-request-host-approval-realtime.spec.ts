@@ -160,6 +160,18 @@ test("join request → host approval arrives via realtime and status flips live"
     },
   );
 
+  // The status re-read the realtime frame starts waits for four reads (loadGameViewerStatus):
+  // the three mocked above and the viewer's own removal record. Answer that one here too
+  // ("not removed": no row), so the live flip below waits on nothing from the shared sandbox.
+  // Left to the sandbox, one slow answer holds the flip past the 5 s it is given.
+  await page.route(
+    (u) => isTable(u, "game_removals"),
+    async (route: PWRoute) => {
+      if (route.request().method() !== "GET") return route.fallback();
+      await route.fulfill({ status: 200, contentType: "application/json", body: "[]" });
+    },
+  );
+
   await restoreSession(page);
   await page.goto(`/games/${GAME_ID}`, { waitUntil: "domcontentloaded" });
 
