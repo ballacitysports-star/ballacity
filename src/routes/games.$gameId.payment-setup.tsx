@@ -8,6 +8,7 @@ import { GAMES, type Game } from "@/lib/sample-data";
 import { useHostedGames } from "@/lib/hosted-games-store";
 import { useHostedGameLookup } from "@/hooks/use-hosted-game-lookup";
 import { readUntilAnswered } from "@/lib/read-retry";
+import { datetimeLocalValue, instantToSave } from "@/lib/datetime-local-value";
 import { useAuth } from "@/hooks/use-auth";
 import {
   type PaymentMethod,
@@ -121,6 +122,8 @@ function SetupForm({ game }: { game: Game }) {
   const [fee, setFee] = useState<string>(String(game.price || 0));
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [deadline, setDeadline] = useState("");
+  // The deadline as the settings hold it: Save sends it back as it is while the field still shows it.
+  const [storedDeadline, setStoredDeadline] = useState<string | null>(null);
   const [refundRule, setRefundRule] = useState<RefundPolicy>({
     rule: DEFAULT_REFUND_RULE,
     latePct: 0,
@@ -170,7 +173,8 @@ function SetupForm({ game }: { game: Game }) {
           if (s) {
             setFee(String(s.entry_fee));
             setSelected(new Set(s.accepted_method_ids));
-            setDeadline(s.payment_deadline ? s.payment_deadline.slice(0, 16) : "");
+            setDeadline(datetimeLocalValue(s.payment_deadline));
+            setStoredDeadline(s.payment_deadline);
             setRefundRule(normalizeRefundPolicy(s.refund_rule, s.late_refund_pct));
             setRefundPolicy(s.refund_policy ?? "");
             setInstructions(s.payment_instructions ?? "");
@@ -189,6 +193,7 @@ function SetupForm({ game }: { game: Game }) {
             setFee(String(game.price || 0));
             setSelected(new Set());
             setDeadline("");
+            setStoredDeadline(null);
             setRefundRule({ rule: DEFAULT_REFUND_RULE, latePct: 0 });
             setRefundPolicy("");
             setInstructions("");
@@ -240,7 +245,7 @@ function SetupForm({ game }: { game: Game }) {
         game_id: game.id,
         entry_fee: Number(fee) || 0,
         accepted_method_ids: Array.from(selected),
-        payment_deadline: deadline ? new Date(deadline).toISOString() : null,
+        payment_deadline: instantToSave(deadline, storedDeadline),
         refund_rule: refundRule.rule,
         late_refund_pct: refundRule.rule === "none" ? 0 : refundRule.latePct,
         refund_policy: refundPolicy || null,

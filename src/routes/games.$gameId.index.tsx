@@ -3479,6 +3479,10 @@ function GameDetail() {
             // save could still answer with the old row; the claim keeps it from landing and marking it read again.
             claimLocalWrite(settingsReads);
             setSettingsReadFor(null);
+            // The claim also drops a read already out that may carry the newer row, and the editor's own read runs
+            // only while it is open. The host may have closed it during the Save, so the page reads them again now.
+            // This read takes its number when it is sent, after the claim, so it can land.
+            void refreshStatus();
           }}
         />
       )}

@@ -108,7 +108,18 @@ describe("game page: the settings the host's editor starts from", () => {
     // after and mark that copy read again, so the page first claims a read number, as a save that handed back its row
     // does.
     expect(editorProps()).toMatch(
-      /onSettingsUnknown=\{\(\) => \{[^}]*?claimLocalWrite\(settingsReads\);\s*setSettingsReadFor\(null\);\s*\}\}/,
+      /onSettingsUnknown=\{\(\) => \{[^}]*?claimLocalWrite\(settingsReads\);\s*setSettingsReadFor\(null\);/,
+    );
+  });
+
+  it("reads them again when a save's row could not be read back, even if the editor has closed", () => {
+    // The claim drops a read already out, which may carry the newer row, and the editor's own read runs only while it
+    // is open. So the page sends a fresh read after the claim; refreshStatus numbers it when it is sent, so it lands.
+    expect(editorProps()).toMatch(
+      /onSettingsUnknown=\{\(\) => \{[^}]*?claimLocalWrite\(settingsReads\);\s*setSettingsReadFor\(null\);(?:\s*\/\/[^\n]*)*\s*void refreshStatus\(\);\s*\}\}/,
+    );
+    expect(refreshStatusBody()).toMatch(
+      /^\s*if \(!game\) return;\s*if \(leavingRef\.current\) return;[\s\S]*?const settingsReadNo = \+\+settingsReads\.sent;/,
     );
   });
 });

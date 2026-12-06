@@ -324,3 +324,39 @@ describe("payment setup: the game lookup", () => {
     expect(screen.getByText("Game not found")).toBeTruthy();
   });
 });
+
+describe("payment setup: the payment deadline", () => {
+  const tz = process.env.TZ;
+  afterEach(() => {
+    if (tz === undefined) delete process.env.TZ;
+    else process.env.TZ = tz;
+  });
+
+  it("keeps the saved deadline on Save, on a device that is not on UTC", async () => {
+    process.env.TZ = "America/New_York";
+    env.getSettings.mockResolvedValue({ ...SAVED, payment_deadline: "2030-01-01T18:00:00+00:00" });
+    render(<SetupPage />);
+    await advance(0);
+    // 18:00 UTC is 13:00 in New York; a deadline opens the advanced section.
+    expect(screen.getByDisplayValue("2030-01-01T13:00")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", SAVE));
+    await advance(0);
+    expect(env.upsert).toHaveBeenCalledTimes(1);
+    expect(env.upsert.mock.calls[0]![0]).toMatchObject({
+      payment_deadline: "2030-01-01T18:00:00.000Z",
+    });
+  });
+
+  it("sends an untouched deadline back as saved, even in the hour that repeats when clocks go back", async () => {
+    process.env.TZ = "America/New_York";
+    env.getSettings.mockResolvedValue({ ...SAVED, payment_deadline: "2030-11-03T06:30:00+00:00" });
+    render(<SetupPage />);
+    await advance(0);
+    expect(screen.getByDisplayValue("2030-11-03T01:30")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", SAVE));
+    await advance(0);
+    expect(env.upsert.mock.calls[0]![0]).toMatchObject({
+      payment_deadline: "2030-11-03T06:30:00.000Z",
+    });
+  });
+});

@@ -45,6 +45,8 @@ import { isAllowedImageMime, MAX_IMAGE_BYTES } from "@/lib/image-validation";
 import { finalizeImageUpload } from "@/lib/image-uploads.functions";
 import { useBlockedUsersList } from "@/lib/moderation";
 import { Field, formatEndsAt } from "@/components/game-detail/GameDetailBits";
+import { readUntilAnswered } from "@/lib/read-retry";
+import { datetimeLocalValue, instantToSave } from "@/lib/datetime-local-value";
 
 type EditGameModalProps = {
   game: Game;
@@ -70,6 +72,17 @@ type EditGameModalProps = {
 
 /** The settings are not read yet and a try has failed: the page is reading them again. */
 const SETTINGS_RETRYING_MESSAGE = "Couldn't load this game's payment settings yet. Trying again…";
+/** The host's payment methods are not read yet and a try has failed: the form is reading them again. */
+const METHODS_RETRYING_MESSAGE = "Couldn't load your payment methods yet. Trying again…";
+/** The open payment fields were set again from settings saved somewhere else while the form was open. */
+/** Save could not check the stored payment settings before writing them, so it left them out. */
+const PAYMENT_UNCHECKED_MESSAGE =
+  "Game updated, but its payment settings couldn't be checked, so they weren't changed. Please try again.";
+/** A Save left out the payment fields: the stored settings are not the ones the form was showing. */
+const PAYMENT_OVERTAKEN_MESSAGE =
+  "Game updated. Its payment settings were just saved somewhere else, so they weren't changed here. Check them and save again.";
+const PAYMENT_REPLACED_MESSAGE =
+  "This game's payment settings were just saved somewhere else, so the form now shows them. Your other changes are kept.";
 
 /**
  * The payment fields as a settings row gives them, and as a game with no settings row starts (`settings` null once a
@@ -82,13 +95,28 @@ function paymentFieldsFrom(settings: GamePaymentSettings | null, game: Game) {
     requiresApproval: settings ? !!settings.requires_approval : true,
     acceptedMethodIds: new Set<string>(settings?.accepted_method_ids ?? []),
     paymentHoldMinutes: settings?.payment_hold_minutes ?? null,
-    paymentDeadline: settings?.payment_deadline ? settings.payment_deadline.slice(0, 16) : "",
+    paymentDeadline: datetimeLocalValue(settings?.payment_deadline),
+    storedDeadline: settings?.payment_deadline ?? null,
     refundPolicy: settings?.refund_policy ?? "",
     paymentInstructions: settings?.payment_instructions ?? "",
     entryFee: Number(settings?.entry_fee ?? game.price ?? 0) || 0,
     refundRule: refund.rule,
     lateRefundPct: refund.latePct,
   };
+}
+
+/**
+ * The settings the payment fields were set from, by content, to tell a re-read of the same settings (a new object each
+ * time) from changed ones. A game with no settings row is one value whatever its price: the editor's own Save puts the
+ * new price in the hosted-games store before it writes anything, and that is no change made somewhere else.
+ */
+function settingsContentKey(settings: GamePaymentSettings | null, game: Game): string {
+  if (!settings) return "no settings row";
+  const fields = paymentFieldsFrom(settings, game);
+  return JSON.stringify({
+    ...fields,
+    acceptedMethodIds: Array.from(fields.acceptedMethodIds).sort(),
+  });
 }
 
 /**
@@ -162,6 +190,8 @@ export function EditGameModal({
     openedFrom.paymentHoldMinutes,
   );
   const [paymentDeadline, setPaymentDeadline] = useState<string>(openedFrom.paymentDeadline);
+  // The deadline as the settings hold it: Save sends it back as it is while the field still shows it.
+  const [storedDeadline, setStoredDeadline] = useState<string | null>(openedFrom.storedDeadline);
   const [refundPolicy, setRefundPolicy] = useState<string>(openedFrom.refundPolicy);
   // Shared policy editor state. maxPlayers / refundPolicy stay mirrored into
   // the existing save payload so nothing downstream changes shape.
@@ -193,20 +223,42 @@ export function EditGameModal({
   // Whether the payment fields are open: only once they were set from settings a read answered. When the settings stop
   // being known while the form is open, they close again, and open on the next read's answer.
   const [paymentOpen, setPaymentOpen] = useState(settingsLoaded);
+  const [saving, setSaving] = useState(false);
+  // The settings the open payment fields were last set from, by content. The page reads the settings again (on focus,
+  // on a change) and hands the editor a new object each time, which is no reason to drop the host's edits. State, not a
+  // ref: Save takes it from the same render as the field values it sends.
+  const [shownKey, setShownKey] = useState<string | null>(() =>
+    settingsLoaded ? settingsContentKey(settings, game) : null,
+  );
+  // The open payment fields were set again from settings saved somewhere else; the form says so.
+  const [paymentReplaced, setPaymentReplaced] = useState(false);
   useEffect(() => {
     if (!settingsLoaded) {
       setPaymentOpen(false);
       return;
     }
-    if (paymentOpen) return;
+    const key = settingsContentKey(settings, game);
+    // Open on these settings already (a re-read answered the same): the host's edits stay.
+    if (paymentOpen && key === shownKey) return;
+    // While a Save is out, the open fields are what it sends; other settings are taken once it is over (on success the
+    // editor closes).
+    if (paymentOpen && saving) return;
     const from = paymentFieldsFrom(settings, game);
+    // Otherwise the fields open on what was read, or, open already, the page now holds other settings than the ones
+    // they show: saved somewhere else while the form was open, or a settings row made for a game that had none. Save
+    // sends every payment field, so fields left on the older settings would write them back over the newer ones.
+    setPaymentReplaced(paymentOpen);
+    // Said in a toast too, each time: its live region is always there, so a screen reader hears every replacement.
+    if (paymentOpen) toast.info(PAYMENT_REPLACED_MESSAGE);
+    setShownKey(key);
     setRequiresApproval(from.requiresApproval);
     setAcceptedMethodIds(from.acceptedMethodIds);
     setPaymentHoldMinutes(from.paymentHoldMinutes);
     setPaymentDeadline(from.paymentDeadline);
+    setStoredDeadline(from.storedDeadline);
     setRefundPolicy(from.refundPolicy);
     setPaymentInstructions(from.paymentInstructions);
-    // The game's own policy fields keep what the host typed while the payment fields were closed.
+    // The game's own policy fields keep what the host typed.
     setEditPolicy((p) => ({
       ...p,
       entryFee: from.entryFee,
@@ -215,13 +267,13 @@ export function EditGameModal({
       lateRefundPct: from.lateRefundPct,
       refundPolicy: from.refundPolicy.trim(),
     }));
-    // The price was not editable while they were closed; it starts from the fee that was read, as on open.
+    // The price is the entry fee: it starts from the fee that was read, as on open.
     setPrice(Math.max(0, from.entryFee));
     setPaymentOpen(true);
-  }, [settingsLoaded, settings, game, paymentOpen]);
+  }, [settingsLoaded, settings, game, paymentOpen, saving, shownKey]);
   const [myMethods, setMyMethods] = useState<PaymentMethod[]>([]);
+  const [methodsRead, setMethodsRead] = useState<"loading" | "retrying" | "read">("loading");
   const [coverUploading, setCoverUploading] = useState(false);
-  const [saving, setSaving] = useState(false);
   const coverInputRef = useRef<HTMLInputElement>(null);
   const titleId = useId();
 
@@ -274,26 +326,28 @@ export function EditGameModal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editAffiliations.length]);
 
-  useEffect(() => {
-    let cancel = false;
-    (async () => {
-      try {
-        const m = await listMyPaymentMethods();
-        if (!cancel) setMyMethods(m.filter((x) => x.is_enabled));
-      } catch {
-        /* ignore */
-      }
-    })();
-    return () => {
-      cancel = true;
-    };
-  }, []);
+  // The host's payment methods, tried until a read answers: a failed read is not "No payment methods yet". Until one
+  // answers, the accepted methods can't be changed here, and Save sends the ones the settings hold.
+  useEffect(
+    () =>
+      readUntilAnswered(
+        () => listMyPaymentMethods(),
+        (m) => {
+          setMyMethods(m.filter((x) => x.is_enabled));
+          setMethodsRead("read");
+        },
+        () => setMethodsRead("retrying"),
+      ),
+    [],
+  );
 
   const save = async () => {
     if (saving) return;
     setSaving(true);
     // Decided once, when Save is tapped: a read that answers while the save is out must not add the payment fields to it.
     const savesPayment = paymentOpen;
+    // The settings the field values this Save sends were set from.
+    const sentFromKey = shownKey;
     try {
       const policyCheck = validateGamePolicy({
         ...editPolicy,
@@ -354,8 +408,6 @@ export function EditGameModal({
         cancellationNotes: editPolicy.cancellationNotes || null,
         cancelCutoffMin: editPolicy.cancelCutoffMin,
         gameRules: editPolicy.gameRules || null,
-        // The price is the entry fee the settings hold: it is sent only with them.
-        ...(savesPayment ? { price: pr } : {}),
         indoor,
         isPrivate,
         image: finalImage,
@@ -377,13 +429,34 @@ export function EditGameModal({
 
       // Payment fields still closed (settings unread): the save is the game's own fields, and the settings stay as
       // they are. Nothing about them changed, so the page's copy (unread) stays as it is too.
+      // Open: the stored settings are read first. When they are not the ones the fields were set from (saved somewhere
+      // else since), writing the fields would put the older settings back over them, so the payment part, price
+      // included, is left out and the host is asked to look again. The page is told its copy is out of date, so it reads
+      // the settings again and the fields open on the newest (that read is numbered when it is sent, so a read the page
+      // already has out can't be dropped for this one's older answer). A check that fails leaves the payment part out
+      // too. None of this rests on the editor still being open or on the page having heard of the change.
+      // (A save elsewhere that lands between this read and the write is not seen: the last write wins.)
+      let paymentOvertaken = false;
+      let paymentUnchecked = false;
       if (savesPayment) {
+        try {
+          const stored = await getGamePaymentSettings(game.id);
+          if (settingsContentKey(stored, game) !== sentFromKey) {
+            paymentOvertaken = true;
+            onSettingsUnknown();
+          }
+        } catch {
+          paymentUnchecked = true;
+        }
+      }
+      if (savesPayment && !paymentOvertaken && !paymentUnchecked) {
+        let settingsWritten = false;
         try {
           await upsertGamePaymentSettings({
             game_id: game.id,
             entry_fee: pr,
             accepted_method_ids: pr > 0 ? Array.from(acceptedMethodIds) : [],
-            payment_deadline: paymentDeadline ? new Date(paymentDeadline).toISOString() : null,
+            payment_deadline: instantToSave(paymentDeadline, storedDeadline),
             // Only send the hold when it's set or the column is already live, so
             // this save still works if the client ships before the migration.
             ...(paymentHoldMinutes !== null || (settings && "payment_hold_minutes" in settings)
@@ -396,6 +469,7 @@ export function EditGameModal({
             payment_instructions: paymentInstructions.trim() || null,
             requires_approval: requiresApproval,
           });
+          settingsWritten = true;
           const next = await getGamePaymentSettings(game.id);
           if (next) onSettingsSaved(next);
           else onSettingsUnknown();
@@ -409,6 +483,19 @@ export function EditGameModal({
               "Saved the game, but couldn't update its payment settings. Please try again.",
             ),
           );
+        }
+        // The price is the entry fee the settings hold. It goes to the game once the settings are written with it, so
+        // a Save that leaves the settings out leaves the price out too. Sent every time: the game's price this browser
+        // holds is set before its write and kept when the write fails, so it can't tell whether the stored one matches.
+        if (settingsWritten) {
+          await updateHostedGame(game.id, { price: pr } as Partial<Game>).catch((err: unknown) => {
+            toast.error(
+              userErrorMessage(
+                err,
+                "Saved the payment settings, but couldn't update the game's price. Please try again.",
+              ),
+            );
+          });
         }
       }
 
@@ -458,6 +545,12 @@ export function EditGameModal({
         })();
       }
 
+      if (paymentOvertaken || paymentUnchecked) {
+        // The editor stays open: when other settings were stored, its payment fields close until the page's fresh read
+        // answers and then open on it; otherwise the host can save again.
+        toast.error(paymentOvertaken ? PAYMENT_OVERTAKEN_MESSAGE : PAYMENT_UNCHECKED_MESSAGE);
+        return;
+      }
       toast.success(
         savesPayment ? "Game updated." : "Game updated. Its payment settings weren't changed.",
       );
@@ -489,7 +582,7 @@ export function EditGameModal({
         </div>
         <div className="mt-3 space-y-4">
           {/* Host as (team/gym) — locked once the game starts */}
-          <Field label={hasStarted ? "Host as (locked — game has started)" : "Host as"}>
+          <Field label={hasStarted ? "Host as (locked — game has started)" : "Host as"} group>
             {hasStarted ? (
               <div className="rounded-xl border border-border bg-background px-3 py-2 text-sm text-muted-foreground">
                 {game.teamId ? "Team" : game.orgId ? "Gym" : "Personal"} affiliation is locked after
@@ -527,7 +620,7 @@ export function EditGameModal({
           </Field>
 
           {/* Sport grid */}
-          <Field label="Sport">
+          <Field label="Sport" group>
             <div className="grid grid-cols-3 gap-2">
               {SPORTS.map((s) => {
                 const active = sport === s.name;
@@ -554,7 +647,7 @@ export function EditGameModal({
           </Field>
 
           {/* Cover photo */}
-          <Field label="Cover photo">
+          <Field label="Cover photo" group>
             <div className="relative overflow-hidden rounded-2xl border border-border bg-background">
               <img
                 src={image || imageFor(sport)}
@@ -670,7 +763,7 @@ export function EditGameModal({
           </Field>
 
           {/* Skill chips */}
-          <Field label={`Skill level · ${scaleForSport(sport).system}`}>
+          <Field label={`Skill level · ${scaleForSport(sport).system}`} group>
             <TierChips
               scale={scaleForSport(sport)}
               selected={selectedSkillTiers}
@@ -748,7 +841,7 @@ export function EditGameModal({
           </div>
 
           {/* Game policy: limits, waitlist, cancellation, refunds, rules */}
-          <Field label="Game policy">
+          <Field label="Game policy" group>
             <GamePolicyFields
               value={{
                 ...editPolicy,
@@ -763,7 +856,12 @@ export function EditGameModal({
           </Field>
 
           {/* Paid game toggle */}
-          <Field label="Details">
+          <Field label="Details" group>
+            {paymentOpen && paymentReplaced && (
+              <p className="mb-2 rounded-2xl border border-border bg-background px-3 py-2 text-xs text-muted-foreground">
+                {PAYMENT_REPLACED_MESSAGE}
+              </p>
+            )}
             {!paymentOpen ? (
               <div className="rounded-2xl border border-border bg-background px-3 py-2.5">
                 <div className="flex items-center gap-2 text-sm font-medium">
@@ -861,8 +959,19 @@ export function EditGameModal({
           </Field>
 
           {paymentOpen && price > 0 && (
-            <Field label="Accepted payment methods">
-              {myMethods.length === 0 ? (
+            <Field label="Accepted payment methods" group>
+              {methodsRead !== "read" ? (
+                <div className="rounded-2xl border border-border bg-background p-3 text-xs">
+                  <p className="text-muted-foreground" role="status">
+                    {methodsRead === "retrying"
+                      ? METHODS_RETRYING_MESSAGE
+                      : "Loading your payment methods…"}
+                  </p>
+                  <p className="mt-1 text-muted-foreground">
+                    The methods this game accepts stay as they are.
+                  </p>
+                </div>
+              ) : myMethods.length === 0 ? (
                 <div className="rounded-2xl border border-dashed border-coral/40 bg-coral/5 p-3 text-xs">
                   <div className="font-semibold text-coral">No payment methods yet</div>
                   <p className="mt-1 text-muted-foreground">
@@ -968,7 +1077,7 @@ export function EditGameModal({
             />
           </Field>
 
-          <Field label="Positions needed">
+          <Field label="Positions needed" group>
             <PositionsPicker sport={sport} value={positionsNeeded} onChange={setPositionsNeeded} />
           </Field>
         </div>
