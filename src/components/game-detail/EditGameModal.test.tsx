@@ -7,8 +7,9 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
  * The host's game editor starts its payment fields from the game's settings row and Save sends every one of them back
  * (upsertGamePaymentSettings). When the game page's read of that row failed, the editor used to open on the defaults
  * (no accepted methods, no deadline, refund notes or instructions, approval on) and a Save to fix a typo in the title
- * overwrote the saved settings with them. Now the form opens only once a read has answered (`settingsLoaded`); before
- * that there is no form and no Save. Rendered, with the stores and server functions stubbed.
+ * overwrote the saved settings with them. Now, until a read has answered (`settingsLoaded`), the payment fields stay
+ * closed and Save sends the game's own fields only, without the price (the entry fee the settings hold). When the read
+ * answers, the payment fields open on it. Rendered, with the stores and server functions stubbed.
  */
 const env = vi.hoisted(() => ({
   user: { id: "host-1" },
@@ -39,7 +40,12 @@ vi.mock("@/lib/moderation", () => ({
   useBlockedUsersList: () => ({ users: [], loading: false, unblock: vi.fn(), unblocking: false }),
 }));
 vi.mock("@/components/LocationAutocomplete", () => ({ LocationAutocomplete: () => null }));
-vi.mock("@/components/games/GamePolicyFields", () => ({ GamePolicyFields: () => null }));
+vi.mock("@/components/games/GamePolicyFields", () => ({
+  // Shows whether the editor asked for the policy's payment and refund part.
+  GamePolicyFields: ({ showPayment }: { showPayment?: boolean }) => (
+    <div data-testid="policy-fields" data-show-payment={String(showPayment ?? true)} />
+  ),
+}));
 vi.mock("@/components/games/AgeRequirementFields", () => ({ AgeRequirementFields: () => null }));
 vi.mock("@/components/sports/TierChips", () => ({ TierChips: () => null }));
 vi.mock("@/components/PositionsPicker", () => ({
@@ -49,6 +55,7 @@ vi.mock("@/components/PositionsPicker", () => ({
 vi.mock("sonner", () => ({ toast: { error: vi.fn(), success: vi.fn() } }));
 
 const { EditGameModal } = await import("@/components/game-detail/EditGameModal");
+const { act } = await import("@testing-library/react");
 const { toast } = await import("sonner");
 
 // A week ahead, on the minute, so the end time the editor shows is the saved one and nothing is sent to players.
@@ -100,29 +107,37 @@ function modal(props: { settings: unknown; settingsLoaded: boolean; settingsRetr
 }
 
 beforeEach(() => {
-  env.upsert.mockClear();
+  env.upsert.mockReset();
+  env.upsert.mockImplementation(async () => undefined);
   env.getSettings.mockReset();
   env.getSettings.mockResolvedValue(SAVED);
-  env.updateGame.mockClear();
+  env.updateGame.mockReset();
+  env.updateGame.mockImplementation(async () => ({ id: "g1" }));
   env.saved.mockClear();
   env.unknown.mockClear();
   vi.mocked(toast.error).mockClear();
+  vi.mocked(toast.success).mockClear();
 });
 afterEach(cleanup);
 
+const SETTINGS_RETRYING = "Couldn't load this game's payment settings yet. Trying again…";
+const SAVE = { name: "Save changes" };
+/** The game's own fields in the patch Save sends, and whether it carries the price. */
+const patch = () => env.updateGame.mock.calls[0]![1] as Record<string, unknown>;
+
 describe("EditGameModal before the settings are read", () => {
-  it("shows no form and no Save, and writes nothing", async () => {
+  it("opens with the payment fields closed and says it is loading them", () => {
     render(modal({ settings: null, settingsLoaded: false }));
-    expect(screen.getByRole("status").textContent).toBe("Loading…");
-    expect(screen.queryByRole("button", { name: "Save changes" })).toBeNull();
+    expect(screen.getByRole("status").textContent).toBe("Loading this game's payment settings…");
     // None of the payment fields that would start from the defaults.
     expect(screen.queryByText("Require my approval to join")).toBeNull();
     expect(screen.queryByText("Paid game")).toBeNull();
-    // Closing is still offered.
+    expect(screen.queryByText("Accepted payment methods")).toBeNull();
+    expect(screen.getByTestId("policy-fields").dataset.showPayment).toBe("false");
+    // The game's own fields, Save and Close are offered.
+    expect(screen.getByDisplayValue("Friday Night Run")).toBeTruthy();
+    expect(screen.getByRole("button", SAVE)).toBeTruthy();
     expect(screen.getByRole("button", { name: "Close" })).toBeTruthy();
-    await new Promise((r) => setTimeout(r, 0));
-    expect(env.updateGame).not.toHaveBeenCalled();
-    expect(env.upsert).not.toHaveBeenCalled();
   });
 
   it("is a dialog named after its heading", () => {
@@ -132,10 +147,77 @@ describe("EditGameModal before the settings are read", () => {
 
   it("says it is trying again once a read has failed", () => {
     render(modal({ settings: null, settingsLoaded: false, settingsRetrying: true }));
-    expect(screen.getByRole("status").textContent).toBe(
-      "Couldn't load this game's payment settings yet. Trying again…",
+    expect(screen.getByRole("status").textContent).toBe(SETTINGS_RETRYING);
+  });
+
+  it("saves the game's own fields only: no payment settings and no price", async () => {
+    render(modal({ settings: null, settingsLoaded: false, settingsRetrying: true }));
+    fireEvent.change(screen.getByDisplayValue("Friday Night Run"), {
+      target: { value: "Friday Night Run (moved)" },
+    });
+    fireEvent.click(screen.getByRole("button", SAVE));
+    await waitFor(() => expect(toast.success).toHaveBeenCalledTimes(1));
+    expect(env.updateGame).toHaveBeenCalledTimes(1);
+    expect(patch()).toMatchObject({
+      title: "Friday Night Run (moved)",
+      location: "Main St Courts",
+    });
+    expect(patch()).not.toHaveProperty("price");
+    expect(env.upsert).not.toHaveBeenCalled();
+    expect(env.getSettings).not.toHaveBeenCalled();
+    // The settings were not touched, so the page's copy needs neither a new row nor to be marked unknown.
+    expect(env.saved).not.toHaveBeenCalled();
+    expect(env.unknown).not.toHaveBeenCalled();
+    expect(toast.success).toHaveBeenCalledWith(
+      "Game updated. Its payment settings weren't changed.",
     );
-    expect(screen.queryByRole("button", { name: "Save changes" })).toBeNull();
+  });
+
+  it("opens the payment fields on what the read answered, keeping the host's edits to the game's fields", async () => {
+    const view = render(modal({ settings: null, settingsLoaded: false, settingsRetrying: true }));
+    fireEvent.change(screen.getByDisplayValue("Friday Night Run"), {
+      target: { value: "Friday Night Run (moved)" },
+    });
+    view.rerender(modal({ settings: SAVED, settingsLoaded: true }));
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(screen.getByText("Require my approval to join")).toBeTruthy();
+    expect(screen.getByTestId("policy-fields").dataset.showPayment).toBe("true");
+    expect(screen.getByDisplayValue("Friday Night Run (moved)")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", SAVE));
+    await waitFor(() => expect(env.upsert).toHaveBeenCalledTimes(1));
+    expect(patch()).toMatchObject({ title: "Friday Night Run (moved)", price: 10 });
+    expect(env.upsert.mock.calls[0]![0]).toMatchObject({
+      entry_fee: 10,
+      accepted_method_ids: ["m-venmo"],
+      refund_policy: "Rain-outs are refunded in full.",
+      payment_instructions: "Put your name in the note.",
+      requires_approval: false,
+    });
+    expect(toast.success).toHaveBeenCalledWith("Game updated.");
+  });
+
+  it("keeps a Save tapped while they were closed game-only, even when the read answers during it", async () => {
+    let finishGameSave: (v: unknown) => void = () => {};
+    env.updateGame.mockImplementationOnce(() => new Promise((r) => (finishGameSave = r)));
+    const view = render(modal({ settings: null, settingsLoaded: false }));
+    fireEvent.click(screen.getByRole("button", SAVE));
+    view.rerender(modal({ settings: SAVED, settingsLoaded: true }));
+    await act(async () => finishGameSave({ id: "g1" }));
+    await waitFor(() => expect(toast.success).toHaveBeenCalledTimes(1));
+    expect(patch()).not.toHaveProperty("price");
+    expect(env.upsert).not.toHaveBeenCalled();
+  });
+
+  it("closes them again when the settings stop being known while the form is open", async () => {
+    const view = render(modal({ settings: SAVED, settingsLoaded: true }));
+    expect(screen.getByText("Require my approval to join")).toBeTruthy();
+    view.rerender(modal({ settings: SAVED, settingsLoaded: false, settingsRetrying: true }));
+    expect(screen.queryByText("Require my approval to join")).toBeNull();
+    expect(screen.getByRole("status").textContent).toBe(SETTINGS_RETRYING);
+    fireEvent.click(screen.getByRole("button", SAVE));
+    await waitFor(() => expect(env.updateGame).toHaveBeenCalledTimes(1));
+    expect(patch()).not.toHaveProperty("price");
+    expect(env.upsert).not.toHaveBeenCalled();
   });
 });
 

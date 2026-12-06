@@ -257,9 +257,14 @@ export type HostPayPalAccount = {
   connected_at: string;
 };
 
+/**
+ * The signed-in host's PayPal connection; null when they have none. Payment setup offers "Connect PayPal" on null, and
+ * connecting writes over the saved connection, so a read that could not tell who is signed in (getCurrentUserId answers
+ * null when the session read fails) throws rather than answer "not connected".
+ */
 export async function getMyPayPalAccount(): Promise<HostPayPalAccount | null> {
   const userId = await getCurrentUserId();
-  if (!userId) return null;
+  if (!userId) throw new Error("Sign in to connect PayPal.");
   const { data, error } = await supabase
     .from("host_paypal_accounts")
     .select("*")

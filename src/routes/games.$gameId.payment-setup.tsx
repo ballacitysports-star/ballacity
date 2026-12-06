@@ -71,6 +71,13 @@ export const Route = createFileRoute("/games/$gameId/payment-setup")({
 const GAME_LOOKUP_RETRYING_MESSAGE = "Couldn't load this game yet. Trying again…";
 /** The host's payment settings could not be read yet; the page keeps trying. */
 const SETTINGS_RETRYING_MESSAGE = "Couldn't load this game's payment settings yet. Trying again…";
+/** The host's payment methods could not be read yet; that part of the page keeps trying. */
+const METHODS_RETRYING_MESSAGE = "Couldn't load your payment methods yet. Trying again…";
+/** The host's PayPal connection could not be read yet; that part of the page keeps trying. */
+const PAYPAL_RETRYING_MESSAGE = "Couldn't load your PayPal connection yet. Trying again…";
+
+/** Where one of the page's reads stands: not answered yet, failed and being tried again, or answered. */
+type PartRead = "loading" | "retrying" | "read";
 
 function GameNotFound() {
   return (
@@ -120,7 +127,8 @@ function SetupForm({ game }: { game: Game }) {
   });
   const [refundPolicy, setRefundPolicy] = useState("");
   const [instructions, setInstructions] = useState("");
-  const [requiresApproval, setRequiresApproval] = useState(false);
+  // A game with no settings row requires approval (the server's default, and the game editor's), so the switch starts on.
+  const [requiresApproval, setRequiresApproval] = useState(true);
   // Deadline, refund rules and instructions have sensible defaults, so they
   // start folded away unless this game already changed them.
   const [advancedOpen, setAdvancedOpen] = useState(false);
@@ -129,11 +137,16 @@ function SetupForm({ game }: { game: Game }) {
   const [paypalMerchantId, setPaypalMerchantId] = useState("");
   const [paypalEmail, setPaypalEmail] = useState("");
   const [paypalSaving, setPaypalSaving] = useState(false);
-  // The form shows only once the host's methods, this game's settings and the PayPal connection are read. Save sends
-  // every setting, so a form left on its defaults after a failed read would overwrite the saved ones, approval included.
-  // A failed read is tried again until it answers (src/lib/read-retry.ts).
+  // The form shows only once this game's settings are read. Save sends every setting, so a form left on its defaults
+  // after a failed read would overwrite the saved ones, approval included. A failed read is tried again until it
+  // answers (src/lib/read-retry.ts).
   const [loaded, setLoaded] = useState(false);
   const [loadRetrying, setLoadRetrying] = useState(false);
+  // The host's payment methods and PayPal connection are read on their own: the page opens without the part whose read
+  // has not answered, which says it is loading (or trying again) and keeps trying. Neither writes anything until read:
+  // Save sends the accepted methods from the settings, and PayPal offers no connect or disconnect until it is read.
+  const [methodsRead, setMethodsRead] = useState<PartRead>("loading");
+  const [paypalRead, setPaypalRead] = useState<PartRead>("loading");
 
   useEffect(() => {
     if (!loading && !user) nav({ to: "/auth" });
@@ -146,43 +159,58 @@ function SetupForm({ game }: { game: Game }) {
     if (!userId) return;
     setLoaded(false);
     setLoadRetrying(false);
-    return readUntilAnswered(
-      () =>
-        Promise.all([
-          listMyPaymentMethods(),
-          getMyGamePaymentSettings(game.id),
-          getMyPayPalAccount(),
-        ]),
-      ([m, s, pp]) => {
-        if (pp) {
-          setPaypal(pp);
-          setPaypalMerchantId(pp.merchant_id);
-          setPaypalEmail(pp.email ?? "");
-        }
-        setMethods(m.filter((x) => x.is_enabled));
-        if (s) {
-          setFee(String(s.entry_fee));
-          setSelected(new Set(s.accepted_method_ids));
-          setDeadline(s.payment_deadline ? s.payment_deadline.slice(0, 16) : "");
-          setRefundRule(normalizeRefundPolicy(s.refund_rule, s.late_refund_pct));
-          setRefundPolicy(s.refund_policy ?? "");
-          setInstructions(s.payment_instructions ?? "");
-          setRequiresApproval(!!s.requires_approval);
-          const policy = normalizeRefundPolicy(s.refund_rule, s.late_refund_pct);
-          if (
-            s.payment_deadline ||
-            s.refund_policy ||
-            s.payment_instructions ||
-            policy.rule !== DEFAULT_REFUND_RULE ||
-            policy.latePct !== 0
-          ) {
-            setAdvancedOpen(true);
+    setMethodsRead("loading");
+    setPaypalRead("loading");
+    const stops = [
+      readUntilAnswered(
+        () => getMyGamePaymentSettings(game.id),
+        (s) => {
+          // No settings row: the form starts on the defaults, approval on.
+          setRequiresApproval(s ? !!s.requires_approval : true);
+          if (s) {
+            setFee(String(s.entry_fee));
+            setSelected(new Set(s.accepted_method_ids));
+            setDeadline(s.payment_deadline ? s.payment_deadline.slice(0, 16) : "");
+            setRefundRule(normalizeRefundPolicy(s.refund_rule, s.late_refund_pct));
+            setRefundPolicy(s.refund_policy ?? "");
+            setInstructions(s.payment_instructions ?? "");
+            const policy = normalizeRefundPolicy(s.refund_rule, s.late_refund_pct);
+            if (
+              s.payment_deadline ||
+              s.refund_policy ||
+              s.payment_instructions ||
+              policy.rule !== DEFAULT_REFUND_RULE ||
+              policy.latePct !== 0
+            ) {
+              setAdvancedOpen(true);
+            }
           }
-        }
-        setLoaded(true);
-      },
-      () => setLoadRetrying(true),
-    );
+          setLoaded(true);
+        },
+        () => setLoadRetrying(true),
+      ),
+      readUntilAnswered(
+        () => listMyPaymentMethods(),
+        (m) => {
+          setMethods(m.filter((x) => x.is_enabled));
+          setMethodsRead("read");
+        },
+        () => setMethodsRead("retrying"),
+      ),
+      readUntilAnswered(
+        () => getMyPayPalAccount(),
+        (pp) => {
+          setPaypal(pp);
+          setPaypalMerchantId(pp?.merchant_id ?? "");
+          setPaypalEmail(pp?.email ?? "");
+          setPaypalRead("read");
+        },
+        () => setPaypalRead("retrying"),
+      ),
+    ];
+    return () => {
+      for (const stop of stops) stop();
+    };
   }, [userId, game.id]);
 
   if (loading) return <div className="p-6 text-sm text-muted-foreground">Loading…</div>;
@@ -244,7 +272,13 @@ function SetupForm({ game }: { game: Game }) {
             Business information.
           </p>
         </div>
-        {paypal ? (
+        {paypalRead !== "read" ? (
+          <p className="text-xs text-muted-foreground" role="status">
+            {paypalRead === "retrying"
+              ? PAYPAL_RETRYING_MESSAGE
+              : "Loading your PayPal connection…"}
+          </p>
+        ) : paypal ? (
           <div className="flex items-center justify-between gap-3 rounded-xl bg-secondary/60 px-3 py-2">
             <div className="min-w-0">
               <div className="text-sm font-semibold flex items-center gap-1.5">
@@ -367,7 +401,13 @@ function SetupForm({ game }: { game: Game }) {
 
       <section>
         <Label>Accepted payment methods</Label>
-        {methods.length === 0 ? (
+        {methodsRead !== "read" ? (
+          <p className="text-xs text-muted-foreground" role="status">
+            {methodsRead === "retrying"
+              ? METHODS_RETRYING_MESSAGE
+              : "Loading your payment methods…"}
+          </p>
+        ) : methods.length === 0 ? (
           <Link
             to="/payments"
             className="block rounded-2xl border border-dashed border-coral/40 bg-coral/5 p-4 text-sm"

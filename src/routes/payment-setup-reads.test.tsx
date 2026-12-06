@@ -8,7 +8,9 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
  * field back (upsertGamePaymentSettings), so a failed read must never leave the form on its defaults: those overwrote
  * the saved methods, deadline, refund terms and instructions, and turned host approval off. And a failed game lookup
  * must not read as "Game not found" for the host's own live game. Both are now tried again until they answer
- * (src/lib/read-retry.ts). Rendered, with the stores stubbed.
+ * (src/lib/read-retry.ts). The host's payment methods and PayPal connection are read on their own: the page opens
+ * without the part whose read failed, which says it is trying again, and that part writes nothing until it is read.
+ * Rendered, with the stores stubbed.
  */
 const GAME = { id: "g1", title: "Friday Night Run", price: 0, cancelCutoffMin: 120 };
 const SAVED = {
@@ -95,6 +97,8 @@ const SetupPage = (Route as unknown as { options: { component: () => ReactNode }
   .component;
 
 const SETTINGS_RETRYING = "Couldn't load this game's payment settings yet. Trying again…";
+const METHODS_RETRYING = "Couldn't load your payment methods yet. Trying again…";
+const PAYPAL_RETRYING = "Couldn't load your PayPal connection yet. Trying again…";
 const GAME_RETRYING = "Couldn't load this game yet. Trying again…";
 const SAVE = { name: "Save payment settings" };
 
@@ -105,6 +109,7 @@ async function advance(ms: number) {
 }
 
 const status = () => screen.queryByRole("status")?.textContent ?? null;
+const statuses = () => screen.queryAllByRole("status").map((e) => e.textContent);
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -166,17 +171,53 @@ describe("payment setup: the settings read", () => {
     });
   });
 
-  it("holds the form when the methods or the PayPal read fails too", async () => {
+  it("opens without the methods and PayPal parts whose reads failed, and Save keeps the saved methods", async () => {
     env.listMethods.mockRejectedValueOnce(new Error("Failed to fetch"));
     env.getPayPal.mockRejectedValueOnce(new Error("Failed to fetch"));
     render(<SetupPage />);
     await advance(0);
-    expect(status()).toBe(SETTINGS_RETRYING);
-    expect(screen.queryByText("Connect PayPal")).toBeNull();
-    expect(screen.queryByRole("button", SAVE)).toBeNull();
-    await advance(READ_RETRY_FIRST_MS);
-    expect(screen.getByText("Connected")).toBeTruthy();
+    // The settings answered: the form and Save are there. The two parts that failed say so, and offer nothing to write.
     expect(screen.getByRole("button", SAVE)).toBeTruthy();
+    expect(statuses()).toEqual([PAYPAL_RETRYING, METHODS_RETRYING]);
+    expect(screen.queryByText("Connect PayPal")).toBeNull();
+    expect(screen.queryByText("Disconnect")).toBeNull();
+    expect(screen.queryByText("No payment methods yet")).toBeNull();
+    fireEvent.click(screen.getByRole("button", SAVE));
+    await advance(0);
+    expect(env.upsert).toHaveBeenCalledTimes(1);
+    expect(env.upsert.mock.calls[0]![0]).toMatchObject({
+      accepted_method_ids: ["m-venmo"],
+      requires_approval: true,
+    });
+  });
+
+  it("shows each part once its read answers, without reading the settings again", async () => {
+    env.listMethods.mockRejectedValueOnce(new Error("Failed to fetch"));
+    env.getPayPal.mockRejectedValueOnce(new Error("Failed to fetch"));
+    render(<SetupPage />);
+    await advance(0);
+    expect(statuses()).toHaveLength(2);
+    await advance(READ_RETRY_FIRST_MS);
+    expect(statuses()).toEqual([]);
+    expect(screen.getByText("Connected")).toBeTruthy();
+    expect(screen.getByText("Venmo")).toBeTruthy();
+    expect(env.getSettings).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not offer 'Connect PayPal' when the PayPal read cannot tell who is signed in", async () => {
+    // The real getMyPayPalAccount, whose session read fails first (getCurrentUserId answers null), then answers.
+    env.getPayPal.mockImplementation(realPayments.getMyPayPalAccount);
+    env.sessionUserId = null;
+    env.row = PAYPAL;
+    render(<SetupPage />);
+    await advance(0);
+    expect(screen.getByRole("button", SAVE)).toBeTruthy();
+    expect(statuses()).toEqual([PAYPAL_RETRYING]);
+    expect(screen.queryByText("Connect PayPal")).toBeNull();
+    env.sessionUserId = "host-1";
+    await advance(READ_RETRY_FIRST_MS);
+    expect(statuses()).toEqual([]);
+    expect(screen.getByText("Connected")).toBeTruthy();
   });
 
   it("does not take a read that cannot tell who is signed in as 'no settings'", async () => {
@@ -217,12 +258,19 @@ describe("payment setup: the settings read", () => {
     expect(env.upsert.mock.calls[0]![0]).toMatchObject({ requires_approval: false });
   });
 
-  it("opens on the defaults when the read answers that the game has no settings", async () => {
+  it("opens on the defaults, approval on, when the read answers that the game has no settings", async () => {
+    // A game with no settings row requires approval on the server and in the game editor; the switch here starts on too.
     env.getSettings.mockResolvedValue(null);
     render(<SetupPage />);
     await advance(0);
     expect(status()).toBeNull();
-    expect(screen.getByRole("button", SAVE)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", SAVE));
+    await advance(0);
+    expect(env.upsert).toHaveBeenCalledTimes(1);
+    expect(env.upsert.mock.calls[0]![0]).toMatchObject({
+      accepted_method_ids: [],
+      requires_approval: true,
+    });
   });
 });
 
