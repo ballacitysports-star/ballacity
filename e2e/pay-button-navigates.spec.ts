@@ -60,6 +60,32 @@ function tableUrl(url: URL | string, table: string) {
 async function serveCustomGame(page: Page) {
   // Entry reads too: a slow sandbox read passed the pay page's client deadline (PR #501, run 46971321660).
   await servePayEntryReads(page, CUSTOM_GAME_ID);
+  await answerGamePageBackgroundFns(page);
+}
+
+/**
+ * The server functions the game page and the root layout call in the background, none of which these specs are about.
+ * Unanswered, each is a request to the dev server that stays open while the server makes its own sandbox calls (an
+ * auth check, then a read). Chromium opens at most 6 HTTP/1.1 connections to the dev server, and the game page starts
+ * 8 of these calls. With 6 still open, the pay route's code-split component, which the Pay Host tap has to fetch, waits
+ * behind them: the URL changes and the game page stays on screen. Reproduced locally with the dev server's Supabase
+ * calls held: 6 open at the tap failed every run, 5 passed every run (CI run 47692564763). Install before the page
+ * loads.
+ */
+async function answerGamePageBackgroundFns(page: Page) {
+  // By export name, as misc-trainer-directory.ts matches listTeams: listReactions must not answer listMyReactions.
+  const named = (name: string) => new RegExp(`(^|[^A-Za-z])${name}([^A-Za-z]|$)`);
+  await stubServerFn(page, named("listTeams"), []);
+  await stubServerFn(page, named("getMyStaffAccess"), {
+    isSuperadmin: false,
+    isAdmin: false,
+    isModerator: false,
+  });
+  await stubServerFn(page, named("recordSessionHeartbeat"), { ok: true });
+  await stubServerFn(page, named("flushMyDueGameReminders"), { sent: 0 });
+  await stubServerFn(page, named("listComments"), []);
+  await stubServerFn(page, named("listReactions"), []);
+  await stubServerFn(page, named("listMyReactions"), []);
 }
 
 /**
@@ -545,6 +571,7 @@ test("Pay host button on a hosted game routes to the pay screen", async ({ brows
   );
 
   await mockPaymentBackend(page, HOSTED_GAME_ID);
+  await answerGamePageBackgroundFns(page);
   await stubRiskAcknowledged(page);
   await restoreSession(page);
 
