@@ -5,6 +5,7 @@ import {
   NORTHSIDE_COACH,
   stubTrainerDirectory,
 } from "./helpers/misc-trainer-directory";
+import { answerBackgroundServerFns } from "./helpers/background-server-fns";
 
 /**
  * E2E: the trainers page venue filter (chip + radius slider) writes to the
@@ -31,6 +32,9 @@ test.skip(
 );
 
 test.beforeEach(async ({ page }) => {
+  // The root layout's background calls (heartbeat, staff access, reminder flush): unanswered, a slow sandbox lets them
+  // hold up the coach card tap's route chunk. Installed first, so the directory's listTeams below answers, not this.
+  await answerBackgroundServerFns(page);
   await stubTrainerDirectory(page);
   await restoreSession(page);
 });

@@ -6,6 +6,7 @@ import {
   payFixtureGameRow,
   serveFixtureGame,
 } from "./helpers/pay-fixtures";
+import { answerBackgroundServerFns } from "./helpers/background-server-fns";
 import { stubRiskAcknowledged } from "./helpers/risk-ack";
 
 /**
@@ -69,6 +70,8 @@ async function mockEmptyLists(page: Page) {
   // The game: served, hosted by the same mocked host as the settings above,
   // rather than read from whatever g2 row the target database holds.
   await serveFixtureGame(page, payFixtureGameRow(GAME_ID));
+  // The game page's background server functions: unanswered, a slow sandbox lets them hold up the Pay Host tap's route chunk.
+  await answerBackgroundServerFns(page);
 }
 
 async function mockPaidSettingsOk(page: Page) {
