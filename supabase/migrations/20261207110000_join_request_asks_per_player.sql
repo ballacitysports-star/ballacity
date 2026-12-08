@@ -185,7 +185,8 @@
 --
 -- Release order: 20261202100000, 20261204100000, 20261206110000 and 20261207100000 are applied (production ledger 435).
 -- Apply this before publishing the app with the "Let them ask again" button and the host's list of players at the cap
--- (without it they answer the catalog's generic sentence: the functions are missing). The app's ask and cancel paths
+-- (without it the button answers the catalog's generic sentence, the function being missing, and the list shows
+-- nothing: the app reads a missing function as an empty list). The app's ask and cancel paths
 -- need no change: they show the same sentences.
 --
 -- Rollback: docs/rollbacks/20261207110000_join_request_asks_per_player.down.sql (guarded; drops the triggers, the

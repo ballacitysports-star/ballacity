@@ -98,17 +98,19 @@ export function HostRequestRow({
   // "Let them ask again" (host_allow_ask_again): a declined request at the cap. The player's asks are counted per game
   // on a record a Cancel does not reset, so only the host's approval or this button gives them their asks back. The
   // reset row (attempt 1, no cooldown) comes back through the host list's realtime event; until then the button hides.
-  // It hides only while the row is the one the host reset: a resend updates this same row (same id, so the same
-  // component), and when it is declined at the cap again the button must come back.
-  const askState = `${req.status}|${req.attempt_count ?? ""}|${req.last_rejected_at ?? ""}`;
-  const [askAgainGivenAt, setAskAgainGivenAt] = useState<string | null>(null);
-  const showAskAgain = joinResubmitCapReached(req) && askAgainGivenAt !== askState;
+  // It hides until a row under the cap arrives (the reset), not only until the row changes: a host-list read sent
+  // before the reset can land after it with the old row at the cap. Once under the cap it is forgotten, because a
+  // resend updates this same row (same id, so the same component) and a decline at the cap again must bring it back.
+  const capReached = joinResubmitCapReached(req);
+  const [askAgainGiven, setAskAgainGiven] = useState(false);
+  if (askAgainGiven && !capReached) setAskAgainGiven(false);
+  const showAskAgain = capReached && !askAgainGiven;
   const allowAskAgain = async () => {
     setBusy(true);
     try {
       const { ok } = await hostAllowAskAgain(req.game_id, req.player_id);
       if (ok) {
-        setAskAgainGivenAt(askState);
+        setAskAgainGiven(true);
         toast.success(`${name} can ask again`, {
           description: "They can send their request again now.",
         });

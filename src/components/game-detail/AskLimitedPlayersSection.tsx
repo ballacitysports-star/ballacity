@@ -78,16 +78,28 @@ export function AskLimitedPlayersSection({
 
   const people = useMemo(() => {
     const rows = limited.data ?? [];
-    // Two players may share a display name: those rows say when they last asked.
-    const seen = new Map<string, number>();
-    for (const p of rows) seen.set(p.name, (seen.get(p.name) ?? 0) + 1);
-    return rows.map((p) => ({
-      ...p,
-      label:
-        (seen.get(p.name) ?? 0) > 1 && p.when
-          ? `Let ${p.name} ask again, last asked ${p.when}`
-          : `Let ${p.name} ask again`,
-    }));
+    // Two players may share a display name ("Player" for every name the host cannot read): those rows say when they
+    // last asked, and rows still alike (no ask time, or the same minute) are numbered, so each button has its own name.
+    const count = (keys: string[]) => {
+      const m = new Map<string, number>();
+      for (const k of keys) m.set(k, (m.get(k) ?? 0) + 1);
+      return m;
+    };
+    const names = count(rows.map((p) => p.name));
+    const base = rows.map((p) =>
+      (names.get(p.name) ?? 0) > 1 && p.when
+        ? `Let ${p.name} ask again, last asked ${p.when}`
+        : `Let ${p.name} ask again`,
+    );
+    const labels = count(base);
+    const nth = new Map<string, number>();
+    return rows.map((p, i) => {
+      const total = labels.get(base[i]) ?? 1;
+      if (total < 2) return { ...p, label: base[i] };
+      const n = (nth.get(base[i]) ?? 0) + 1;
+      nth.set(base[i], n);
+      return { ...p, label: `${base[i]} (${n} of ${total})` };
+    });
   }, [limited.data]);
 
   if (people.length === 0) return null;

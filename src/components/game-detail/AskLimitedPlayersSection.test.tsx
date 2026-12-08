@@ -116,6 +116,17 @@ describe("AskLimitedPlayersSection", () => {
     expect(screen.getByText("At the ask limit")).toBeTruthy();
   });
 
+  it("gives each button its own name when rows are alike (unreadable names, no ask time)", async () => {
+    env.hostListAskLimited.mockResolvedValue([row("p3", null), row("p4", null), row("p1")]);
+    renderIt();
+    await screen.findByText("Ana");
+    expect(screen.getByRole("button", { name: "Let Player ask again (1 of 2)" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Let Player ask again (2 of 2)" })).toBeTruthy();
+    expect(askAgain("Ana")).not.toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Let Player ask again (2 of 2)" }));
+    await waitFor(() => expect(env.hostAllowAskAgain).toHaveBeenCalledWith("g1", "p4"));
+  });
+
   it("keeps a name it already showed when a later name read fails", async () => {
     env.hostListAskLimited.mockResolvedValue([row("p1")]);
     const { setRequestsKey } = renderIt("a");

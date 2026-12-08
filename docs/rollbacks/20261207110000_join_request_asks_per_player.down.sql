@@ -13,8 +13,8 @@
 -- are not kept anywhere. After the rollback a deleted request starts over again (the app's Cancel, Leave, a guardian's
 -- cancel, or a declined request deleted through the API), so the cap of 3 and the 15-minute cooldown limit one request,
 -- not a player: 983's section 4 CLOSED lines and 998's SCOPE line fail again, as do most of 1001's. The host's "Let them
--- ask again" button and the host's list of players at the cap then answer the catalog's generic sentence (the functions
--- are gone); publish an app without them, or accept that. Requests keep the attempt_count they were given (a re-ask
+-- ask again" button then answers the catalog's generic sentence (the function is gone) and the host's list of players at
+-- the cap shows nothing (the app reads a missing function as an empty list); publish an app without them, or accept that. Requests keep the attempt_count they were given (a re-ask
 -- after Cancel shows 2 or 3). Say so in the release record.
 --
 -- It stops, changing nothing, unless: each function is exactly what 20261207110000 created (md5 below), owned by

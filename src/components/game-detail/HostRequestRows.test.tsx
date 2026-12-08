@@ -283,6 +283,9 @@ describe("Let them ask again", () => {
     // Before the realtime event the row is unchanged: still hidden.
     rerender(row(atCap));
     expect(askAgain()).toBeNull();
+    // A read sent before the reset can land after it, with the host's decline stamped: still hidden, so no second reset.
+    rerender(row({ ...atCap, last_rejected_at: "2026-12-06T10:05:00Z" }));
+    expect(askAgain()).toBeNull();
     // The reset arrives, Pat resends twice, and the host declines both: the same row is at the cap again.
     rerender(row({ status: "rejected", attempt_count: 1, last_rejected_at: null }));
     expect(askAgain()).toBeNull();
