@@ -5,7 +5,7 @@ import { useEffect, useRef, useState } from "react";
 import { ArrowLeft, Check, ShieldAlert } from "lucide-react";
 import { toast } from "sonner";
 import { GAMES, type Game } from "@/lib/sample-data";
-import { useHostedGames } from "@/lib/hosted-games-store";
+import { updateHostedGame, useHostedGames } from "@/lib/hosted-games-store";
 import { useHostedGameLookup } from "@/hooks/use-hosted-game-lookup";
 import { readUntilAnswered } from "@/lib/read-retry";
 import { datetimeLocalValue, instantToSave } from "@/lib/datetime-local-value";
@@ -77,8 +77,11 @@ const SETTINGS_RETRYING_MESSAGE = "Couldn't load this game's payment settings ye
 const METHODS_RETRYING_MESSAGE = "Couldn't load your payment methods yet. Trying again…";
 /** The host's PayPal connection could not be read yet; that part of the page keeps trying. */
 const PAYPAL_RETRYING_MESSAGE = "Couldn't load your PayPal connection yet. Trying again…";
-/** Save failed, or was answered after the page moved to another game. */
+/** Save failed, or wrote nothing and was answered after the page moved to another game or left payment setup. */
 const SAVE_FAILED_MESSAGE = "Couldn't save your payment settings. Please try again.";
+/** The settings were written, but the game's listed price was not set to the fee. The game editor's sentence. */
+const PRICE_FAILED_MESSAGE =
+  "Saved the payment settings, but couldn't update the game's price. Please try again.";
 /** Save wrote nothing: the settings were saved somewhere else since this page read them. It reads them again. */
 const SETTINGS_CHANGED_MESSAGE =
   "This game's payment settings were just saved somewhere else, so yours weren't saved. The form now shows them: check them and save again.";
@@ -99,6 +102,10 @@ function GameNotFound() {
     />
   );
 }
+
+// Setup forms on screen now, for any game. A Save answered after its own form went away asks this: another form may
+// have taken its place (the page looked up the next game and opened a new form for it).
+let setupFormsOnScreen = 0;
 
 function SetupPage() {
   const { gameId, game: loaderGame } = Route.useLoaderData();
@@ -161,6 +168,17 @@ function SetupForm({ game }: { game: Game }) {
   // The game the page shows now. A Save answered after a switch to another game must not touch that game's form.
   const shownGameId = useRef(game.id);
   shownGameId.current = game.id;
+  // Whether the form is still on screen. A Save goes on after the host leaves payment setup (Back, a tab, or a game the
+  // page has to look up), and its answer must not then move them or speak of a form they no longer see.
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    setupFormsOnScreen += 1;
+    return () => {
+      mounted.current = false;
+      setupFormsOnScreen -= 1;
+    };
+  }, []);
   // The host's payment methods and PayPal connection are read on their own: the page opens without the part whose read
   // has not answered, which says it is loading (or trying again) and keeps trying. Neither writes anything until read:
   // Save sends the accepted methods from the settings, and PayPal offers no connect or disconnect until it is read.
@@ -264,11 +282,17 @@ function SetupForm({ game }: { game: Game }) {
     if (submitting.current) return;
     submitting.current = true;
     setSaving(true);
+    // The game's listed price is the entry fee: the same number goes to the settings and, once they are written, to
+    // the game (as the game editor does).
+    const entryFee = Number(fee) || 0;
+    // Whether this game's form has left the screen: payment setup is gone, or the page shows another game. The host can
+    // leave during either write, so the answer asks this again after each one, not once.
+    const left = () => !mounted.current || shownGameId.current !== game.id;
     try {
       const result = await saveGamePaymentSettingsIfUnchanged(
         {
           game_id: game.id,
-          entry_fee: Number(fee) || 0,
+          entry_fee: entryFee,
           accepted_method_ids: Array.from(selected),
           payment_deadline: instantToSave(deadline, storedDeadline),
           refund_rule: refundRule.rule,
@@ -279,9 +303,10 @@ function SetupForm({ game }: { game: Game }) {
         },
         readFrom,
       );
-      // The page moved to another game while this Save was out: its form, and the row it was read from, are that
-      // game's. Nothing of this answer goes into them.
-      const switched = shownGameId.current !== game.id;
+      // The page moved to another game, or left payment setup, while this Save was out: the form on screen (if any), and
+      // the row it was read from, are not this game's. Nothing of this answer goes into them, and it moves no one.
+      // A form shown again on this same game is a new one that read the settings itself, so it counts as left too.
+      const switched = left();
       if (result.kind === "changed") {
         if (switched) {
           toast.error(SAVE_FAILED_MESSAGE);
@@ -292,7 +317,29 @@ function SetupForm({ game }: { game: Game }) {
         setSettingsReadNo((n) => n + 1);
         return;
       }
+      // Set before the price write: when that fails, the next Save goes over the row just written, not the one before.
       if (!switched) setReadFrom(result.row);
+      // The price goes to the game this Save was for, after a switch too: its settings now hold this fee. Kept apart
+      // from the settings write's failure, which says nothing was saved.
+      const priced = await updateHostedGame(game.id, { price: entryFee }).then(
+        () => true,
+        (err: unknown) => {
+          toast.error(userErrorMessage(err, PRICE_FAILED_MESSAGE));
+          return false;
+        },
+      );
+      // The error said what failed; "Settings saved" after it would read as if all of it was. The host stays where they
+      // are. On this form they can save again: the settings write then lands on the same values, and the price is sent
+      // again. The error is shown after they left too, since otherwise the price would trail the fee with nothing said.
+      if (!priced) return;
+      // Asked again, not taken from the settings answer: the host may have left during the price write.
+      if (left()) {
+        // Payment setup is gone (often by the back arrow, to this game's page): they are told the save landed, and stay
+        // where they went. With a setup form on screen (another game's, or a new one), "Settings saved" would read as
+        // that form's, so nothing is said.
+        if (!mounted.current && setupFormsOnScreen === 0) toast.success("Settings saved");
+        return;
+      }
       toast.success("Settings saved");
       nav({ to: "/games/$gameId", params: { gameId: game.id } });
     } catch (e) {
