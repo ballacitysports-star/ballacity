@@ -14,7 +14,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import { LocationAutocomplete } from "@/components/LocationAutocomplete";
 import {
   getGamePaymentSettings,
-  upsertGamePaymentSettings,
+  saveGamePaymentSettingsIfUnchanged,
   listMyPaymentMethods,
   paymentTypeMeta,
   type PaymentMethod,
@@ -62,10 +62,9 @@ type EditGameModalProps = {
   onClose: () => void;
   onSettingsSaved: (s: GamePaymentSettings) => void;
   /**
-   * Save sent the payment settings but did not get the saved row back: the read after it failed or answered nothing,
-   * or the save itself failed and may still have landed. The settings the page holds are from before the save, so it
-   * must stop treating them as read; the next open of the editor then keeps its payment fields closed until a fresh
-   * read answers.
+   * The settings the page holds may not be the stored ones: Save found them saved somewhere else since the fields were
+   * set (and wrote nothing over them), or the write failed and may still have landed. The page must stop treating its
+   * copy as read and read them again; the payment fields stay closed until that read answers.
    */
   onSettingsUnknown: () => void;
 };
@@ -74,13 +73,13 @@ type EditGameModalProps = {
 const SETTINGS_RETRYING_MESSAGE = "Couldn't load this game's payment settings yet. Trying again…";
 /** The host's payment methods are not read yet and a try has failed: the form is reading them again. */
 const METHODS_RETRYING_MESSAGE = "Couldn't load your payment methods yet. Trying again…";
-/** The open payment fields were set again from settings saved somewhere else while the form was open. */
 /** Save could not check the stored payment settings before writing them, so it left them out. */
 const PAYMENT_UNCHECKED_MESSAGE =
   "Game updated, but its payment settings couldn't be checked, so they weren't changed. Please try again.";
 /** A Save left out the payment fields: the stored settings are not the ones the form was showing. */
 const PAYMENT_OVERTAKEN_MESSAGE =
   "Game updated. Its payment settings were just saved somewhere else, so they weren't changed here. Check them and save again.";
+/** The open payment fields were set again from settings saved somewhere else while the form was open. */
 const PAYMENT_REPLACED_MESSAGE =
   "This game's payment settings were just saved somewhere else, so the form now shows them. Your other changes are kept.";
 
@@ -435,12 +434,15 @@ export function EditGameModal({
       // the settings again and the fields open on the newest (that read is numbered when it is sent, so a read the page
       // already has out can't be dropped for this one's older answer). A check that fails leaves the payment part out
       // too. None of this rests on the editor still being open or on the page having heard of the change.
-      // (A save elsewhere that lands between this read and the write is not seen: the last write wins.)
+      // The write then goes only over the row this check read (saveGamePaymentSettingsIfUnchanged): a save elsewhere
+      // that lands between the check and the write turns it into the same "saved somewhere else", and nothing is
+      // written over it.
       let paymentOvertaken = false;
       let paymentUnchecked = false;
+      let stored: GamePaymentSettings | null = null;
       if (savesPayment) {
         try {
-          const stored = await getGamePaymentSettings(game.id);
+          stored = await getGamePaymentSettings(game.id);
           if (settingsContentKey(stored, game) !== sentFromKey) {
             paymentOvertaken = true;
             onSettingsUnknown();
@@ -452,30 +454,37 @@ export function EditGameModal({
       if (savesPayment && !paymentOvertaken && !paymentUnchecked) {
         let settingsWritten = false;
         try {
-          await upsertGamePaymentSettings({
-            game_id: game.id,
-            entry_fee: pr,
-            accepted_method_ids: pr > 0 ? Array.from(acceptedMethodIds) : [],
-            payment_deadline: instantToSave(paymentDeadline, storedDeadline),
-            // Only send the hold when it's set or the column is already live, so
-            // this save still works if the client ships before the migration.
-            ...(paymentHoldMinutes !== null || (settings && "payment_hold_minutes" in settings)
-              ? { payment_hold_minutes: pr > 0 ? paymentHoldMinutes : null }
-              : {}),
-            refund_policy: refundPolicy.trim() || null,
-            ...(pr > 0
-              ? { refund_rule: editPolicy.refundRule, late_refund_pct: editPolicy.lateRefundPct }
-              : {}),
-            payment_instructions: paymentInstructions.trim() || null,
-            requires_approval: requiresApproval,
-          });
-          settingsWritten = true;
-          const next = await getGamePaymentSettings(game.id);
-          if (next) onSettingsSaved(next);
-          else onSettingsUnknown();
+          const result = await saveGamePaymentSettingsIfUnchanged(
+            {
+              game_id: game.id,
+              entry_fee: pr,
+              accepted_method_ids: pr > 0 ? Array.from(acceptedMethodIds) : [],
+              payment_deadline: instantToSave(paymentDeadline, storedDeadline),
+              // Only send the hold when it's set or the column is already live, so
+              // this save still works if the client ships before the migration.
+              ...(paymentHoldMinutes !== null || (settings && "payment_hold_minutes" in settings)
+                ? { payment_hold_minutes: pr > 0 ? paymentHoldMinutes : null }
+                : {}),
+              refund_policy: refundPolicy.trim() || null,
+              ...(pr > 0
+                ? { refund_rule: editPolicy.refundRule, late_refund_pct: editPolicy.lateRefundPct }
+                : {}),
+              payment_instructions: paymentInstructions.trim() || null,
+              requires_approval: requiresApproval,
+            },
+            stored,
+          );
+          if (result.kind === "changed") {
+            // Saved somewhere else between the check and the write: nothing was written over it.
+            paymentOvertaken = true;
+            onSettingsUnknown();
+          } else {
+            settingsWritten = true;
+            onSettingsSaved(result.row);
+          }
         } catch (err: unknown) {
-          // The settings may have changed all the same: the save landed and the read after it failed, or the save
-          // failed after it landed. Reopening on the page's copy from before the save would write it back over them.
+          // The settings may have changed all the same: the write failed after it landed, or a read after a write that
+          // matched nothing failed. Reopening on the page's copy from before the save would write it back over them.
           onSettingsUnknown();
           toast.error(
             userErrorMessage(

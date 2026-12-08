@@ -3,6 +3,7 @@ import { restoreSession } from "./helpers/signed-in";
 import { stubRiskAcknowledged } from "./helpers/risk-ack";
 import { stubServerFn } from "./helpers/server-fn";
 import { PAY_FIXTURE_HOST_ID, payFixtureGameRow, servePayEntryReads } from "./helpers/pay-fixtures";
+import { answerBackgroundServerFns } from "./helpers/background-server-fns";
 
 /**
  * E2E: tapping the "Pay host" button on the game detail page must
@@ -60,6 +61,8 @@ function tableUrl(url: URL | string, table: string) {
 async function serveCustomGame(page: Page) {
   // Entry reads too: a slow sandbox read passed the pay page's client deadline (PR #501, run 46971321660).
   await servePayEntryReads(page, CUSTOM_GAME_ID);
+  // The game page's background server functions: unanswered, they held up the Pay Host tap's route chunk (run 47692564763).
+  await answerBackgroundServerFns(page);
 }
 
 /**
@@ -545,6 +548,7 @@ test("Pay host button on a hosted game routes to the pay screen", async ({ brows
   );
 
   await mockPaymentBackend(page, HOSTED_GAME_ID);
+  await answerBackgroundServerFns(page);
   await stubRiskAcknowledged(page);
   await restoreSession(page);
 

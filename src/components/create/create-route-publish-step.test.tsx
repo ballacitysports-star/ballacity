@@ -17,6 +17,10 @@ import { endDialogExit, holdDialogExitAnimation } from "@/components/ui/hold-dia
 const nav = vi.fn();
 const addHostedGame = vi.fn(async (_: unknown) => ({ id: "game-1" }));
 const recordSafetyAck = vi.fn(async (_: unknown) => {});
+const saveSettings = vi.fn(async (_input: unknown, _readFrom: unknown): Promise<unknown> => ({
+  kind: "written",
+  row: {},
+}));
 
 vi.mock("@tanstack/react-router", () => ({
   createFileRoute: () => (options: unknown) => ({ options, useSearch: () => ({}) }),
@@ -92,7 +96,10 @@ vi.mock("@/lib/hosted-games-store", () => ({
   fetchHostedGame: async () => null,
 }));
 vi.mock("@/lib/safety-acks", () => ({ recordSafetyAck: (a: unknown) => recordSafetyAck(a) }));
-vi.mock("@/lib/payments", () => ({ upsertGamePaymentSettings: async () => ({}) }));
+vi.mock("@/lib/payments", () => ({
+  saveGamePaymentSettingsIfUnchanged: (input: unknown, readFrom: unknown) =>
+    saveSettings(input, readFrom),
+}));
 vi.mock("@/lib/analytics", () => ({ trackEvent: () => {}, trackTaskError: () => {} }));
 vi.mock("@/lib/nav-analytics", () => ({ trackOpenCreate: () => {} }));
 vi.mock("@/integrations/supabase/client", () => ({ supabase: {} }));
@@ -104,6 +111,7 @@ vi.mock("sonner", () => ({
 }));
 
 import { Route } from "@/routes/_tabs.create";
+import { toast } from "sonner";
 
 const Page = (Route as unknown as { options: { component: () => ReactElement } }).options.component;
 
@@ -132,6 +140,9 @@ async function openPublishStep() {
 }
 
 beforeEach(() => {
+  saveSettings.mockReset();
+  saveSettings.mockImplementation(async () => ({ kind: "written", row: {} }));
+  vi.mocked(toast.error).mockClear();
   try {
     window.localStorage.clear();
   } catch {
@@ -235,6 +246,29 @@ describe("Host a game: the Publish step", () => {
     );
     await waitFor(() =>
       expect(nav).toHaveBeenCalledWith(expect.objectContaining({ to: "/games/$gameId" })),
+    );
+  });
+
+  it("creates the new game's settings row, never writing over one", async () => {
+    await openPublishStep();
+    fireEvent.click(hostAckBox());
+    fireEvent.click(publishButton());
+    await waitFor(() => expect(saveSettings).toHaveBeenCalledTimes(1));
+    expect(saveSettings.mock.calls[0]![0]).toMatchObject({ game_id: "game-1" });
+    // null: the row is only created (an INSERT); one already there is left as it is.
+    expect(saveSettings.mock.calls[0]![1]).toBeNull();
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it("says the settings weren't saved when a row was already there", async () => {
+    saveSettings.mockResolvedValueOnce({ kind: "changed" });
+    await openPublishStep();
+    fireEvent.click(hostAckBox());
+    fireEvent.click(publishButton());
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith(
+        "Your game was saved, but its approval and fee settings weren't. Check them on the game page.",
+      ),
     );
   });
 });

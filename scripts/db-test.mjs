@@ -657,6 +657,80 @@ async function postReportRace() {
   ];
 }
 
+// saveGamePaymentSettingsIfUnchanged (src/lib/payments.ts, test 342): two saves of a game's payment settings from the
+// same read at the same moment, as from two tabs. Each UPDATE matches the row only while its updated_at is the value it
+// read. The first holds its transaction open after writing; the second arrives meanwhile and waits on the row. When the
+// first commits, Postgres checks the second's WHERE again on the new row version: updated_at has moved, so it matches
+// nothing and writes nothing over the first save (no error: the app reads again and reports the settings changed).
+// Two creates for a game with no settings row at the same moment: one row, and the other is refused as a duplicate.
+const SETTINGS_CAS_RACE_CLEANUP = `
+  DELETE FROM public.hosted_games WHERE id IN ('race-cas-settings', 'race-cas-create');
+  DELETE FROM auth.users WHERE id = t.id('racecashost');`;
+
+async function paymentSettingsCasRace() {
+  psql(dbName, [], SETTINGS_CAS_RACE_CLEANUP);
+  r = psql(
+    dbName,
+    [],
+    `SELECT t.person('racecashost', 35);
+     INSERT INTO public.hosted_games (id, host_id, sport, title, date, price) VALUES
+       ('race-cas-settings', t.id('racecashost'), 'basketball', 'Two tabs', now() + interval '2 days', 10),
+       ('race-cas-create', t.id('racecashost'), 'basketball', 'Two creates', now() + interval '2 days', 10);
+     INSERT INTO public.game_payment_settings (game_id, host_id, entry_fee, updated_at)
+       VALUES ('race-cas-settings', t.id('racecashost'), 10, '2026-01-01 10:00:00.123456+00');`,
+  );
+  if (r.status !== 0) fail("The payment settings race could not set up its games.", r.stderr);
+  const save = (text, hold) =>
+    `BEGIN; SELECT t.as_user(t.id('racecashost'));
+     UPDATE public.game_payment_settings SET payment_instructions = '${text}'
+       WHERE game_id = 'race-cas-settings' AND host_id = t.id('racecashost')
+         AND updated_at = '2026-01-01T10:00:00.123456+00:00'
+       RETURNING 'WROTE:' || payment_instructions;
+     ${hold ? "SELECT pg_sleep(3);" : ""} COMMIT;`;
+  const firstSave = session(save("first", true));
+  await pause(1000);
+  const secondSave = session(save("second", false));
+  const saves = await Promise.all([firstSave, secondSave]);
+  const stored = psql(dbName, [
+    "-At",
+    "-c",
+    "SELECT payment_instructions FROM public.game_payment_settings WHERE game_id = 'race-cas-settings'",
+  ]).stdout.trim();
+
+  const create = (fee, hold) =>
+    `BEGIN; SELECT t.as_user(t.id('racecashost'));
+     INSERT INTO public.game_payment_settings (game_id, host_id, entry_fee)
+       VALUES ('race-cas-create', t.id('racecashost'), ${fee}) RETURNING 'CREATED:' || entry_fee;
+     ${hold ? "SELECT pg_sleep(3);" : ""} COMMIT;`;
+  const firstCreate = session(create(1, true));
+  await pause(1000);
+  const secondCreate = session(create(2, false));
+  const creates = await Promise.all([firstCreate, secondCreate]);
+  const rows = psql(dbName, [
+    "-At",
+    "-c",
+    "SELECT count(*) || ':' || min(entry_fee) FROM public.game_payment_settings WHERE game_id = 'race-cas-create'",
+  ]).stdout.trim();
+  psql(dbName, [], SETTINGS_CAS_RACE_CLEANUP);
+  return [
+    [
+      "two saves of a game's payment settings from the same read: the first is stored",
+      stored === "first",
+    ],
+    [
+      "the second waits, matches nothing and writes nothing over it, with no error",
+      saves.every((x) => x.code === 0) &&
+        saves[0].out.includes("WROTE:first") &&
+        !saves[1].out.includes("WROTE:second"),
+    ],
+    ["two creates of a game's settings at once leave one row, the first's", rows === "1:1.00"],
+    [
+      "and the other is refused as a duplicate",
+      creates[0].code === 0 && creates[1].code !== 0 && creates[1].out.includes("duplicate key"),
+    ],
+  ];
+}
+
 // 20261204100000: a removed player sends their declined request again (rejected -> pending, as the player, so the
 // ask-limit trigger and enforce_host_block_resend run) while game_respond_invite accepts the host's later invitation
 // for the same game and player. The resend holds the request and then the removal row; the accept holds the invitation,
@@ -1198,6 +1272,7 @@ try {
         ...(await inviteLastPlaceRace()),
         ...(await paidInviteLastPlaceRace()),
         ...(await postReportRace()),
+        ...(await paymentSettingsCasRace()),
         ...(await hostRemovalRaces()),
         ...(await guardianCancelRace()),
         ...(await removedAskVsAcceptRace()),

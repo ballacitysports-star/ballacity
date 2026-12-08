@@ -1,7 +1,7 @@
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { RouteFallback, FALLBACK_ACTION_CLASS } from "@/components/layout/RouteFallback";
 import { pageHead } from "@/lib/seo";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ArrowLeft, Check, ShieldAlert } from "lucide-react";
 import { toast } from "sonner";
 import { GAMES, type Game } from "@/lib/sample-data";
@@ -13,10 +13,11 @@ import { useAuth } from "@/hooks/use-auth";
 import {
   type PaymentMethod,
   type HostPayPalAccount,
+  type GamePaymentSettings,
   paymentTypeMeta,
   listMyPaymentMethods,
   getMyGamePaymentSettings,
-  upsertGamePaymentSettings,
+  saveGamePaymentSettingsIfUnchanged,
   getMyPayPalAccount,
   saveMyPayPalAccount,
   disconnectMyPayPalAccount,
@@ -76,6 +77,11 @@ const SETTINGS_RETRYING_MESSAGE = "Couldn't load this game's payment settings ye
 const METHODS_RETRYING_MESSAGE = "Couldn't load your payment methods yet. Trying again…";
 /** The host's PayPal connection could not be read yet; that part of the page keeps trying. */
 const PAYPAL_RETRYING_MESSAGE = "Couldn't load your PayPal connection yet. Trying again…";
+/** Save failed, or was answered after the page moved to another game. */
+const SAVE_FAILED_MESSAGE = "Couldn't save your payment settings. Please try again.";
+/** Save wrote nothing: the settings were saved somewhere else since this page read them. It reads them again. */
+const SETTINGS_CHANGED_MESSAGE =
+  "This game's payment settings were just saved somewhere else, so yours weren't saved. The form now shows them: check them and save again.";
 
 /** Where one of the page's reads stands: not answered yet, failed and being tried again, or answered. */
 type PartRead = "loading" | "retrying" | "read";
@@ -145,6 +151,16 @@ function SetupForm({ game }: { game: Game }) {
   // answers (src/lib/read-retry.ts).
   const [loaded, setLoaded] = useState(false);
   const [loadRetrying, setLoadRetrying] = useState(false);
+  // The row the form was set from, as read (null: the game has no settings row). Save writes only over that row
+  // (saveGamePaymentSettingsIfUnchanged). When it finds the settings saved somewhere else since, it writes nothing and
+  // the settings are read again: settingsReadNo counts those reads.
+  const [readFrom, setReadFrom] = useState<GamePaymentSettings | null>(null);
+  const [settingsReadNo, setSettingsReadNo] = useState(0);
+  // A second Save before the first is answered would send the same row read; the first one's answer decides.
+  const submitting = useRef(false);
+  // The game the page shows now. A Save answered after a switch to another game must not touch that game's form.
+  const shownGameId = useRef(game.id);
+  shownGameId.current = game.id;
   // The host's payment methods and PayPal connection are read on their own: the page opens without the part whose read
   // has not answered, which says it is loading (or trying again) and keeps trying. Neither writes anything until read:
   // Save sends the accepted methods from the settings, and PayPal offers no connect or disconnect until it is read.
@@ -156,53 +172,59 @@ function SetupForm({ game }: { game: Game }) {
   }, [loading, user, nav]);
 
   // Read once per host and game. The auth store hands out a new user object for the same host (a late session answer,
-  // a profile update), and that must not drop the form back to "Loading…" or reset the host's edits.
+  // a profile update), and that must not drop the form back to "Loading…" or reset the host's edits. The settings are
+  // read again after a Save that found them saved somewhere else (settingsReadNo); the methods and PayPal are not.
   const userId = user?.id;
   useEffect(() => {
     if (!userId) return;
     setLoaded(false);
     setLoadRetrying(false);
+    return readUntilAnswered(
+      () => getMyGamePaymentSettings(game.id),
+      (s) => {
+        setReadFrom(s);
+        // No settings row: the form starts on the defaults, approval on.
+        setRequiresApproval(s ? !!s.requires_approval : true);
+        if (s) {
+          setFee(String(s.entry_fee));
+          setSelected(new Set(s.accepted_method_ids));
+          setDeadline(datetimeLocalValue(s.payment_deadline));
+          setStoredDeadline(s.payment_deadline);
+          setRefundRule(normalizeRefundPolicy(s.refund_rule, s.late_refund_pct));
+          setRefundPolicy(s.refund_policy ?? "");
+          setInstructions(s.payment_instructions ?? "");
+          const policy = normalizeRefundPolicy(s.refund_rule, s.late_refund_pct);
+          if (
+            s.payment_deadline ||
+            s.refund_policy ||
+            s.payment_instructions ||
+            policy.rule !== DEFAULT_REFUND_RULE ||
+            policy.latePct !== 0
+          ) {
+            setAdvancedOpen(true);
+          }
+        } else {
+          // Every field, not only approval: after a switch to another game, the form still holds the last one's.
+          setFee(String(game.price || 0));
+          setSelected(new Set());
+          setDeadline("");
+          setStoredDeadline(null);
+          setRefundRule({ rule: DEFAULT_REFUND_RULE, latePct: 0 });
+          setRefundPolicy("");
+          setInstructions("");
+          setAdvancedOpen(false);
+        }
+        setLoaded(true);
+      },
+      () => setLoadRetrying(true),
+    );
+  }, [userId, game.id, settingsReadNo]);
+
+  useEffect(() => {
+    if (!userId) return;
     setMethodsRead("loading");
     setPaypalRead("loading");
     const stops = [
-      readUntilAnswered(
-        () => getMyGamePaymentSettings(game.id),
-        (s) => {
-          // No settings row: the form starts on the defaults, approval on.
-          setRequiresApproval(s ? !!s.requires_approval : true);
-          if (s) {
-            setFee(String(s.entry_fee));
-            setSelected(new Set(s.accepted_method_ids));
-            setDeadline(datetimeLocalValue(s.payment_deadline));
-            setStoredDeadline(s.payment_deadline);
-            setRefundRule(normalizeRefundPolicy(s.refund_rule, s.late_refund_pct));
-            setRefundPolicy(s.refund_policy ?? "");
-            setInstructions(s.payment_instructions ?? "");
-            const policy = normalizeRefundPolicy(s.refund_rule, s.late_refund_pct);
-            if (
-              s.payment_deadline ||
-              s.refund_policy ||
-              s.payment_instructions ||
-              policy.rule !== DEFAULT_REFUND_RULE ||
-              policy.latePct !== 0
-            ) {
-              setAdvancedOpen(true);
-            }
-          } else {
-            // Every field, not only approval: after a switch to another game, the form still holds the last one's.
-            setFee(String(game.price || 0));
-            setSelected(new Set());
-            setDeadline("");
-            setStoredDeadline(null);
-            setRefundRule({ rule: DEFAULT_REFUND_RULE, latePct: 0 });
-            setRefundPolicy("");
-            setInstructions("");
-            setAdvancedOpen(false);
-          }
-          setLoaded(true);
-        },
-        () => setLoadRetrying(true),
-      ),
       readUntilAnswered(
         () => listMyPaymentMethods(),
         (m) => {
@@ -239,24 +261,44 @@ function SetupForm({ game }: { game: Game }) {
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting.current) return;
+    submitting.current = true;
     setSaving(true);
     try {
-      await upsertGamePaymentSettings({
-        game_id: game.id,
-        entry_fee: Number(fee) || 0,
-        accepted_method_ids: Array.from(selected),
-        payment_deadline: instantToSave(deadline, storedDeadline),
-        refund_rule: refundRule.rule,
-        late_refund_pct: refundRule.rule === "none" ? 0 : refundRule.latePct,
-        refund_policy: refundPolicy || null,
-        payment_instructions: instructions || null,
-        requires_approval: requiresApproval,
-      });
+      const result = await saveGamePaymentSettingsIfUnchanged(
+        {
+          game_id: game.id,
+          entry_fee: Number(fee) || 0,
+          accepted_method_ids: Array.from(selected),
+          payment_deadline: instantToSave(deadline, storedDeadline),
+          refund_rule: refundRule.rule,
+          late_refund_pct: refundRule.rule === "none" ? 0 : refundRule.latePct,
+          refund_policy: refundPolicy || null,
+          payment_instructions: instructions || null,
+          requires_approval: requiresApproval,
+        },
+        readFrom,
+      );
+      // The page moved to another game while this Save was out: its form, and the row it was read from, are that
+      // game's. Nothing of this answer goes into them.
+      const switched = shownGameId.current !== game.id;
+      if (result.kind === "changed") {
+        if (switched) {
+          toast.error(SAVE_FAILED_MESSAGE);
+          return;
+        }
+        // Nothing was written over the newer settings. The form is set again from them, and the host saves again.
+        toast.error(SETTINGS_CHANGED_MESSAGE);
+        setSettingsReadNo((n) => n + 1);
+        return;
+      }
+      if (!switched) setReadFrom(result.row);
       toast.success("Settings saved");
       nav({ to: "/games/$gameId", params: { gameId: game.id } });
     } catch (e) {
-      toast.error(setupErrorMessage(e, "Couldn't save your payment settings. Please try again."));
+      toast.error(setupErrorMessage(e, SAVE_FAILED_MESSAGE));
     } finally {
+      submitting.current = false;
       setSaving(false);
     }
   };

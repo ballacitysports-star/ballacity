@@ -25,6 +25,8 @@ const settings: GamePaymentSettings = {
   refund_policy: null,
   payment_instructions: null,
   requires_approval: true,
+  created_at: "2026-12-01T10:00:00.123456+00:00",
+  updated_at: "2026-12-01T10:00:00.123456+00:00",
 } as GamePaymentSettings;
 
 afterEach(() => {

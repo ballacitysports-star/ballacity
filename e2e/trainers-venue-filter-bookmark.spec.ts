@@ -6,6 +6,7 @@ import {
   SPRINGFIELD_VIEWER,
   stubTrainerDirectory,
 } from "./helpers/misc-trainer-directory";
+import { answerBackgroundServerFns } from "./helpers/background-server-fns";
 
 /**
  * E2E: opening a bookmarked /trainers URL that already carries `venue=` and
@@ -33,6 +34,9 @@ test.skip(
 );
 
 test.beforeEach(async ({ page, context }) => {
+  // The root layout's background calls (heartbeat, staff access, reminder flush): unanswered, a slow sandbox lets them
+  // hold up the coach card tap's route chunk. Installed first, so the directory's listTeams below answers, not this.
+  await answerBackgroundServerFns(page);
   await stubTrainerDirectory(page);
   await restoreSession(page);
   // The radius filter only applies once the viewer has a location; without one
