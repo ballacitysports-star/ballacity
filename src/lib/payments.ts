@@ -14,6 +14,7 @@ import {
   PAYMENTS_BLOCKED_MESSAGE,
 } from "@/lib/payments-policy";
 import { PaymentClaimUnconfirmedError, type PaymentClaim } from "@/lib/payment-claim";
+import { holdsSent } from "@/lib/payment-settings-held";
 import { FEATURE_ERROR_MESSAGES, paymentSubmissionErrorMessage } from "@/lib/user-error";
 
 export type PaymentType =
@@ -504,21 +505,6 @@ export function sameSettingsContent(a: GamePaymentSettings, b: GamePaymentSettin
 
 /** A save tried at most this many times while saves elsewhere keep writing the same settings (see below). */
 const SAME_SETTINGS_TRIES = 3;
-
-/**
- * Whether a stored row holds every value a save sent. The deadline is compared as an instant: the API hands it back in
- * its own format ("+00:00", not the "Z" a form sends).
- */
-function holdsSent(row: GamePaymentSettings, sent: TablesUpdate<"game_payment_settings">): boolean {
-  const stored = row as unknown as Record<string, unknown>;
-  return Object.entries(sent).every(([key, value]) => {
-    const have = stored[key];
-    if (key === "payment_deadline" && typeof value === "string" && typeof have === "string") {
-      return Date.parse(value) === Date.parse(have);
-    }
-    return JSON.stringify(value ?? null) === JSON.stringify(have ?? null);
-  });
-}
 
 /**
  * Write the signed-in host's settings for a game, but only over the row they were read from: nothing is ever written
