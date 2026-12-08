@@ -1,6 +1,6 @@
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { pageHead } from "@/lib/seo";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ArrowLeft,
   Plus,
@@ -19,6 +19,7 @@ import { UnpaidPlayersPanel } from "@/components/payments/UnpaidPlayersPanel";
 import { toast } from "sonner";
 import { errorText, paymentSubmissionErrorMessage, userErrorMessage } from "@/lib/user-error";
 import { useAuth } from "@/hooks/use-auth";
+import { readUntilAnswered } from "@/lib/read-retry";
 import {
   PAYMENT_TYPES,
   paymentTypeMeta,
@@ -202,30 +203,59 @@ function paymentMethodErrorMessage(err: unknown): string {
   );
 }
 
+/** The host's payment methods could not be read yet; the panel keeps trying. The payment setup page's sentence. */
+const METHODS_RETRYING_MESSAGE = "Couldn't load your payment methods yet. Trying again…";
+
 // =============================================================
 function MethodsPanel() {
   const [methods, setMethods] = useState<PaymentMethod[]>([]);
+  // A failed read is not "No payment methods yet": a host who believed it could add a method they already have, as a
+  // second copy. The first read is tried until it answers, and the empty state waits for an answer.
+  const [methodsRead, setMethodsRead] = useState<"loading" | "retrying" | "read">("loading");
   const [adding, setAdding] = useState(false);
+  // Stops the first read's tries. A refresh after an add, change or delete stops them when it answers, so a slower
+  // try cannot put back the list from before.
+  const stopFirstRead = useRef<() => void>(() => {});
 
   const refresh = () =>
     listMyPaymentMethods()
-      .then(setMethods)
+      .then((m) => {
+        stopFirstRead.current();
+        setMethods(m);
+        setMethodsRead("read");
+      })
       .catch((e) =>
         toast.error(userErrorMessage(e, "Couldn't load your payment methods. Please try again.")),
       );
   useEffect(() => {
-    refresh();
+    const stop = readUntilAnswered(
+      () => listMyPaymentMethods(),
+      (m) => {
+        setMethods(m);
+        setMethodsRead("read");
+      },
+      () => setMethodsRead("retrying"),
+    );
+    stopFirstRead.current = stop;
+    return stop;
   }, []);
 
   return (
     <div className="space-y-3">
-      {methods.length === 0 && !adding && (
-        <div className="rounded-3xl border border-dashed border-border bg-surface/40 p-6 text-center">
-          <div className="font-display text-base font-bold">No payment methods yet</div>
-          <p className="text-xs text-muted-foreground mt-1">
-            Add Venmo, Cash App, Zelle, or others so players can pay you directly.
-          </p>
-        </div>
+      {methodsRead !== "read" ? (
+        <p className="text-xs text-muted-foreground" role="status">
+          {methodsRead === "retrying" ? METHODS_RETRYING_MESSAGE : "Loading your payment methods…"}
+        </p>
+      ) : (
+        methods.length === 0 &&
+        !adding && (
+          <div className="rounded-3xl border border-dashed border-border bg-surface/40 p-6 text-center">
+            <div className="font-display text-base font-bold">No payment methods yet</div>
+            <p className="text-xs text-muted-foreground mt-1">
+              Add Venmo, Cash App, Zelle, or others so players can pay you directly.
+            </p>
+          </div>
+        )
       )}
       {methods.map((m) => (
         <MethodCard
