@@ -7,7 +7,12 @@ import { UserAvatar } from "@/components/UserAvatar";
 import { toast } from "sonner";
 import { useEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { reviewJoinRequest, type JoinRequest } from "@/lib/payments";
+import {
+  hostAllowAskAgain,
+  joinResubmitCapReached,
+  reviewJoinRequest,
+  type JoinRequest,
+} from "@/lib/payments";
 import { HOST_APPROVE_NOTE, hostBadge } from "@/lib/join-guardian-status";
 import { supabase } from "@/integrations/supabase/client";
 import { fetchProfileNameBits } from "@/lib/managed-profile-names";
@@ -88,6 +93,35 @@ export function HostRequestRow({
     });
     setBusy(false);
     return true;
+  };
+
+  // "Let them ask again" (host_allow_ask_again): a declined request at the cap. The player's asks are counted per game
+  // on a record a Cancel does not reset, so only the host's approval or this button gives them their asks back. The
+  // reset row (attempt 1, no cooldown) comes back through the host list's realtime event; until then the button hides.
+  // It hides only while the row is the one the host reset: a resend updates this same row (same id, so the same
+  // component), and when it is declined at the cap again the button must come back.
+  const askState = `${req.status}|${req.attempt_count ?? ""}|${req.last_rejected_at ?? ""}`;
+  const [askAgainGivenAt, setAskAgainGivenAt] = useState<string | null>(null);
+  const showAskAgain = joinResubmitCapReached(req) && askAgainGivenAt !== askState;
+  const allowAskAgain = async () => {
+    setBusy(true);
+    try {
+      const { ok } = await hostAllowAskAgain(req.game_id, req.player_id);
+      if (ok) {
+        setAskAgainGivenAt(askState);
+        toast.success(`${name} can ask again`, {
+          description: "They can send their request again now.",
+        });
+      } else {
+        toast.error(`${name} was removed from this game`, {
+          description: "To let them back, invite them.",
+        });
+      }
+    } catch (e: unknown) {
+      toast.error(userErrorMessage(e, "Couldn't let this player ask again. Please try again."));
+    } finally {
+      setBusy(false);
+    }
   };
 
   const promptRejection = (defaultReason?: string): string | null => {
@@ -186,7 +220,22 @@ export function HostRequestRow({
             </button>
           </div>
         ) : (
-          <span className="text-xs font-semibold uppercase">{req.status}</span>
+          <div className="flex items-center gap-2">
+            {showAskAgain && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void allowAskAgain()}
+                data-testid="host-allow-ask-again"
+                aria-label={`Let ${name} ask again`}
+                title="They have used all their requests for this game. Let them send one again."
+                className="h-9 rounded-xl border border-lime/50 bg-lime/10 px-2.5 text-[11px] font-bold text-lime disabled:opacity-50"
+              >
+                Let them ask again
+              </button>
+            )}
+            <span className="text-xs font-semibold uppercase">{req.status}</span>
+          </div>
         )}
       </div>
       {req.status === "pending" && guardian?.needsGuardian && !guardian.guardianApproved && (

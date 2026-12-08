@@ -9,8 +9,10 @@
  *
  * On the game page a removed player is in the request-to-join flow, whatever the game's own setting: the main button
  * reads "Ask the host to let you back in" and sends the ordinary join request, which the host answers like any other.
- * Its resend cooldown and attempt cap hold for a resend of a declined request; a request the player deleted (the
- * pending ask's cancel does this) starts over, an older gap recorded for the owner (996 pins it as NOT CLOSED). A guarded minor's request also waits for their guardian, as on a
+ * Its resend cooldown and attempt cap hold for a resend of a declined request, and for a removed player a deleted
+ * request does not start over: the removal record counts each ask (20261204100000). Players who were not removed are
+ * counted the same way on their own per-game record since 20261207110000. A guarded minor's request also waits for
+ * their guardian, as on a
  * game that needs the host's approval. Anything already under way keeps its button (a pending payment can still be
  * withdrawn), and a verified payment does not make a removed player "Confirmed".
  */

@@ -1064,6 +1064,61 @@ export async function hostRemovePlayer(
   return error ?? null;
 }
 
+/** host_allow_ask_again (20261207110000) is not in the generated types yet. */
+type HostAllowAskAgainRpc = (
+  fn: "host_allow_ask_again",
+  args: { p_game_id: string; p_player_id: string },
+) => PromiseLike<{ data: unknown; error: { code?: string; message?: string } | null }>;
+
+/**
+ * The host's "Let them ask again" (host_allow_ask_again, 20261207110000). A player's asks to join a game are counted on
+ * a record the player cannot delete (a Cancel no longer starts them over), so a player at the cap of
+ * JOIN_RESUBMIT_MAX_ATTEMPTS stays at it until the host approves them or lets them ask again. The function, for the
+ * game's host or a moderator, deletes that record and puts a pending or declined request back to attempt 1 with no
+ * cooldown, so the player can send it again at once (a declined request then has two more sends; with no request
+ * the player starts over at ask 1). A removed player is not reset (their way back
+ * is the host's invitation): the answer is then `{ ok: false }`. A refusal (AUTH_REQUIRED, NOT_GAME_HOST) or a missing
+ * function is thrown as it came, for userErrorMessage.
+ */
+export async function hostAllowAskAgain(
+  gameId: string,
+  playerId: string,
+): Promise<{ ok: boolean; reset: boolean }> {
+  const rpc = supabase.rpc.bind(supabase) as unknown as HostAllowAskAgainRpc;
+  const { data, error } = await rpc("host_allow_ask_again", {
+    p_game_id: gameId,
+    p_player_id: playerId,
+  });
+  if (error) throw error;
+  const answer = (data ?? {}) as { ok?: unknown; reset?: unknown };
+  return { ok: answer.ok === true, reset: answer.reset === true };
+}
+
+/** One player at the ask cap for a game with no request row (host_ask_limited_players). */
+export type AskLimitedPlayer = { player_id: string; asks: number; last_ask_at: string | null };
+
+/** host_ask_limited_players is not in the generated types yet. */
+type HostAskLimitedPlayersRpc = (
+  fn: "host_ask_limited_players",
+  args: { p_game_id: string },
+) => PromiseLike<{ data: unknown; error: { code?: string; message?: string } | null }>;
+
+/**
+ * The host's "At the ask limit" list (host_ask_limited_players): players who used all their asks for this game and
+ * have no request row, so the request list does not show them (a player who cancelled their own third ask). The server
+ * leaves out removed players and blocks either way, and answers only the game's host or a moderator. While the function
+ * is not in the database yet (PGRST202/42883) the list is empty; any other error is thrown as it came.
+ */
+export async function hostListAskLimited(gameId: string): Promise<AskLimitedPlayer[]> {
+  const rpc = supabase.rpc.bind(supabase) as unknown as HostAskLimitedPlayersRpc;
+  const { data, error } = await rpc("host_ask_limited_players", { p_game_id: gameId });
+  if (error) {
+    if (isMissingFunctionError(error)) return [];
+    throw error;
+  }
+  return Array.isArray(data) ? (data as AskLimitedPlayer[]) : [];
+}
+
 /**
  * Host-side removal of a player from a game, through host_remove_player (20261129130000): in one transaction it takes
  * the player's roster row, declines their join request for the game (as a host's decline, "Removed by host", so the
