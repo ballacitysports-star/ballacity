@@ -1,6 +1,8 @@
 import { stubRiskAcknowledged } from "./helpers/risk-ack";
 import { test, expect, type Page } from "@playwright/test";
 import { answerSessionChecks } from "./helpers/signed-in";
+import { serveFixtureGame } from "./helpers/pay-fixtures";
+import { inviteG1GameRow } from "./helpers/invite-fixtures";
 
 /**
  * E2E: opening an invite deeplink to an unpaid (free, no-approval) game and
@@ -25,7 +27,7 @@ test.skip(
   "Requires a signed-in Supabase session (LOVABLE_BROWSER_SUPABASE_* env vars).",
 );
 
-const GAME_ID = "g1"; // sample-data free/no-approval game
+const GAME_ID = "g1"; // free, no approval (settings mocked below)
 const FAKE_HOST_ID = "11111111-2222-3333-4444-555555555555";
 
 async function restoreSession(page: Page) {
@@ -60,6 +62,13 @@ test("opening an invite deeplink to an unpaid game -> Join CTA keeps invite para
 
   const ctx = await browser.newContext();
   const page = await ctx.newPage();
+
+  // g1 is not a sample game (src/lib/sample-data.ts ships none): the page reads it from
+  // hosted_games and shows "Loading…" in place of the banner and the CTA until that read
+  // answers; the settings, submissions and join-request reads below wait for the game.
+  // Serve it as global-setup seeds it, hosted by FAKE_HOST_ID, the host the invite and the
+  // settings name.
+  await serveFixtureGame(page, inviteG1GameRow(FAKE_HOST_ID));
 
   // Free, no-approval settings owned by FAKE_HOST_ID.
   await page.route(

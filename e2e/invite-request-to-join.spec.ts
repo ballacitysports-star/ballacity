@@ -3,6 +3,9 @@ import { fulfillRows } from "./helpers/invite-postgrest";
 import { stubRiskAcknowledged } from "./helpers/risk-ack";
 import { test, expect, type Page, type Route as PWRoute } from "@playwright/test";
 import { answerSessionChecks } from "./helpers/signed-in";
+import { PAY_FIXTURE_HOST_ID, payFixtureGameRow, serveFixtureGame } from "./helpers/pay-fixtures";
+import { answerEmptyRosters } from "./helpers/invite-fixtures";
+import { answerBackgroundServerFns } from "./helpers/background-server-fns";
 
 /**
  * E2E: tapping a `game_invite` notification for an approval-gated game must
@@ -28,8 +31,9 @@ test.skip(
   "Requires a signed-in Supabase session (LOVABLE_BROWSER_SUPABASE_* env vars).",
 );
 
-const GAME_ID = "g2"; // sample-data soccer game — free/no-approval by default
-const FAKE_HOST_ID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+const GAME_ID = "g2"; // approval-gated (settings mocked below)
+// The fixture game's host, so the served game, the invite and the mocked settings agree on the host.
+const FAKE_HOST_ID = PAY_FIXTURE_HOST_ID;
 
 async function restoreSession(page: Page) {
   // Answer the session checks every load starts (GET /auth/v1/user and the root gate's
@@ -140,6 +144,16 @@ test("tapping invite -> Request to join CTA posts correct payload with preserved
     },
   );
 
+  // g2 is not a sample game (src/lib/sample-data.ts ships none): the page reads it from
+  // hosted_games and shows "Loading…" in place of the banner and the CTA until that read
+  // answers. Serve it, hosted by FAKE_HOST_ID, with the viewer on no roster, as global-setup
+  // leaves them (the CTA of a viewer on the roster reads "You're in", not "Request Spot").
+  await serveFixtureGame(page, payFixtureGameRow(GAME_ID));
+  await answerEmptyRosters(page);
+  // The Inbox's and the game page's background server functions: unanswered, each holds one of
+  // the browser's connections to the dev server, and the alert tap's route chunk can wait behind
+  // them, as the Pay Host tap's did (run 47692564763).
+  await answerBackgroundServerFns(page);
   await stubRiskAcknowledged(page);
   await restoreSession(page);
 

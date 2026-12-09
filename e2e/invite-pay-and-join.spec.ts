@@ -2,6 +2,8 @@ import { openAlertsAndTap } from "./helpers/invite-alerts";
 import { test, expect, type Page } from "@playwright/test";
 import { stubRiskAcknowledged } from "./helpers/risk-ack";
 import { answerSessionChecks } from "./helpers/signed-in";
+import { PAY_FIXTURE_HOST_ID, servePayEntryReads } from "./helpers/pay-fixtures";
+import { answerBackgroundServerFns } from "./helpers/background-server-fns";
 
 /**
  * E2E: tapping a `game_invite` notification for a paid game must
@@ -24,7 +26,8 @@ test.skip(
 );
 
 const GAME_ID = "g2";
-const FAKE_HOST_ID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+// The fixture game's host, so the served game, the invite and the mocked settings agree on the host.
+const FAKE_HOST_ID = PAY_FIXTURE_HOST_ID;
 const ENTRY_FEE = 15;
 
 async function restoreSession(page: Page) {
@@ -60,6 +63,16 @@ test("tapping invite -> Pay & join CTA routes to checkout with preserved invite 
 
   const ctx = await browser.newContext();
   const page = await ctx.newPage();
+
+  // g2 is not a sample game (src/lib/sample-data.ts ships none): the game and pay pages read
+  // it from hosted_games, and the game page shows "Loading…" in place of the banner and the
+  // CTA until that read answers. Serve it, hosted by FAKE_HOST_ID, with the roster and entry
+  // reads the pages wait on (the viewer is on no roster). See helpers/pay-fixtures.ts.
+  await servePayEntryReads(page, GAME_ID);
+  // The Inbox's and the game page's background server functions: unanswered, each holds one of
+  // the browser's connections to the dev server, and the route chunks of the alert tap (the game
+  // page) and the Pay Host tap (/pay) wait behind them (run 47692564763).
+  await answerBackgroundServerFns(page);
 
   // Paid, no-approval settings owned by FAKE_HOST_ID.
   await page.route(

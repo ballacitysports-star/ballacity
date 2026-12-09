@@ -1,6 +1,8 @@
 import { test, expect, type Page } from "@playwright/test";
 import { stubRiskAcknowledged } from "./helpers/risk-ack";
 import { answerSessionChecks } from "./helpers/signed-in";
+import { PAY_FIXTURE_HOST_ID, servePayEntryReads } from "./helpers/pay-fixtures";
+import { answerBackgroundServerFns } from "./helpers/background-server-fns";
 
 /**
  * E2E: opening an invite deeplink directly (as if tapped from email/SMS)
@@ -22,7 +24,8 @@ test.skip(
 );
 
 const GAME_ID = "g2";
-const FAKE_HOST_ID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+// The fixture game's host, so the served game, the invite and the mocked settings agree on the host.
+const FAKE_HOST_ID = PAY_FIXTURE_HOST_ID;
 const ENTRY_FEE = 15;
 
 async function restoreSession(page: Page) {
@@ -49,6 +52,15 @@ test("opening an invite deeplink lands on the game and the pay CTA routes to che
 
   const ctx = await browser.newContext();
   const page = await ctx.newPage();
+
+  // g2 is not a sample game (src/lib/sample-data.ts ships none): the game and pay pages read
+  // it from hosted_games, and the game page shows "Loading…" in place of the banner and the
+  // CTA until that read answers. Serve it, hosted by FAKE_HOST_ID, with the roster and entry
+  // reads the pages wait on (the viewer is on no roster). See helpers/pay-fixtures.ts.
+  await servePayEntryReads(page, GAME_ID);
+  // The game page's background server functions: unanswered, they held up the Pay Host tap's
+  // route chunk (run 47692564763).
+  await answerBackgroundServerFns(page);
 
   // Paid, no-approval settings owned by FAKE_HOST_ID.
   await page.route(

@@ -3,6 +3,8 @@ import { currentSafetyAckVersion, mockRiskNotAcknowledged } from "./helpers/risk
 import { test, expect, type Browser, type Page, type Route as PWRoute } from "@playwright/test";
 import { isLegalReviewed } from "../src/lib/legal-review";
 import { answerSessionChecks } from "./helpers/signed-in";
+import { PAY_FIXTURE_HOST_ID, payFixtureGameRow, serveFixtureGame } from "./helpers/pay-fixtures";
+import { answerEmptyRosters, inviteG1GameRow } from "./helpers/invite-fixtures";
 
 /**
  * E2E: the real "Before you join" risk acknowledgment stands between a player
@@ -45,7 +47,8 @@ test.skip(
 );
 
 const GAME_ID = "g2";
-const FAKE_HOST_ID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+// The fixture game's host, so the served games and the mocked settings agree on the host.
+const FAKE_HOST_ID = PAY_FIXTURE_HOST_ID;
 
 async function restoreSession(page: Page) {
   // Answer the session checks every load starts (GET /auth/v1/user and the root gate's
@@ -75,6 +78,14 @@ test("join waits for the Before you join acknowledgment, and Cancel joins nothin
   const userId = sessionUserId();
   const ctx = await browser.newContext();
   const page = await ctx.newPage();
+
+  // g2 is not a sample game (src/lib/sample-data.ts ships none): the page reads it from
+  // hosted_games and shows "Loading…" in place of the CTA until that read answers. Serve it,
+  // hosted by FAKE_HOST_ID, the host the settings below name. Roster reads get no rows (the
+  // game_participants route below passes them on to answerEmptyRosters): the viewer starts off
+  // the roster, as global-setup leaves them, without a read of the backend's roster.
+  await serveFixtureGame(page, payFixtureGameRow(GAME_ID));
+  await answerEmptyRosters(page);
 
   // Not acknowledged yet: the join opens the real dialog. Acknowledgment
   // writes are captured, not stored.
@@ -167,18 +178,9 @@ test("join waits for the Before you join acknowledgment, and Cancel joins nothin
       const req = route.request();
       if (req.method() === "GET") {
         // The viewer must start off the roster wherever this runs: on a shared
-        // sandbox a crashed earlier run could have left them on g2. Pass the
-        // real roster through without the viewer's own row.
-        const res = await route.fetch();
-        let rows: unknown = null;
-        try {
-          rows = await res.json();
-        } catch {
-          return route.fulfill({ response: res });
-        }
-        const notViewer = (r: unknown) => (r as { user_id?: string } | null)?.user_id !== userId;
-        const body = Array.isArray(rows) ? rows.filter(notViewer) : notViewer(rows) ? rows : null;
-        return route.fulfill({ response: res, json: body });
+        // sandbox a crashed earlier run could have left them on g2. Reads are
+        // answered with no rows by answerEmptyRosters (above).
+        return route.fallback();
       }
       joinWrites.push({
         table: "game_participants",
@@ -257,9 +259,8 @@ test("join waits for the Before you join acknowledgment, and Cancel joins nothin
     timeout: 10_000,
   });
 
-  // The app may still be refetching the roster through the game_participants route when the test ends; closing the
-  // context under it made route.fetch throw "Request context disposed" outside any test, which failed the run and kept
-  // the next spec from running. Drop the routes first and ignore anything still in flight.
+  // Drop the routes before closing the context, so a read still in flight when the test ends (the roster refetch, say)
+  // cannot reach a route handler whose context is gone, and ignore anything still in flight.
   await page.unrouteAll({ behavior: "ignoreErrors" });
   await ctx.close();
 });
@@ -276,6 +277,11 @@ async function openFreeGame(browser: Browser) {
   const userId = sessionUserId();
   const ctx = await browser.newContext();
   const page = await ctx.newPage();
+
+  // g1 is not a sample game either: serve it as global-setup seeds it, hosted by FAKE_HOST_ID,
+  // the host the settings below name, and answer roster reads with no rows (see the g2 test).
+  await serveFixtureGame(page, inviteG1GameRow(FAKE_HOST_ID));
+  await answerEmptyRosters(page);
 
   const riskAck = await mockRiskNotAcknowledged(page);
   const joinWrites: Array<{ table: string; method: string; body: unknown; acksBefore: number }> =
@@ -346,17 +352,8 @@ async function openFreeGame(browser: Browser) {
       const req = route.request();
       if (req.method() === "GET") {
         // Start off the roster wherever this runs (the realtime specs join g1
-        // with this account): pass the real roster through without the viewer.
-        const res = await route.fetch();
-        let rows: unknown = null;
-        try {
-          rows = await res.json();
-        } catch {
-          return route.fulfill({ response: res });
-        }
-        const notViewer = (r: unknown) => (r as { user_id?: string } | null)?.user_id !== userId;
-        const body = Array.isArray(rows) ? rows.filter(notViewer) : notViewer(rows) ? rows : null;
-        return route.fulfill({ response: res, json: body });
+        // with this account): answerEmptyRosters (above) answers with no rows.
+        return route.fallback();
       }
       joinWrites.push({
         table: "game_participants",
