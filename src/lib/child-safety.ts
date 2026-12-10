@@ -84,6 +84,12 @@ export function useRequestParentalConsent() {
   });
 }
 
+/**
+ * The signed-in guardian's linked children. `children` is [] before the first answer and after a failed first read,
+ * and after a failed refetch it still holds the earlier list. So check isPending and isError before saying "no
+ * children", and gate on isError any action that relies on this list alone: while it is true the list may be out of
+ * date. (The approvals dashboard keeps its buttons on a held list; the server re-checks each approval.)
+ */
 export function useMyChildren() {
   const { user } = useAuth();
   const fetch = useServerFn(listMyChildren);

@@ -1,6 +1,7 @@
 import { test, expect, type Page, type Route as PWRoute } from "@playwright/test";
 import { stubRiskAcknowledged } from "./helpers/risk-ack";
 import { answerSessionChecks } from "./helpers/signed-in";
+import { PAY_FIXTURE_HOST_ID, payFixtureGameRow, serveFixtureGame } from "./helpers/pay-fixtures";
 
 /**
  * E2E: on the game view (`/games/:gameId`), a player creates a join
@@ -30,7 +31,8 @@ test.skip(
 );
 
 const GAME_ID = "g2";
-const FAKE_HOST_ID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+// The fixture game's host, so the served game and the mocked settings agree on the host.
+const FAKE_HOST_ID = PAY_FIXTURE_HOST_ID;
 
 async function restoreSession(page: Page) {
   // Answer the session checks every load starts (GET /auth/v1/user and the root gate's
@@ -64,6 +66,11 @@ test("join request → host approval arrives via realtime and status flips live"
   const page = await ctx.newPage();
 
   // ---- REST mocks ----
+  // g2 is not a sample game (src/lib/sample-data.ts ships none): the page reads it from
+  // hosted_games and shows "Loading…" in place of the CTA until that read answers. Serve it,
+  // hosted by FAKE_HOST_ID. Only the game's REST reads: the realtime channel this spec drives
+  // and the status re-read it starts are left as they are.
+  await serveFixtureGame(page, payFixtureGameRow(GAME_ID));
   // The "Before you join" risk acknowledgment is its own gate (unit-tested in
   // src/lib/safety.test.ts); serve it as given so "Request Spot" goes straight
   // to the request this spec is about.

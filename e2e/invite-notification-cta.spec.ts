@@ -1,6 +1,9 @@
 import { openAlertsAndTap } from "./helpers/invite-alerts";
 import { test, expect, type Page } from "@playwright/test";
 import { answerSessionChecks } from "./helpers/signed-in";
+import { serveFixtureGame } from "./helpers/pay-fixtures";
+import { answerEmptyRosters, inviteG1GameRow } from "./helpers/invite-fixtures";
+import { answerBackgroundServerFns } from "./helpers/background-server-fns";
 
 /**
  * E2E: tapping a `game_invite` notification in the in-app Alerts list must
@@ -93,6 +96,18 @@ test("tapping an invite notification opens the game with preserved invite params
       });
     },
   );
+
+  // g1's game row is served too. It is not a sample game (src/lib/sample-data.ts ships none),
+  // so the page reads it from hosted_games, draws no banner until that read answers and asks
+  // for the settings above only once it has the game. The row is g1 as global-setup seeds it,
+  // hosted by fakeHostId, the host the invite and the settings name, with the viewer on no
+  // roster, as global-setup leaves them (a viewer counted as joined sees no invite banner).
+  await serveFixtureGame(page, inviteG1GameRow(fakeHostId));
+  await answerEmptyRosters(page);
+  // The Inbox's and the game page's background server functions: unanswered, each holds one of
+  // the browser's connections to the dev server, and the alert tap's route chunk can wait behind
+  // them, as the Pay Host tap's did (run 47692564763).
+  await answerBackgroundServerFns(page);
 
   await restoreSession(page);
 

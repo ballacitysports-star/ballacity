@@ -147,12 +147,17 @@ test.describe("managed child, end to end", () => {
       .locator('button[id^="child-tab-"]')
       .first()
       .or(page.getByText("No children yet", { exact: true }));
+    // A roster that failed to load is neither, and is never read as nothing left
+    // to delete, which would leave a child on the shared project. The waits
+    // below also end on it, so cleanup fails with a named message, not a bare
+    // timeout.
+    const rosterError = page.getByText(/couldn.t load your children/i);
     // Still inside the child's profile (a step failed mid-way)? The banner is
     // on every page there, rendered with the page itself; go back to the
     // guardian first. Wait for whichever the page shows rather than giving the
     // banner a fixed 5 s to appear, which every clean run paid twice.
     const back = page.getByRole("button", { name: /^back to /i });
-    await expect(back.or(roster).first()).toBeVisible({ timeout: 20_000 });
+    await expect(back.or(roster).or(rosterError).first()).toBeVisible({ timeout: 20_000 });
     // The roster can paint a moment before the banner while the page is still
     // in the child's identity: give the banner a short look before deciding.
     const inChild = await back
@@ -163,7 +168,13 @@ test.describe("managed child, end to end", () => {
       await back.click();
       await expect(page).toHaveURL(/\/parent/, { timeout: 30_000 });
     }
-    await expect(roster).toBeVisible({ timeout: 20_000 });
+    await expect(roster.or(rosterError).first()).toBeVisible({ timeout: 20_000 });
+    // Count only once a read has answered: cards and "No children yet" show only then. Waiting for the error to go
+    // away is not enough, because a re-read swaps the error card for "Loading…", where the count is 0 too.
+    await expect(
+      roster.first(),
+      "the Parent Center could not load the roster, so what is left on the project is unknown",
+    ).toBeVisible({ timeout: 5_000 });
     const cards = childCard(page, CHILD_FIRST);
     const leftovers = await cards.count();
     expect(
