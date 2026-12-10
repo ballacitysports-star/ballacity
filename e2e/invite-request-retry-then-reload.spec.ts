@@ -2,6 +2,9 @@ import { fulfillRows } from "./helpers/invite-postgrest";
 import { stubRiskAcknowledged } from "./helpers/risk-ack";
 import { test, expect, type Page, type Route as PWRoute } from "@playwright/test";
 import { answerSessionChecks } from "./helpers/signed-in";
+import { PAY_FIXTURE_HOST_ID, payFixtureGameRow, serveFixtureGame } from "./helpers/pay-fixtures";
+import { answerEmptyRosters, answerNotRemoved } from "./helpers/invite-fixtures";
+import { answerBackgroundServerFns } from "./helpers/background-server-fns";
 
 /**
  * E2E: after a network-error retry on "Request to join" succeeds, reloading
@@ -21,7 +24,8 @@ test.skip(
 );
 
 const GAME_ID = "g2";
-const FAKE_HOST_ID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+// The fixture game's host, so the served game, the invite and the mocked settings agree on the host.
+const FAKE_HOST_ID = PAY_FIXTURE_HOST_ID;
 const FUTURE_MS = Date.now() + 24 * 60 * 60 * 1000;
 const INVITE_URL = `/games/${GAME_ID}?invite=1&from=${FAKE_HOST_ID}&exp=${FUTURE_MS}`;
 
@@ -135,6 +139,21 @@ test("pending UI + invite params survive a reload after network-error retry", as
     },
   );
 
+  // g2 is not a sample game (src/lib/sample-data.ts ships none): each load reads it from
+  // hosted_games and shows "Loading…" in place of the banner and the CTA until that read
+  // answers. Serve it, hosted by FAKE_HOST_ID, with the viewer on no roster, as global-setup
+  // leaves them (the CTA of a viewer on the roster reads "You're in", not "Request Spot").
+  // Page routes outlive page.reload, so the reload is served too.
+  await serveFixtureGame(page, payFixtureGameRow(GAME_ID));
+  await answerEmptyRosters(page);
+  // The viewer's removal record (none): after the reload, the page shows the pending request
+  // the join_requests GET above reads back only once this read has answered too.
+  await answerNotRemoved(page);
+  // The root layout's and the game page's background server functions: unanswered, each holds
+  // one of the browser's connections to the dev server, and the reload waits behind them for
+  // one (the reloaded page's requests stay open until the dev server answers them), as the Pay
+  // Host tap's chunk did (run 47692564763).
+  await answerBackgroundServerFns(page);
   await stubRiskAcknowledged(page);
   await restoreSession(page);
   await page.goto(INVITE_URL, { waitUntil: "domcontentloaded" });
