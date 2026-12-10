@@ -1001,6 +1001,132 @@ async function removedAskVsAcceptRace() {
   ];
 }
 
+// 20261207110000: a player's asks are counted on a per-game record (private_sec.join_request_asks) that a deleted
+// request leaves behind. The new request's BEFORE INSERT trigger reads the record without a lock (to show the ask
+// number) and the AFTER INSERT trigger takes the record's row lock and checks the cap on the count it then reads, so
+// asks that arrive together are counted one after the other. Three cases, each on its own game:
+// - Cancel against a new ask: the player's Cancel holds the deleted request while a second device asks again; the ask
+//   waits at the request's key, then goes through as the next ask (2), counted once.
+// - Two asks after a Cancel, at the cap's edge (2 asks so far): the first device asks and cancels in one held
+//   transaction, the second asks meanwhile; the second waits at the key and is then refused by the cap (3 counted),
+//   although its BEFORE trigger read 2.
+// - The host's "Let them ask again" holds the declined request while the player sends it again: the resend waits,
+//   then goes through as ask 2 on the reset count.
+const ASKS_RACE_HANDLES = ["raceahost", "raceacan", "raceaedge", "raceaallow"];
+const ASKS_RACE_CLEANUP = `
+  DELETE FROM public.hosted_games WHERE id LIKE 'race-asks-%';
+  DELETE FROM public.notifications WHERE user_id IN (${ASKS_RACE_HANDLES.map((h) => `t.id('${h}')`).join(", ")});
+  DELETE FROM auth.users WHERE id IN (${ASKS_RACE_HANDLES.map((h) => `t.id('${h}')`).join(", ")});`;
+
+async function askRecordRaces() {
+  psql(dbName, [], ASKS_RACE_CLEANUP);
+  r = psql(
+    dbName,
+    [],
+    `SELECT ${ASKS_RACE_HANDLES.map((h) => `t.person('${h}', 30)`).join(", ")};
+     INSERT INTO public.hosted_games (id, host_id, sport, title, date, max_players) VALUES
+       ('race-asks-cancel', t.id('raceahost'), 'basketball', 'Asks race', now() + interval '2 days', 10),
+       ('race-asks-edge', t.id('raceahost'), 'basketball', 'Asks race', now() + interval '2 days', 10),
+       ('race-asks-allow', t.id('raceahost'), 'basketball', 'Asks race', now() + interval '2 days', 10);
+     INSERT INTO public.game_payment_settings (game_id, host_id, entry_fee, requires_approval)
+       SELECT id, t.id('raceahost'), 0, true FROM public.hosted_games WHERE id LIKE 'race-asks-%';
+     SET session_replication_role = replica;
+     INSERT INTO public.join_requests (game_id, host_id, player_id, status, idempotency_key, attempt_count,
+                                       reviewed_at, last_rejected_at, created_at) VALUES
+       ('race-asks-cancel', t.id('raceahost'), t.id('raceacan'), 'pending', 'join:race-asks-cancel', 1, NULL, NULL,
+        now() - interval '1 hour'),
+       ('race-asks-allow', t.id('raceahost'), t.id('raceaallow'), 'rejected', 'join:race-asks-allow', 3,
+        now() - interval '1 hour', now() - interval '1 hour', now() - interval '2 hours');
+     SET session_replication_role = origin;
+     INSERT INTO private_sec.join_request_asks (game_id, player_id, asks, last_ask_at, last_declined_at) VALUES
+       ('race-asks-cancel', t.id('raceacan'), 1, now() - interval '1 hour', NULL),
+       ('race-asks-edge', t.id('raceaedge'), 2, now() - interval '1 hour', NULL),
+       ('race-asks-allow', t.id('raceaallow'), 3, now() - interval '1 hour', now() - interval '1 hour');`,
+  );
+  if (r.status !== 0) fail("The ask record races could not set up their games.", r.stderr);
+  const ask = (game, who) =>
+    `INSERT INTO public.join_requests (game_id, host_id, player_id, idempotency_key)
+       VALUES ('${game}', t.id('raceahost'), t.id('${who}'), 'join:${game}');`;
+  const cancel = (game, who) =>
+    `DELETE FROM public.join_requests WHERE game_id = '${game}' AND player_id = t.id('${who}') AND status = 'pending';`;
+  const state = (game, who) =>
+    psql(dbName, [
+      "-At",
+      "-c",
+      `SELECT coalesce((SELECT status || '/' || attempt_count FROM public.join_requests
+                         WHERE game_id = '${game}' AND player_id = t.id('${who}')), 'none')
+              || ' ' || coalesce((SELECT asks::text FROM private_sec.join_request_asks
+                                   WHERE game_id = '${game}' AND player_id = t.id('${who}')), 'none')`,
+    ]).stdout.trim();
+
+  // 1. Cancel against a new ask.
+  let first = session(
+    `BEGIN; SELECT t.as_user(t.id('raceacan')); ${cancel("race-asks-cancel", "raceacan")} SELECT pg_sleep(3); COMMIT;`,
+  );
+  await pause(1000);
+  let second = session(
+    `BEGIN; SELECT t.as_user(t.id('raceacan')); ${ask("race-asks-cancel", "raceacan")} COMMIT;`,
+  );
+  const cancelRace = await Promise.all([first, second]);
+  const cancelState = state("race-asks-cancel", "raceacan");
+
+  // 2. Two asks after a Cancel, at the cap's edge.
+  first = session(
+    `BEGIN; SELECT t.as_user(t.id('raceaedge')); ${ask("race-asks-edge", "raceaedge")} SELECT pg_sleep(3);
+     ${cancel("race-asks-edge", "raceaedge")} COMMIT;`,
+  );
+  await pause(1000);
+  second = session(
+    `BEGIN; SELECT t.as_user(t.id('raceaedge')); ${ask("race-asks-edge", "raceaedge")} COMMIT;`,
+  );
+  const edgeRace = await Promise.all([first, second]);
+  const edgeState = state("race-asks-edge", "raceaedge");
+
+  // 3. The host's "Let them ask again" against the player's resend.
+  first = session(
+    `BEGIN; SELECT t.as_user(t.id('raceahost'));
+     SELECT 'ALLOW:' || public.host_allow_ask_again('race-asks-allow', t.id('raceaallow'))::text;
+     SELECT pg_sleep(3); COMMIT;`,
+  );
+  await pause(1000);
+  second = session(
+    `BEGIN; SELECT t.as_user(t.id('raceaallow'));
+     WITH u AS (UPDATE public.join_requests SET status = 'pending'
+                 WHERE game_id = 'race-asks-allow' AND player_id = t.id('raceaallow') AND status = 'rejected'
+                 RETURNING 1)
+     SELECT 'RESENT:' || count(*) FROM u; COMMIT;`,
+  );
+  const allowRace = await Promise.all([first, second]);
+  const allowState = state("race-asks-allow", "raceaallow");
+  psql(dbName, [], ASKS_RACE_CLEANUP);
+
+  const noDeadlock = (xs) => xs.every((x) => !x.out.includes("deadlock"));
+  return [
+    [
+      "a Cancel holding the request while a second device asks: the ask waits, then goes through as ask 2, counted once",
+      cancelRace.every((x) => x.code === 0) &&
+        noDeadlock(cancelRace) &&
+        cancelState === "pending/2 2",
+    ],
+    [
+      "two asks after a Cancel at the cap's edge: the first is counted (3), the second waits and is refused by the cap",
+      edgeRace[0].code === 0 &&
+        edgeRace[1].code !== 0 &&
+        edgeRace[1].out.includes("maximum of 3 resubmit attempts") &&
+        noDeadlock(edgeRace) &&
+        edgeState === "none 3",
+    ],
+    [
+      'the host\'s "Let them ask again" holding the declined request while the player resends: the resend waits, then is ask 2',
+      allowRace.every((x) => x.code === 0) &&
+        noDeadlock(allowRace) &&
+        allowRace[0].out.includes('ALLOW:{"ok": true, "reset": true}') &&
+        allowRace[1].out.includes("RESENT:1") &&
+        allowState === "pending/2 2",
+    ],
+  ];
+}
+
 // P2-1 stage 4a: one family signs up through the old path (rsvp_tryout) and another through
 // events (register_for_event) for the last seat of the same copied tryout. Both lock the post
 // first, so the second waits for the first and is told it is full: one seat is taken, never two,
@@ -1150,6 +1276,7 @@ try {
         ...(await hostRemovalRaces()),
         ...(await guardianCancelRace()),
         ...(await removedAskVsAcceptRace()),
+        ...(await askRecordRaces()),
         ...(await oldVsNewSignupRace(true)),
         ...(await oldVsNewSignupRace(false)),
       ]) {

@@ -41,8 +41,14 @@ vi.mock("@/integrations/supabase/client", () => {
   };
 });
 
-const { getMyGameRemoval, hostRemovePlayer, listMyGameRemovals, withoutGuardianOnly } =
-  await import("@/lib/payments");
+const {
+  getMyGameRemoval,
+  hostAllowAskAgain,
+  hostListAskLimited,
+  hostRemovePlayer,
+  listMyGameRemovals,
+  withoutGuardianOnly,
+} = await import("@/lib/payments");
 const { PAID_NOT_PLACED_MESSAGE } = await import("@/lib/payments-policy");
 
 beforeEach(() => {
@@ -77,6 +83,72 @@ describe("hostRemovePlayer", () => {
       { data: null, error: { code: "42501", message: "NOT_GAME_HOST: only the game's host" } },
     ];
     await expect(hostRemovePlayer("g1", "p1")).resolves.toMatchObject({ code: "42501" });
+    expect(env.rpcCalls).toHaveLength(1);
+  });
+});
+
+// The host's "Let them ask again" (20261207110000): one host_allow_ask_again call with the function's own argument
+// names, its answer read strictly (only a true ok resets), and a refusal thrown as it came, not repeated.
+describe("hostAllowAskAgain", () => {
+  it("makes one host_allow_ask_again call for the game and player", async () => {
+    env.rpcAnswers = [{ data: { ok: true, reset: true }, error: null }];
+    await expect(hostAllowAskAgain("g1", "p1")).resolves.toEqual({ ok: true, reset: true });
+    expect(env.rpcCalls).toEqual([
+      { fn: "host_allow_ask_again", args: { p_game_id: "g1", p_player_id: "p1" } },
+    ]);
+  });
+
+  it("reads a removed player's answer, and anything but a true ok, as not reset", async () => {
+    env.rpcAnswers = [{ data: { ok: false, reset: false }, error: null }];
+    await expect(hostAllowAskAgain("g1", "p1")).resolves.toEqual({ ok: false, reset: false });
+    env.rpcAnswers = [{ data: null, error: null }];
+    await expect(hostAllowAskAgain("g1", "p1")).resolves.toEqual({ ok: false, reset: false });
+    env.rpcAnswers = [{ data: { ok: "true", reset: 1 }, error: null }];
+    await expect(hostAllowAskAgain("g1", "p1")).resolves.toEqual({ ok: false, reset: false });
+  });
+
+  it("throws a refusal as it came, without repeating it", async () => {
+    const refusal = { code: "42501", message: "NOT_GAME_HOST" };
+    env.rpcAnswers = [{ data: null, error: refusal }];
+    await expect(hostAllowAskAgain("g1", "p1")).rejects.toBe(refusal);
+    expect(env.rpcCalls).toHaveLength(1);
+  });
+});
+
+// The host's "At the ask limit" list: one host_ask_limited_players call for the game, its rows passed through, an
+// empty list while the function is not in the database yet, and any other error thrown as it came.
+describe("hostListAskLimited", () => {
+  const row = { player_id: "p1", asks: 3, last_ask_at: "2026-12-06T18:00:00Z" };
+
+  it("makes one host_ask_limited_players call for the game and passes its rows through", async () => {
+    env.rpcAnswers = [{ data: [row, { ...row, player_id: "p2", last_ask_at: null }], error: null }];
+    await expect(hostListAskLimited("g1")).resolves.toEqual([
+      row,
+      { ...row, player_id: "p2", last_ask_at: null },
+    ]);
+    expect(env.rpcCalls).toEqual([{ fn: "host_ask_limited_players", args: { p_game_id: "g1" } }]);
+  });
+
+  it("answers an empty list for no rows", async () => {
+    env.rpcAnswers = [{ data: [], error: null }];
+    await expect(hostListAskLimited("g1")).resolves.toEqual([]);
+    env.rpcAnswers = [{ data: null, error: null }];
+    await expect(hostListAskLimited("g1")).resolves.toEqual([]);
+  });
+
+  it.each(["PGRST202", "42883"])(
+    "answers an empty list while the function is missing (%s)",
+    async (code) => {
+      env.rpcAnswers = [{ data: null, error: { code, message: "function not found" } }];
+      await expect(hostListAskLimited("g1")).resolves.toEqual([]);
+      expect(env.rpcCalls).toHaveLength(1);
+    },
+  );
+
+  it("throws any other error as it came, without repeating it", async () => {
+    const refusal = { code: "42501", message: "NOT_GAME_HOST" };
+    env.rpcAnswers = [{ data: null, error: refusal }];
+    await expect(hostListAskLimited("g1")).rejects.toBe(refusal);
     expect(env.rpcCalls).toHaveLength(1);
   });
 });

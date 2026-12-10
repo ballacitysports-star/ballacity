@@ -63,8 +63,10 @@ export function ProfileSwitcher({ className }: { className?: string }) {
   const switcher = useSwitchProfile();
   const { isGuardian } = useIsGuardianAccount();
   const setDefault = useSetDefaultProfile();
-  const { children } = useMyChildren();
-  const managedChildren = inChildProfile ? [] : children.filter((c) => c.managed);
+  const { children, isError: rosterFailed } = useMyChildren();
+  // A failed roster read offers no child to switch into, even while an earlier list is still held: the Parent Center
+  // hides its own switch buttons then too.
+  const managedChildren = inChildProfile || rosterFailed ? [] : children.filter((c) => c.managed);
   const toChild = useSwitchToManagedChild();
   // P2-2: the private coach identity. Shown while the person coaches, manages or owns a team.
   const coached = useCoachedTeams(!inChildProfile);

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import type { ReactNode } from "react";
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 
 vi.mock("@tanstack/react-router", () => ({
   Link: ({ children, to, className }: { children: ReactNode; to: string; className?: string }) => (
@@ -12,8 +12,25 @@ vi.mock("@tanstack/react-router", () => ({
 }));
 vi.mock("@/components/UserAvatar", () => ({ UserAvatar: () => <span /> }));
 
+const answered = () => ({
+  all: [] as unknown[],
+  needsAction: [] as unknown[],
+  isLoading: false,
+  isPending: false,
+  isError: false,
+  isFetching: false,
+  refetch: vi.fn(),
+});
 const state = vi.hoisted(() => ({
-  roster: { all: [] as unknown[], needsAction: [] as unknown[], isLoading: false },
+  roster: {} as {
+    all: unknown[];
+    needsAction: unknown[];
+    isLoading: boolean;
+    isPending: boolean;
+    isError: boolean;
+    isFetching: boolean;
+    refetch: () => unknown;
+  },
   pending: { invites: 0, requests: 0, waitingChildren: 0, total: 0 },
 }));
 vi.mock("@/lib/family-roster", () => ({ useFamilyRoster: () => state.roster }));
@@ -29,9 +46,11 @@ const entry = (name: string, needsGuardian: boolean, statusLabel: string) => ({
   statusLabel,
 });
 
+beforeEach(() => {
+  state.roster = answered();
+});
 afterEach(() => {
   cleanup();
-  state.roster = { all: [], needsAction: [], isLoading: false };
   state.pending = { invites: 0, requests: 0, waitingChildren: 0, total: 0 };
 });
 
@@ -69,5 +88,36 @@ describe("FamilyCard", () => {
   it("invites a parent with no children yet to add one", () => {
     render(<FamilyCard />);
     expect(screen.getByText(/No children linked yet/)).toBeTruthy();
+  });
+
+  it("says the children could not be loaded, with a retry, rather than 'No children linked yet'", () => {
+    state.roster = { ...answered(), isError: true };
+    render(<FamilyCard />);
+    const alert = screen.getByRole("alert");
+    expect(within(alert).getByText("Couldn't load your children.")).toBeTruthy();
+    expect(within(alert).getByText("Check your connection, then try again.")).toBeTruthy();
+    expect(screen.queryByText(/No children linked yet/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(state.roster.refetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows the error, not an earlier list, when a later read fails, and keeps the retry disabled while it runs", () => {
+    state.roster = {
+      ...answered(),
+      all: [entry("Nathaniel", false, "Approved")],
+      isError: true,
+      isFetching: true,
+    };
+    render(<FamilyCard />);
+    expect(screen.queryByText("Nathaniel")).toBeNull();
+    const retrying = screen.getByRole("button", { name: "Retrying…" }) as HTMLButtonElement;
+    expect(retrying.disabled).toBe(true);
+  });
+
+  it("says it is loading, not 'No children linked yet', before the read has answered", () => {
+    state.roster = { ...answered(), isPending: true };
+    render(<FamilyCard />);
+    expect(screen.getByText("Loading…")).toBeTruthy();
+    expect(screen.queryByText(/No children linked yet/)).toBeNull();
   });
 });

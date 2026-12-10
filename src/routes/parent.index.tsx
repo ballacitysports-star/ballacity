@@ -642,7 +642,7 @@ function ParentCenterPage() {
       toast.error("Couldn't sign out");
     }
   };
-  const { children, isLoading } = useMyChildren();
+  const { children, isPending, isError, isFetching, refetch } = useMyChildren();
   const roster = useFamilyRoster();
   const { requests } = useParentRequests();
   const [openChild, setOpenChild] = useState<string | null>(null);
@@ -711,8 +711,30 @@ function ParentCenterPage() {
 
       <UnfinishedChildProfilesPrompt />
 
-      {isLoading ? (
+      {/* "No children yet" is for a read that answered with none. Before any answer (the first load, or one React
+          Query holds while offline) the page says it is loading, and after a failed read it says that. */}
+      {isPending ? (
         <p className="mt-6 text-sm text-muted-foreground">Loading…</p>
+      ) : isError ? (
+        // Each child's panel (switch, settings, consent, delete) stays out of reach until the roster loads again, even
+        // while an earlier list is still held.
+        <div
+          className="mt-6 rounded-2xl border border-destructive/40 bg-surface p-4 text-sm"
+          role="alert"
+        >
+          <p className="font-semibold text-destructive">Couldn't load your children.</p>
+          <p className="mt-1 text-xs text-muted-foreground">
+            Check your connection, then try again.
+          </p>
+          <button
+            type="button"
+            onClick={() => void refetch()}
+            disabled={isFetching}
+            className="mt-3 rounded-full bg-primary px-4 py-2 text-xs font-bold text-primary-foreground disabled:opacity-50"
+          >
+            {isFetching ? "Retrying…" : "Try again"}
+          </button>
+        </div>
       ) : children.length === 0 ? (
         <div className="mt-6 rounded-2xl border border-border bg-surface p-4 text-sm">
           <div className="flex items-center gap-2 font-semibold">

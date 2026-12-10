@@ -15,6 +15,7 @@ const env = vi.hoisted(() => ({
   reviewJoinRequest: vi.fn(async (): Promise<void> => undefined),
   notifyJoinReview: vi.fn(async (): Promise<void> => undefined),
   blockPlayer: vi.fn(async (): Promise<void> => undefined),
+  hostAllowAskAgain: vi.fn(async () => ({ ok: true, reset: true })),
   toast: { success: vi.fn(), error: vi.fn() },
 }));
 
@@ -47,7 +48,13 @@ vi.mock("@/lib/managed-profile-names", () => ({
   }),
 }));
 vi.mock("@/components/UserAvatar", () => ({ UserAvatar: () => <span /> }));
-vi.mock("@/lib/payments", () => ({ reviewJoinRequest: env.reviewJoinRequest }));
+vi.mock("@/lib/payments", () => ({
+  reviewJoinRequest: env.reviewJoinRequest,
+  hostAllowAskAgain: env.hostAllowAskAgain,
+  // The real rule: a declined request at the cap of 3.
+  joinResubmitCapReached: (r: { status?: string; attempt_count?: number | null } | null) =>
+    !!r && r.status === "rejected" && (r.attempt_count ?? 1) >= 3,
+}));
 vi.mock("@/components/game-detail/game-player-actions", () => ({
   blockConfirmText: (name: string) => `Block ${name}?`,
   blockPlayer: env.blockPlayer,
@@ -204,3 +211,115 @@ describe.each(["row", "chip"] as const)(
     });
   },
 );
+
+/**
+ * "Let them ask again" (20261207110000): a player's asks are counted per game on a record a Cancel does not reset, so a
+ * declined request at the cap shows the host a button that calls host_allow_ask_again for that game and player. It is
+ * not shown on a pending, approved or declined request under the cap. A removed player is not reset (ok false: the
+ * host is told to invite them instead), and a refusal is worded through userErrorMessage.
+ */
+describe("Let them ask again", () => {
+  function renderRow(over: Record<string, unknown>) {
+    qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <HostRequestRow
+          req={{ ...(req as object), ...over } as never}
+          gameTitle="Sunday Run"
+          onOptimistic={vi.fn(() => vi.fn())}
+        />
+      </QueryClientProvider>,
+    );
+  }
+  const askAgain = () => screen.queryByRole("button", { name: "Let Pat ask again" });
+
+  it.each([
+    ["a pending request", { status: "pending", attempt_count: 3 }],
+    ["an approved request", { status: "approved", attempt_count: 3 }],
+    ["a declined request under the cap", { status: "rejected", attempt_count: 2 }],
+    ["a declined request with no count", { status: "rejected", attempt_count: null }],
+  ])("is not shown on %s", async (_label, over) => {
+    renderRow(over);
+    await screen.findByText("Pat");
+    expect(askAgain()).toBeNull();
+  });
+
+  it("on a declined request at the cap, resets that game's asks for that player and hides itself", async () => {
+    renderRow({ status: "rejected", attempt_count: 3 });
+    await screen.findByText("Pat");
+    fireEvent.click(askAgain()!);
+    await waitFor(() => expect(env.hostAllowAskAgain).toHaveBeenCalledWith("g1", "p1"));
+    expect(env.hostAllowAskAgain).toHaveBeenCalledTimes(1);
+    await waitFor(() =>
+      expect(env.toast.success).toHaveBeenCalledWith("Pat can ask again", expect.anything()),
+    );
+    expect(askAgain()).toBeNull();
+    expect(env.reviewJoinRequest).not.toHaveBeenCalled();
+  });
+
+  it("comes back when the same request is declined at the cap again after a reset", async () => {
+    qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const row = (over: Record<string, unknown>) => (
+      <QueryClientProvider client={qc}>
+        <HostRequestRow
+          key="r1"
+          req={{ ...(req as object), ...over } as never}
+          gameTitle="Sunday Run"
+          onOptimistic={vi.fn(() => vi.fn())}
+        />
+      </QueryClientProvider>
+    );
+    const atCap = {
+      status: "rejected",
+      attempt_count: 3,
+      last_rejected_at: "2026-12-06T10:00:00Z",
+    };
+    const { rerender } = render(row(atCap));
+    await screen.findByText("Pat");
+    fireEvent.click(askAgain()!);
+    await waitFor(() =>
+      expect(env.toast.success).toHaveBeenCalledWith("Pat can ask again", expect.anything()),
+    );
+    // Before the realtime event the row is unchanged: still hidden.
+    rerender(row(atCap));
+    expect(askAgain()).toBeNull();
+    // A read sent before the reset can land after it, with the host's decline stamped: still hidden, so no second reset.
+    rerender(row({ ...atCap, last_rejected_at: "2026-12-06T10:05:00Z" }));
+    expect(askAgain()).toBeNull();
+    // The reset arrives, Pat resends twice, and the host declines both: the same row is at the cap again.
+    rerender(row({ status: "rejected", attempt_count: 1, last_rejected_at: null }));
+    expect(askAgain()).toBeNull();
+    rerender(row({ status: "pending", attempt_count: 2, last_rejected_at: null }));
+    rerender(
+      row({ status: "rejected", attempt_count: 3, last_rejected_at: "2026-12-06T12:00:00Z" }),
+    );
+    expect(askAgain()).not.toBeNull();
+  });
+
+  it("tells the host to invite a removed player instead (ok false), and keeps the button", async () => {
+    env.hostAllowAskAgain.mockResolvedValueOnce({ ok: false, reset: false });
+    renderRow({ status: "rejected", attempt_count: 3 });
+    await screen.findByText("Pat");
+    fireEvent.click(askAgain()!);
+    await waitFor(() =>
+      expect(env.toast.error).toHaveBeenCalledWith(
+        "Pat was removed from this game",
+        expect.objectContaining({ description: "To let them back, invite them." }),
+      ),
+    );
+    expect(env.toast.success).not.toHaveBeenCalled();
+    expect(askAgain()).not.toBeNull();
+  });
+
+  it("words a refusal through the catalog", async () => {
+    env.hostAllowAskAgain.mockRejectedValueOnce({ code: "42501", message: "NOT_GAME_HOST" });
+    renderRow({ status: "rejected", attempt_count: 3 });
+    await screen.findByText("Pat");
+    fireEvent.click(askAgain()!);
+    await waitFor(() =>
+      expect(env.toast.error).toHaveBeenCalledWith("Only the game's host can do that."),
+    );
+    expect(askAgain()).not.toBeNull();
+    expect((askAgain() as HTMLButtonElement).disabled).toBe(false);
+  });
+});

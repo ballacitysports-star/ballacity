@@ -34,8 +34,24 @@ export function FamilyCard() {
 
       {waiting ? <p className="mt-2 text-sm text-foreground">{waiting}</p> : null}
 
-      {roster.isLoading ? (
+      {/* "No children linked yet" is for a read that answered with none, not one still waiting or one that failed. */}
+      {roster.isPending ? (
         <p className="mt-3 text-sm text-muted-foreground">Loading…</p>
+      ) : roster.isError ? (
+        <div role="alert" className="mt-3">
+          <p className="text-sm font-semibold text-destructive">Couldn't load your children.</p>
+          <p className="mt-1 text-xs text-muted-foreground">
+            Check your connection, then try again.
+          </p>
+          <button
+            type="button"
+            onClick={() => void roster.refetch()}
+            disabled={roster.isFetching}
+            className="mt-2 inline-flex min-h-11 items-center rounded-full border border-border px-4 text-sm font-semibold hover:border-lime/40 disabled:opacity-50"
+          >
+            {roster.isFetching ? "Retrying…" : "Try again"}
+          </button>
+        </div>
       ) : children.length === 0 ? (
         <p className="mt-3 text-sm text-muted-foreground">
           No children linked yet. Add one from the Parent Center.

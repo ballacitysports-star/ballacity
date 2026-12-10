@@ -8,10 +8,11 @@
 -- 4. The host, a guardian and the service role are not counted.
 -- 5. A player the host blocked cannot move their declined request back to pending (BLOCKED_BY_HOST, the insert path's
 --    words); a player not blocked, or one who blocked the host, sends it again as before, and the insert path is as it was.
--- 6. A player who was not removed is limited by the request row only, as before.
+-- 6. A player who was not removed is not limited by the removal record. Since 20261207110000 they are limited on their
+--    own ask record (1001), so asking again at once after a Cancel waits 15 minutes (the SCOPE line was renamed).
 -- 7. The definitions are pinned.
 -- On a database without 20261204100000 the file still runs to the end: the new columns are read through pg_temp
--- helpers that answer 'no columns' or -1 when they are missing, and the key assertions fail.
+-- helpers that answer 'no columns' or -1 when they are missing, and the key assertions fail (see the README row).
 BEGIN;
 SELECT t.person('host', 35), t.person('ana', 28), t.person('bob', 29), t.person('cal', 30), t.person('dee', 31),
        t.person('eve', 32), t.person('fay', 33), t.person('kid', 16), t.person('mom', 42), t.person('blk', 26),
@@ -319,10 +320,13 @@ SELECT t.eq(pg_temp.ask('gopen', 'rbk'), 'BLOCKED_BY_HOST: you can''t join this 
   'BLOCK: removed and then blocked, she cannot send her declined request again');
 SELECT t.eq(pg_temp.state('gopen', 'rbk'), '1/earlier', 'BLOCK: and the refused resend is not counted');
 
--- ================= 6. a player who was not removed: the request row only, as before =================
+-- ================= 6. a player who was not removed: no removal record (and, since 20261207110000, their own) =================
 SELECT t.eq(pg_temp.ask('gopen', 'zed'), 'sent', 'zed (not removed) asks');
 SELECT t.eq(pg_temp.withdraw('gopen', 'zed'), 1, 'cancels');
-SELECT t.eq(pg_temp.ask('gopen', 'zed'), 'sent', 'SCOPE: and asks again at once (no removal record, no record limits)');
+-- Before 20261207110000 this line read 'SCOPE: and asks again at once (no removal record, no record limits)'; the owner
+-- decided on 2026-12-06 that every player's asks are kept per game, so it now asserts the wait.
+SELECT t.eq(pg_temp.ask('gopen', 'zed'), 'Please wait 900 seconds before resubmitting this request.',
+  'SCOPE (20261207110000): asking again at once waits 15 minutes on his own ask record, not on a removal record');
 SELECT t.eq(pg_temp.rec('gopen', 'zed'), 0, 'SCOPE: asking writes no record');
 
 -- ================= 7. the columns are read under the existing rules; nobody writes them =================

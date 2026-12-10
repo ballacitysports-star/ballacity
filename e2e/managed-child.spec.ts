@@ -1,5 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
+import { answerBackgroundServerFns } from "./helpers/background-server-fns";
 import { HAS_BACKEND, account, signInAs } from "./helpers/fixture-auth";
+import { answerParentCenterPanels } from "./helpers/parent-center-panels";
 
 /**
  * A parent adds a child who has no email or password (a "managed child"),
@@ -145,12 +147,17 @@ test.describe("managed child, end to end", () => {
       .locator('button[id^="child-tab-"]')
       .first()
       .or(page.getByText("No children yet", { exact: true }));
+    // A roster that failed to load is neither, and is never read as nothing left
+    // to delete, which would leave a child on the shared project. The waits
+    // below also end on it, so cleanup fails with a named message, not a bare
+    // timeout.
+    const rosterError = page.getByText(/couldn.t load your children/i);
     // Still inside the child's profile (a step failed mid-way)? The banner is
     // on every page there, rendered with the page itself; go back to the
     // guardian first. Wait for whichever the page shows rather than giving the
     // banner a fixed 5 s to appear, which every clean run paid twice.
     const back = page.getByRole("button", { name: /^back to /i });
-    await expect(back.or(roster).first()).toBeVisible({ timeout: 20_000 });
+    await expect(back.or(roster).or(rosterError).first()).toBeVisible({ timeout: 20_000 });
     // The roster can paint a moment before the banner while the page is still
     // in the child's identity: give the banner a short look before deciding.
     const inChild = await back
@@ -161,7 +168,13 @@ test.describe("managed child, end to end", () => {
       await back.click();
       await expect(page).toHaveURL(/\/parent/, { timeout: 30_000 });
     }
-    await expect(roster).toBeVisible({ timeout: 20_000 });
+    await expect(roster.or(rosterError).first()).toBeVisible({ timeout: 20_000 });
+    // Count only once a read has answered: cards and "No children yet" show only then. Waiting for the error to go
+    // away is not enough, because a re-read swaps the error card for "Loading…", where the count is 0 too.
+    await expect(
+      roster.first(),
+      "the Parent Center could not load the roster, so what is left on the project is unknown",
+    ).toBeVisible({ timeout: 5_000 });
     const cards = childCard(page, CHILD_FIRST);
     const leftovers = await cards.count();
     expect(
@@ -206,6 +219,23 @@ test.describe("managed child, end to end", () => {
     // the default 60 s no longer holds it. The waits inside keep their own
     // limits; this is the budget for the whole chain of them.
     test.setTimeout(120_000);
+    // Chromium opens at most 6 connections to the Vite dev server over HTTP/1.1, and each
+    // server-function call holds one while the dev server waits on the sandbox. With the child's
+    // panel open, the Parent Center has about a dozen display reads in flight, so the switch into
+    // the child queues twice: startManagedSession waits behind them, and after verifyOtp (whose
+    // SIGNED_IN re-fetches every query) the dynamic import of three dev modules the switch needs
+    // before it navigates waits again. This is likely why the switch missed the 30 s wait below
+    // in CI run 46933313499: offline, at 2-3 s per sandbox call, the same queueing fails that
+    // wait every time and answering these reads passes it every time. Above about 3.5 s per
+    // call, the switch's own 6-7 sandbox calls plus verifyOtp outlast the 30 s by themselves. The
+    // cleanup's roster missing its 20 s wait (46781275177) may be the same queueing on /parent;
+    // that one has not been reproduced.
+    // So the root layout's background calls (on every page, the child's included) and the Parent
+    // Center's display-only panel reads (on /parent only), which this spec checks none of, are
+    // answered in the browser. The roster, the add, the switch both ways, the delete, the root
+    // gate's checks and the child's own page reads stay real.
+    await answerBackgroundServerFns(page);
+    await answerParentCenterPanels(page);
     await signInAs(page, "host");
     // Start from a guardian with no test child, so the one created below is
     // the only card that can match.
