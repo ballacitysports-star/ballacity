@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { ErrorState } from "@/components/ui/error-state";
 import { ConfirmAction } from "./ConfirmAction";
 import { ReviewSignalsPanel } from "./ReviewSignalsPanel";
 import { errorCode, userErrorMessage } from "@/lib/user-error";
@@ -141,7 +142,7 @@ export function ModerationTab() {
   }>(null);
 
   const limit = 25;
-  const { data, isLoading } = useQuery({
+  const { data, isError, refetch } = useQuery({
     queryKey: ["superadmin-content", kind, query, filter, page],
     queryFn: () =>
       list({
@@ -231,66 +232,80 @@ export function ModerationTab() {
         ))}
       </div>
 
-      <div className="rounded-lg border divide-y">
-        {isLoading ? (
-          <div className="p-4 text-sm text-muted-foreground">Loading…</div>
-        ) : (data?.rows.length ?? 0) === 0 ? (
-          <div className="p-4 text-sm text-muted-foreground">Nothing here.</div>
+      {/* A failed read must not look like an empty queue: someone would take "Nothing here." at its word. */}
+      {!data ? (
+        isError ? (
+          <ErrorState
+            className="rounded-lg px-4 py-5"
+            title="Couldn't load the content list."
+            description="It's usually temporary — try again in a moment."
+            onRetry={() => void refetch()}
+          />
         ) : (
-          data!.rows.map((row: any) => {
-            const hidden =
-              data!.hideCol === "flagged"
-                ? row.flagged === true
-                : data!.hideCol
-                  ? !!row[data!.hideCol]
-                  : false;
-            return (
-              <div key={row.id} className="p-3 space-y-2">
-                <div className="flex items-start justify-between gap-3">
-                  <div className="min-w-0">
-                    <div className="text-sm truncate">{summarize(kind, row)}</div>
-                    <div className="text-[11px] text-muted-foreground font-mono truncate">
-                      {row.id} · {new Date(row.created_at).toLocaleString()}
+          <div className="rounded-lg border">
+            <div className="p-4 text-sm text-muted-foreground">Loading…</div>
+          </div>
+        )
+      ) : (
+        <div className="rounded-lg border divide-y">
+          {data.rows.length === 0 ? (
+            <div className="p-4 text-sm text-muted-foreground">Nothing here.</div>
+          ) : (
+            data.rows.map((row: any) => {
+              const hidden =
+                data.hideCol === "flagged"
+                  ? row.flagged === true
+                  : data.hideCol
+                    ? !!row[data.hideCol]
+                    : false;
+              return (
+                <div key={row.id} className="p-3 space-y-2">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="text-sm truncate">{summarize(kind, row)}</div>
+                      <div className="text-[11px] text-muted-foreground font-mono truncate">
+                        {row.id} · {new Date(row.created_at).toLocaleString()}
+                      </div>
+                    </div>
+                    <div className="flex shrink-0 gap-1">
+                      {row.moderation_status && row.moderation_status !== "approved" ? (
+                        <Badge variant="secondary">
+                          {row.moderation_status === "held" ? "Held by AI" : "Not screened"}
+                        </Badge>
+                      ) : null}
+                      {hidden ? <Badge variant="destructive">Hidden</Badge> : null}
                     </div>
                   </div>
-                  <div className="flex shrink-0 gap-1">
-                    {row.moderation_status && row.moderation_status !== "approved" ? (
-                      <Badge variant="secondary">
-                        {row.moderation_status === "held" ? "Held by AI" : "Not screened"}
-                      </Badge>
-                    ) : null}
-                    {hidden ? <Badge variant="destructive">Hidden</Badge> : null}
+                  <div className="flex flex-wrap gap-1">
+                    {actionsFor(kind, row, data.hideCol).map((a) => (
+                      <Button
+                        key={a.action}
+                        size="sm"
+                        variant={a.destructive ? "destructive" : "outline"}
+                        onClick={() =>
+                          setConfirm({
+                            title: `${a.label} — ${data.label}`,
+                            destructive: a.destructive,
+                            run: (reason) =>
+                              moderate({
+                                data: { kind, id: String(row.id), action: a.action, reason },
+                              }),
+                          })
+                        }
+                      >
+                        {a.label}
+                      </Button>
+                    ))}
                   </div>
                 </div>
-                <div className="flex flex-wrap gap-1">
-                  {actionsFor(kind, row, data!.hideCol).map((a) => (
-                    <Button
-                      key={a.action}
-                      size="sm"
-                      variant={a.destructive ? "destructive" : "outline"}
-                      onClick={() =>
-                        setConfirm({
-                          title: `${a.label} — ${data!.label}`,
-                          destructive: a.destructive,
-                          run: (reason) =>
-                            moderate({
-                              data: { kind, id: String(row.id), action: a.action, reason },
-                            }),
-                        })
-                      }
-                    >
-                      {a.label}
-                    </Button>
-                  ))}
-                </div>
-              </div>
-            );
-          })
-        )}
-      </div>
+              );
+            })
+          )}
+        </div>
+      )}
 
       <div className="flex items-center justify-between text-xs text-muted-foreground">
-        <span>{data?.total ?? 0} items</span>
+        <span>{data ? `${data.total} items` : null}</span>
         <div className="flex gap-2">
           <Button
             size="sm"

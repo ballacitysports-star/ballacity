@@ -13,6 +13,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useServerFn } from "@tanstack/react-start";
 import { toast } from "sonner";
 import { Switch } from "@/components/ui/switch";
+import { ErrorState } from "@/components/ui/error-state";
 import { superadminListSettings, superadminSetSetting } from "@/lib/superadmin.functions";
 import { errorCode, userErrorMessage } from "@/lib/user-error";
 
@@ -55,7 +56,7 @@ export function SharingFeaturesPanel() {
   const listFn = useServerFn(superadminListSettings);
   const setFn = useServerFn(superadminSetSetting);
   const [busy, setBusy] = useState<string | null>(null);
-  const { data, isLoading } = useQuery({
+  const { data, isError, refetch } = useQuery({
     queryKey: ["superadmin-settings"],
     queryFn: () => listFn(),
   });
@@ -98,8 +99,18 @@ export function SharingFeaturesPanel() {
         Master switches. A missing setting counts as off. Turning one off stops the feature
         immediately; the database enforces it. Changes are recorded in the audit log.
       </p>
-      {isLoading ? (
-        <p className="text-sm text-muted-foreground">Loading…</p>
+      {/* A missing setting counts as off, so with no answer every switch would read "Off" whatever is stored. */}
+      {!data ? (
+        isError ? (
+          <ErrorState
+            className="rounded-lg px-4 py-5"
+            title="Couldn't load the sharing switches."
+            description="It's usually temporary — try again in a moment."
+            onRetry={() => void refetch()}
+          />
+        ) : (
+          <p className="text-sm text-muted-foreground">Loading…</p>
+        )
       ) : (
         <ul className="space-y-2">
           {FEATURES.map((f) => {

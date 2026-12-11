@@ -14,6 +14,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Switch } from "@/components/ui/switch";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { ErrorState } from "@/components/ui/error-state";
 import {
   Select,
   SelectContent,
@@ -128,83 +129,96 @@ export function OpsTab() {
           <CardTitle className="text-base">Feature flags & settings</CardTitle>
         </CardHeader>
         <CardContent className="space-y-3">
-          {settings.isLoading ? (
-            <div className="text-sm text-muted-foreground">Loading…</div>
+          {/* The rows, the pointers and "Add setting" need the list. Add is an upsert on the key, so typed blind it
+              could overwrite a setting the list would have shown. */}
+          {!settings.data ? (
+            settings.isError ? (
+              <ErrorState
+                className="rounded-lg px-4 py-5"
+                title="Couldn't load the settings."
+                description="It's usually temporary — try again in a moment."
+                onRetry={() => void settings.refetch()}
+              />
+            ) : (
+              <div className="text-sm text-muted-foreground">Loading…</div>
+            )
           ) : (
-            (settings.data?.settings ?? [])
-              .filter((s: { key: string }) => !STRUCTURED_KEYS.has(s.key))
-              .map((s: any) => (
-                <SettingRow
-                  // Keyed on the value as well as the key so the row re-seeds
-                  // its draft after a refetch. Without this, editing the same
-                  // row in a structured panel leaves a stale JSON draft here
-                  // that silently overwrites those changes on Save.
-                  key={`${s.key}:${JSON.stringify(s.value)}`}
-                  setting={s}
-                  pending={save.isPending}
-                  onSave={(value, isPublic) =>
-                    save.mutate(() => setSetting({ data: { key: s.key, value, isPublic } }))
-                  }
+            <>
+              {(settings.data.settings ?? [])
+                .filter((s: { key: string }) => !STRUCTURED_KEYS.has(s.key))
+                .map((s: any) => (
+                  <SettingRow
+                    // Keyed on the value as well as the key so the row re-seeds
+                    // its draft after a refetch. Without this, editing the same
+                    // row in a structured panel leaves a stale JSON draft here
+                    // that silently overwrites those changes on Save.
+                    key={`${s.key}:${JSON.stringify(s.value)}`}
+                    setting={s}
+                    pending={save.isPending}
+                    onSave={(value, isPublic) =>
+                      save.mutate(() => setSetting({ data: { key: s.key, value, isPublic } }))
+                    }
+                  />
+                ))}
+
+              {STRUCTURED_KEYS_PRESENT(settings.data.settings ?? []).map((key) => (
+                <div
+                  key={key}
+                  className="rounded-lg border border-dashed p-3 text-xs text-muted-foreground"
+                >
+                  <span className="font-mono">{key}</span> is edited on the{" "}
+                  <span className="font-medium">{STRUCTURED_KEY_TABS[key]}</span> tab, which
+                  understands its shape. Editing it as raw JSON here would be easy to get wrong.
+                </div>
+              ))}
+
+              <div className="rounded-lg border p-3 space-y-2">
+                <div className="text-xs font-medium">Add setting</div>
+                <Input
+                  value={newKey}
+                  onChange={(e) => setNewKey(e.target.value)}
+                  placeholder="key_name"
                 />
-              ))
+                <Input
+                  value={newValue}
+                  onChange={(e) => setNewValue(e.target.value)}
+                  placeholder='value (JSON, e.g. true or "text")'
+                />
+                <Input
+                  value={newDesc}
+                  onChange={(e) => setNewDesc(e.target.value)}
+                  placeholder="description"
+                />
+                <label className="flex items-center gap-2 text-xs">
+                  <Switch checked={newPublic} onCheckedChange={setNewPublic} />
+                  Readable by the app (public)
+                </label>
+                <Button
+                  size="sm"
+                  disabled={!newKey.trim() || save.isPending}
+                  onClick={() =>
+                    save.mutate(() =>
+                      setSetting({
+                        data: {
+                          key: newKey.trim(),
+                          value: parseValue(newValue),
+                          description: newDesc.trim() || undefined,
+                          isPublic: newPublic,
+                        },
+                      }).then(() => {
+                        setNewKey("");
+                        setNewValue("");
+                        setNewDesc("");
+                        setNewPublic(false);
+                      }),
+                    )
+                  }
+                >
+                  Add
+                </Button>
+              </div>
+            </>
           )}
-
-          {STRUCTURED_KEYS_PRESENT(settings.data?.settings ?? []).map((key) => (
-            <div
-              key={key}
-              className="rounded-lg border border-dashed p-3 text-xs text-muted-foreground"
-            >
-              <span className="font-mono">{key}</span> is edited on the{" "}
-              <span className="font-medium">{STRUCTURED_KEY_TABS[key]}</span> tab, which understands
-              its shape. Editing it as raw JSON here would be easy to get wrong.
-            </div>
-          ))}
-
-          <div className="rounded-lg border p-3 space-y-2">
-            <div className="text-xs font-medium">Add setting</div>
-            <Input
-              value={newKey}
-              onChange={(e) => setNewKey(e.target.value)}
-              placeholder="key_name"
-            />
-            <Input
-              value={newValue}
-              onChange={(e) => setNewValue(e.target.value)}
-              placeholder='value (JSON, e.g. true or "text")'
-            />
-            <Input
-              value={newDesc}
-              onChange={(e) => setNewDesc(e.target.value)}
-              placeholder="description"
-            />
-            <label className="flex items-center gap-2 text-xs">
-              <Switch checked={newPublic} onCheckedChange={setNewPublic} />
-              Readable by the app (public)
-            </label>
-            <Button
-              size="sm"
-              disabled={!newKey.trim() || save.isPending}
-              onClick={() =>
-                save.mutate(() =>
-                  setSetting({
-                    data: {
-                      key: newKey.trim(),
-                      value: parseValue(newValue),
-                      description: newDesc.trim() || undefined,
-                      isPublic: newPublic,
-                    },
-                  }).then(() => {
-                    setNewKey("");
-                    setNewValue("");
-                    setNewDesc("");
-                    setNewPublic(false);
-                  }),
-                )
-              }
-            >
-              Add
-            </Button>
-          </div>
         </CardContent>
       </Card>
 
@@ -250,21 +264,36 @@ export function OpsTab() {
           <CardTitle className="text-base">Live queues</CardTitle>
         </CardHeader>
         <CardContent className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 text-xs">
-          <Queue
-            title="Join requests"
-            rows={queues.data?.joins ?? []}
-            render={(r: any) => `${r.game_id} · ${r.status}`}
-          />
-          <Queue
-            title="Position waitlist"
-            rows={queues.data?.waitlist ?? []}
-            render={(r: any) => `${r.game_id} · ${r.position} · ${r.status}`}
-          />
-          <Queue
-            title="Org member requests"
-            rows={queues.data?.orgRequests ?? []}
-            render={(r: any) => `${r.status}`}
-          />
+          {!queues.data ? (
+            queues.isError ? (
+              <ErrorState
+                className="rounded-lg px-4 py-5 sm:col-span-2 lg:col-span-3"
+                title="Couldn't load the live queues."
+                description="It's usually temporary — try again in a moment."
+                onRetry={() => void queues.refetch()}
+              />
+            ) : (
+              <div className="text-muted-foreground sm:col-span-2 lg:col-span-3">Loading…</div>
+            )
+          ) : (
+            <>
+              <Queue
+                title="Join requests"
+                rows={queues.data.joins ?? []}
+                render={(r: any) => `${r.game_id} · ${r.status}`}
+              />
+              <Queue
+                title="Position waitlist"
+                rows={queues.data.waitlist ?? []}
+                render={(r: any) => `${r.game_id} · ${r.position} · ${r.status}`}
+              />
+              <Queue
+                title="Org member requests"
+                rows={queues.data.orgRequests ?? []}
+                render={(r: any) => `${r.status}`}
+              />
+            </>
+          )}
         </CardContent>
       </Card>
 

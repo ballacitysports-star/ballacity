@@ -44,6 +44,7 @@ import { Switch } from "@/components/ui/switch";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { ErrorState } from "@/components/ui/error-state";
 import { ConfirmAction } from "./ConfirmAction";
 
 const PROVIDER_FIELDS: { key: keyof AiProviderConfig; label: string }[] = [
@@ -59,22 +60,64 @@ const PROVIDER_FIELDS: { key: keyof AiProviderConfig; label: string }[] = [
 
 const METERED_FEATURES = AI_FEATURES.filter((f) => !PLATFORM_AI_FEATURES.includes(f));
 
+const SETTINGS_KEY = ["superadmin-settings"];
+
+type SettingsList = Awaited<ReturnType<typeof superadminListSettings>>;
+
+/**
+ * The settings list with one row as useSaveSetting stored it: the new value and not public (the save sends isPublic
+ * false). The row is added when it is not there yet. The other rows, and the row's description, stay as they were.
+ */
+function withSavedValue(list: SettingsList, key: string, value: unknown): SettingsList {
+  const saved = value as SettingsList["settings"][number]["value"];
+  return {
+    ...list,
+    settings: list.settings.some((r) => r.key === key)
+      ? list.settings.map((r) => (r.key === key ? { ...r, value: saved, is_public: false } : r))
+      : [
+          ...list.settings,
+          {
+            key,
+            value: saved,
+            description: null,
+            is_public: false,
+            updated_at: new Date().toISOString(),
+          },
+        ],
+  };
+}
+
 export function AiControlsPanel() {
   const listFn = useServerFn(superadminListSettings);
-  const { data, isLoading } = useQuery({
-    queryKey: ["superadmin-settings"],
+  const { data, isError, refetch } = useQuery({
+    queryKey: SETTINGS_KEY,
     queryFn: () => listFn(),
   });
 
+  // With no answer from the settings read there is no config: every card below saves a whole row, so one seeded from
+  // the built-in defaults would overwrite the real AI settings, and could switch a halted AI back on.
   const config = useMemo(() => {
+    if (!data) return null;
     const byKey: Record<string, unknown> = {};
-    for (const r of (data?.settings ?? []) as { key: string; value: unknown }[]) {
+    for (const r of (data.settings ?? []) as { key: string; value: unknown }[]) {
       byKey[r.key] = r.value;
     }
     return parseAiConfig(byKey);
   }, [data]);
 
-  if (isLoading) return <div className="text-sm text-muted-foreground">Loading…</div>;
+  // No card renders until the read answers, the kill switch included. Halt and Resume also save the whole
+  // ai_features row, so from an unknown row they would have to guess every feature switch and cohort.
+  if (!config)
+    return isError ? (
+      <ErrorState
+        className="rounded-lg px-4 py-5"
+        title="Couldn't load the AI settings."
+        description="It's usually temporary — try again in a moment."
+        onRetry={() => void refetch()}
+      />
+    ) : (
+      <div className="text-sm text-muted-foreground">Loading…</div>
+    );
 
   // Each editor is keyed on its saved value so its draft re-seeds after a save
   // or a change made elsewhere, instead of a stale draft overwriting it.
@@ -96,8 +139,14 @@ function useSaveSetting() {
   return useMutation({
     mutationFn: (v: { key: string; value: unknown; reason: string }) =>
       setFn({ data: { key: v.key, value: v.value, isPublic: false, reason: v.reason } }),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["superadmin-settings"] });
+    onSuccess: (_res, v) => {
+      // The saved value goes into the cached list before the fresh read. If that read fails, the panel shows what was
+      // saved, not the row from before the save, so the next save starts from it: a halt is not quietly undone by the
+      // next switch flipped.
+      qc.setQueryData<SettingsList>(SETTINGS_KEY, (old) =>
+        old ? withSavedValue(old, v.key, v.value) : old,
+      );
+      qc.invalidateQueries({ queryKey: SETTINGS_KEY });
       qc.invalidateQueries({ queryKey: ["superadmin-audit"] });
     },
     onError: (e: unknown) => {

@@ -5,6 +5,7 @@ import { superadminAuditLog } from "@/lib/superadmin.functions";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
+import { ErrorState } from "@/components/ui/error-state";
 
 export function AuditTab() {
   const load = useServerFn(superadminAuditLog);
@@ -14,7 +15,7 @@ export function AuditTab() {
   const [open, setOpen] = useState<string | null>(null);
 
   const limit = 50;
-  const { data, isLoading } = useQuery({
+  const { data, isError, refetch } = useQuery({
     queryKey: ["superadmin-audit", query, page],
     queryFn: () => load({ data: { search: query || undefined, limit, offset: page * limit } }),
   });
@@ -39,41 +40,58 @@ export function AuditTab() {
         </Button>
       </form>
 
-      <div className="rounded-lg border divide-y">
-        {isLoading ? (
-          <div className="p-4 text-sm text-muted-foreground">Loading…</div>
-        ) : (data?.rows.length ?? 0) === 0 ? (
-          <div className="p-4 text-sm text-muted-foreground">No entries.</div>
+      {!data ? (
+        isError ? (
+          <ErrorState
+            className="rounded-lg px-4 py-5"
+            title="Couldn't load the audit log."
+            description="It's usually temporary — try again in a moment."
+            onRetry={() => void refetch()}
+          />
         ) : (
-          data!.rows.map((r: any) => (
-            <div key={r.id} className="p-3 space-y-1">
-              <button
-                className="w-full text-left flex items-start justify-between gap-3"
-                onClick={() => setOpen(open === r.id ? null : r.id)}
-              >
-                <div className="min-w-0">
-                  <div className="text-sm font-mono truncate">{r.action}</div>
-                  <div className="text-[11px] text-muted-foreground truncate">
-                    {r.target_type ?? "—"} · {r.target_id ?? "—"}
-                    {r.reason ? ` · ${r.reason}` : ""}
+          <div className="rounded-lg border">
+            <div className="p-4 text-sm text-muted-foreground">Loading…</div>
+          </div>
+        )
+      ) : (
+        <div className="rounded-lg border divide-y">
+          {data.rows.length === 0 ? (
+            <div className="p-4 text-sm text-muted-foreground">No entries.</div>
+          ) : (
+            data.rows.map((r: any) => (
+              <div key={r.id} className="p-3 space-y-1">
+                <button
+                  className="w-full text-left flex items-start justify-between gap-3"
+                  onClick={() => setOpen(open === r.id ? null : r.id)}
+                >
+                  <div className="min-w-0">
+                    <div className="text-sm font-mono truncate">{r.action}</div>
+                    <div className="text-[11px] text-muted-foreground truncate">
+                      {r.target_type ?? "—"} · {r.target_id ?? "—"}
+                      {r.reason ? ` · ${r.reason}` : ""}
+                    </div>
                   </div>
-                </div>
-                <div className="shrink-0 text-right">
-                  <Badge variant="secondary">{new Date(r.created_at).toLocaleString()}</Badge>
-                </div>
-              </button>
-              {open === r.id ? (
-                <pre className="text-[11px] bg-muted rounded p-2 overflow-x-auto">
-                  {JSON.stringify({ before: r.before, after: r.after, actor: r.actor_id }, null, 2)}
-                </pre>
-              ) : null}
-            </div>
-          ))
-        )}
-      </div>
+                  <div className="shrink-0 text-right">
+                    <Badge variant="secondary">{new Date(r.created_at).toLocaleString()}</Badge>
+                  </div>
+                </button>
+                {open === r.id ? (
+                  <pre className="text-[11px] bg-muted rounded p-2 overflow-x-auto">
+                    {JSON.stringify(
+                      { before: r.before, after: r.after, actor: r.actor_id },
+                      null,
+                      2,
+                    )}
+                  </pre>
+                ) : null}
+              </div>
+            ))
+          )}
+        </div>
+      )}
 
       <div className="flex items-center justify-between text-xs text-muted-foreground">
-        <span>{data?.total ?? 0} entries</span>
+        <span>{data ? `${data.total} entries` : null}</span>
         <div className="flex gap-2">
           <Button
             size="sm"

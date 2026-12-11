@@ -5,6 +5,7 @@ import { toast } from "sonner";
 import { errorCode, userErrorMessage } from "@/lib/user-error";
 import { Switch } from "@/components/ui/switch";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { ErrorState } from "@/components/ui/error-state";
 import { superadminListSettings, superadminSetSetting } from "@/lib/superadmin.functions";
 import {
   HOME_AVAILABILITY_SETTING_KEY,
@@ -21,7 +22,7 @@ export function HomeAvailabilityPanel() {
   const listFn = useServerFn(superadminListSettings);
   const setFn = useServerFn(superadminSetSetting);
   const [busy, setBusy] = useState(false);
-  const { data, isLoading } = useQuery({
+  const { data, isError, refetch } = useQuery({
     queryKey: ["superadmin-settings"],
     queryFn: () => listFn(),
   });
@@ -61,20 +62,33 @@ export function HomeAvailabilityPanel() {
       <CardHeader>
         <CardTitle className="text-base">Availability-first Home</CardTitle>
       </CardHeader>
-      <CardContent>
+      <CardContent className="space-y-3">
         <div className="flex items-start justify-between gap-3">
           <p className="text-xs text-muted-foreground">
             The &ldquo;I&rsquo;m available&rdquo; card and the Find players, Find games, My games
             and Invitations shortcuts at the top of Home. On unless switched off here; the feed
             below never changes. Members see the change at their next load.
           </p>
-          <Switch
-            checked={on}
-            disabled={isLoading || busy}
-            onCheckedChange={(v) => void toggle(v)}
-            aria-label="Availability-first Home"
-          />
+          {/* A missing row reads as on, so with no answer the switch would show a guess. */}
+          {data ? (
+            <Switch
+              checked={on}
+              disabled={busy}
+              onCheckedChange={(v) => void toggle(v)}
+              aria-label="Availability-first Home"
+            />
+          ) : null}
         </div>
+        {data ? null : isError ? (
+          <ErrorState
+            className="rounded-lg px-4 py-5"
+            title="Couldn't load this setting."
+            description="It's usually temporary — try again in a moment."
+            onRetry={() => void refetch()}
+          />
+        ) : (
+          <div className="text-sm text-muted-foreground">Loading…</div>
+        )}
       </CardContent>
     </Card>
   );

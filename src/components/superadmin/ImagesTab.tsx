@@ -19,6 +19,7 @@ import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { Textarea } from "@/components/ui/textarea";
 import { Checkbox } from "@/components/ui/checkbox";
+import { ErrorState } from "@/components/ui/error-state";
 import {
   Dialog,
   DialogContent,
@@ -69,7 +70,7 @@ export function ImagesTab() {
   const [reason, setReason] = useState("");
   const [suspendOwner, setSuspendOwner] = useState(false);
 
-  const { data, isLoading } = useQuery({
+  const { data, isError, refetch } = useQuery({
     queryKey: ["sa-images", status, buckets, search, page],
     queryFn: () =>
       list({
@@ -174,10 +175,20 @@ export function ImagesTab() {
         ))}
       </div>
 
-      <p className="text-xs text-muted-foreground">
-        {isLoading ? "Loading uploads…" : `${total} image${total === 1 ? "" : "s"}`}
-        {buckets.length === 0 ? " · all image buckets" : ""}
-      </p>
+      {/* A failed read must not read as "0 images" and "Nothing to review here." */}
+      {!data && isError ? (
+        <ErrorState
+          className="rounded-lg px-4 py-5"
+          title="Couldn't load uploads."
+          description="It's usually temporary — try again in a moment."
+          onRetry={() => void refetch()}
+        />
+      ) : (
+        <p className="text-xs text-muted-foreground">
+          {!data ? "Loading uploads…" : `${total} image${total === 1 ? "" : "s"}`}
+          {buckets.length === 0 ? " · all image buckets" : ""}
+        </p>
+      )}
 
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
         {images.map((img) => (
@@ -286,7 +297,7 @@ export function ImagesTab() {
         ))}
       </div>
 
-      {!isLoading && images.length === 0 ? (
+      {data && images.length === 0 ? (
         <p className="rounded-lg border border-dashed border-border p-6 text-center text-sm text-muted-foreground">
           Nothing to review here.
         </p>
