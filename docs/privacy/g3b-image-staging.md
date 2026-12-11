@@ -98,8 +98,9 @@ bucket is unused. The exposure window closes only when all three later steps are
 
 Recommended before the migration is merged: it rests on hosted Storage behaviour the local suite can only model. On the
 staging project, with real HTTP requests as a test member, and recording the HTTP status and body of each refusal
-(older Storage versions replace a custom 42501 message with a generic one, so the app treats any 403 on an image upload
-as possibly the closed switch):
+(older Storage versions replace a custom 42501 message with a generic one, so the app must not rely on the message
+text: the staging client never writes to the image buckets itself, and an old client refused by the closed switch shows
+its generic upload error):
 
 - a staged upload (`upsert: false`) succeeds; downloading it, listing the folder and `createSignedUrl` on it are all
   refused for the member; an upload with `upsert: true`, a signed-upload-URL overwrite and a delete are refused;
