@@ -31,10 +31,13 @@ import { parseScheduledJobs, type ScheduledJobsResult } from "@/lib/scheduled-jo
 export const superadminCheck = createServerFn({ method: "GET" })
   .middleware([requireSupabaseAuth])
   .handler(async ({ context }) => {
-    const { data } = await context.supabase.rpc("is_superadmin", {
+    const { data, error } = await context.supabase.rpc("is_superadmin", {
       _user_id: context.userId,
     });
-    return { isSuperadmin: !!data, userId: context.userId };
+    // A failed read is not a "no". Throwing lets /superadmin retry and then offer "Try again", instead of sending a
+    // superadmin home as if they were a member. Only an explicit true grants access.
+    if (error) throw new Error(error.message);
+    return { isSuperadmin: data === true, userId: context.userId };
   });
 
 export const superadminOverview = createServerFn({ method: "GET" })

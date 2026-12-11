@@ -7,13 +7,19 @@
  * family clip is never on the highlights feed, a profile or visible to other members.
  */
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
 import { useServerFn } from "@tanstack/react-start";
 import { Lock, Upload } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { useMyChildren } from "@/lib/child-safety";
 import { getFamilyPostsEnabled } from "@/lib/reels.functions";
 
@@ -32,16 +38,25 @@ export function GuardianVideoUploadDialog({
     queryFn: () => fetchEnabled(),
     staleTime: 60_000,
   });
-  const { children } = useMyChildren();
-  const eligible = children.filter((c) => c.cohort === "child_under_13" || c.cohort === "teen_13_15");
+  const { children, isError: rosterFailed } = useMyChildren();
+  const eligible = children.filter(
+    (c) => c.cohort === "child_under_13" || c.cohort === "teen_13_15",
+  );
   const [open, setOpen] = useState(false);
   const [picked, setPicked] = useState<string | null>(childUserId ?? null);
+  // While the roster read is failing, the list here may be an earlier one, and the Parent Center shows its error card
+  // instead of the children: no upload for a child is offered from it either. An open dialog closes, so it does not
+  // pop open again by itself once the roster loads.
+  useEffect(() => {
+    if (rosterFailed) setOpen(false);
+  }, [rosterFailed]);
 
-  if (data?.enabled !== true || eligible.length === 0) return null;
+  if (rosterFailed || data?.enabled !== true || eligible.length === 0) return null;
 
   const selected =
-    eligible.find((c) => c.childUserId === (picked ?? (eligible.length === 1 ? eligible[0].childUserId : ""))) ??
-    null;
+    eligible.find(
+      (c) => c.childUserId === (picked ?? (eligible.length === 1 ? eligible[0].childUserId : "")),
+    ) ?? null;
   const aiOff = selected ? !selected.controls.aiAnalysis : false;
 
   function go() {
@@ -55,9 +70,17 @@ export function GuardianVideoUploadDialog({
 
   return (
     <>
-      <Button type="button" size="sm" variant="outline" className={className} onClick={() => setOpen(true)}>
+      <Button
+        type="button"
+        size="sm"
+        variant="outline"
+        className={className}
+        onClick={() => setOpen(true)}
+      >
         <Upload className="mr-1.5 h-3.5 w-3.5" aria-hidden />
-        {childUserId && selected ? `Upload a clip for ${selected.displayName}` : "Upload a clip for your child"}
+        {childUserId && selected
+          ? `Upload a clip for ${selected.displayName}`
+          : "Upload a clip for your child"}
       </Button>
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent>
@@ -75,7 +98,9 @@ export function GuardianVideoUploadDialog({
                 <label
                   key={c.childUserId}
                   className={`flex cursor-pointer items-center gap-2 rounded-lg border px-3 py-2 text-sm ${
-                    selected?.childUserId === c.childUserId ? "border-primary bg-primary/10" : "border-border"
+                    selected?.childUserId === c.childUserId
+                      ? "border-primary bg-primary/10"
+                      : "border-border"
                   }`}
                 >
                   <input
@@ -94,16 +119,26 @@ export function GuardianVideoUploadDialog({
           <div className="flex items-start gap-2 rounded-xl border border-border bg-surface p-3 text-xs">
             <Lock className="mt-0.5 h-4 w-4 shrink-0 text-primary" aria-hidden />
             <ul className="space-y-1 text-muted-foreground">
-              <li>Private to you and your child. It never appears on the highlights feed, a profile or to other members.</li>
-              <li>You can later allow a private link or one team to watch it, if you turn those on for your child.</li>
+              <li>
+                Private to you and your child. It never appears on the highlights feed, a profile or
+                to other members.
+              </li>
+              <li>
+                You can later allow a private link or one team to watch it, if you turn those on for
+                your child.
+              </li>
               <li>We remove location, device and date info from the file before it is uploaded.</li>
-              <li>The AI analyses the clip. That uses your child&apos;s &ldquo;AI video analysis&rdquo; setting.</li>
+              <li>
+                The AI analyses the clip. That uses your child&apos;s &ldquo;AI video
+                analysis&rdquo; setting.
+              </li>
             </ul>
           </div>
 
           {aiOff && (
             <p className="text-xs font-semibold text-amber-300">
-              Turn on &ldquo;AI video analysis&rdquo; for {selected?.displayName} in the Parent Center first.
+              Turn on &ldquo;AI video analysis&rdquo; for {selected?.displayName} in the Parent
+              Center first.
             </p>
           )}
 

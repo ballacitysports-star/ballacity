@@ -1,7 +1,8 @@
 import { openAlertsAndTap } from "./helpers/invite-alerts";
 import { test, expect, type Page, type Route } from "@playwright/test";
 import { stubRiskAcknowledged } from "./helpers/risk-ack";
-import { answerPayEntryChecks } from "./helpers/pay-fixtures";
+import { PAY_FIXTURE_HOST_ID, servePayEntryReads } from "./helpers/pay-fixtures";
+import { answerBackgroundServerFns } from "./helpers/background-server-fns";
 import { answerSessionChecks } from "./helpers/signed-in";
 
 /**
@@ -27,7 +28,8 @@ test.skip(
 );
 
 const GAME_ID = "g2";
-const FAKE_HOST_ID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+// The fixture game's host, so the served game, the invite and the mocked settings agree on the host.
+const FAKE_HOST_ID = PAY_FIXTURE_HOST_ID;
 const METHOD_ID = "77777777-8888-9999-aaaa-bbbbbbbbbbbb";
 const SUB_ID = "99999999-aaaa-bbbb-cccc-dddddddddddd";
 const ENTRY_FEE = 15;
@@ -176,8 +178,17 @@ test("invite → Pay & join → host-verified → Confirmed on game page (invite
     },
   );
 
-  // Guardian and removal reads: a slow sandbox read passed the pay page's client deadline (PR #501, run 46971321660).
-  await answerPayEntryChecks(page);
+  // g2 is not a sample game (src/lib/sample-data.ts ships none): the game and pay pages read it
+  // from hosted_games, and the pay page shows "Loading payment options…" until the viewer's
+  // roster read has answered too. Serve both (the viewer is on no roster), hosted by
+  // FAKE_HOST_ID, with the guardian and removal reads: a slow sandbox read passed the pay
+  // page's client deadline (PR #501, run 46971321660). See helpers/pay-fixtures.ts. Page
+  // routes outlive page.goto, so the game page the spec opens again at the end is served too.
+  await servePayEntryReads(page, GAME_ID);
+  // The Inbox's and the game page's background server functions: unanswered, each holds one of
+  // the browser's connections to the dev server, and the route chunks of the alert tap (the game
+  // page) and the Pay Host tap (/pay) wait behind them (run 47692564763).
+  await answerBackgroundServerFns(page);
 
   // Not a spec about "Before you join": the viewer has acknowledged it, so the pay page (which asks it
   // before any payment option, docs/paid-path-gates.md section 7) goes straight to the options.

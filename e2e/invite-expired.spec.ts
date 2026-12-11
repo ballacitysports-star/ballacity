@@ -2,6 +2,9 @@ import { openAlertsAndTap } from "./helpers/invite-alerts";
 import { expectOnDiscovery } from "./helpers/invite-discovery";
 import { test, expect, type Page } from "@playwright/test";
 import { answerSessionChecks } from "./helpers/signed-in";
+import { serveFixtureGame } from "./helpers/pay-fixtures";
+import { answerEmptyRosters, inviteG1GameRow } from "./helpers/invite-fixtures";
+import { answerBackgroundServerFns } from "./helpers/background-server-fns";
 
 /**
  * E2E: an expired invite deep-link (`invite=1&from=<hostId>&exp=<past-ms>`)
@@ -56,6 +59,17 @@ test("expired invite → renders Invite expired banner, CTA routes to /discover 
 
   const ctx = await browser.newContext();
   const page = await ctx.newPage();
+  // g1 is not a sample game (src/lib/sample-data.ts ships none): the page reads it from
+  // hosted_games and draws no invite banner, expired or not, until that read answers. Serve it
+  // as global-setup seeds it, hosted by FAKE_HOST_ID, the host the invite names, with the viewer
+  // on no roster, as global-setup leaves them (a viewer counted as joined sees no invite banner).
+  await serveFixtureGame(page, inviteG1GameRow(FAKE_HOST_ID));
+  await answerEmptyRosters(page);
+  // The Inbox's and the game page's background server functions: unanswered, each holds one of
+  // the browser's connections to the dev server, and the route chunks of the alert tap (the game
+  // page) and the "Browse open games" tap (/feed) wait behind them, as the Pay Host tap's did
+  // (run 47692564763).
+  await answerBackgroundServerFns(page);
   await restoreSession(page);
 
   // Seed the expired invite notification.

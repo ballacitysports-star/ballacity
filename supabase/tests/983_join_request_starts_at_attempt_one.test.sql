@@ -6,12 +6,13 @@
 --    expects.
 -- 3. The player's other ways to set the count are as before: an update of their own row changes nothing or is refused,
 --    except the resend, where the resend trigger writes the count; an upsert is an insert or a resend.
--- 4. A deleted request still starts over, now always at 1 (OPEN, owner decisions; not closed by this migration): with
---    the app alone a player can resend twice, tap Cancel (a pending request's delete) and ask again with the full
---    budget, so the cap of 3 never binds; through the API a player can delete a declined request, even one at the cap
---    or inside its cooldown, and ask again at once, and the host's decline goes with the deleted row. The register's
---    alternative (no deleting a declined request) is not taken. A removed player's new request is still counted on the
---    removal record.
+-- 4. A deleted request no longer starts over: CLOSED by 20261207110000 (owner decision 2026-12-06, "Per player per
+--    game"; this section's lines were OPEN until then and were renamed CLOSED when their meaning changed). After a
+--    player resends twice and taps Cancel (a pending request's delete), the next ask is refused with the cap's sentence;
+--    a declined request deleted through the API, at the cap or inside its cooldown, leaves the count and the host's
+--    decline on the player's ask record, so the next ask waits or is refused. Deleting a declined request is still
+--    allowed (the register's alternative is not taken). A removed player's new request is still counted on the
+--    removal record. 1001 covers the record itself.
 -- 5. The host, a guardian, an accepted invitation, other SECURITY DEFINER code, the service role and the table owner
 --    work as before; the last four keep a count they set on purpose. Anonymous visitors still write nothing.
 -- 6. The definitions are pinned.
@@ -19,8 +20,10 @@
 --    copies with the column, the two definitions it relies on, their triggers, the trigger order, row level security or
 --    the write rules changed.
 -- On a database without 20261206110000 the file still runs to the end (every write goes through a helper that answers
--- the error's text), and 26 of its 101 assertions fail, among them the FORCED, BUDGET, YOUTH, REMOVED and PINNED
--- ones.
+-- the error's text), and 26 of its 101 assertions failed, among them the FORCED, BUDGET, YOUTH, REMOVED and PINNED
+-- ones (measured before 20261207110000). With 20261207110000 the section 4 lines and the BEFORE INSERT list read
+-- CLOSED. Measured on a replay with both rollbacks applied (20261207110000's, then 20261206110000's): 33 of the 101
+-- fail; with only 20261207110000's rollback applied, 9 fail (the CLOSED lines, the FORCED ask number and the list).
 BEGIN;
 SELECT t.person('host', 35), t.person('ana', 28), t.person('bob', 29), t.person('cal', 30), t.person('dee', 31),
        t.person('eve', 32), t.person('fay', 33), t.person('gus', 34), t.person('hal', 27), t.person('ivy', 26),
@@ -231,7 +234,18 @@ SELECT t.ok(pg_temp.player_runs('gus', $q$INSERT INTO public.join_requests (game
   'UPSERT: an upsert that sets the count on his pending request is refused by the update rule, as before');
 SELECT t.eq(pg_temp.att('gappr', 'gus'), 'pending/2', 'UPSERT: the count stays 2');
 
--- ================= 4. delete and ask again: still allowed, now always at 1 (OPEN, owner decisions) =================
+-- ================= 4. delete and ask again: CLOSED by 20261207110000 (the count outlives the row) =================
+-- These lines read OPEN (owner decision) before 20261207110000; the owner decided on 2026-12-06 that the count is kept
+-- per player and game, so each now asserts the refusal and is tagged CLOSED.
+-- Move the player's ask record (20261207110000) back past its 15-minute cooldown; nothing without it.
+CREATE FUNCTION pg_temp.past_asks(game text, who text) RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+  IF to_regclass('private_sec.join_request_asks') IS NOT NULL THEN
+    EXECUTE 'UPDATE private_sec.join_request_asks SET last_ask_at = now() - interval ''1 hour'',
+                    last_declined_at = now() - interval ''1 hour'' WHERE game_id = $1 AND player_id = $2'
+      USING game, t.id(who);
+  END IF;
+END $$;
 -- Through the app alone: createJoinRequest's insert, its status-only resend, and cancelMyJoinRequest's delete of a
 -- pending request (the Cancel on the game page, the profile list and LeaveFlowButton).
 SELECT t.eq(pg_temp.send_default('gappr', 'nia'), 'sent', 'nia asks, as the app does');
@@ -240,11 +254,12 @@ SELECT t.eq(pg_temp.two_resends('gappr', 'nia'), 'pending/3',
 SELECT t.eq(pg_temp.player_changed('nia', $q$DELETE FROM public.join_requests
                                              WHERE game_id = 'gappr' AND player_id = t.id('nia') AND status = 'pending'$q$), 1,
   'CANCEL: she taps Cancel, which deletes her pending request, as the app allows');
-SELECT t.eq(pg_temp.send_default('gappr', 'nia'), 'sent', 'OPEN (owner decision): she asks again at once, through the app');
-SELECT t.eq(pg_temp.att('gappr', 'nia'), 'pending/1',
-  'OPEN (owner decision): the new request starts over at 1, so with the app alone the cap of 3 never binds');
-SELECT t.eq(pg_temp.budget('gappr', 'nia'), 2,
-  'OPEN (owner decision): with two resends again: six asks have reached the host, past the cap of 3, and she can repeat it');
+SELECT t.eq(pg_temp.send_default('gappr', 'nia'), 'You have reached the maximum of 3 resubmit attempts for this game.',
+  'CLOSED (20261207110000): asking again through the app after Cancel is refused with the cap''s sentence');
+SELECT t.eq(pg_temp.att('gappr', 'nia'), 'none',
+  'CLOSED (20261207110000): no new request starts over, so with the app alone the cap of 3 binds');
+SELECT t.eq(pg_temp.budget('gappr', 'nia'), 0,
+  'CLOSED (20261207110000): no resends either: three asks reached the host, not six, and she cannot repeat it');
 -- Through the API: a declined request deleted inside its cooldown.
 SELECT t.eq(pg_temp.send('gappr', 'hal', 0), 'sent', 'hal asks');
 SELECT t.as_user(t.id('host'));
@@ -255,20 +270,23 @@ SELECT t.ok(pg_temp.resend('gappr', 'hal') LIKE 'Please wait % before resubmitti
   'COOLDOWN: his resend straight after is refused by the cooldown, as before');
 SELECT t.eq(pg_temp.player_changed('hal', $q$DELETE FROM public.join_requests WHERE game_id = 'gappr' AND player_id = t.id('hal')$q$), 1,
   'DELETE: he may delete his declined request through the API, as before (the register''s alternative is not taken)');
-SELECT t.eq(pg_temp.send('gappr', 'hal', -3), 'sent',
-  'OPEN (owner decision): and send a new one at once, inside the cooldown of the decline he deleted');
-SELECT t.eq(pg_temp.att('gappr', 'hal'), 'pending/1', 'FORCED: the new request starts at 1, not at the -3 he sent');
+SELECT t.eq(pg_temp.send('gappr', 'hal', -3), 'Please wait 900 seconds before resubmitting this request.',
+  'CLOSED (20261207110000): a new one at once, inside the cooldown of the decline he deleted, is refused');
+SELECT pg_temp.past_asks('gappr', 'hal');
+SELECT t.eq(pg_temp.send('gappr', 'hal', -3) || ' ' || pg_temp.att('gappr', 'hal'), 'sent pending/2',
+  'FORCED: after the cooldown the new request starts at his ask number (2, since 20261207110000; 1 before), not at the -3 he sent');
 SELECT t.eq((SELECT count(*)::int FROM public.join_requests
               WHERE game_id = 'gappr' AND player_id = t.id('hal')
                 AND (last_rejected_at IS NOT NULL OR reviewer_notes IS NOT NULL OR status = 'rejected')), 0,
-  'OPEN (owner decision): no cooldown is left, and the host''s decline (last_rejected_at, the note) went with the deleted row');
+  'CLOSED (20261207110000): the row''s decline (last_rejected_at, the note) went with the deleted row, but his ask record kept it (he waited)');
 -- Through the API: a declined request at the cap. ana's (section 2) is declined at attempt 3.
 SELECT t.eq(pg_temp.player_changed('ana', $q$DELETE FROM public.join_requests WHERE game_id = 'gappr' AND player_id = t.id('ana')$q$), 1,
   'DELETE: ana deletes her declined request, which reached the cap');
-SELECT t.eq(pg_temp.send_default('gappr', 'ana'), 'sent', 'OPEN (owner decision): she asks again');
-SELECT t.eq(pg_temp.att('gappr', 'ana'), 'pending/1', 'OPEN (owner decision): the new request starts over at 1');
-SELECT t.eq(pg_temp.budget('gappr', 'ana'), 2,
-  'OPEN (owner decision): with the full budget again: the cap of 3 limits one request, not a player');
+SELECT t.eq(pg_temp.send_default('gappr', 'ana'), 'You have reached the maximum of 3 resubmit attempts for this game.',
+  'CLOSED (20261207110000): asking again is refused with the cap''s sentence');
+SELECT t.eq(pg_temp.att('gappr', 'ana'), 'none', 'CLOSED (20261207110000): no new request starts over');
+SELECT t.eq(pg_temp.budget('gappr', 'ana'), 0,
+  'CLOSED (20261207110000): and no budget comes back: the cap of 3 limits the player, not one request');
 -- A removed player: the removal record still counts the ask (20261204100000, unchanged).
 CREATE FUNCTION pg_temp.remove(game text, who text) RETURNS jsonb LANGUAGE plpgsql AS $$
 DECLARE r jsonb;
@@ -365,8 +383,9 @@ SELECT t.eq((SELECT string_agg(t.tgname, ',' ORDER BY t.tgname) FROM pg_trigger 
               WHERE t.tgrelid = 'public.join_requests'::regclass AND NOT t.tgisinternal
                 AND (t.tgtype & 2) = 2 AND (t.tgtype & 4) = 4),
   'enforce_child_game_participation_requests,enforce_host_block_requests,trg_guard_join_request_guardian_stamp,'
-  || 'trg_validate_join_request_ins,zz_join_request_starts_at_attempt_one',
-  'PINNED: the BEFORE INSERT triggers in firing order: it fires last, so nothing after it changes the count');
+  || 'trg_validate_join_request_ins,zz_join_request_starts_at_attempt_one,zzz_join_request_attempt_from_asks',
+  'PINNED (changed by 20261207110000): the BEFORE INSERT triggers in firing order: it fires after the others, and only '
+  || 'zzz_join_request_attempt_from_asks after it, which sets a counted ask''s number from the player''s ask record');
 SELECT t.eq((SELECT md5(pg_get_functiondef('public.enforce_join_request_resubmit_rules()'::regprocedure))),
   'fdb952aee7902dcfc719ff3728914839', 'PINNED: the resend''s count and cap, which this relies on, are unchanged');
 SELECT t.eq((SELECT md5(pg_get_functiondef('public.validate_join_request()'::regprocedure))),
@@ -387,6 +406,10 @@ SELECT t.eq((SELECT format_type(a.atttypid, a.atttypmod) || ':' || a.attnotnull:
 -- rolled back to the savepoint; applied as one transaction (its APPLY note) a refusal changes nothing. Without the
 -- guard every changed copy below would apply, except the second run and the half apply (CREATE FUNCTION would fail on
 -- the existing function), so a refusal there is the guard's.
+-- 20261207110000 adds a BEFORE INSERT trigger named after this migration's, which this migration's guard refuses (it
+-- could change the count again; it does, on purpose). Main's state before this migration had no such trigger, so it is
+-- dropped here for the rest of the file (it is the last section, and the file rolls back).
+DROP TRIGGER IF EXISTS zzz_join_request_attempt_from_asks ON public.join_requests;
 -- This migration's function and trigger, as md5s: 'function/trigger/enabled', or 'none'.
 CREATE FUNCTION pg_temp.ours() RETURNS text LANGUAGE sql AS $$
   SELECT coalesce((SELECT md5(pg_get_functiondef(p.oid)) FROM pg_proc p

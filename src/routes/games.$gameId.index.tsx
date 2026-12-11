@@ -43,6 +43,7 @@ import { ReportDialog } from "@/components/ReportDialog";
 import { RiskAcknowledgmentDialog } from "@/components/safety/RiskAcknowledgmentDialog";
 import { JoinGameDialog } from "@/components/game-detail/JoinGameDialog";
 import { isFreeInstantJoin, joinTapRoute, recordAckThenJoin } from "@/lib/join-dialog";
+import { JOIN_REQUEST_OWN_TEXT } from "@/lib/join-request-text";
 import { needsRiskAcknowledgment, RISK_ACKNOWLEDGMENT } from "@/lib/safety";
 import { recordSafetyAck, useSafetyAck } from "@/lib/safety-acks";
 import { planRiskAckTap, riskAckReadFrom, settleRiskAckTap } from "@/lib/risk-ack-tap";
@@ -203,6 +204,7 @@ import type { RosterEntry } from "@/components/game-detail/game-roster-entry";
 import { EditGameModal } from "@/components/game-detail/EditGameModal";
 import { RosterPlayerRow } from "@/components/game-detail/RosterPlayerRow";
 import { HostRequestRow, HostPendingChip } from "@/components/game-detail/HostRequestRows";
+import { AskLimitedPlayersSection } from "@/components/game-detail/AskLimitedPlayersSection";
 import { GameLocationCard } from "@/components/game-detail/GameInfoSections";
 import { GamePaymentTerms } from "@/components/game-detail/GameInfoSections";
 import { GameHostSection } from "@/components/game-detail/GameHostSection";
@@ -316,13 +318,6 @@ export const Route = createFileRoute("/games/$gameId/")({
  * preview; everything else, including the join and pay actions, is the
  * signed-in page below.
  */
-/**
- * createJoinRequest's own sentences (signed out, resubmit cap, cooldown) and the resubmit trigger's: ours, so they
- * show as they are.
- */
-const JOIN_REQUEST_OWN_TEXT =
-  /^(?:Sign in to request a spot\.|You(?:'ve| have) reached the maximum of \d+ resubmit attempts for this game\.(?: Message the host instead\.)?|Please wait [\w ]{1,40} before resubmitting this request\.)$/;
-
 /** What a failed request to join (to the host, or to a parent) reads as: never the raw database text (WP 4.0). */
 function joinRequestErrorMessage(e: unknown, game: { allowWaitlist?: boolean | null }): string {
   const text = errorText(e) ?? "";
@@ -2923,6 +2918,12 @@ function GameDetail() {
               No pickup requests yet. You'll see them here as players request a spot.
             </div>
           ) : null}
+
+          {/* Players at the ask limit with no request row (a cancelled third ask): the host can let them ask again. */}
+          <AskLimitedPlayersSection
+            gameId={game.id}
+            requestsKey={hostRequests.map((r) => `${r.id}:${r.status}`).join(",")}
+          />
 
           {/* Roster (host view) */}
           <div>

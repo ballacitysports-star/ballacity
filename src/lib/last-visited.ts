@@ -7,10 +7,18 @@ import { sanitizeNextPath } from "@/lib/safe-next-path";
 
 export const LAST_VISITED_KEY = "openrun:last-visited";
 
-const SKIP_EXACT = new Set(["/", "/auth", "/reset-password"]);
+// The staff consoles (/superadmin, /admin and every /admin/* page) are never remembered. A member who opens one is
+// sent home ("/"), and the home page restores the last-visited page: had the console been remembered, that would be
+// the console again, which sends them home again, in a loop that never ends. /staff is skipped for the same reason:
+// it forwards staff straight into their console, so restoring it would restart the loop for an account whose staff
+// access was just withdrawn. Restoring it would only forward them again, so nothing is lost.
+const SKIP_EXACT = new Set(["/", "/auth", "/reset-password", "/superadmin", "/admin", "/staff"]);
 const SKIP_PREFIXES = [
   "/auth/",
   "/reset-password/",
+  "/superadmin/",
+  "/admin/",
+  "/staff/",
   // An emailed handover link carries a one-time token in its path: never remembered.
   "/handover/",
   "/api/",
@@ -20,8 +28,17 @@ const SKIP_PREFIXES = [
 ];
 
 function isRecordable(pathname: string): boolean {
-  if (SKIP_EXACT.has(pathname)) return false;
-  return !SKIP_PREFIXES.some((p) => pathname.startsWith(p));
+  // The router matches the decoded path in any letter case, so "/Superadmin" and "/%73uperadmin" open the same console
+  // as "/superadmin".
+  let decoded = pathname;
+  try {
+    decoded = decodeURI(pathname);
+  } catch {
+    /* a malformed escape: compare the path as written */
+  }
+  const path = decoded.toLowerCase();
+  if (SKIP_EXACT.has(path)) return false;
+  return !SKIP_PREFIXES.some((p) => path.startsWith(p));
 }
 
 export function rememberLastVisited(href: string): void {

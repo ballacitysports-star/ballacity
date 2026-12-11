@@ -2,6 +2,9 @@ import { fulfillRows } from "./helpers/invite-postgrest";
 import { stubRiskAcknowledged } from "./helpers/risk-ack";
 import { test, expect, type Page, type Route as PWRoute } from "@playwright/test";
 import { answerSessionChecks } from "./helpers/signed-in";
+import { PAY_FIXTURE_HOST_ID, payFixtureGameRow, serveFixtureGame } from "./helpers/pay-fixtures";
+import { answerEmptyRosters, answerNotRemoved } from "./helpers/invite-fixtures";
+import { answerBackgroundServerFns } from "./helpers/background-server-fns";
 
 /**
  * E2E: opening the same valid invite twice must not allow a second
@@ -30,7 +33,8 @@ test.skip(
 );
 
 const GAME_ID = "g2";
-const FAKE_HOST_ID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+// The fixture game's host, so the served game, the invite and the mocked settings agree on the host.
+const FAKE_HOST_ID = PAY_FIXTURE_HOST_ID;
 const FUTURE_MS = Date.now() + 24 * 60 * 60 * 1000;
 const INVITE_URL = `/games/${GAME_ID}?invite=1&from=${FAKE_HOST_ID}&exp=${FUTURE_MS}`;
 
@@ -141,6 +145,21 @@ test("re-opening a valid invite after submitting blocks a second join request", 
     },
   );
 
+  // g2 is not a sample game (src/lib/sample-data.ts ships none): each visit reads it from
+  // hosted_games and shows "Loading…" in place of the banner and the CTA until that read
+  // answers. Serve it, hosted by FAKE_HOST_ID, with the viewer on no roster, as global-setup
+  // leaves them (the CTA of a viewer on the roster reads "You're in", not "Request Spot").
+  // Page routes outlive page.goto, so both visits are served.
+  await serveFixtureGame(page, payFixtureGameRow(GAME_ID));
+  await answerEmptyRosters(page);
+  // The viewer's removal record (none): on re-entry the page shows the pending request the
+  // join_requests GET above reads back only once this read has answered too.
+  await answerNotRemoved(page);
+  // The root layout's and the game page's background server functions: unanswered, each holds
+  // one of the browser's connections to the dev server, and the /discover load between the two
+  // visits waits behind them for one (the game page's requests stay open until it answers), as
+  // the Pay Host tap's chunk did (run 47692564763).
+  await answerBackgroundServerFns(page);
   await stubRiskAcknowledged(page);
   await restoreSession(page);
 

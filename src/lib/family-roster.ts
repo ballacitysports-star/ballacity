@@ -117,9 +117,13 @@ export function buildFamilyRoster(children: GuardianChild[]): FamilyRoster {
   };
 }
 
-/** Live roster for the signed-in guardian. */
+/**
+ * Live roster for the signed-in guardian, built from useMyChildren. It is empty before the first answer and after a
+ * failed first read, and after a failed refetch it still holds the earlier list. So check isPending and isError before
+ * saying "no children", and gate on isError any action that relies on this list alone.
+ */
 export function useFamilyRoster() {
-  const { children, isLoading } = useMyChildren();
+  const { children, isLoading, isPending, isError, isFetching, refetch } = useMyChildren();
   const roster = useMemo(() => buildFamilyRoster(children), [children]);
-  return { ...roster, isLoading };
+  return { ...roster, isLoading, isPending, isError, isFetching, refetch };
 }

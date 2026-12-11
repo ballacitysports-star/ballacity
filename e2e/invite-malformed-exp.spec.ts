@@ -1,6 +1,9 @@
 import { expectOnDiscovery } from "./helpers/invite-discovery";
 import { test, expect, type Page } from "@playwright/test";
 import { answerSessionChecks } from "./helpers/signed-in";
+import { serveFixtureGame } from "./helpers/pay-fixtures";
+import { answerEmptyRosters, inviteG1GameRow } from "./helpers/invite-fixtures";
+import { answerBackgroundServerFns } from "./helpers/background-server-fns";
 
 /**
  * E2E: invite deep-links with a malformed `exp` param (non-numeric, negative,
@@ -49,6 +52,17 @@ for (const { label, expParam } of MALFORMED_CASES) {
   }) => {
     const ctx = await browser.newContext();
     const page = await ctx.newPage();
+    // g1 is not a sample game (src/lib/sample-data.ts ships none): the page reads it from
+    // hosted_games and draws no invite banner, expired or not, until that read answers. Serve
+    // it as global-setup seeds it, hosted by FAKE_HOST_ID, the host the invite names, with the
+    // viewer on no roster, as global-setup leaves them (a viewer counted as joined sees no
+    // invite banner).
+    await serveFixtureGame(page, inviteG1GameRow(FAKE_HOST_ID));
+    await answerEmptyRosters(page);
+    // The game page's background server functions: unanswered, each holds one of the browser's
+    // connections to the dev server, and the "Browse open games" tap's route chunk (/feed) waits
+    // behind them, as the Pay Host tap's did (run 47692564763).
+    await answerBackgroundServerFns(page);
     await restoreSession(page);
 
     // Any write to join_requests / payment_submissions is a bug in this flow.
