@@ -18,6 +18,7 @@ import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
+import { ErrorState } from "@/components/ui/error-state";
 import { ConfirmAction } from "./ConfirmAction";
 import { errorCode, userErrorMessage } from "@/lib/user-error";
 
@@ -179,8 +180,17 @@ export function UsersTab({ currentUserId }: { currentUserId: string }) {
             <SheetTitle>{p?.display_name ?? "Account"}</SheetTitle>
           </SheetHeader>
 
-          {userDetail.isLoading || !userDetail.data ? (
-            <div className="p-4 text-sm text-muted-foreground">Loading…</div>
+          {!userDetail.data ? (
+            userDetail.isError ? (
+              <ErrorState
+                className="mt-4 rounded-lg px-4 py-5"
+                title="Couldn't load this account."
+                description="It's usually temporary — try again in a moment."
+                onRetry={() => void userDetail.refetch()}
+              />
+            ) : (
+              <div className="p-4 text-sm text-muted-foreground">Loading…</div>
+            )
           ) : (
             <div className="space-y-4 pb-10">
               <Card>
