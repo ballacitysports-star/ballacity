@@ -45,18 +45,29 @@ type RpcClient = {
 };
 
 /**
- * Server-side authorization for every compliance read. Admins and
- * superadmins pass; everyone else is rejected. Roles are read through
+ * Whether the account may use the compliance dashboard: admins and
+ * superadmins may, everyone else may not. Roles are read through
  * `has_role`/`is_superadmin` (security definer), never from client input.
+ * A failed read throws, even when the other read said yes: an error is
+ * neither a "no" nor a "yes". Only an explicit true grants access.
  */
-export async function assertComplianceAdmin(supabase: RpcClient, userId: string): Promise<void> {
+export async function isComplianceAdmin(supabase: RpcClient, userId: string): Promise<boolean> {
   const [admin, superadmin] = await Promise.all([
     supabase.rpc("has_role", { _user_id: userId, _role: "admin" }),
     supabase.rpc("is_superadmin", { _user_id: userId }),
   ]);
   if (admin.error) throw new Error(admin.error.message);
   if (superadmin.error) throw new Error(superadmin.error.message);
-  if (admin.data !== true && superadmin.data !== true) {
+  return admin.data === true || superadmin.data === true;
+}
+
+/**
+ * Server-side authorization for every compliance read. Admins and
+ * superadmins pass; everyone else is rejected, and a failed role read
+ * throws its own error.
+ */
+export async function assertComplianceAdmin(supabase: RpcClient, userId: string): Promise<void> {
+  if (!(await isComplianceAdmin(supabase, userId))) {
     throw new Error("Admin access required");
   }
 }

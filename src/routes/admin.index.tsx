@@ -46,6 +46,8 @@ import { LEGAL_DOCUMENT_LIST, effectiveVersion } from "@/lib/legal-documents";
 import { usePublishedLegalDocuments } from "@/lib/legal-consent";
 
 import { supabase } from "@/integrations/supabase/client";
+import { AccessCheckFailed } from "@/components/staff/AccessCheckFailed";
+import { answerForAccount, retryFirstCheckOnly } from "@/lib/access-check-answer";
 import { errorCode, userErrorMessage } from "@/lib/user-error";
 
 export const Route = createFileRoute("/admin/")({
@@ -64,24 +66,30 @@ function AdminPage() {
   const navigate = useNavigate();
   const check = useServerFn(adminCheck);
   const [authReady, setAuthReady] = useState(false);
-  const [hasSession, setHasSession] = useState(false);
+  // Whose access is checked. The check is keyed by it, so one account's cached answer (shown while a re-check runs)
+  // is never used for another account signed in later in this tab.
+  const [sessionUserId, setSessionUserId] = useState<string | null>(null);
+  const hasSession = sessionUserId !== null;
 
   useEffect(() => {
     supabase.auth.getSession().then(({ data }) => {
-      setHasSession(!!data.session);
+      setSessionUserId(data.session?.user.id ?? null);
       setAuthReady(true);
     });
     const { data: sub } = supabase.auth.onAuthStateChange((_e, session) => {
-      setHasSession(!!session);
+      setSessionUserId(session?.user.id ?? null);
       setAuthReady(true);
     });
     return () => sub.subscription.unsubscribe();
   }, []);
 
-  const { data, isLoading } = useQuery({
-    queryKey: ["admin-check"],
-    queryFn: () => check({}),
+  const queryClient = useQueryClient();
+  const { data, isPending, isError, isFetching, refetch } = useQuery({
+    queryKey: ["admin-check", sessionUserId],
+    queryFn: () => answerForAccount(sessionUserId, check({})),
     enabled: authReady && hasSession,
+    // A failed re-check is not retried, so the page goes at its first failed read (see retryFirstCheckOnly).
+    retry: retryFirstCheckOnly(queryClient, ["admin-check", sessionUserId]),
   });
 
   useEffect(() => {
@@ -89,14 +97,21 @@ function AdminPage() {
       navigate({ to: "/auth" });
       return;
     }
-    if (!isLoading && data && !data.isAdmin) {
+    if (!isPending && data && !data.isAdmin) {
       toast.error("Admin access required");
       navigate({ to: "/" });
     }
-  }, [data, isLoading, navigate, authReady, hasSession]);
+  }, [data, isPending, navigate, authReady, hasSession]);
 
-  if (!authReady || isLoading)
+  // No answer yet, including while offline (the check is paused then, and isLoading would be false).
+  if (!authReady || isPending)
     return <div className="p-6 text-sm text-muted-foreground">Loading…</div>;
+  // The check failed: not a "no", so no toast and no trip home. A failed re-check (on refocus, say) replaces the page
+  // as well, rather than keep an answer that could not be confirmed.
+  if (isError)
+    return (
+      <AccessCheckFailed onRetry={() => void refetch({ cancelRefetch: false })} busy={isFetching} />
+    );
   if (!data?.isAdmin) return null;
 
   return (

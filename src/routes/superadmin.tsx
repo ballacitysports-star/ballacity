@@ -1,11 +1,13 @@
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 import { useServerFn } from "@tanstack/react-start";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { pageHead } from "@/lib/seo";
 import { supabase } from "@/integrations/supabase/client";
 import { superadminCheck } from "@/lib/superadmin.functions";
+import { AccessCheckFailed } from "@/components/staff/AccessCheckFailed";
+import { answerForAccount, retryFirstCheckOnly } from "@/lib/access-check-answer";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -45,7 +47,10 @@ function SuperadminPage() {
   const navigate = useNavigate();
   const check = useServerFn(superadminCheck);
   const [authReady, setAuthReady] = useState(false);
-  const [hasSession, setHasSession] = useState(false);
+  // Whose access is checked. The check is keyed by it, so one account's cached answer (shown while a re-check runs)
+  // is never used for another account signed in later in this tab.
+  const [sessionUserId, setSessionUserId] = useState<string | null>(null);
+  const hasSession = sessionUserId !== null;
   // A deep link (e.g. the return from Facebook's connect dialog) can open a tab.
   const [tab, setTab] = useState(() =>
     typeof window === "undefined"
@@ -55,21 +60,23 @@ function SuperadminPage() {
 
   useEffect(() => {
     supabase.auth.getSession().then(({ data }) => {
-      setHasSession(!!data.session);
+      setSessionUserId(data.session?.user.id ?? null);
       setAuthReady(true);
     });
     const { data: sub } = supabase.auth.onAuthStateChange((_e, session) => {
-      setHasSession(!!session);
+      setSessionUserId(session?.user.id ?? null);
       setAuthReady(true);
     });
     return () => sub.subscription.unsubscribe();
   }, []);
 
-  const { data, isLoading, isError, refetch, isFetching } = useQuery({
-    queryKey: ["superadmin-check"],
-    queryFn: () => check({}),
+  const queryClient = useQueryClient();
+  const { data, isPending, isError, isFetching, refetch } = useQuery({
+    queryKey: ["superadmin-check", sessionUserId],
+    queryFn: () => answerForAccount(sessionUserId, check({})),
     enabled: authReady && hasSession,
-    retry: 2,
+    // Two retries for the first check; a failed re-check is not retried (see retryFirstCheckOnly).
+    retry: retryFirstCheckOnly(queryClient, ["superadmin-check", sessionUserId], 2),
     retryDelay: (n) => 800 * (n + 1),
   });
 
@@ -78,22 +85,20 @@ function SuperadminPage() {
       navigate({ to: "/auth" });
       return;
     }
-    if (!isLoading && data && !data.isSuperadmin) {
+    if (!isPending && data && !data.isSuperadmin) {
       toast.error("Superadmin access required");
       navigate({ to: "/" });
     }
-  }, [data, isLoading, navigate, authReady, hasSession]);
+  }, [data, isPending, navigate, authReady, hasSession]);
 
-  if (!authReady || isLoading)
+  // No answer yet, including while offline (the check is paused then, and isLoading would be false).
+  if (!authReady || isPending)
     return <div className="p-6 text-sm text-muted-foreground">Loading…</div>;
+  // The check failed: not a "no", so no toast and no trip home. A failed re-check (on refocus, say) replaces the
+  // console as well, rather than keep an answer that could not be confirmed.
   if (isError)
     return (
-      <div className="page-shell space-y-3 py-6">
-        <p className="text-sm text-muted-foreground">We couldn't verify your access right now.</p>
-        <Button size="sm" onClick={() => refetch()} disabled={isFetching}>
-          {isFetching ? "Retrying…" : "Try again"}
-        </Button>
-      </div>
+      <AccessCheckFailed onRetry={() => void refetch({ cancelRefetch: false })} busy={isFetching} />
     );
   if (!data?.isSuperadmin) return null;
 

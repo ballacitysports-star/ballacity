@@ -60,10 +60,14 @@ const SUBJECT = z.enum(["team", "gym"]);
 export const listingsCheck = createServerFn({ method: "GET" })
   .middleware([requireSupabaseAuth])
   .handler(async ({ context }) => {
-    const { data } = await context.supabase.rpc("is_moderator", {
+    const { data, error } = await context.supabase.rpc("is_moderator", {
       _user_id: context.userId,
     });
-    return { isModerator: !!data, userId: context.userId };
+    // A failed read is not a "no". Throwing lets /admin/listings offer "Try again" (after retrying a first check; a
+    // failed re-check offers it at once), instead of sending a moderator home as if they were a member. Only an
+    // explicit true grants access.
+    if (error) throw new Error(error.message);
+    return { isModerator: data === true, userId: context.userId };
   });
 
 export const listUnclaimedListings = createServerFn({ method: "GET" })

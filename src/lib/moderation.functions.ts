@@ -93,10 +93,14 @@ async function audit(
 export const moderationCheck = createServerFn({ method: "GET" })
   .middleware([requireSupabaseAuth])
   .handler(async ({ context }) => {
-    const { data } = await context.supabase.rpc("is_moderator", {
+    const { data, error } = await context.supabase.rpc("is_moderator", {
       _user_id: context.userId,
     });
-    return { isModerator: !!data, userId: context.userId };
+    // A failed read is not a "no". Throwing lets the moderation pages offer "Try again" (after retrying a first check;
+    // a failed re-check offers it at once), instead of sending a moderator home as if they were a member. Only an
+    // explicit true grants access.
+    if (error) throw new Error(error.message);
+    return { isModerator: data === true, userId: context.userId };
   });
 
 const STATUS = z.enum(["new", "investigating", "resolved", "dismissed", "escalated"]);

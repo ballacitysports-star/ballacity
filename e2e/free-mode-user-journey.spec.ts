@@ -1,5 +1,6 @@
 import { test, expect } from "@playwright/test";
 import { HAS_BACKEND, childStatus, signInAs, stubChildStatus } from "./helpers/fixture-auth";
+import { serverFnId } from "./helpers/server-fn";
 import { DEFAULT_CHILD_CONTROLS } from "../src/lib/child-policy";
 
 /**
@@ -89,8 +90,46 @@ test.describe("adult member, free platform", () => {
 
   test("cannot reach the superadmin monetization controls", async ({ page }) => {
     await signInAs(page, "player");
-    await page.goto("/superadmin", { waitUntil: "domcontentloaded" });
+    // What the console asks for as soon as it renders on the Monetization tab: server functions named superadmin*, in
+    // src/lib/superadmin*.functions.ts (the free-mode switch reads and writes through these), and the tab's
+    // monetizationAnalytics. Matched by the export's name or by its file, so a renamed export is still seen. The
+    // access check, which the page calls for everyone, is left out. A console shown to the member even for a moment,
+    // then taken away, shows up here.
+    const consoleFn =
+      /(^|[^A-Za-z])superadmin[A-Z]|\/superadmin[\w-]*\.functions\.|monetizationAnalytics/;
+    const consoleReads: string[] = [];
+    page.on("request", (r) => {
+      if (!r.url().includes("/_serverFn/")) return;
+      const id = serverFnId(r.url());
+      if (consoleFn.test(id) && !/(^|[^A-Za-z])superadminCheck([^A-Za-z]|$)/.test(id)) {
+        consoleReads.push(id);
+      }
+    });
+    // The deep link opens the Monetization tab, which holds the "Platform free mode" switch, for anyone the page lets
+    // in. Without it the console opens on Overview, and the switch's text is not on screen even for a superadmin.
+    await page.goto("/superadmin?tab=monetization", { waitUntil: "domcontentloaded" });
+
+    // /superadmin sends a member home with a "Superadmin access required" toast. A member let in stays on
+    // /superadmin with the console, and a check that never answers stays there on the loading screen, so neither
+    // passes. 30 s, as in superadmin-funnel.spec.ts: the session, the app's gate and the check come first.
+    await page.waitForURL((u) => u.pathname !== "/superadmin", { timeout: 30_000 });
+    await expect(
+      page
+        .locator('[data-sonner-toast][data-type="error"]')
+        .filter({ hasText: "Superadmin access required" })
+        .first(),
+    ).toBeVisible();
+    // None of the console where the member ends up: its heading (the staff bar's "Control center" link is not a
+    // heading), its tabs (the feed has a tab list of its own), and the free-mode switch.
+    await expect(page.getByRole("heading", { name: /^Control center/ })).toHaveCount(0);
+    await expect(
+      page
+        .getByRole("tablist")
+        .filter({ has: page.getByRole("tab", { name: "Users & profiles" }) }),
+    ).toHaveCount(0);
+    await expect(page.getByRole("tab", { name: /monetization/i })).toHaveCount(0);
     await expect(page.getByText(/platform free mode/i)).toHaveCount(0);
+    expect(consoleReads).toEqual([]);
   });
 });
 
