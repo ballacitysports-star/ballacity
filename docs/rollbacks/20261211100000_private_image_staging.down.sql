@@ -4,7 +4,7 @@
 -- this order: the three triggers on storage.objects (a_refuse_direct_public_image_insert,
 -- a_refuse_direct_public_image_update, image_staging_refuse_overwrite) FIRST, so that no write into an image bucket can
 -- read the switch while it is being removed (a missing row reads as closed); then the guard trigger on
--- public.app_settings (a_guard_direct_image_upload_switch) and the 'image_direct_uploads' row; then the three staging
+-- public.app_settings (a_guard_direct_image_upload_switch) and the 'image_direct_uploads' row; then the four staging
 -- policies on storage.objects; then the five private_sec functions; then supabase_storage_admin's and sandbox_exec's
 -- USAGE on private_sec (neither had it before; checked on staging and production, 2026-12-11).
 --
@@ -116,6 +116,7 @@ BEGIN
   DROP TRIGGER a_guard_direct_image_upload_switch ON public.app_settings;
   DELETE FROM public.app_settings WHERE key = 'image_direct_uploads';
   DROP POLICY "image_staging_insert_own_folder" ON storage.objects;
+  DROP POLICY "image_staging_no_api_select" ON storage.objects;
   DROP POLICY "image_staging_no_api_delete" ON storage.objects;
   DROP POLICY "image_staging_no_api_update" ON storage.objects;
   DROP FUNCTION private_sec.refuse_direct_public_image_write();

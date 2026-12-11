@@ -194,6 +194,7 @@ BEGIN
   DROP TRIGGER IF EXISTS a_guard_direct_image_upload_switch ON public.app_settings;
   DELETE FROM public.app_settings WHERE key = 'image_direct_uploads';
   DROP POLICY IF EXISTS "image_staging_insert_own_folder" ON storage.objects;
+  DROP POLICY IF EXISTS "image_staging_no_api_select" ON storage.objects;
   DROP POLICY IF EXISTS "image_staging_no_api_delete" ON storage.objects;
   DROP POLICY IF EXISTS "image_staging_no_api_update" ON storage.objects;
   DROP FUNCTION IF EXISTS private_sec.refuse_direct_public_image_write();

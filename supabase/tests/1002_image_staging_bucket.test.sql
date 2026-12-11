@@ -53,16 +53,19 @@ INSERT INTO public.image_moderation (bucket, path, owner_id, status, reason)
 VALUES ('image-staging', t.id('alice') || '/a.jpg', t.id('alice'), 'quarantined', 'flagged');
 -- a later, broad permissive policy cannot reopen reading, deletion or moves in staging. The overwrite trigger is
 -- disabled here so that 0 rows means the RESTRICTIVE policy, not the trigger's refusal (42501 also reads as 0 rows).
+CREATE POLICY "t1002 broad select" ON storage.objects FOR SELECT TO authenticated USING (owner = auth.uid());
 CREATE POLICY "t1002 broad delete" ON storage.objects FOR DELETE TO authenticated USING (owner = auth.uid());
 CREATE POLICY "t1002 broad update" ON storage.objects FOR UPDATE TO authenticated USING (owner = auth.uid()) WITH CHECK (true);
 ALTER TABLE storage.objects DISABLE TRIGGER image_staging_refuse_overwrite;
 SELECT t.as_user(t.id('alice'));
+SELECT t.eq(t.count($$SELECT 1 FROM storage.objects WHERE bucket_id = 'image-staging'$$), 0, 'RESTRICTIVE: a broad permissive SELECT policy still cannot read a staged file (so no signed URL)');
 SELECT t.eq(t.changed($$DELETE FROM storage.objects WHERE bucket_id = 'image-staging'$$), 0, 'RESTRICTIVE: a broad permissive DELETE policy still cannot delete a staged file');
 SELECT t.eq(t.changed($$UPDATE storage.objects SET bucket_id = 'avatars' WHERE bucket_id = 'image-staging'$$), 0, 'RESTRICTIVE: nor a broad UPDATE move it out of staging');
 SELECT t.eq(t.changed(format($q$UPDATE storage.objects SET metadata = '{"x":1}' WHERE bucket_id = 'image-staging' AND name = %L$q$, t.id('alice') || '/a.jpg')), 0,
   'RESTRICTIVE: nor change a QUARANTINED original in place');
 SELECT t.reset();
 ALTER TABLE storage.objects ENABLE TRIGGER image_staging_refuse_overwrite;
+DROP POLICY "t1002 broad select" ON storage.objects;
 DROP POLICY "t1002 broad delete" ON storage.objects;
 DROP POLICY "t1002 broad update" ON storage.objects;
 SELECT t.eq((SELECT count(*)::int FROM storage.objects WHERE bucket_id = 'image-staging'), 2, 'both staged files, the quarantined one included, are still there for review');
@@ -164,8 +167,8 @@ SELECT t.reset();
 -- ---- pins
 SELECT t.eq((SELECT string_agg(policyname || ':' || cmd || ':' || permissive || ':' || array_to_string(roles, ','), ' ' ORDER BY policyname)
                FROM pg_policies WHERE schemaname = 'storage' AND tablename = 'objects' AND policyname LIKE 'image\_staging\_%'),
-  'image_staging_insert_own_folder:INSERT:PERMISSIVE:authenticated image_staging_no_api_delete:DELETE:RESTRICTIVE:anon,authenticated image_staging_no_api_update:UPDATE:RESTRICTIVE:anon,authenticated',
-  'PINNED: the three staging policies (no SELECT)');
+  'image_staging_insert_own_folder:INSERT:PERMISSIVE:authenticated image_staging_no_api_delete:DELETE:RESTRICTIVE:anon,authenticated image_staging_no_api_select:SELECT:RESTRICTIVE:anon,authenticated image_staging_no_api_update:UPDATE:RESTRICTIVE:anon,authenticated',
+  'PINNED: the four staging policies (no permissive SELECT)');
 SELECT t.eq((SELECT count(*)::int FROM pg_policies WHERE schemaname = 'storage' AND tablename = 'objects' AND permissive = 'PERMISSIVE'
               AND cmd IN ('SELECT', 'DELETE', 'UPDATE', 'ALL') AND coalesce(qual, '') || coalesce(with_check, '') LIKE '%image-staging%'), 0,
   'PINNED: no permissive SELECT/DELETE/UPDATE policy names the staging bucket');

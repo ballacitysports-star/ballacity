@@ -10,15 +10,18 @@
 -- the original, with its GPS and camera data, sits at a public URL (privacy-gap-register: G3 "Not covered", F06).
 --
 -- WHAT. Additive. No existing bucket, policy, function or trigger changes; one bucket, one settings row, five functions,
--- three policies and four triggers are added. Rebuilt from the reviewed G3b migration on the unmerged branch
+-- four policies and four triggers are added. Rebuilt from the reviewed G3b migration on the unmerged branch
 -- claude/g3b-private-image-staging (#268, 20261106120000) and the F06 switch of #292 (20261108180000), adapted to main:
 -- no dependency on SEC-6 (not on main), and the storage triggers fire only for the buckets they guard (trigger WHEN), so
 -- an upload to any other bucket never runs them.
 -- 1. BUCKET image-staging: private, 8 MB, JPEG/PNG/WEBP only (the destinations' limit and types).
 -- 2. WHO MAY STAGE. A signed-in user may INSERT a plain file directly inside their own folder ({uid}/{file}; not the
---    root, not a sub-folder: a sweep walks {folder}/{file} only). NOBODY BUT THE SERVER READS A STAGED FILE: there is no
---    SELECT policy, so a member can neither download, list nor sign a URL for one, their own included (a signed URL is
---    checked only when it is minted, so a URL minted before the scan would outlive a quarantine). This works because
+--    root, not a sub-folder: a sweep walks {folder}/{file} only). NOBODY BUT THE SERVER READS A STAGED FILE: no permissive
+--    SELECT policy names the bucket, and a RESTRICTIVE SELECT policy for anon and authenticated excludes it, so a later,
+--    broader permissive SELECT policy (an unscoped "owner = auth.uid()", say) cannot reopen it. A member can neither
+--    download, list nor sign a URL for a staged file, their own included (a signed URL is checked only when it is
+--    minted, so a URL minted before the scan would outlive a quarantine). Every SELECT policy on storage.objects on
+--    staging and production names its own bucket (read 2026-12-11). This works because
 --    hosted Storage (storage-api with object versioning; its storage.migrations ledger on staging ends at
 --    s3-multipart-uploads-parts-index) checks a non-upsert upload with a plain INSERT as the caller, without RETURNING,
 --    and commits the row as the service role. An upsert upload is checked with INSERT ... RETURNING, which needs a
@@ -121,10 +124,12 @@ INSERT INTO storage.buckets (id, name, public, file_size_limit, allowed_mime_typ
 VALUES ('image-staging', 'image-staging', false, 8388608, ARRAY['image/jpeg', 'image/png', 'image/webp'])
 ON CONFLICT (id) DO NOTHING;
 
--- 2. who may stage (and nobody reads back: no SELECT policy)
+-- 2. who may stage (and nobody reads back, whatever other policies say)
 CREATE POLICY "image_staging_insert_own_folder" ON storage.objects FOR INSERT TO authenticated
   WITH CHECK (bucket_id = 'image-staging' AND (auth.uid())::text = (storage.foldername(name))[1]
               AND array_length(storage.foldername(name), 1) = 1);
+CREATE POLICY "image_staging_no_api_select" ON storage.objects AS RESTRICTIVE FOR SELECT TO anon, authenticated
+  USING (bucket_id IS DISTINCT FROM 'image-staging');
 
 -- 3. no API delete or update in staging, whatever other policies say
 CREATE POLICY "image_staging_no_api_delete" ON storage.objects AS RESTRICTIVE FOR DELETE TO anon, authenticated
