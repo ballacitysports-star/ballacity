@@ -19,27 +19,48 @@ audit F06). A member can also PUT straight to Storage and never call finalize.
 
 ## What the migration adds (all additive)
 
-| Piece                                                        | What it does                                                                                                                                                                                                                                                                                                                                             |
-| ------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Bucket `image-staging`                                       | Private, 8 MB, JPEG/PNG/WEBP only (the destinations' limits).                                                                                                                                                                                                                                                                                            |
-| `image_staging_insert_own_folder`                            | A signed-in user may write a plain file directly in their own folder, `{uid}/{file}`: not the root, not a sub-folder.                                                                                                                                                                                                                                    |
-| `image_staging_select_own_folder`                            | The uploader may read back their own staged file for five minutes after writing it, never one the server has recorded for this bucket as pending (held), quarantined or removed. Storage inserts with `INSERT ... RETURNING`, which needs a SELECT policy; the limits keep the uploader from reading, or signing URLs for, an original the scan flagged. |
-| `image_staging_no_api_delete`, `image_staging_no_api_update` | RESTRICTIVE: no API role deletes, renames, moves or overwrites a staged file, whatever later permissive policies say. A quarantined original is possible child-safety evidence.                                                                                                                                                                          |
-| `image_staging_refuse_overwrite` (trigger)                   | Refuses an UPDATE of a staging row unless the writer is trusted. RLS is checked when Storage signs an upload URL, but the PUT is written by Storage itself (service role or its own role) with the signer stamped as owner, and with upsert it is `INSERT ... ON CONFLICT DO UPDATE`.                                                                    |
-| `private_sec.storage_write_is_trusted(owner, owner_id)`      | True for a superuser, for service code that set `ballacity.storage_service_write = on`, and for the service role or Storage writing a row with no end-user owner (the service key). False for anon, authenticated, and a write for a user's signed URL.                                                                                                  |
-| Settings row `image_direct_uploads` = `{"closed": false}`    | The F06 switch, seeded **open**.                                                                                                                                                                                                                                                                                                                         |
-| `a_refuse_direct_public_image_insert` / `_update` (triggers) | While the switch is closed, any untrusted write into the eight image buckets is refused with `DIRECT_IMAGE_UPLOAD_CLOSED` (42501), signed-URL writes minted before closing included. The server's promotion (service key, no owner) still writes. DELETE is untouched. Anonymous writes are left to RLS.                                                 |
-| `a_guard_direct_image_upload_switch` (trigger)               | The row cannot be deleted, renamed, made public or set to anything but `{"closed": <boolean>}`. Closing is always allowed. Re-opening needs `SET LOCAL app.confirm_reopen_direct_image_uploads = 'yes'` (a reviewed migration), so neither the superadmin settings screen nor a stray console statement can do it. A missing row reads as closed.        |
+| Piece                                                        | What it does                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| ------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Bucket `image-staging`                                       | Private, 8 MB, JPEG/PNG/WEBP only (the destinations' limits). A bucket left behind by the rollback is reused on a re-apply if its configuration is exactly this.                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `image_staging_insert_own_folder`                            | A signed-in user may write a plain file directly in their own folder, `{uid}/{file}`: not the root, not a sub-folder.                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| No SELECT policy                                             | Nobody but the server reads a staged file: a member cannot list, download or sign a URL for one, their own included. A signed URL is checked only when it is minted, so any read-back window would let a member mint a long-lived link before the scan and keep serving a quarantined or never-scanned original. Hosted Storage checks a non-upsert upload with a plain `INSERT` as the caller, without `RETURNING`, and commits the row as the service role, so uploads work without one. An upsert's check returns rows, so an upsert into staging is refused. |
+| `image_staging_no_api_delete`, `image_staging_no_api_update` | RESTRICTIVE: no API role deletes, renames, moves or overwrites a staged file, whatever later permissive policies say. A quarantined original is possible child-safety evidence.                                                                                                                                                                                                                                                                                                                                                                                  |
+| `image_staging_refuse_overwrite` (trigger)                   | Refuses an UPDATE of a staging row unless the writer is trusted. Storage commits every upload as the service role with the uploader as owner, and a service-key write leaves owner out of an upsert's or move's SET, so the member stays owner.                                                                                                                                                                                                                                                                                                                  |
+| `private_sec.storage_write_is_trusted(owner, owner_id)`      | True for a superuser, for service code that set `ballacity.storage_service_write = on`, for Storage's own role outside a request (its migrations and background jobs; every request sets `request.jwt.claims` first), and for the service role or Storage writing a row with no end-user owner. False for anon, authenticated, any other role, and any write over a member-owned row.                                                                                                                                                                            |
+| Settings row `image_direct_uploads` = `{"closed": false}`    | The F06 switch, seeded **open**.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `a_refuse_direct_public_image_insert` / `_update` (triggers) | While the switch is closed, any untrusted write into the eight image buckets (or out of them) is refused with `DIRECT_IMAGE_UPLOAD_CLOSED` (42501): direct uploads, signed-URL writes minted before closing, and a service-key upsert over a member's file. The server's promotion (service key, a new path, no owner) still writes. DELETE is untouched. Anonymous writes are left to RLS.                                                                                                                                                                      |
+| `a_guard_direct_image_upload_switch` (trigger)               | The row cannot be deleted, renamed, made public or set to anything but `{"closed": <boolean>}`. Closing is always allowed. Re-opening, or writing the row back as open once it is missing (a TRUNCATE fires no row trigger), needs `SET LOCAL app.confirm_reopen_direct_image_uploads = 'yes'` (a reviewed migration), so neither the superadmin settings screen nor a stray console statement can do it. A missing row reads as closed.                                                                                                                         |
+
+**Rules for the server that follow from this.** Promotion writes the cleaned bytes to a new path the server chooses,
+with the service key, and then deletes the staged row. It never moves a staged file and never upserts over a member's
+existing file: both are refused (always in staging, and in the image buckets once the switch is closed). The same holds
+for today's `finalizeImageUpload` strip write-back (an upsert over the member's file): once the switch is closed it is
+refused, so it must be retired by then (the staging client does).
+
+**The hosted SQL console is not a superuser** (`postgres` has `rolsuper = false` on hosted Supabase). Console
+maintenance of a staged row, or of an image-bucket row while the switch is closed, needs
+`SET LOCAL ballacity.storage_service_write = 'on'` in that transaction.
 
 The storage triggers carry a `WHEN` on the bucket, so a write into any other bucket (payment proofs, message
-attachments, highlight videos, data exports) never runs them. `supabase_storage_admin` gets USAGE on `private_sec` and
-EXECUTE on the two helpers; no `private_sec` function is executable by PUBLIC (the migration's guard checks this before
-granting).
+attachments, highlight videos, data exports) never runs them. `supabase_storage_admin` and, on production,
+`sandbox_exec` (a NOLOGIN, BYPASSRLS role that only `postgres` can switch to, with INSERT on `storage.objects`) get
+USAGE on `private_sec` and EXECUTE on the two helpers; without them their writes into the eight buckets would fail with
+a permission error even while the switch is open. `sandbox_exec` is not trusted, so while the switch is closed its
+writes into the eight buckets are refused like any other. No `private_sec` function is executable by PUBLIC (the
+migration's guard checks this on the target before granting), and the migration checks that each grant took effect.
 
-Tests: `supabase/tests/1002_image_staging_bucket.test.sql` (49 assertions), `1003_image_direct_upload_switch.test.sql`
-(54, including the migration file's guard and the rollback). Rollback:
-`docs/rollbacks/20261211100000_private_image_staging.down.sql` (it cannot delete the bucket: Storage refuses SQL
-deletes; empty and delete it through Storage once nothing in it is needed for review).
+The migration sets `lock_timeout` to 5 s: `CREATE POLICY` on `storage.objects` takes ACCESS EXCLUSIVE until the
+commit, so a stuck session holding a lock (batch-24, batch-26) makes the apply fail instead of queueing all of Storage.
+
+Tests: `supabase/tests/1002_image_staging_bucket.test.sql` (45 assertions, modelling hosted Storage's writes as read
+from its source on 2026-12-11), `1003_image_direct_upload_switch.test.sql` (69, including the migration file's guard
+refusals by their text, a re-apply after the rollback, and the rollback's refusals). Rollback:
+`docs/rollbacks/20261211100000_private_image_staging.down.sql`. It needs a typed confirmation
+(`app.confirm_private_image_staging_rollback = 'yes'`), and also `app.confirm_reopen_direct_image_uploads = 'yes'` if
+the switch is closed. It cannot delete the bucket (Storage refuses SQL deletes); empty and delete that through Storage
+once nothing in it is needed for review. Its `DROP TRIGGER` and `DROP POLICY` on `storage.objects` rely on
+`supautils.drop_trigger_grants` and `supautils.policy_grants`, which list `storage.objects` for `postgres` on staging
+(read 2026-12-11).
 
 ## What it does not do yet
 
@@ -48,7 +69,8 @@ bucket is unused. The exposure window closes only when all three later steps are
 
 1. **The staging client (app change, next pull request).** Upload to `image-staging/{uid}/{uuid}.{ext}`; a server
    function validates, strips (G3), scans the clean bytes and only then writes them to the destination under a path the
-   server chooses, and removes the staged copy. A flagged file stays in staging for review and is never copied out.
+   server chooses (a new path, never a move or an overwrite), and removes the staged copy. A flagged file stays in
+   staging for review and is never copied out; no member can read it.
    Includes the game cover upload in `EditGameModal`; the superadmin Images tab learning to list and act on
    `image-staging` rows; account deletion removing the user's staging folder; and an E2E spec that uploads a GPS-tagged
    picture through staging and checks the published bytes. `finalizeImageUpload` stays for cached copies of the old app
@@ -65,16 +87,27 @@ bucket is unused. The exposure window closes only when all three later steps are
 - **Scan unavailable.** `main` publishes a picture the scanner could not look at as `pending` for review. #268 held it in
   staging instead (fail closed), which blocks every upload wherever the scanner is not configured. The app change keeps
   `main`'s behaviour unless the owner decides otherwise.
-- **Abandoned staged files.** A file uploaded to staging whose promotion never runs stays in the private bucket (no
-  member can read it after five minutes). A scheduled sweep, and its retention window, are not built yet.
+- **Abandoned staged files.** A file uploaded to staging whose promotion never runs stays in the private bucket. No
+  member can read it, so it costs storage but exposes nothing. A scheduled sweep, and its retention window, are not
+  built yet.
 - **Flagged originals at account deletion.** Account deletion removes a user's files in the destination buckets today,
   flagged ones included; the app change extends that to their staging folder, the same rule. Keeping flagged originals
   for review after deletion would be a separate decision.
 
 ## Staging rehearsal (before production)
 
-On the staging project, with real HTTP requests as a test member: a staged upload succeeds and can be read back once; an
-upsert over it, a signed-upload-URL overwrite and a delete are refused; a normal avatar upload still works with the
-switch open; with the switch closed (set and reopened inside the rehearsal, using the confirmation flag) a direct avatar
-upload and a signed-URL upload are refused and a service-key upload is not. The function and trigger md5s match the
-rollback's pins.
+Recommended before the migration is merged: it rests on hosted Storage behaviour the local suite can only model. On the
+staging project, with real HTTP requests as a test member, and recording the HTTP status and body of each refusal
+(older Storage versions replace a custom 42501 message with a generic one, so the app treats any 403 on an image upload
+as possibly the closed switch):
+
+- a staged upload (`upsert: false`) succeeds; downloading it, listing the folder and `createSignedUrl` on it are all
+  refused for the member; an upload with `upsert: true`, a signed-upload-URL overwrite and a delete are refused;
+- with the service key: writing a new path in a destination bucket and then deleting the staged row works; a move of
+  the staged row, or an upsert over it, is refused;
+- a normal avatar upload still works with the switch open;
+- with the switch closed (set and reopened inside the rehearsal, using the confirmation flag): a direct avatar upload,
+  a signed-URL upload and a service-key upsert over a member's avatar are refused; a service-key upload to a new path is
+  not;
+- the rollback inside `BEGIN ... ROLLBACK` (its `DROP TRIGGER` and `DROP POLICY` on `storage.objects` as `postgres`);
+- the function and trigger md5s match the rollback's pins (its PRODUCTION CHECK query), recorded in the release record.

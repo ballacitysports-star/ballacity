@@ -4,9 +4,45 @@
 -- this order: the three triggers on storage.objects (a_refuse_direct_public_image_insert,
 -- a_refuse_direct_public_image_update, image_staging_refuse_overwrite) FIRST, so that no write into an image bucket can
 -- read the switch while it is being removed (a missing row reads as closed); then the guard trigger on
--- public.app_settings (a_guard_direct_image_upload_switch) and the 'image_direct_uploads' row; then the four staging
--- policies on storage.objects; then the six private_sec functions; then supabase_storage_admin's USAGE on private_sec
--- (it had none before).
+-- public.app_settings (a_guard_direct_image_upload_switch) and the 'image_direct_uploads' row; then the three staging
+-- policies on storage.objects; then the five private_sec functions; then supabase_storage_admin's and sandbox_exec's
+-- USAGE on private_sec (neither had it before; checked on staging and production, 2026-12-11).
+--
+-- It refuses to run unless the session sets the confirmation first:
+--     SET app.confirm_private_image_staging_rollback = 'yes';
+--     (or PGOPTIONS="-c app.confirm_private_image_staging_rollback=yes")
+-- IF THE SWITCH IS CLOSED, it also refuses unless app.confirm_reopen_direct_image_uploads = 'yes' is set: dropping the
+-- triggers reopens direct uploads of unprocessed originals into the image buckets, which is the same decision as
+-- reopening the switch (the migration's guard asks for the same setting).
+-- PRIVILEGES. On hosted, postgres does not own storage.objects. DROP TRIGGER and DROP POLICY on it are allowed through
+-- supautils.drop_trigger_grants and supautils.policy_grants, which list storage.objects for postgres (read on staging,
+-- 2026-12-11). Rehearse it on staging inside BEGIN ... ROLLBACK after the staging apply, and record the result.
+-- LOCKS. lock_timeout is 5 s: DROP POLICY on storage.objects takes ACCESS EXCLUSIVE, held to the commit.
+-- LEDGER: this file does not touch supabase_migrations.schema_migrations. After a successful rollback, delete the ledger
+-- row for 20261211100000 by hand (as the earlier release records do), or the ledger says applied while the objects are
+-- gone. RE-APPLY: the migration accepts the bucket this leaves behind (same configuration) and adds everything else again.
+-- PRODUCTION CHECK: the trigger md5 values here hash pg_get_triggerdef text computed on the local Postgres 16.15;
+-- production runs 17 (the function md5 values hash prosrc, stored verbatim). The guard fails closed, but do not find a
+-- mismatch in an emergency: after each apply, run this read-only query and record the result in the release record. It
+-- must list exactly the values in the guard below.
+--     SELECT p.oid::regprocedure::text, md5(p.prosrc) FROM pg_proc p
+--      WHERE p.pronamespace = 'private_sec'::regnamespace
+--        AND p.proname IN ('direct_image_uploads_closed', 'guard_direct_image_upload_switch', 'image_staging_refuse_overwrite',
+--                          'refuse_direct_public_image_write', 'storage_write_is_trusted')
+--     UNION ALL
+--     SELECT t.tgname::text, md5(pg_get_triggerdef(t.oid)) || '/' || t.tgenabled::text FROM pg_trigger t
+--      WHERE NOT t.tgisinternal AND t.tgname IN ('a_guard_direct_image_upload_switch', 'a_refuse_direct_public_image_insert',
+--                                                'a_refuse_direct_public_image_update', 'image_staging_refuse_overwrite')
+--      ORDER BY 1;
+--   (expected, local 16.15: a_guard_direct_image_upload_switch a992933a57dfbb60cdef443a2fbc5aa1/O,
+--    a_refuse_direct_public_image_insert 7437fad628a681989dc9df2ade43929b/O,
+--    a_refuse_direct_public_image_update 48166d96fe24143ba4bb09f0a066e500/O,
+--    image_staging_refuse_overwrite 52e943ff2d6a8381cda04caa61e5b416/O,
+--    private_sec.direct_image_uploads_closed() e7a4db802e0a4a835f3cb935eeec1356,
+--    private_sec.guard_direct_image_upload_switch() 55af992221d0373eba407b1e79a87bdd,
+--    private_sec.image_staging_refuse_overwrite() 1ffe25e4326dcedb7ed89ddee5b273f0,
+--    private_sec.refuse_direct_public_image_write() ba2a6b479ce67014fca2d1b30985c5b1,
+--    private_sec.storage_write_is_trusted(uuid,text) 9b74860b172157311d8d86b70e6e452b)
 --
 -- WHAT IT CANNOT UNDO:
 --   * THE BUCKET. Storage refuses deletes of storage.objects and storage.buckets rows from SQL (storage.protect_delete,
@@ -20,19 +56,19 @@
 --     Say so in the release record.
 --
 -- It stops, changing nothing, unless: each function is exactly what 20261211100000 created (md5 of its source below),
--- owned by postgres, with SECURITY DEFINER only on image_staging_flagged and direct_image_uploads_closed; the four
+-- owned by postgres, with SECURITY DEFINER only on direct_image_uploads_closed; the four
 -- triggers are the ones it created and no other trigger runs its trigger functions; and no other function's source
 -- names one of its functions. A later change to any of them needs a person to look first. After dropping, it checks that
 -- everything is gone, and if not, undoes itself (the whole DO block is one statement).
+SET LOCAL lock_timeout = '5s';
 DO $rollback$
 DECLARE
   _expected constant jsonb := jsonb_build_object(
     'private_sec.direct_image_uploads_closed()', 'e7a4db802e0a4a835f3cb935eeec1356',
-    'private_sec.guard_direct_image_upload_switch()', '1c93d077b5f622e2a58cf947e8939147',
-    'private_sec.image_staging_flagged(text)', '9e702fddd5c73d0f0a88a53cc85695c6',
+    'private_sec.guard_direct_image_upload_switch()', '55af992221d0373eba407b1e79a87bdd',
     'private_sec.image_staging_refuse_overwrite()', '1ffe25e4326dcedb7ed89ddee5b273f0',
     'private_sec.refuse_direct_public_image_write()', 'ba2a6b479ce67014fca2d1b30985c5b1',
-    'private_sec.storage_write_is_trusted(uuid,text)', '8c6ddc6c061e3fb70f91e1358996a0a8');
+    'private_sec.storage_write_is_trusted(uuid,text)', '9b74860b172157311d8d86b70e6e452b');
   _triggers constant jsonb := jsonb_build_object(
     'a_guard_direct_image_upload_switch', 'a992933a57dfbb60cdef443a2fbc5aa1',
     'a_refuse_direct_public_image_insert', '7437fad628a681989dc9df2ade43929b',
@@ -41,11 +77,18 @@ DECLARE
   _sig text;
   _row record;
 BEGIN
+  IF current_setting('app.confirm_private_image_staging_rollback', true) IS DISTINCT FROM 'yes' THEN
+    RAISE EXCEPTION 'Refusing to run: the image-staging bucket''s policies and the F06 direct-upload triggers would be dropped, so an app that stages uploads stops working. Set app.confirm_private_image_staging_rollback=yes for the session to proceed deliberately.';
+  END IF;
+  IF COALESCE((SELECT (value ->> 'closed')::boolean FROM public.app_settings WHERE key = 'image_direct_uploads'), true)
+     AND current_setting('app.confirm_reopen_direct_image_uploads', true) IS DISTINCT FROM 'yes' THEN
+    RAISE EXCEPTION 'Refusing to run: direct image uploads are closed, and this rollback reopens them (unprocessed originals, with location data, at public URLs). Set app.confirm_reopen_direct_image_uploads=yes as well to proceed deliberately.';
+  END IF;
   FOR _sig IN SELECT jsonb_object_keys(_expected) LOOP
     SELECT p.oid, md5(p.prosrc) AS m, pg_get_userbyid(p.proowner) AS owner, p.prosecdef INTO _row
       FROM pg_proc p WHERE p.oid = to_regprocedure(_sig);
     IF _row.oid IS NULL OR _row.m <> _expected ->> _sig OR _row.owner <> 'postgres'
-       OR _row.prosecdef <> (_sig IN ('private_sec.image_staging_flagged(text)', 'private_sec.direct_image_uploads_closed()')) THEN
+       OR _row.prosecdef <> (_sig = 'private_sec.direct_image_uploads_closed()') THEN
       RAISE EXCEPTION 'rollback 20261211100000: % is missing or not as the migration created it (md5 %); a person must look first', _sig, _row.m;
     END IF;
   END LOOP;
@@ -63,7 +106,7 @@ BEGIN
   IF EXISTS (SELECT 1 FROM pg_proc p
               WHERE NOT (p.oid::regprocedure::text = ANY (ARRAY(SELECT jsonb_object_keys(_expected))))
                 AND p.pronamespace NOT IN (SELECT oid FROM pg_namespace WHERE nspname LIKE 'pg\_temp\_%')
-                AND p.prosrc ~ '(storage_write_is_trusted|direct_image_uploads_closed|image_staging_flagged|refuse_direct_public_image_write|image_staging_refuse_overwrite|guard_direct_image_upload_switch)') THEN
+                AND p.prosrc ~ '(storage_write_is_trusted|direct_image_uploads_closed|refuse_direct_public_image_write|image_staging_refuse_overwrite|guard_direct_image_upload_switch)') THEN
     RAISE EXCEPTION 'rollback 20261211100000: another function names one of the migration''s functions; a person must look first';
   END IF;
 
@@ -73,7 +116,6 @@ BEGIN
   DROP TRIGGER a_guard_direct_image_upload_switch ON public.app_settings;
   DELETE FROM public.app_settings WHERE key = 'image_direct_uploads';
   DROP POLICY "image_staging_insert_own_folder" ON storage.objects;
-  DROP POLICY "image_staging_select_own_folder" ON storage.objects;
   DROP POLICY "image_staging_no_api_delete" ON storage.objects;
   DROP POLICY "image_staging_no_api_update" ON storage.objects;
   DROP FUNCTION private_sec.refuse_direct_public_image_write();
@@ -81,9 +123,11 @@ BEGIN
   DROP FUNCTION private_sec.guard_direct_image_upload_switch();
   DROP FUNCTION private_sec.direct_image_uploads_closed();
   DROP FUNCTION private_sec.storage_write_is_trusted(uuid, text);
-  DROP FUNCTION private_sec.image_staging_flagged(text);
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'supabase_storage_admin') THEN
     REVOKE USAGE ON SCHEMA private_sec FROM supabase_storage_admin;
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'sandbox_exec') THEN
+    REVOKE USAGE ON SCHEMA private_sec FROM sandbox_exec;
   END IF;
 
   IF EXISTS (SELECT 1 FROM pg_trigger WHERE tgname IN ('a_refuse_direct_public_image_insert', 'a_refuse_direct_public_image_update',
@@ -91,7 +135,7 @@ BEGIN
      OR EXISTS (SELECT 1 FROM pg_policies WHERE schemaname = 'storage' AND tablename = 'objects' AND policyname LIKE 'image_staging_%')
      OR EXISTS (SELECT 1 FROM public.app_settings WHERE key = 'image_direct_uploads')
      OR EXISTS (SELECT 1 FROM pg_proc WHERE pronamespace = 'private_sec'::regnamespace
-                 AND proname IN ('storage_write_is_trusted', 'direct_image_uploads_closed', 'image_staging_flagged',
+                 AND proname IN ('storage_write_is_trusted', 'direct_image_uploads_closed',
                                  'refuse_direct_public_image_write', 'image_staging_refuse_overwrite', 'guard_direct_image_upload_switch')) THEN
     RAISE EXCEPTION 'rollback 20261211100000: something the migration added is still there; nothing was changed';
   END IF;
