@@ -2,7 +2,8 @@
 -- and every cached copy keep working). While CLOSED, every user-attributed write into those buckets is refused, the
 -- write Storage performs for a signed upload URL minted for a user, and a service-key upsert over a member's file
 -- (Storage keeps the member as owner), included; only the server's promotion (service key, a new path, no end-user
--- owner) remains. Other buckets never run the check. The switch row is guarded. The migration file itself
+-- owner) remains. Anonymous writes into them are refused, open or closed. Other buckets never run the check. The
+-- switch row is guarded. The migration file itself
 -- applies on the state before it, and its guard refuses a second or half run. Ported from #292's 547, adapted to main
 -- (no SEC-6).
 BEGIN;
@@ -87,8 +88,24 @@ SELECT t.throws(format($q$UPDATE storage.objects SET bucket_id = 'payment-proofs
 SELECT t.reset();
 SELECT t.as_anon();
 SELECT t.throws($q$INSERT INTO storage.objects (bucket_id, name) VALUES ('avatars', 'nobody/anon.jpg')$q$,
-  'row-level security', 'CLOSED: an anonymous visitor is refused by row level security, as before');
+  'IMAGE_UPLOAD_SIGNED_OUT', 'CLOSED: an anonymous visitor is refused');
 SELECT t.reset();
+-- A write policy for anon (the Supabase template "FOR INSERT WITH CHECK (bucket_id = ...)", TO public) would otherwise
+-- let Storage commit an anonymous upload as service_role with no owner, which reads as the server's promotion.
+SAVEPOINT anon_policy;
+CREATE POLICY "t1003 anon insert" ON storage.objects FOR INSERT WITH CHECK (bucket_id = 'avatars');
+SELECT t.as_anon();
+SELECT t.throws($q$INSERT INTO storage.objects (bucket_id, name) VALUES ('avatars', 'nobody/anon-2.jpg')$q$,
+  'IMAGE_UPLOAD_SIGNED_OUT', 'CLOSED: an anonymous write is refused even if a write policy for anon is added later');
+SELECT t.reset();
+UPDATE public.app_settings SET value = '{"closed": false}'::jsonb WHERE key = 'image_direct_uploads' AND set_config('app.confirm_reopen_direct_image_uploads', 'yes', true) = 'yes';
+SELECT set_config('app.confirm_reopen_direct_image_uploads', '', true);
+SELECT t.as_anon();
+SELECT t.throws($q$INSERT INTO storage.objects (bucket_id, name) VALUES ('avatars', 'nobody/anon-3.jpg')$q$,
+  'IMAGE_UPLOAD_SIGNED_OUT', 'OPEN: and while the switch is open (anonymous writes into the image buckets are never allowed)');
+SELECT t.reset();
+ROLLBACK TO SAVEPOINT anon_policy;
+SELECT t.ok((SELECT (value ->> 'closed')::boolean FROM public.app_settings WHERE key = 'image_direct_uploads'), 'the switch is closed again');
 
 -- ================= 3. other buckets never run the check, open or closed
 SELECT t.as_user(t.id('alice'));
@@ -239,6 +256,10 @@ UPDATE public.app_settings SET value = '{"closed": true}'::jsonb WHERE key = 'im
 SET LOCAL ROLE sandbox_exec;
 SELECT t.throws(format($q$INSERT INTO storage.objects (bucket_id, name, owner) VALUES ('avatars', %L, %L)$q$, t.id('alice') || '/sandbox-2.jpg', t.id('alice')),
   'DIRECT_IMAGE_UPLOAD_CLOSED', 'SANDBOX: and is refused while it is closed, like any untrusted writer');
+SELECT set_config('ballacity.storage_service_write', 'on', true);
+SELECT t.throws(format($q$INSERT INTO storage.objects (bucket_id, name, owner) VALUES ('avatars', %L, %L)$q$, t.id('alice') || '/sandbox-3.jpg', t.id('alice')),
+  'DIRECT_IMAGE_UPLOAD_CLOSED', 'SANDBOX: and the console flag does not make it trusted (any role can set a custom setting)');
+SELECT set_config('ballacity.storage_service_write', '', true);
 RESET ROLE;
 SELECT t.throws(:'guard_sql', '20261211100000: already applied', 'GUARD: a second run is refused by the guard');
 SAVEPOINT again;
@@ -268,25 +289,43 @@ SELECT t.throws(:'guard_sql', 'an image-staging bucket exists with another confi
   'GUARD: a left-over staging bucket that is public (or otherwise different) is refused');
 ROLLBACK TO SAVEPOINT g;
 -- ================= 7. the rollback (docs/rollbacks/20261211100000_private_image_staging.down.sql)
--- Its refusals are in its one DO block, the file's last statement, so :LAST_ERROR_MESSAGE is the refusal.
+-- Its refusals are in its one DO block, the file's only statement, so :LAST_ERROR_MESSAGE is the refusal. Each refused
+-- run is made with ON_ERROR_ROLLBACK on, so the transaction survives the error and the state is read BEFORE the
+-- savepoint is undone: a refusal that had already changed something would show here.
+CREATE FUNCTION pg_temp.g3b_state() RETURNS text LANGUAGE sql AS $$
+  SELECT (SELECT count(*) FROM pg_trigger WHERE tgname IN ('a_refuse_direct_public_image_insert', 'a_refuse_direct_public_image_update',
+                                                           'image_staging_refuse_overwrite', 'a_guard_direct_image_upload_switch'))::text
+         || '/' || (SELECT count(*) FROM public.app_settings WHERE key = 'image_direct_uploads')::text
+         || '/' || (SELECT count(*) FROM pg_policies WHERE schemaname = 'storage' AND tablename = 'objects' AND policyname LIKE 'image\_staging\_%')::text
+         || '/' || (SELECT count(*) FROM pg_proc WHERE pronamespace = 'private_sec'::regnamespace
+                     AND proname IN ('direct_image_uploads_closed', 'guard_direct_image_upload_switch', 'image_staging_refuse_overwrite',
+                                     'refuse_direct_public_image_write', 'storage_write_is_trusted'))::text
+         || '/' || has_schema_privilege('supabase_storage_admin', 'private_sec', 'USAGE')::text
+$$;
 SAVEPOINT rb;
 \set ON_ERROR_STOP 0
+\set ON_ERROR_ROLLBACK on
 \ir ../../docs/rollbacks/20261211100000_private_image_staging.down.sql
+\set ON_ERROR_ROLLBACK off
 \set ON_ERROR_STOP 1
 \set failed :ERROR
+SELECT pg_temp.g3b_state() AS state_after \gset
 ROLLBACK TO SAVEPOINT rb;
-SELECT t.like(:'failed'::text || '/' || :'LAST_ERROR_MESSAGE', 'true/Refusing to run: the image-staging bucket%',
-  'ROLLBACK: refused without the typed confirmation');
+SELECT t.like(:'failed'::text || '/' || :'state_after' || '/' || :'LAST_ERROR_MESSAGE', 'true/4/1/4/5/true/Refusing to run: the image-staging bucket%',
+  'ROLLBACK: refused without the typed confirmation, changing nothing');
 SELECT set_config('app.confirm_private_image_staging_rollback', 'yes', true);
 UPDATE public.app_settings SET value = '{"closed": true}'::jsonb WHERE key = 'image_direct_uploads';
 SAVEPOINT rb;
 \set ON_ERROR_STOP 0
+\set ON_ERROR_ROLLBACK on
 \ir ../../docs/rollbacks/20261211100000_private_image_staging.down.sql
+\set ON_ERROR_ROLLBACK off
 \set ON_ERROR_STOP 1
 \set failed :ERROR
+SELECT pg_temp.g3b_state() AS state_after \gset
 ROLLBACK TO SAVEPOINT rb;
-SELECT t.like(:'failed'::text || '/' || :'LAST_ERROR_MESSAGE', 'true/Refusing to run: direct image uploads are closed%',
-  'ROLLBACK: refused while the switch is closed, unless reopening is confirmed too');
+SELECT t.like(:'failed'::text || '/' || :'state_after' || '/' || :'LAST_ERROR_MESSAGE', 'true/4/1/4/5/true/Refusing to run: direct image uploads are closed%',
+  'ROLLBACK: refused while the switch is closed, unless reopening is confirmed too, changing nothing');
 UPDATE public.app_settings SET value = '{"closed": false}'::jsonb WHERE key = 'image_direct_uploads' AND set_config('app.confirm_reopen_direct_image_uploads', 'yes', true) = 'yes';
 SELECT set_config('app.confirm_reopen_direct_image_uploads', '', true);
 SAVEPOINT rb;
@@ -316,19 +355,25 @@ SELECT t.eq(:'failed'::text || '/' || (SELECT count(*) FROM pg_trigger WHERE tgn
 ROLLBACK TO SAVEPOINT rb;
 CREATE OR REPLACE FUNCTION private_sec.direct_image_uploads_closed() RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path TO '' AS $f$ SELECT false $f$;
 \set ON_ERROR_STOP 0
+\set ON_ERROR_ROLLBACK on
 \ir ../../docs/rollbacks/20261211100000_private_image_staging.down.sql
+\set ON_ERROR_ROLLBACK off
 \set ON_ERROR_STOP 1
 \set failed :ERROR
+SELECT pg_temp.g3b_state() AS state_after \gset
 ROLLBACK TO SAVEPOINT rb;
-SELECT t.like(:'failed'::text || '/' || (SELECT count(*) FROM pg_trigger WHERE tgname = 'a_refuse_direct_public_image_insert')::text || '/' || :'LAST_ERROR_MESSAGE',
-  'true/1/rollback 20261211100000: private_sec.direct_image_uploads_closed() is missing or not as the migration created it%',
+SELECT t.like(:'failed'::text || '/' || :'state_after' || '/' || :'LAST_ERROR_MESSAGE',
+  'true/4/1/4/5/true/rollback 20261211100000: private_sec.direct_image_uploads_closed() is missing or not as the migration created it%',
   'ROLLBACK: refused, changing nothing, when a function is not as the migration created it');
 DROP TRIGGER image_staging_refuse_overwrite ON storage.objects;
 \set ON_ERROR_STOP 0
+\set ON_ERROR_ROLLBACK on
 \ir ../../docs/rollbacks/20261211100000_private_image_staging.down.sql
+\set ON_ERROR_ROLLBACK off
 \set ON_ERROR_STOP 1
 \set failed :ERROR
+SELECT pg_temp.g3b_state() AS state_after \gset
 ROLLBACK TO SAVEPOINT rb;
-SELECT t.like(:'failed'::text || '/' || :'LAST_ERROR_MESSAGE', 'true/rollback 20261211100000: the triggers are not the four%',
-  'ROLLBACK: refused when a trigger is missing (half applied or changed)');
+SELECT t.like(:'failed'::text || '/' || :'state_after' || '/' || :'LAST_ERROR_MESSAGE', 'true/3/1/4/5/true/rollback 20261211100000: the triggers are not the four%',
+  'ROLLBACK: refused when a trigger is missing (half applied or changed), changing nothing else');
 ROLLBACK;

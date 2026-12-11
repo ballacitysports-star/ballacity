@@ -36,11 +36,12 @@
 --    INSERT and out of an upsert's or move's SET, so a service-key write over a member's row keeps the member as owner.
 --    image_staging_refuse_overwrite (BEFORE UPDATE, only for rows in or moving into the bucket) refuses any update of a
 --    staging row unless the writer is trusted: private_sec.storage_write_is_trusted(owner, owner_id) is true for a
---    superuser (local tests; supabase_admin), for service code that set the transaction-local flag
---    ballacity.storage_service_write = on (never an API role), for Storage's own role outside a request (its schema
+--    superuser (local tests; supabase_admin), for a console or maintenance session (postgres) that set the
+--    transaction-local flag ballacity.storage_service_write = on (not honoured for service_role, supabase_storage_admin
+--    or sandbox_exec, since any role can set a custom setting), for Storage's own role outside a request (its schema
 --    migrations and background jobs; every request sets role, request.jwt.claims and request.jwt.claim.role first:
 --    storage-api src/internal/database/postgres/scope.ts), and for the service role or Storage's role writing a row with no end-user owner (the service key itself).
---    False for anon, authenticated and every other role. So the server PROMOTES BY WRITING A NEW PATH AND THEN DELETING
+--    False for anon, authenticated, sandbox_exec and every other role. So the server PROMOTES BY WRITING A NEW PATH AND THEN DELETING
 --    THE STAGED ROW, never by a move or an overwrite (both refused), and never upserts over a member's existing file.
 --    THE HOSTED SQL CONSOLE IS NOT A SUPERUSER (postgres has rolsuper = false there): console maintenance of a staged
 --    row, or of an image-bucket row while the switch is closed, needs SET LOCAL ballacity.storage_service_write = 'on'.
@@ -49,8 +50,10 @@
 --    avatars, covers, org-avatars, org-covers, team-avatars, team-covers, trainer-avatars or game-covers that is not
 --    trusted (4) is refused with DIRECT_IMAGE_UPLOAD_CLOSED (42501): a browser insert or update, and the write Storage
 --    performs for a signed upload URL minted for a user, including one minted before the switch closed, and a service-key
---    upsert over a member's existing file (it keeps the member as owner). Anonymous writes are left to RLS (no anon
---    write policy exists). The server's promotion (service key, new path, no owner) remains.
+--    upsert over a member's existing file (it keeps the member as owner). Anonymous writes into these buckets are refused
+--    outright, open or closed, with IMAGE_UPLOAD_SIGNED_OUT (42501): no anon write policy exists (checked on staging and
+--    production, 2026-12-11), and if one were added, Storage would commit the anon upload as service_role with no owner,
+--    which would read as the server's promotion. The server's promotion (service key, new path, no owner) remains.
 --    DELETE is untouched (the server and the existing own-folder policies remove files as before).
 --    A missing row reads as CLOSED (fail closed); private_sec.guard_direct_image_upload_switch keeps the row: it cannot
 --    be deleted, renamed, made public or set to anything but {"closed": <boolean>}; closing is always allowed;
@@ -66,8 +69,9 @@
 -- trust test reads current_user), so each of those roles needs USAGE on private_sec and EXECUTE on the two helpers they
 -- call. supabase_storage_admin and sandbox_exec get them here (neither has USAGE on private_sec today); without them, a
 -- write of theirs into the eight buckets would fail with "permission denied for schema private_sec" even while the
--- switch is open. sandbox_exec is neither trusted nor anon, so it is refused only while the switch is closed, like any
--- untrusted writer. No private_sec function is executable by PUBLIC (the guard checks this on the target), so USAGE
+-- switch is open. sandbox_exec is never trusted (the ballacity.storage_service_write flag is not honoured for it, nor
+-- for service_role or supabase_storage_admin), so while the switch is closed its writes are refused, like any untrusted
+-- writer. Anon writes into the eight buckets are refused outright (IMAGE_UPLOAD_SIGNED_OUT), open or closed. No private_sec function is executable by PUBLIC (the guard checks this on the target), so USAGE
 -- alone opens nothing else.
 --
 -- LOCKS. lock_timeout is 5 s. CREATE POLICY on storage.objects takes ACCESS EXCLUSIVE and CREATE TRIGGER takes SHARE ROW
@@ -145,9 +149,12 @@ CREATE FUNCTION private_sec.storage_write_is_trusted(_owner uuid, _owner_id text
  SET search_path TO ''
 AS $function$
   SELECT CASE
-    WHEN current_user IN ('anon', 'authenticated') THEN false
+    WHEN current_user IN ('anon', 'authenticated', 'sandbox_exec') THEN false
     WHEN coalesce((SELECT r.rolsuper FROM pg_catalog.pg_roles r WHERE r.rolname = current_user), false) THEN true
-    WHEN coalesce(current_setting('ballacity.storage_service_write', true), '') = 'on' THEN true
+    -- the flag is for the console and maintenance sessions (postgres); a role that only Storage, the service key or the
+    -- sandbox uses cannot assert it (any role can set a custom setting)
+    WHEN current_user NOT IN ('service_role', 'supabase_storage_admin')
+         AND coalesce(current_setting('ballacity.storage_service_write', true), '') = 'on' THEN true
     WHEN current_user = 'supabase_storage_admin' AND nullif(current_setting('request.jwt.claims', true), '') IS NULL
          AND nullif(current_setting('request.jwt.claim.role', true), '') IS NULL THEN true
     WHEN current_user IN ('service_role', 'supabase_storage_admin') THEN _owner IS NULL AND nullif(_owner_id, '') IS NULL
@@ -155,7 +162,7 @@ AS $function$
   END
 $function$;
 COMMENT ON FUNCTION private_sec.storage_write_is_trusted(uuid, text) IS
-  'SECURITY INVOKER on purpose (it reads current_user). True for a superuser, for non-API service code that set ballacity.storage_service_write = on, for Storage''s own role outside a request, and for the service role or Storage writing a row with no end-user owner; false for anon, authenticated, every other role, and a write Storage performs for a member (owner = the member) (20261211100000).';
+  'SECURITY INVOKER on purpose (it reads current_user). True for a superuser, for a console or maintenance session that set ballacity.storage_service_write = on (not honoured for service_role, supabase_storage_admin or sandbox_exec), for Storage''s own role outside a request, and for the service role or Storage writing a row with no end-user owner; false for anon, authenticated, sandbox_exec, every other role, and a write Storage performs for a member (owner = the member) (20261211100000).';
 REVOKE ALL ON FUNCTION private_sec.storage_write_is_trusted(uuid, text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION private_sec.storage_write_is_trusted(uuid, text) TO anon, authenticated, service_role;
 
@@ -203,11 +210,14 @@ CREATE FUNCTION private_sec.refuse_direct_public_image_write()
 AS $function$
 BEGIN
   -- the triggers' WHEN already limits this to rows in, or moving out of, the eight image buckets
-  IF private_sec.storage_write_is_trusted(NEW.owner, NEW.owner_id) THEN
-    RETURN NEW;                       -- the server's promotion (no end-user owner), a superuser, flagged service code
-  END IF;
   IF current_user = 'anon' THEN
-    RETURN NEW;                       -- row level security refuses every anonymous write into storage
+    -- refused outright, open or closed: no anon write policy names these buckets today, and if one were added, Storage
+    -- would commit the anon upload as service_role with no owner, which reads as the server's promotion
+    RAISE EXCEPTION 'IMAGE_UPLOAD_SIGNED_OUT: sign in to upload a picture.'
+      USING ERRCODE = '42501';
+  END IF;
+  IF private_sec.storage_write_is_trusted(NEW.owner, NEW.owner_id) THEN
+    RETURN NEW;                       -- the server's promotion (no end-user owner), a superuser, a flagged console session
   END IF;
   IF private_sec.direct_image_uploads_closed() THEN
     RAISE EXCEPTION 'DIRECT_IMAGE_UPLOAD_CLOSED: pictures are uploaded through processing. Update the app and try again.'

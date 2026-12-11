@@ -59,11 +59,25 @@ CREATE POLICY "t1002 broad update" ON storage.objects FOR UPDATE TO authenticate
 ALTER TABLE storage.objects DISABLE TRIGGER image_staging_refuse_overwrite;
 SELECT t.as_user(t.id('alice'));
 SELECT t.eq(t.count($$SELECT 1 FROM storage.objects WHERE bucket_id = 'image-staging'$$), 0, 'RESTRICTIVE: a broad permissive SELECT policy still cannot read a staged file (so no signed URL)');
-SELECT t.eq(t.changed($$DELETE FROM storage.objects WHERE bucket_id = 'image-staging'$$), 0, 'RESTRICTIVE: a broad permissive DELETE policy still cannot delete a staged file');
-SELECT t.eq(t.changed($$UPDATE storage.objects SET bucket_id = 'avatars' WHERE bucket_id = 'image-staging'$$), 0, 'RESTRICTIVE: nor a broad UPDATE move it out of staging');
+SELECT t.reset();
+-- An UPDATE or DELETE only reaches rows its user can SELECT, so with the RESTRICTIVE SELECT policy in place the DELETE
+-- and UPDATE policies would never be exercised. Drop it for these checks (rolled back below); each check is undone
+-- before the next, so that each acts on both staged rows.
+SAVEPOINT no_select;
+DROP POLICY "image_staging_no_api_select" ON storage.objects;
+SELECT t.as_user(t.id('alice'));
+SELECT t.eq(t.count($$SELECT 1 FROM storage.objects WHERE bucket_id = 'image-staging'$$), 2,
+  'CONTROL: without the RESTRICTIVE SELECT policy the broad SELECT reads both staged files (so the checks below reach them)');
+SAVEPOINT each;
+SELECT t.eq(t.changed($$UPDATE storage.objects SET bucket_id = 'avatars' WHERE bucket_id = 'image-staging'$$), 0, 'RESTRICTIVE: a broad UPDATE cannot move a staged file out of staging');
+ROLLBACK TO SAVEPOINT each;
 SELECT t.eq(t.changed(format($q$UPDATE storage.objects SET metadata = '{"x":1}' WHERE bucket_id = 'image-staging' AND name = %L$q$, t.id('alice') || '/a.jpg')), 0,
   'RESTRICTIVE: nor change a QUARANTINED original in place');
+ROLLBACK TO SAVEPOINT each;
+SELECT t.eq(t.changed($$DELETE FROM storage.objects WHERE bucket_id = 'image-staging'$$), 0, 'RESTRICTIVE: a broad permissive DELETE policy still cannot delete a staged file');
+ROLLBACK TO SAVEPOINT each;
 SELECT t.reset();
+ROLLBACK TO SAVEPOINT no_select;
 ALTER TABLE storage.objects ENABLE TRIGGER image_staging_refuse_overwrite;
 DROP POLICY "t1002 broad select" ON storage.objects;
 DROP POLICY "t1002 broad delete" ON storage.objects;
@@ -106,8 +120,8 @@ SELECT t.lives($q$SELECT pg_temp.storage_put_key('image-staging', '_scan/x.jpg',
   'KEY: the service key can write and overwrite its own scratch copy in staging (no owner)');
 SELECT t.lives($q$UPDATE storage.objects SET metadata = '{}' WHERE bucket_id = 'image-staging' AND name = '_scan/x.jpg'$q$,
   'KEY: and update a row it wrote itself');
-SELECT t.lives(format($q$SELECT set_config('ballacity.storage_service_write', 'on', true), pg_temp.storage_put_key('image-staging', %L, 'v3')$q$, t.id('alice') || '/fresh.jpg'),
-  'KEY: service code that sets the transaction flag can (maintenance)');
+SELECT t.throws(format($q$SELECT set_config('ballacity.storage_service_write', 'on', true), pg_temp.storage_put_key('image-staging', %L, 'v3')$q$, t.id('alice') || '/fresh.jpg'),
+  'STAGED_IMAGE_FINAL', 'KEY: the service role cannot make itself trusted with the console flag (any role can set a custom setting)');
 SELECT set_config('ballacity.storage_service_write', '', true);
 SELECT t.reset();
 
@@ -120,6 +134,9 @@ SELECT set_config('request.jwt.claim.role', 'authenticated', true), set_config('
 SET LOCAL ROLE supabase_storage_admin;
 SELECT t.throws(format($q$SELECT pg_temp.storage_put_member('image-staging', %L, %L, 'v9')$q$, t.id('alice') || '/a.jpg', t.id('alice')),
   'STAGED_IMAGE_FINAL', 'STORAGE ROLE: inside a request scope it is refused like anyone else (the migration granted it the helper)');
+SELECT t.throws(format($q$SELECT set_config('ballacity.storage_service_write', 'on', true), pg_temp.storage_put_member('image-staging', %L, %L, 'v9')$q$, t.id('alice') || '/a.jpg', t.id('alice')),
+  'STAGED_IMAGE_FINAL', 'STORAGE ROLE: and cannot make itself trusted with the console flag');
+SELECT set_config('ballacity.storage_service_write', '', true);
 RESET ROLE;
 SELECT set_config('request.jwt.claim.role', '', true), set_config('request.jwt.claims', '', true);
 SET LOCAL ROLE supabase_storage_admin;
@@ -169,6 +186,13 @@ SELECT t.eq((SELECT string_agg(policyname || ':' || cmd || ':' || permissive || 
                FROM pg_policies WHERE schemaname = 'storage' AND tablename = 'objects' AND policyname LIKE 'image\_staging\_%'),
   'image_staging_insert_own_folder:INSERT:PERMISSIVE:authenticated image_staging_no_api_delete:DELETE:RESTRICTIVE:anon,authenticated image_staging_no_api_select:SELECT:RESTRICTIVE:anon,authenticated image_staging_no_api_update:UPDATE:RESTRICTIVE:anon,authenticated',
   'PINNED: the four staging policies (no permissive SELECT)');
+SELECT t.eq((SELECT string_agg(policyname || ' USING ' || coalesce(qual, '-') || ' CHECK ' || coalesce(with_check, '-'), ' | ' ORDER BY policyname)
+               FROM pg_policies WHERE schemaname = 'storage' AND tablename = 'objects' AND policyname LIKE 'image\_staging\_%'),
+  'image_staging_insert_own_folder USING - CHECK ((bucket_id = ''image-staging''::text) AND ((auth.uid())::text = (storage.foldername(name))[1]) AND (array_length(storage.foldername(name), 1) = 1))'
+  || ' | image_staging_no_api_delete USING (bucket_id IS DISTINCT FROM ''image-staging''::text) CHECK -'
+  || ' | image_staging_no_api_select USING (bucket_id IS DISTINCT FROM ''image-staging''::text) CHECK -'
+  || ' | image_staging_no_api_update USING (bucket_id IS DISTINCT FROM ''image-staging''::text) CHECK (bucket_id IS DISTINCT FROM ''image-staging''::text)',
+  'PINNED: and their conditions');
 SELECT t.eq((SELECT count(*)::int FROM pg_policies WHERE schemaname = 'storage' AND tablename = 'objects' AND permissive = 'PERMISSIVE'
               AND cmd IN ('SELECT', 'DELETE', 'UPDATE', 'ALL') AND coalesce(qual, '') || coalesce(with_check, '') LIKE '%image-staging%'), 0,
   'PINNED: no permissive SELECT/DELETE/UPDATE policy names the staging bucket');

@@ -17,7 +17,7 @@
 -- PRIVILEGES. On hosted, postgres does not own storage.objects. DROP TRIGGER and DROP POLICY on it are allowed through
 -- supautils.drop_trigger_grants and supautils.policy_grants, which list storage.objects for postgres (read on staging,
 -- 2026-12-11). Rehearse it on staging inside BEGIN ... ROLLBACK after the staging apply, and record the result.
--- LOCKS. lock_timeout is 5 s: DROP POLICY on storage.objects takes ACCESS EXCLUSIVE, held to the commit.
+-- LOCKS. lock_timeout is 5 s (set inside the DO block, so it holds however the file is run): DROP POLICY on storage.objects takes ACCESS EXCLUSIVE, held to the commit.
 -- LEDGER: this file does not touch supabase_migrations.schema_migrations. After a successful rollback, delete the ledger
 -- row for 20261211100000 by hand (as the earlier release records do), or the ledger says applied while the objects are
 -- gone. RE-APPLY: the migration accepts the bucket this leaves behind (same configuration) and adds everything else again.
@@ -41,8 +41,8 @@
 --    private_sec.direct_image_uploads_closed() e7a4db802e0a4a835f3cb935eeec1356,
 --    private_sec.guard_direct_image_upload_switch() 55af992221d0373eba407b1e79a87bdd,
 --    private_sec.image_staging_refuse_overwrite() 1ffe25e4326dcedb7ed89ddee5b273f0,
---    private_sec.refuse_direct_public_image_write() ba2a6b479ce67014fca2d1b30985c5b1,
---    private_sec.storage_write_is_trusted(uuid,text) 9b74860b172157311d8d86b70e6e452b)
+--    private_sec.refuse_direct_public_image_write() d4f7a7a42a82487da660f6b507e6ae74,
+--    private_sec.storage_write_is_trusted(uuid,text) 50a7ef7819cc22248f6fdf88dfbf9690)
 --
 -- WHAT IT CANNOT UNDO:
 --   * THE BUCKET. Storage refuses deletes of storage.objects and storage.buckets rows from SQL (storage.protect_delete,
@@ -60,15 +60,14 @@
 -- triggers are the ones it created and no other trigger runs its trigger functions; and no other function's source
 -- names one of its functions. A later change to any of them needs a person to look first. After dropping, it checks that
 -- everything is gone, and if not, undoes itself (the whole DO block is one statement).
-SET LOCAL lock_timeout = '5s';
 DO $rollback$
 DECLARE
   _expected constant jsonb := jsonb_build_object(
     'private_sec.direct_image_uploads_closed()', 'e7a4db802e0a4a835f3cb935eeec1356',
     'private_sec.guard_direct_image_upload_switch()', '55af992221d0373eba407b1e79a87bdd',
     'private_sec.image_staging_refuse_overwrite()', '1ffe25e4326dcedb7ed89ddee5b273f0',
-    'private_sec.refuse_direct_public_image_write()', 'ba2a6b479ce67014fca2d1b30985c5b1',
-    'private_sec.storage_write_is_trusted(uuid,text)', '9b74860b172157311d8d86b70e6e452b');
+    'private_sec.refuse_direct_public_image_write()', 'd4f7a7a42a82487da660f6b507e6ae74',
+    'private_sec.storage_write_is_trusted(uuid,text)', '50a7ef7819cc22248f6fdf88dfbf9690');
   _triggers constant jsonb := jsonb_build_object(
     'a_guard_direct_image_upload_switch', 'a992933a57dfbb60cdef443a2fbc5aa1',
     'a_refuse_direct_public_image_insert', '7437fad628a681989dc9df2ade43929b',
@@ -77,6 +76,9 @@ DECLARE
   _sig text;
   _row record;
 BEGIN
+  -- set here, not with SET LOCAL before the block: run with psql -f in autocommit, a SET LOCAL outside a transaction
+  -- block is ignored with a warning, while this lasts for the DO block's own transaction (or the caller's, if any)
+  PERFORM pg_catalog.set_config('lock_timeout', '5s', true);
   IF current_setting('app.confirm_private_image_staging_rollback', true) IS DISTINCT FROM 'yes' THEN
     RAISE EXCEPTION 'Refusing to run: the image-staging bucket''s policies and the F06 direct-upload triggers would be dropped, so an app that stages uploads stops working. Set app.confirm_private_image_staging_rollback=yes for the session to proceed deliberately.';
   END IF;

@@ -104,6 +104,7 @@ const DB_RAISES: readonly string[] = [
   "DECISION_FINAL: a reviewed waitlist entry cannot be put back to waiting.",
   "DECISION_FINAL: a settled payment can only be reopened by the player.",
   "DIRECT_IMAGE_UPLOAD_CLOSED: pictures are uploaded through processing. Update the app and try again.",
+  "IMAGE_UPLOAD_SIGNED_OUT: sign in to upload a picture.",
   "DOB_INVALID: enter a valid date of birth.",
   "DOB_IN_FUTURE: enter a date of birth in the past.",
   "DOB_REQUIRED: enter your child's date of birth.",
