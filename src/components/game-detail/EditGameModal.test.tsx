@@ -22,6 +22,9 @@ const env = vi.hoisted(() => ({
   saved: vi.fn((_row: unknown) => undefined),
   unknown: vi.fn(() => undefined),
   listMethods: vi.fn(async (): Promise<unknown[]> => []),
+  // The game's roster, as the end-time notice reads it (game_participants), and the notices it sends.
+  roster: [] as { user_id: string }[],
+  notify: vi.fn(async (_n: Record<string, unknown>): Promise<unknown> => undefined),
 }));
 
 vi.mock("@/hooks/use-auth", () => ({ useAuth: () => ({ user: env.user, loading: false }) }));
@@ -38,8 +41,19 @@ vi.mock("@/lib/trainer-orgs.functions", () => ({ listMyOrgs: vi.fn(async () => [
 vi.mock("@/lib/image-uploads.functions", () => ({ finalizeImageUpload: vi.fn() }));
 vi.mock("@tanstack/react-start", () => ({ useServerFn: (fn: unknown) => fn }));
 vi.mock("@tanstack/react-query", () => ({ useQuery: () => ({ data: [] }) }));
-vi.mock("@/lib/notifications", () => ({ createNotification: vi.fn(async () => undefined) }));
-vi.mock("@/integrations/supabase/client", () => ({ supabase: {} }));
+vi.mock("@/lib/notifications", () => ({ createNotification: env.notify }));
+vi.mock("@/integrations/supabase/client", () => ({
+  supabase: {
+    from: (table: string) => ({
+      select: (_cols: string) => ({
+        eq: async (_col: string, _value: string) => ({
+          data: table === "game_participants" ? env.roster : [],
+          error: null,
+        }),
+      }),
+    }),
+  },
+}));
 vi.mock("@/lib/moderation", () => ({
   useBlockedUsersList: () => ({ users: [], loading: false, unblock: vi.fn(), unblocking: false }),
 }));
@@ -83,6 +97,7 @@ const UNCHECKED =
   "Game updated, but its payment settings couldn't be checked, so they weren't changed. Please try again.";
 const OVERTAKEN =
   "Game updated. Its payment settings were just saved somewhere else, so they weren't changed here. Check them and save again.";
+const PAYMENT_TOAST = "Saved the game, but couldn't update its payment settings. Please try again.";
 const VENMO = {
   id: "m-venmo",
   payment_type: "venmo",
@@ -163,6 +178,8 @@ beforeEach(() => {
   env.unknown.mockClear();
   env.listMethods.mockReset();
   env.listMethods.mockResolvedValue([]);
+  env.roster = [];
+  env.notify.mockClear();
   vi.mocked(toast.error).mockClear();
   vi.mocked(toast.success).mockClear();
   vi.mocked(toast.info).mockClear();
@@ -358,11 +375,9 @@ describe("EditGameModal once the settings are read", () => {
  * before the editor next opens.
  */
 describe("EditGameModal after a save", () => {
-  const PAYMENT_TOAST =
-    "Saved the game, but couldn't update its payment settings. Please try again.";
-
   it("hands the page the row the write stored, with no read after it", async () => {
-    render(modal({ settings: SAVED, settingsLoaded: true }));
+    const close = vi.fn();
+    render(modal({ settings: SAVED, settingsLoaded: true, onClose: close }));
     fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
     await waitFor(() => expect(env.saved).toHaveBeenCalledTimes(1));
     expect(env.saved).toHaveBeenCalledWith(WRITTEN);
@@ -370,6 +385,84 @@ describe("EditGameModal after a save", () => {
     expect(env.getSettings).toHaveBeenCalledTimes(1);
     expect(env.unknown).not.toHaveBeenCalled();
     expect(toast.error).not.toHaveBeenCalled();
+    await waitFor(() => expect(close).toHaveBeenCalledTimes(1));
+    expect(toast.success).toHaveBeenCalledWith("Game updated.");
+  });
+
+  it("stays open with no success toast when the payment settings write fails, and the next Save writes them", async () => {
+    env.write.mockRejectedValueOnce(new Error("connection lost"));
+    const close = vi.fn();
+    const view = render(modal({ settings: SAVED, settingsLoaded: true, onClose: close }));
+    // As the page does: told its copy is no longer known, it marks the settings unread.
+    env.unknown.mockImplementationOnce(() => {
+      view.rerender(modal({ settings: SAVED, settingsLoaded: false, onClose: close }));
+      return undefined;
+    });
+    fireEvent.change(screen.getByDisplayValue("Friday Night Run"), {
+      target: { value: "Friday Night Run (moved)" },
+    });
+    fireEvent.click(screen.getByRole("button", SAVE));
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith(PAYMENT_TOAST));
+    await waitFor(() =>
+      expect((screen.getByRole("button", SAVE) as HTMLButtonElement).disabled).toBe(false),
+    );
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(close).not.toHaveBeenCalled();
+    // The game's own fields were saved and stay as the host typed them; no price went without the settings.
+    expect(env.updateGame).toHaveBeenCalledTimes(1);
+    expect(patch()).toMatchObject({ title: "Friday Night Run (moved)" });
+    expect(priceSent()).toBeUndefined();
+    expect(screen.getByDisplayValue("Friday Night Run (moved)")).toBeTruthy();
+    // The payment fields wait for the page's read, then open on it, and the next Save writes them.
+    expect(screen.queryByText("Require my approval to join")).toBeNull();
+    view.rerender(modal({ settings: { ...SAVED }, settingsLoaded: true, onClose: close }));
+    fireEvent.click(screen.getByRole("button", SAVE));
+    await waitFor(() => expect(close).toHaveBeenCalledTimes(1));
+    expect(env.write).toHaveBeenCalledTimes(2);
+    expect(toast.success).toHaveBeenCalledTimes(1);
+    expect(toast.success).toHaveBeenCalledWith("Game updated.");
+  });
+
+  it("stays open with no success toast when the price write fails after the settings were written", async () => {
+    const PRICE_TOAST =
+      "Saved the payment settings, but couldn't update the game's price. Please try again.";
+    // The host turns approval on, so the stored row is not the one the editor opened on.
+    const CHANGED = { ...SAVED, requires_approval: true, updated_at: T2 };
+    env.write.mockResolvedValueOnce({ kind: "written", row: CHANGED });
+    env.updateGame
+      .mockResolvedValueOnce({ id: "g1" })
+      .mockRejectedValueOnce(new Error("connection lost"));
+    const close = vi.fn();
+    const view = render(modal({ settings: SAVED, settingsLoaded: true, onClose: close }));
+    // As the page does: it holds the written row from the moment it is handed it, while the Save is still out.
+    env.saved.mockImplementationOnce(() => {
+      view.rerender(modal({ settings: CHANGED, settingsLoaded: true, onClose: close }));
+      return undefined;
+    });
+    fireEvent.click(screen.getByText("Require my approval to join"));
+    fireEvent.click(screen.getByRole("button", SAVE));
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith(PRICE_TOAST));
+    await waitFor(() =>
+      expect((screen.getByRole("button", SAVE) as HTMLButtonElement).disabled).toBe(false),
+    );
+    expect(env.saved).toHaveBeenCalledWith(CHANGED);
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(close).not.toHaveBeenCalled();
+    // The page's copy is the row this Save wrote: nothing was saved somewhere else, and the fields stay as they are.
+    expect(toast.info).not.toHaveBeenCalled();
+    expect(screen.queryByText(REPLACED)).toBeNull();
+    expect(screen.getByText("Require my approval to join")).toBeTruthy();
+    // The next Save goes over the written row and sends the price again.
+    env.getSettings.mockResolvedValue(CHANGED);
+    fireEvent.click(screen.getByRole("button", SAVE));
+    await waitFor(() => expect(close).toHaveBeenCalledTimes(1));
+    expect(env.write).toHaveBeenCalledTimes(2);
+    expect(env.write.mock.calls[1]![1]).toBe(CHANGED);
+    expect(env.write.mock.calls[1]![0]).toMatchObject({ requires_approval: true });
+    expect(env.updateGame).toHaveBeenCalledTimes(4);
+    expect(env.updateGame.mock.calls[3]![1]).toEqual({ price: 10 });
+    expect(toast.success).toHaveBeenCalledTimes(1);
+    expect(toast.success).toHaveBeenCalledWith("Game updated.");
   });
 
   it("tells the page its settings are no longer known when the write fails, since it may have landed", async () => {
@@ -380,6 +473,239 @@ describe("EditGameModal after a save", () => {
     expect(env.getSettings).toHaveBeenCalledTimes(1);
     expect(env.saved).not.toHaveBeenCalled();
     expect(toast.error).toHaveBeenCalledWith(PAYMENT_TOAST);
+  });
+
+  it("still tells players about a new end time when the payment settings write fails", async () => {
+    env.roster = [{ user_id: "host-1" }, { user_id: "player-1" }];
+    env.write.mockRejectedValueOnce(new Error("connection lost"));
+    const close = vi.fn();
+    render(modal({ settings: SAVED, settingsLoaded: true, onClose: close }));
+    // Two hours long now, not one.
+    fireEvent.click(screen.getByRole("button", { name: "2 h" }));
+    fireEvent.click(screen.getByRole("button", SAVE));
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith(PAYMENT_TOAST));
+    // The new end time was written with the game's own fields, so the players on the roster hear of it; the host
+    // doesn't.
+    expect(patch()).toMatchObject({ duration: "120 min" });
+    await waitFor(() => expect(env.notify).toHaveBeenCalledTimes(1));
+    expect(env.notify).toHaveBeenCalledWith(
+      expect.objectContaining({
+        user_id: "player-1",
+        type: "game_time_changed",
+        link: "/games/g1",
+      }),
+    );
+    await waitFor(() =>
+      expect((screen.getByRole("button", SAVE) as HTMLButtonElement).disabled).toBe(false),
+    );
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(close).not.toHaveBeenCalled();
+  });
+});
+
+/**
+ * A settings write that fails may still have landed, so the page reads the settings again and the payment fields close
+ * until it answers. They used to open on that answer whatever it was: the fee, methods, approval and other payment
+ * values the host had typed were swapped for the stored ones without a word, and the Save the error toast asks for
+ * wrote the stored ones back. Now the answer decides. The settings the fields were set from mean the write did not
+ * land: the fields open as the host left them, edits typed while the Save was out included. Settings that hold what
+ * was sent are that write, landed. Any others were saved somewhere else, and the form says so.
+ */
+describe("EditGameModal when the page's read answers after its payment settings write failed", () => {
+  const CASH = {
+    id: "m-cash",
+    payment_type: "cashapp",
+    label: "Cash App",
+    username: "$host",
+    is_enabled: true,
+  };
+  const deadlineField = () =>
+    screen.getByLabelText("Payment deadline (optional)") as HTMLInputElement;
+
+  /** The editor on the saved settings, with a write that fails, and a page that marks them unread when told. */
+  function renderWithFailingWrite(close: () => void) {
+    env.write.mockRejectedValueOnce(new Error("connection lost"));
+    const view = render(modal({ settings: SAVED, settingsLoaded: true, onClose: close }));
+    env.unknown.mockImplementationOnce(() => {
+      view.rerender(modal({ settings: SAVED, settingsLoaded: false, onClose: close }));
+      return undefined;
+    });
+    return view;
+  }
+
+  async function saveAndFail() {
+    fireEvent.click(screen.getByRole("button", SAVE));
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith(PAYMENT_TOAST));
+    await waitFor(() =>
+      expect((screen.getByRole("button", SAVE) as HTMLButtonElement).disabled).toBe(false),
+    );
+    // Closed until the page's read answers.
+    expect(screen.queryByText("Require my approval to join")).toBeNull();
+  }
+
+  it("gives the host's values back when the read answers the settings they were set from, and the next Save writes them", async () => {
+    env.listMethods.mockResolvedValue([VENMO, CASH]);
+    const close = vi.fn();
+    const view = renderWithFailingWrite(close);
+    await screen.findByText("$host");
+    fireEvent.change(screen.getByDisplayValue("10"), { target: { value: "20" } });
+    fireEvent.click(screen.getByText("Cash App"));
+    fireEvent.click(screen.getByText("Require my approval to join"));
+    fireEvent.change(deadlineField(), { target: { value: "2030-02-01T10:00" } });
+    fireEvent.change(screen.getByDisplayValue("No auto-release"), { target: { value: "60" } });
+    fireEvent.change(screen.getByDisplayValue("Put your name in the note."), {
+      target: { value: "Venmo only, with your name." },
+    });
+    await saveAndFail();
+    const sent = env.write.mock.calls[0]![0];
+    expect(sent).toMatchObject({
+      entry_fee: 20,
+      accepted_method_ids: ["m-venmo", "m-cash"],
+      payment_deadline: new Date("2030-02-01T10:00").toISOString(),
+      payment_hold_minutes: 60,
+      payment_instructions: "Venmo only, with your name.",
+      requires_approval: true,
+    });
+
+    // The read answers the row the fields were set from: the write did not land.
+    view.rerender(modal({ settings: { ...SAVED }, settingsLoaded: true, onClose: close }));
+    expect(screen.getByDisplayValue("20")).toBeTruthy();
+    expect(deadlineField().value).toBe("2030-02-01T10:00");
+    expect(screen.getByDisplayValue("1 hour")).toBeTruthy();
+    expect(screen.getByDisplayValue("Venmo only, with your name.")).toBeTruthy();
+    expect(
+      screen.getByText("Players send a pickup request and you approve or decline each one."),
+    ).toBeTruthy();
+    expect(toast.info).not.toHaveBeenCalled();
+    expect(screen.queryByText(REPLACED)).toBeNull();
+
+    // The next Save's check finds the settings it expects and sends the same values.
+    fireEvent.click(screen.getByRole("button", SAVE));
+    await waitFor(() => expect(close).toHaveBeenCalledTimes(1));
+    expect(env.write).toHaveBeenCalledTimes(2);
+    expect(env.write.mock.calls[1]![0]).toEqual(sent);
+    expect(env.write.mock.calls[1]![1]).toBe(SAVED);
+    expect(priceSent()).toBe(20);
+    expect(toast.error).toHaveBeenCalledTimes(1);
+    expect(toast.success).toHaveBeenCalledWith("Game updated.");
+  });
+
+  it("keeps a fee typed while the Save was out when the read answers the settings the fields were set from", async () => {
+    let failWrite: (e: unknown) => void = () => {};
+    env.write.mockImplementationOnce(() => new Promise((_resolve, reject) => (failWrite = reject)));
+    const close = vi.fn();
+    const view = render(modal({ settings: SAVED, settingsLoaded: true, onClose: close }));
+    env.unknown.mockImplementationOnce(() => {
+      view.rerender(modal({ settings: SAVED, settingsLoaded: false, onClose: close }));
+      return undefined;
+    });
+    fireEvent.change(screen.getByDisplayValue("10"), { target: { value: "20" } });
+    fireEvent.click(screen.getByRole("button", SAVE));
+    await waitFor(() => expect(env.write).toHaveBeenCalledTimes(1));
+    expect(env.write.mock.calls[0]![0]).toMatchObject({ entry_fee: 20 });
+    // The payment fields stay open while the Save is out, and the host changes the fee again.
+    fireEvent.change(screen.getByDisplayValue("20"), { target: { value: "30" } });
+    await act(async () => failWrite(new Error("connection lost")));
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith(PAYMENT_TOAST));
+    await waitFor(() =>
+      expect((screen.getByRole("button", SAVE) as HTMLButtonElement).disabled).toBe(false),
+    );
+    expect(screen.queryByText("Require my approval to join")).toBeNull();
+
+    // The read answers the row the fields were set from: they open on what the host last typed.
+    view.rerender(modal({ settings: { ...SAVED }, settingsLoaded: true, onClose: close }));
+    expect(screen.getByDisplayValue("30")).toBeTruthy();
+    expect(screen.queryByDisplayValue("20")).toBeNull();
+    expect(toast.info).not.toHaveBeenCalled();
+    expect(screen.queryByText(REPLACED)).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", SAVE));
+    await waitFor(() => expect(close).toHaveBeenCalledTimes(1));
+    expect(env.write).toHaveBeenCalledTimes(2);
+    expect(env.write.mock.calls[1]![1]).toBe(SAVED);
+    expect(env.write.mock.calls[1]![0]).toMatchObject({ entry_fee: 30 });
+    expect(priceSent()).toBe(30);
+  });
+
+  it("keeps a fee typed while the Save was out when the read shows the failed write landed", async () => {
+    let failWrite: (e: unknown) => void = () => {};
+    env.write.mockImplementationOnce(() => new Promise((_resolve, reject) => (failWrite = reject)));
+    const close = vi.fn();
+    const view = render(modal({ settings: SAVED, settingsLoaded: true, onClose: close }));
+    env.unknown.mockImplementationOnce(() => {
+      view.rerender(modal({ settings: SAVED, settingsLoaded: false, onClose: close }));
+      return undefined;
+    });
+    fireEvent.change(screen.getByDisplayValue("10"), { target: { value: "20" } });
+    fireEvent.click(screen.getByRole("button", SAVE));
+    await waitFor(() => expect(env.write).toHaveBeenCalledTimes(1));
+    fireEvent.change(screen.getByDisplayValue("20"), { target: { value: "30" } });
+    await act(async () => failWrite(new Error("connection lost")));
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith(PAYMENT_TOAST));
+    await waitFor(() =>
+      expect((screen.getByRole("button", SAVE) as HTMLButtonElement).disabled).toBe(false),
+    );
+
+    // The write of 20 landed and its answer was lost; the host had typed 30 since.
+    const landed = { ...SAVED, ...env.write.mock.calls[0]![0], updated_at: T2 };
+    expect(landed).toMatchObject({ entry_fee: 20 });
+    view.rerender(modal({ settings: landed, settingsLoaded: true, onClose: close }));
+    expect(screen.getByDisplayValue("30")).toBeTruthy();
+    expect(screen.queryByDisplayValue("20")).toBeNull();
+    expect(toast.info).not.toHaveBeenCalled();
+    expect(screen.queryByText(REPLACED)).toBeNull();
+
+    env.getSettings.mockResolvedValue(landed);
+    fireEvent.click(screen.getByRole("button", SAVE));
+    await waitFor(() => expect(close).toHaveBeenCalledTimes(1));
+    expect(env.write.mock.calls[1]![1]).toBe(landed);
+    expect(env.write.mock.calls[1]![0]).toMatchObject({ entry_fee: 30 });
+    expect(priceSent()).toBe(30);
+  });
+
+  it("opens with no notice when the read shows the failed write landed", async () => {
+    const close = vi.fn();
+    const view = renderWithFailingWrite(close);
+    fireEvent.change(screen.getByDisplayValue("10"), { target: { value: "20" } });
+    await saveAndFail();
+    // It landed and its answer was lost: the row holds what it sent. The API hands the deadline back in its own format.
+    const landed = {
+      ...SAVED,
+      ...env.write.mock.calls[0]![0],
+      payment_deadline: "2030-01-01T18:00:00+00:00",
+      updated_at: T2,
+    };
+    expect(landed).toMatchObject({ entry_fee: 20 });
+    view.rerender(modal({ settings: landed, settingsLoaded: true, onClose: close }));
+    expect(screen.getByDisplayValue("20")).toBeTruthy();
+    expect(toast.info).not.toHaveBeenCalled();
+    expect(screen.queryByText(REPLACED)).toBeNull();
+    // The fields were set from that row, so the next Save's check finds it and writes over it.
+    env.getSettings.mockResolvedValue(landed);
+    fireEvent.click(screen.getByRole("button", SAVE));
+    await waitFor(() => expect(close).toHaveBeenCalledTimes(1));
+    expect(env.write.mock.calls[1]![1]).toBe(landed);
+    expect(env.write.mock.calls[1]![0]).toMatchObject({ entry_fee: 20 });
+  });
+
+  it("opens on the stored row and says so when the read shows settings saved somewhere else", async () => {
+    const close = vi.fn();
+    const view = renderWithFailingWrite(close);
+    fireEvent.change(screen.getByDisplayValue("10"), { target: { value: "20" } });
+    await saveAndFail();
+    // Built from what the write sent, so the fee is the only value it does not hold.
+    const other = { ...SAVED, ...env.write.mock.calls[0]![0], entry_fee: 25, updated_at: T2 };
+    view.rerender(modal({ settings: other, settingsLoaded: true, onClose: close }));
+    expect(screen.getByDisplayValue("25")).toBeTruthy();
+    expect(screen.queryByDisplayValue("20")).toBeNull();
+    expect(toast.info).toHaveBeenCalledTimes(1);
+    expect(toast.info).toHaveBeenCalledWith(REPLACED);
+    expect(screen.getByText(REPLACED)).toBeTruthy();
+    env.getSettings.mockResolvedValue(other);
+    fireEvent.click(screen.getByRole("button", SAVE));
+    await waitFor(() => expect(close).toHaveBeenCalledTimes(1));
+    expect(env.write.mock.calls[1]![1]).toBe(other);
+    expect(env.write.mock.calls[1]![0]).toMatchObject({ entry_fee: 25 });
   });
 });
 
@@ -630,6 +956,51 @@ describe("EditGameModal when other settings arrive during a Save that succeeds",
     await waitFor(() => expect(env.write).toHaveBeenCalledTimes(1));
     expect(toast.error).not.toHaveBeenCalled();
     expect(close).toHaveBeenCalledTimes(1);
+  });
+});
+
+/**
+ * A Save goes on after its editor is closed, and still calls the page. The X stayed enabled while Cancel and Save
+ * were not, so the host could close the editor, open it again on the settings from before the Save, and have the first
+ * Save close the new one. Leaving the page (Back) during a Save and then its close navigated the host back to the game.
+ */
+describe("EditGameModal: closing while its Save is out", () => {
+  const CLOSE = { name: "Close" };
+  const closeButton = () => screen.getByRole("button", CLOSE) as HTMLButtonElement;
+
+  it("disables the X while a Save is out, and enables it again when the Save ends", async () => {
+    let failGameSave: (e: unknown) => void = () => {};
+    env.updateGame.mockImplementationOnce(
+      () => new Promise((_resolve, reject) => (failGameSave = reject)),
+    );
+    const close = vi.fn();
+    render(modal({ settings: SAVED, settingsLoaded: true, onClose: close }));
+    expect(closeButton().disabled).toBe(false);
+    fireEvent.click(screen.getByRole("button", SAVE));
+    expect(closeButton().disabled).toBe(true);
+    fireEvent.click(closeButton());
+    expect(close).not.toHaveBeenCalled();
+    // The game write fails: the editor stays open and can be closed again.
+    await act(async () => failGameSave(new Error("network down")));
+    await waitFor(() => expect(closeButton().disabled).toBe(false));
+    fireEvent.click(closeButton());
+    expect(close).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not close the page's editor when the host left the page during the Save, and still hands it the row", async () => {
+    let finishGameSave: (v: unknown) => void = () => {};
+    env.updateGame.mockImplementationOnce(() => new Promise((r) => (finishGameSave = r)));
+    const close = vi.fn();
+    const view = render(modal({ settings: SAVED, settingsLoaded: true, onClose: close }));
+    fireEvent.click(screen.getByRole("button", SAVE));
+    view.unmount();
+    await act(async () => finishGameSave({ id: "g1" }));
+    await waitFor(() => expect(env.saved).toHaveBeenCalledTimes(1));
+    expect(env.saved).toHaveBeenCalledWith(WRITTEN);
+    // The Save ran to its end: everything was saved, and the host is told so wherever they are.
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith("Game updated."));
+    expect(priceSent()).toBe(10);
+    expect(close).not.toHaveBeenCalled();
   });
 });
 

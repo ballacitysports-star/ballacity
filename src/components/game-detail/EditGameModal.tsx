@@ -19,8 +19,10 @@ import {
   paymentTypeMeta,
   type PaymentMethod,
   type GamePaymentSettings,
+  type GamePaymentSettingsInput,
 } from "@/lib/payments";
 import { PAYMENT_HOLD_OPTIONS } from "@/lib/payment-hold";
+import { holdsSent } from "@/lib/payment-settings-held";
 import { geocodeAddress } from "@/lib/geocode.functions";
 import { updateHostedGame } from "@/lib/hosted-games-store";
 import {
@@ -117,6 +119,14 @@ function settingsContentKey(settings: GamePaymentSettings | null, game: Game): s
     acceptedMethodIds: Array.from(fields.acceptedMethodIds).sort(),
   });
 }
+
+/** A Save whose payment settings write failed: the settings its fields were set from, and what it sent. */
+type FailedSettingsSend = {
+  /** The settings the fields were set from when that Save was tapped, by content (settingsContentKey). */
+  fromKey: string | null;
+  /** null when the write failed before it was sent. */
+  sent: GamePaymentSettingsInput | null;
+};
 
 /**
  * The host's game editor.
@@ -231,6 +241,9 @@ export function EditGameModal({
   );
   // The open payment fields were set again from settings saved somewhere else; the form says so.
   const [paymentReplaced, setPaymentReplaced] = useState(false);
+  // The last Save whose settings write failed. Its outcome is unknown, so the fields close until the page's fresh read
+  // answers, and that answer tells what became of the host's values (below).
+  const failedSend = useRef<FailedSettingsSend | null>(null);
   useEffect(() => {
     if (!settingsLoaded) {
       setPaymentOpen(false);
@@ -242,13 +255,32 @@ export function EditGameModal({
     // While a Save is out, the open fields are what it sends; other settings are taken once it is over (on success the
     // editor closes).
     if (paymentOpen && saving) return;
+    // Closed fields that open after this editor's settings write failed keep what the host typed or start from what is
+    // stored. Either way the send is used up here: from now on the fields hold what the host goes on from.
+    const failed = paymentOpen ? null : failedSend.current;
+    failedSend.current = null;
+    if (
+      failed &&
+      (key === failed.fromKey || (settings && failed.sent && holdsSent(settings, failed.sent)))
+    ) {
+      // The settings are still the ones the fields were set from (the write did not land and nothing else was saved),
+      // or they hold what the write sent (it landed and its answer was lost). Nothing sets the fields while they are
+      // closed, so they still hold what the host last typed, edits made while the Save was out included. They open as
+      // they are, and the next Save's check finds the settings it expects.
+      setPaymentReplaced(false);
+      setShownKey(key);
+      setPaymentOpen(true);
+      return;
+    }
     const from = paymentFieldsFrom(settings, game);
     // Otherwise the fields open on what was read, or, open already, the page now holds other settings than the ones
     // they show: saved somewhere else while the form was open, or a settings row made for a game that had none. Save
     // sends every payment field, so fields left on the older settings would write them back over the newer ones.
-    setPaymentReplaced(paymentOpen);
+    // After a failed write, these are settings saved somewhere else, and the host's values are gone from the fields.
+    const replaced = paymentOpen || failed !== null;
+    setPaymentReplaced(replaced);
     // Said in a toast too, each time: its live region is always there, so a screen reader hears every replacement.
-    if (paymentOpen) toast.info(PAYMENT_REPLACED_MESSAGE);
+    if (replaced) toast.info(PAYMENT_REPLACED_MESSAGE);
     setShownKey(key);
     setRequiresApproval(from.requiresApproval);
     setAcceptedMethodIds(from.acceptedMethodIds);
@@ -275,6 +307,15 @@ export function EditGameModal({
   const [coverUploading, setCoverUploading] = useState(false);
   const coverInputRef = useRef<HTMLInputElement>(null);
   const titleId = useId();
+  // Whether the editor is still on screen. A Save goes on after the host leaves the page (Back) while it runs, and
+  // closing the editor then would navigate them back to the game.
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
 
   // Host-as (team/gym) — only editable before the game starts.
   const hasStarted = computeLiveStatus(game) !== "scheduled";
@@ -439,6 +480,8 @@ export function EditGameModal({
       // written over it.
       let paymentOvertaken = false;
       let paymentUnchecked = false;
+      // The settings write or the price write failed; its own toast says which.
+      let paymentFailed = false;
       let stored: GamePaymentSettings | null = null;
       if (savesPayment) {
         try {
@@ -453,36 +496,44 @@ export function EditGameModal({
       }
       if (savesPayment && !paymentOvertaken && !paymentUnchecked) {
         let settingsWritten = false;
+        // What the write sends. It stays null when working it out throws, and then nothing was sent.
+        let sent: GamePaymentSettingsInput | null = null;
         try {
-          const result = await saveGamePaymentSettingsIfUnchanged(
-            {
-              game_id: game.id,
-              entry_fee: pr,
-              accepted_method_ids: pr > 0 ? Array.from(acceptedMethodIds) : [],
-              payment_deadline: instantToSave(paymentDeadline, storedDeadline),
-              // Only send the hold when it's set or the column is already live, so
-              // this save still works if the client ships before the migration.
-              ...(paymentHoldMinutes !== null || (settings && "payment_hold_minutes" in settings)
-                ? { payment_hold_minutes: pr > 0 ? paymentHoldMinutes : null }
-                : {}),
-              refund_policy: refundPolicy.trim() || null,
-              ...(pr > 0
-                ? { refund_rule: editPolicy.refundRule, late_refund_pct: editPolicy.lateRefundPct }
-                : {}),
-              payment_instructions: paymentInstructions.trim() || null,
-              requires_approval: requiresApproval,
-            },
-            stored,
-          );
+          sent = {
+            game_id: game.id,
+            entry_fee: pr,
+            accepted_method_ids: pr > 0 ? Array.from(acceptedMethodIds) : [],
+            payment_deadline: instantToSave(paymentDeadline, storedDeadline),
+            // Only send the hold when it's set or the column is already live, so
+            // this save still works if the client ships before the migration.
+            ...(paymentHoldMinutes !== null || (settings && "payment_hold_minutes" in settings)
+              ? { payment_hold_minutes: pr > 0 ? paymentHoldMinutes : null }
+              : {}),
+            refund_policy: refundPolicy.trim() || null,
+            ...(pr > 0
+              ? { refund_rule: editPolicy.refundRule, late_refund_pct: editPolicy.lateRefundPct }
+              : {}),
+            payment_instructions: paymentInstructions.trim() || null,
+            requires_approval: requiresApproval,
+          };
+          const result = await saveGamePaymentSettingsIfUnchanged(sent, stored);
           if (result.kind === "changed") {
             // Saved somewhere else between the check and the write: nothing was written over it.
             paymentOvertaken = true;
             onSettingsUnknown();
           } else {
             settingsWritten = true;
+            // A failed write before this one has nothing left to put back.
+            failedSend.current = null;
             onSettingsSaved(result.row);
+            // The open fields are what was just stored, and the page now holds that row. An editor kept open after a
+            // failed price write must not take it for settings saved somewhere else.
+            setShownKey(settingsContentKey(result.row, game));
           }
         } catch (err: unknown) {
+          paymentFailed = true;
+          // Kept before the page is told: telling it closes the fields, and its next read opens them again.
+          failedSend.current = { fromKey: sentFromKey, sent };
           // The settings may have changed all the same: the write failed after it landed, or a read after a write that
           // matched nothing failed. Reopening on the page's copy from before the save would write it back over them.
           onSettingsUnknown();
@@ -498,6 +549,7 @@ export function EditGameModal({
         // holds is set before its write and kept when the write fails, so it can't tell whether the stored one matches.
         if (settingsWritten) {
           await updateHostedGame(game.id, { price: pr } as Partial<Game>).catch((err: unknown) => {
+            paymentFailed = true;
             toast.error(
               userErrorMessage(
                 err,
@@ -560,10 +612,16 @@ export function EditGameModal({
         toast.error(paymentOvertaken ? PAYMENT_OVERTAKEN_MESSAGE : PAYMENT_UNCHECKED_MESSAGE);
         return;
       }
+      if (paymentFailed) {
+        // Its error toast has said what failed, and "Game updated." after it would read as if all of it was saved. The
+        // editor stays open for the host to save again; what was written stays written.
+        return;
+      }
       toast.success(
         savesPayment ? "Game updated." : "Game updated. Its payment settings weren't changed.",
       );
-      onClose();
+      // Once the host has left the page, closing the editor would navigate them back to it.
+      if (mounted.current) onClose();
     } finally {
       setSaving(false);
     }
@@ -583,7 +641,8 @@ export function EditGameModal({
           </h2>
           <button
             onClick={onClose}
-            className="grid h-9 w-9 place-items-center rounded-full border border-border"
+            disabled={saving}
+            className="grid h-9 w-9 place-items-center rounded-full border border-border disabled:opacity-60"
             aria-label="Close"
           >
             <XIcon className="h-4 w-4" />

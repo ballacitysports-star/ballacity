@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import type { ReactNode } from "react";
+import { StrictMode, type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 
@@ -43,6 +43,8 @@ const env = vi.hoisted(() => ({
   write: vi.fn(
     async (_input: Record<string, unknown>, _readFrom: unknown): Promise<unknown> => undefined,
   ),
+  // updateHostedGame: the game and the patch (its listed price, once its settings are written).
+  updateGame: vi.fn(async (_id: string, _patch: Record<string, unknown>): Promise<unknown> => ({})),
   // For the real getMyGamePaymentSettings: who the session read says is signed in (null: the read failed), and the
   // settings row the database holds.
   sessionUserId: "host-1" as string | null,
@@ -71,6 +73,7 @@ vi.mock("@/lib/sample-data", () => ({ GAMES: [] }));
 vi.mock("@/lib/hosted-games-store", () => ({
   useHostedGames: () => env.hosted,
   fetchHostedGame: env.fetchGame,
+  updateHostedGame: env.updateGame,
 }));
 vi.mock("@/hooks/use-auth", () => ({ useAuth: () => ({ user: env.user, loading: false }) }));
 vi.mock("@/lib/current-user-id", () => ({ getCurrentUserId: async () => env.sessionUserId }));
@@ -107,6 +110,10 @@ const METHODS_RETRYING = "Couldn't load your payment methods yet. Trying again�
 const PAYPAL_RETRYING = "Couldn't load your PayPal connection yet. Trying again…";
 const GAME_RETRYING = "Couldn't load this game yet. Trying again…";
 const SAVE = { name: "Save payment settings" };
+const SAVE_FAILED = "Couldn't save your payment settings. Please try again.";
+const PRICE_FAILED =
+  "Saved the payment settings, but couldn't update the game's price. Please try again.";
+const TO_GAME_1 = { to: "/games/$gameId", params: { gameId: "g1" } };
 
 async function advance(ms: number) {
   await act(async () => {
@@ -139,6 +146,8 @@ beforeEach(() => {
     kind: "written",
     row: { ...SAVED, updated_at: "2026-12-06T17:50:01.654321+00:00" },
   }));
+  env.updateGame.mockReset();
+  env.updateGame.mockResolvedValue({ id: "g1" });
   env.sessionUserId = "host-1";
   env.row = null;
 });
@@ -332,6 +341,7 @@ describe("payment setup: Save writes only over the settings it read", () => {
     expect(env.write).toHaveBeenCalledTimes(1);
     expect(env.write.mock.calls[0]![1]).toBe(SAVED);
     expect(env.navigate).toHaveBeenCalledTimes(1);
+    expect(env.navigate).toHaveBeenCalledWith(TO_GAME_1);
   });
 
   it("sends null, so the row is only created, when the read answered that the game has none", async () => {
@@ -355,6 +365,8 @@ describe("payment setup: Save writes only over the settings it read", () => {
     expect(toast.error).toHaveBeenCalledWith(CHANGED);
     expect(toast.success).not.toHaveBeenCalled();
     expect(env.navigate).not.toHaveBeenCalled();
+    // Nothing was written, so the game's price stays with the settings it has.
+    expect(env.updateGame).not.toHaveBeenCalled();
     // The settings are read again (and only they): the form shows the newer fee, not the one typed over the old.
     expect(env.getSettings).toHaveBeenCalledTimes(2);
     expect(env.listMethods).toHaveBeenCalledTimes(1);
@@ -377,6 +389,7 @@ describe("payment setup: Save writes only over the settings it read", () => {
     await advance(0);
     expect(toast.error).toHaveBeenCalledTimes(1);
     expect(env.navigate).not.toHaveBeenCalled();
+    expect(env.updateGame).not.toHaveBeenCalled();
     expect(env.getSettings).toHaveBeenCalledTimes(1);
     expect(fee().value).toBe("7");
   });
@@ -409,8 +422,138 @@ describe("payment setup: Save writes only over the settings it read", () => {
     await advance(0);
     expect(env.write).toHaveBeenCalledTimes(1);
     await act(async () => answer({ kind: "written", row: SAVED }));
+    await advance(0);
     expect(env.write).toHaveBeenCalledTimes(1);
     expect(env.navigate).toHaveBeenCalledTimes(1);
+    expect(env.navigate).toHaveBeenCalledWith(TO_GAME_1);
+  });
+});
+
+/**
+ * The game's listed price (hosted_games.price) is its entry fee: cards, the feed's Free/Paid filter and the approval
+ * notice read it, while players are charged the fee the settings hold. Save here wrote the settings alone, so the two
+ * drifted apart. Once the settings are written, the price goes to the game too, as the game editor does.
+ */
+describe("payment setup: Save sets the game's price to the fee", () => {
+  const fee = () => screen.getByRole("spinbutton") as HTMLInputElement;
+  const saveButton = () => screen.getByRole("button", SAVE) as HTMLButtonElement;
+
+  it("writes the price from the fee once the settings are written, then says so and opens the game", async () => {
+    let priceAnswer: (v: unknown) => void = () => {};
+    env.updateGame.mockImplementationOnce(() => new Promise((r) => (priceAnswer = r)));
+    render(<SetupPage />);
+    await advance(0);
+    fireEvent.change(fee(), { target: { value: "15" } });
+    fireEvent.click(saveButton());
+    await advance(0);
+    expect(env.write.mock.calls[0]![0]).toMatchObject({ game_id: "g1", entry_fee: 15 });
+    expect(env.updateGame).toHaveBeenCalledTimes(1);
+    expect(env.updateGame).toHaveBeenCalledWith("g1", { price: 15 });
+    expect(env.write.mock.invocationCallOrder[0]!).toBeLessThan(
+      env.updateGame.mock.invocationCallOrder[0]!,
+    );
+    // Not done until the price is written.
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(env.navigate).not.toHaveBeenCalled();
+    await act(async () => priceAnswer({ id: "g1" }));
+    await advance(0);
+    expect(toast.success).toHaveBeenCalledWith("Settings saved");
+    expect(env.navigate).toHaveBeenCalledWith(TO_GAME_1);
+  });
+
+  it("when the price write fails: says so, stays on the form, and the next Save sends both again", async () => {
+    const written = { ...SAVED, entry_fee: 15, updated_at: "2026-12-06T17:50:01.654321+00:00" };
+    env.write.mockReset();
+    env.write.mockResolvedValue({ kind: "written", row: written });
+    env.updateGame.mockRejectedValueOnce(new Error("connection lost"));
+    render(<SetupPage />);
+    await advance(0);
+    fireEvent.change(fee(), { target: { value: "15" } });
+    fireEvent.click(saveButton());
+    await advance(0);
+    expect(toast.error).toHaveBeenCalledWith(PRICE_FAILED);
+    expect(toast.error).not.toHaveBeenCalledWith(SAVE_FAILED);
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(env.navigate).not.toHaveBeenCalled();
+    expect(saveButton().disabled).toBe(false);
+    expect(fee().value).toBe("15");
+    expect(env.getSettings).toHaveBeenCalledTimes(1);
+    fireEvent.click(saveButton());
+    await advance(0);
+    expect(env.write).toHaveBeenCalledTimes(2);
+    // Over the row the first Save wrote: the one the form was set from would now read as saved somewhere else.
+    expect(env.write.mock.calls[1]![1]).toBe(written);
+    expect(env.write.mock.calls[1]![0]).toMatchObject({ game_id: "g1", entry_fee: 15 });
+    expect(env.updateGame).toHaveBeenCalledTimes(2);
+    expect(env.updateGame.mock.calls[1]).toEqual(["g1", { price: 15 }]);
+    expect(toast.success).toHaveBeenCalledWith("Settings saved");
+    expect(env.navigate).toHaveBeenCalledTimes(1);
+    expect(env.navigate).toHaveBeenCalledWith(TO_GAME_1);
+  });
+
+  it("still opens the game after a Save in StrictMode, which mounts the form twice", async () => {
+    render(
+      <StrictMode>
+        <SetupPage />
+      </StrictMode>,
+    );
+    await advance(0);
+    fireEvent.click(saveButton());
+    await advance(0);
+    expect(env.updateGame).toHaveBeenCalledWith("g1", { price: 0 });
+    expect(toast.success).toHaveBeenCalledWith("Settings saved");
+    expect(env.navigate).toHaveBeenCalledTimes(1);
+    expect(env.navigate).toHaveBeenCalledWith(TO_GAME_1);
+  });
+
+  // The page asks again where the host is once the price is written: they can leave while it is out, after the
+  // settings answer found them still on the form.
+  async function saveThenLeaveDuringPrice(
+    leave: (view: ReturnType<typeof render>) => void | Promise<void>,
+  ) {
+    let priceAnswer: (v: unknown) => void = () => {};
+    env.updateGame.mockImplementationOnce(() => new Promise((r) => (priceAnswer = r)));
+    const view = render(<SetupPage />);
+    await advance(0);
+    fireEvent.change(fee(), { target: { value: "15" } });
+    fireEvent.click(saveButton());
+    await advance(0);
+    // The settings answered while the host was still on the form; only the price write is out.
+    expect(env.updateGame).toHaveBeenCalledWith("g1", { price: 15 });
+    expect(toast.success).not.toHaveBeenCalled();
+    await leave(view);
+    await advance(0);
+    await act(async () => priceAnswer({ id: "g1" }));
+    await advance(0);
+  }
+
+  it("when the host leaves while the price write is out: says the settings are saved, and moves no one", async () => {
+    await saveThenLeaveDuringPrice((view) => view.unmount());
+    expect(env.navigate).not.toHaveBeenCalled();
+    expect(toast.success).toHaveBeenCalledTimes(1);
+    expect(toast.success).toHaveBeenCalledWith("Settings saved");
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it("when the page moves to another game while the price write is out: says nothing, and leaves its form alone", async () => {
+    const OTHER = { id: "g2", title: "Sunday Pickup", price: 0, cancelCutoffMin: 120 };
+    env.hosted = [GAME, OTHER];
+    env.getSettings.mockReset();
+    env.getSettings.mockImplementation(async (gameId: string) =>
+      gameId === "g1" ? SAVED : { ...SAVED, id: "s2", game_id: "g2", entry_fee: 4 },
+    );
+    await saveThenLeaveDuringPrice(async (view) => {
+      env.loader = { gameId: "g2", game: null };
+      view.rerender(<SetupPage />);
+      await advance(0);
+      fireEvent.change(fee(), { target: { value: "9" } });
+    });
+    expect(env.navigate).not.toHaveBeenCalled();
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(toast.error).not.toHaveBeenCalled();
+    expect(screen.getByText("Sunday Pickup")).toBeTruthy();
+    expect(fee().value).toBe("9");
+    expect(env.getSettings.mock.calls.map((c) => c[0])).toEqual(["g1", "g2"]);
   });
 });
 
@@ -440,6 +583,7 @@ describe("payment setup: a Save answered after a switch to another game", () => 
     env.write.mockImplementationOnce(() => new Promise((r) => (reply = r)));
     const view = render(<SetupPage />);
     await advance(0);
+    fireEvent.change(fee(), { target: { value: "6" } });
     fireEvent.click(screen.getByRole("button", SAVE));
     await advance(0);
     env.loader = { gameId: "g2", game: null };
@@ -448,6 +592,7 @@ describe("payment setup: a Save answered after a switch to another game", () => 
     fireEvent.change(fee(), { target: { value: "9" } });
     await act(async () => reply(answer));
     await advance(0);
+    return view;
   }
 
   it("on `changed`: keeps the shown game's form and edits, reads nothing again, and says the save failed", async () => {
@@ -458,6 +603,37 @@ describe("payment setup: a Save answered after a switch to another game", () => 
       "Couldn't save your payment settings. Please try again.",
     );
     expect(toast.error).not.toHaveBeenCalledWith(expect.stringContaining("saved somewhere else"));
+    expect(env.updateGame).not.toHaveBeenCalled();
+    expect(env.navigate).not.toHaveBeenCalled();
+  });
+
+  it("on `written`: prices the game it saved, and leaves the host on the shown game's form", async () => {
+    await saveThenSwitch({
+      kind: "written",
+      row: { ...SAVED, entry_fee: 6, updated_at: "2026-12-06T18:02:00.000004+00:00" },
+    });
+    expect(env.updateGame).toHaveBeenCalledTimes(1);
+    expect(env.updateGame).toHaveBeenCalledWith("g1", { price: 6 });
+    // Not taken to the first game's page, and no "Settings saved" over the other game's form.
+    expect(env.navigate).not.toHaveBeenCalled();
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(screen.getByText("Sunday Pickup")).toBeTruthy();
+    expect(fee().value).toBe("9");
+    expect(env.getSettings.mock.calls.map((c) => c[0])).toEqual(["g1", "g2"]);
+    expect((screen.getByRole("button", SAVE) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("on `written` with a price write that fails: says so, and leaves the shown game's form alone", async () => {
+    env.updateGame.mockRejectedValueOnce(new Error("connection lost"));
+    await saveThenSwitch({
+      kind: "written",
+      row: { ...SAVED, entry_fee: 6, updated_at: "2026-12-06T18:02:00.000004+00:00" },
+    });
+    expect(env.updateGame).toHaveBeenCalledWith("g1", { price: 6 });
+    expect(toast.error).toHaveBeenCalledWith(PRICE_FAILED);
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(env.navigate).not.toHaveBeenCalled();
+    expect(fee().value).toBe("9");
   });
 
   it("on `written`: the shown game's next Save still goes over its own row", async () => {
@@ -470,6 +646,129 @@ describe("payment setup: a Save answered after a switch to another game", () => 
     expect(env.write).toHaveBeenCalledTimes(2);
     expect(env.write.mock.calls[1]![0]).toMatchObject({ game_id: "g2", entry_fee: 9 });
     expect(env.write.mock.calls[1]![1]).toBe(OTHER_SAVED);
+  });
+
+  it("on `written`, with the page back on the saved game before its price is written: says so and opens that game", async () => {
+    // The page asks where the host is again once the price is written: by then they can be back on the saved game,
+    // after its settings answered on the other game's form.
+    const written = { ...SAVED, entry_fee: 6, updated_at: "2026-12-06T18:02:00.000004+00:00" };
+    let priceAnswer: (v: unknown) => void = () => {};
+    env.updateGame.mockImplementationOnce(() => new Promise((r) => (priceAnswer = r)));
+    const view = await saveThenSwitch({ kind: "written", row: written });
+    expect(env.updateGame).toHaveBeenCalledWith("g1", { price: 6 });
+    expect(toast.success).not.toHaveBeenCalled();
+    // The settings write landed, so the form shown again on this game reads the fee it sent.
+    env.getSettings.mockImplementation(async (gameId: string) =>
+      gameId === "g1" ? written : OTHER_SAVED,
+    );
+    env.loader = { gameId: "g1", game: null };
+    view.rerender(<SetupPage />);
+    await advance(0);
+    expect(screen.getByText("Friday Night Run")).toBeTruthy();
+    expect(fee().value).toBe("6");
+    expect(env.getSettings.mock.calls.map((c) => c[0])).toEqual(["g1", "g2", "g1"]);
+    await act(async () => priceAnswer({ id: "g1" }));
+    await advance(0);
+    // The form on screen is this game's again: the Save ends as one made on it does, not as one answered elsewhere.
+    expect(env.updateGame).toHaveBeenCalledTimes(1);
+    expect(toast.success).toHaveBeenCalledTimes(1);
+    expect(toast.success).toHaveBeenCalledWith("Settings saved");
+    expect(toast.error).not.toHaveBeenCalled();
+    expect(env.navigate).toHaveBeenCalledTimes(1);
+    expect(env.navigate).toHaveBeenCalledWith(TO_GAME_1);
+  });
+});
+
+/**
+ * A Save goes on after the host leaves payment setup (Back, a tab, or a game the page has to look up first). Its
+ * answer came back to a form no longer on screen: it took the host to the game's page from wherever they were, or said
+ * the form now showed newer settings. A save that landed is still reported, as no other form is on screen to take it
+ * for; the host just stays where they went.
+ */
+describe("payment setup: a Save answered after the form has gone", () => {
+  const fee = () => screen.getByRole("spinbutton") as HTMLInputElement;
+
+  async function saveThenLeave(answer: unknown, leave: (view: ReturnType<typeof render>) => void) {
+    let reply: (v: unknown) => void = () => {};
+    env.write.mockImplementationOnce(() => new Promise((r) => (reply = r)));
+    const view = render(<SetupPage />);
+    await advance(0);
+    fireEvent.change(fee(), { target: { value: "6" } });
+    fireEvent.click(screen.getByRole("button", SAVE));
+    await advance(0);
+    leave(view);
+    await advance(0);
+    await act(async () => reply(answer));
+    await advance(0);
+  }
+  const unmount = (view: ReturnType<typeof render>) => view.unmount();
+  // The next game is not in the live list, so the page shows "Loading…" while it is looked up.
+  const toUnheldGame = (view: ReturnType<typeof render>) => {
+    env.fetchGame.mockImplementation(() => new Promise(() => {}));
+    env.loader = { gameId: "g2", game: null };
+    view.rerender(<SetupPage />);
+  };
+  const WRITTEN = {
+    kind: "written",
+    row: { ...SAVED, entry_fee: 6, updated_at: "2026-12-06T18:02:00.000004+00:00" },
+  };
+
+  it("on `written` after the page went away: prices the game, says the settings are saved, and moves no one", async () => {
+    await saveThenLeave(WRITTEN, unmount);
+    expect(env.updateGame).toHaveBeenCalledWith("g1", { price: 6 });
+    expect(env.navigate).not.toHaveBeenCalled();
+    expect(toast.success).toHaveBeenCalledTimes(1);
+    expect(toast.success).toHaveBeenCalledWith("Settings saved");
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it("on `written` after a switch to a game being looked up: prices the game, says the settings are saved, and moves no one", async () => {
+    await saveThenLeave(WRITTEN, toUnheldGame);
+    expect(status()).toBe("Loading…");
+    expect(env.updateGame).toHaveBeenCalledTimes(1);
+    expect(env.updateGame).toHaveBeenCalledWith("g1", { price: 6 });
+    expect(env.navigate).not.toHaveBeenCalled();
+    expect(toast.success).toHaveBeenCalledTimes(1);
+    expect(toast.success).toHaveBeenCalledWith("Settings saved");
+  });
+
+  it("on `written` after the looked-up game's form opened: prices the game, says nothing over that form, and moves no one", async () => {
+    const OTHER = { id: "g2", title: "Sunday Pickup", price: 0, cancelCutoffMin: 120 };
+    env.getSettings.mockImplementation(async (gameId: string) =>
+      gameId === "g1" ? SAVED : { ...SAVED, id: "s2", game_id: "g2", entry_fee: 4 },
+    );
+    await saveThenLeave(WRITTEN, (view) => {
+      // The next game is not in the live list: the page looks it up, then opens a new form for it.
+      env.fetchGame.mockImplementation(async () => OTHER);
+      env.loader = { gameId: "g2", game: null };
+      view.rerender(<SetupPage />);
+    });
+    expect(screen.getByText("Sunday Pickup")).toBeTruthy();
+    expect(env.updateGame).toHaveBeenCalledTimes(1);
+    expect(env.updateGame).toHaveBeenCalledWith("g1", { price: 6 });
+    // "Settings saved" over g2's form would read as g2's.
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(env.navigate).not.toHaveBeenCalled();
+    expect(fee().value).toBe("4");
+  });
+
+  it("on `written` after the page went away, with a price write that fails: says so, and moves no one", async () => {
+    env.updateGame.mockRejectedValueOnce(new Error("connection lost"));
+    await saveThenLeave(WRITTEN, unmount);
+    expect(env.updateGame).toHaveBeenCalledWith("g1", { price: 6 });
+    expect(toast.error).toHaveBeenCalledTimes(1);
+    expect(toast.error).toHaveBeenCalledWith(PRICE_FAILED);
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(env.navigate).not.toHaveBeenCalled();
+  });
+
+  it("on `changed` after the page went away: says the save failed, not that a form shows the newer settings", async () => {
+    await saveThenLeave({ kind: "changed" }, toUnheldGame);
+    expect(toast.error).toHaveBeenCalledWith(SAVE_FAILED);
+    expect(toast.error).not.toHaveBeenCalledWith(expect.stringContaining("saved somewhere else"));
+    expect(env.getSettings).toHaveBeenCalledTimes(1);
+    expect(env.updateGame).not.toHaveBeenCalled();
+    expect(env.navigate).not.toHaveBeenCalled();
   });
 });
 
