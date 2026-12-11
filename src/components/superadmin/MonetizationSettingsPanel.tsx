@@ -7,6 +7,7 @@ import { AlertTriangle, Lock, RotateCcw, ShieldCheck } from "lucide-react";
 import { Switch } from "@/components/ui/switch";
 import { Badge } from "@/components/ui/badge";
 import { ConfirmAction } from "@/components/superadmin/ConfirmAction";
+import { ErrorState } from "@/components/ui/error-state";
 import { superadminListSettings, superadminSetSetting } from "@/lib/superadmin.functions";
 import {
   DEFAULT_MONETIZATION_CONFIG,
@@ -62,6 +63,21 @@ export function MonetizationSettingsPanel() {
     if (!settings.isLoading) setLocal(parseMonetizationOverrides(row?.value));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [settings.isLoading, JSON.stringify(row?.value)]);
+
+  // Every control below saves the override blob, merged into the stored row. With no stored row to merge into, one
+  // change would replace the whole blob (prices, trials, fees, feature access, Free Mode), and the status would show
+  // the built-in defaults as if they were live. So nothing renders until the read answers.
+  if (!settings.data)
+    return settings.isError ? (
+      <ErrorState
+        className="rounded-lg px-4 py-5"
+        title="Couldn't load the monetization settings."
+        description="It's usually temporary — try again in a moment."
+        onRetry={() => void settings.refetch()}
+      />
+    ) : (
+      <p className="text-sm text-muted-foreground">Loading…</p>
+    );
 
   const effective = resolveMonetizationConfig(local);
   const access = effective.access;

@@ -2,6 +2,7 @@ import { useServerFn } from "@tanstack/react-start";
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { Button } from "@/components/ui/button";
+import { ErrorState } from "@/components/ui/error-state";
 import { superadminAttention } from "@/lib/superadmin-attention.functions";
 
 type Item =
@@ -23,12 +24,24 @@ const ITEMS = [
 /** Counts for every unified queue; each chip jumps to the tab or page that handles it. */
 export function AttentionStrip({ onNavigate }: { onNavigate: (tab: string) => void }) {
   const load = useServerFn(superadminAttention);
-  const { data } = useQuery({
+  const { data, isError, errorUpdateCount, refetch } = useQuery({
     queryKey: ["superadmin-attention"],
     queryFn: () => load(),
     refetchInterval: 60_000,
   });
-  if (!data) return null;
+  // Nothing while the first read loads. A failed read says so: an empty strip would hide the queues that need someone.
+  // The alert stays while a later read runs (the 60 s refresh, a refocus, Try again): with no data that read puts the
+  // query back to pending, and without errorUpdateCount the strip would go empty for those seconds every minute.
+  // Counts already on screen stay when a later refresh fails.
+  if (!data)
+    return isError || errorUpdateCount > 0 ? (
+      <ErrorState
+        className="rounded-lg px-4 py-5"
+        title="Couldn't load the queue counts."
+        description="It's usually temporary — try again in a moment."
+        onRetry={() => void refetch()}
+      />
+    ) : null;
 
   return (
     <div className="flex flex-wrap gap-2">

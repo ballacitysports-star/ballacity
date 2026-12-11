@@ -8,6 +8,7 @@ import { Switch } from "@/components/ui/switch";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { ErrorState } from "@/components/ui/error-state";
 import {
   DEFAULT_MAINTENANCE,
   MAINTENANCE_SETTING_KEY,
@@ -67,23 +68,40 @@ export function MaintenancePanel() {
           Regular users see a maintenance screen on the app. Landing page, guides, city pages, legal
           pages and sign-in stay open for search engines. Staff are never blocked.
         </p>
-        <label className="flex items-center justify-between gap-3 rounded-lg border p-3">
-          <span className="text-sm font-medium">Maintenance on</span>
-          <Switch
-            checked={local.enabled}
-            disabled={saving || settings.isLoading}
-            onCheckedChange={(v) => save({ ...local, enabled: v })}
-          />
-        </label>
-        <Textarea
-          value={local.message}
-          maxLength={500}
-          placeholder="Optional message, e.g. Back by 9pm ET."
-          onChange={(e) => setLocal({ ...local, message: e.target.value })}
-        />
-        <Button size="sm" variant="outline" disabled={saving} onClick={() => save(local)}>
-          Save message
-        </Button>
+        {/* Both controls save the whole row, the switch included, so they wait for the stored row: from the default they
+            would switch maintenance off. */}
+        {!settings.data ? (
+          settings.isError ? (
+            <ErrorState
+              className="rounded-lg px-4 py-5"
+              title="Couldn't load the maintenance setting."
+              description="It's usually temporary — try again in a moment."
+              onRetry={() => void settings.refetch()}
+            />
+          ) : (
+            <div className="text-sm text-muted-foreground">Loading…</div>
+          )
+        ) : (
+          <>
+            <label className="flex items-center justify-between gap-3 rounded-lg border p-3">
+              <span className="text-sm font-medium">Maintenance on</span>
+              <Switch
+                checked={local.enabled}
+                disabled={saving}
+                onCheckedChange={(v) => save({ ...local, enabled: v })}
+              />
+            </label>
+            <Textarea
+              value={local.message}
+              maxLength={500}
+              placeholder="Optional message, e.g. Back by 9pm ET."
+              onChange={(e) => setLocal({ ...local, message: e.target.value })}
+            />
+            <Button size="sm" variant="outline" disabled={saving} onClick={() => save(local)}>
+              Save message
+            </Button>
+          </>
+        )}
       </CardContent>
     </Card>
   );

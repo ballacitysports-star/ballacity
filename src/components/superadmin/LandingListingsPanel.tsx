@@ -6,6 +6,7 @@ import { superadminListSettings, superadminSetSetting } from "@/lib/superadmin.f
 import { errorCode, userErrorMessage } from "@/lib/user-error";
 import { Switch } from "@/components/ui/switch";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { ErrorState } from "@/components/ui/error-state";
 import {
   DEFAULT_LANDING_LISTINGS,
   LANDING_LISTINGS_SETTING_KEY,
@@ -82,8 +83,6 @@ export function LandingListingsPanel() {
     }
   }
 
-  const disabled = saving || settings.isLoading;
-
   return (
     <Card>
       <CardHeader className="pb-2">
@@ -94,40 +93,57 @@ export function LandingListingsPanel() {
           Hide live user content on the public landing page — handy in new markets with few
           listings. Hidden sections also disappear from the top nav and hero links.
         </p>
-        <label className="flex items-center justify-between gap-3 rounded-lg border p-3">
-          <span className="min-w-0">
-            <span className="block text-sm font-medium">Show live user listings</span>
-            <span className="block text-[11px] text-muted-foreground">
-              Master switch. Off hides everything below.
-            </span>
-          </span>
-          <Switch
-            checked={local.showLiveListings}
-            disabled={disabled}
-            onCheckedChange={(v) => update({ showLiveListings: v }, "Live listings")}
-          />
-        </label>
-        <div className="space-y-2">
-          {GRANULAR.map((g) => (
-            <label
-              key={g.key}
-              className="flex items-center justify-between gap-3 rounded-lg border p-3"
-            >
+        {/* Each switch saves all five flags, so the switches wait for the stored row: from the defaults one click would
+            show again every section hidden on the landing page. */}
+        {!settings.data ? (
+          settings.isError ? (
+            <ErrorState
+              className="rounded-lg px-4 py-5"
+              title="Couldn't load the landing page settings."
+              description="It's usually temporary — try again in a moment."
+              onRetry={() => void settings.refetch()}
+            />
+          ) : (
+            <div className="text-sm text-muted-foreground">Loading…</div>
+          )
+        ) : (
+          <>
+            <label className="flex items-center justify-between gap-3 rounded-lg border p-3">
               <span className="min-w-0">
-                <span className="block text-sm">{g.label}</span>
+                <span className="block text-sm font-medium">Show live user listings</span>
                 <span className="block text-[11px] text-muted-foreground">
-                  {g.hint}
-                  {!local.showLiveListings ? " · hidden by master switch" : ""}
+                  Master switch. Off hides everything below.
                 </span>
               </span>
               <Switch
-                checked={local[g.key]}
-                disabled={disabled}
-                onCheckedChange={(v) => update({ [g.key]: v }, g.label.replace(/^\S+\s/, ""))}
+                checked={local.showLiveListings}
+                disabled={saving}
+                onCheckedChange={(v) => update({ showLiveListings: v }, "Live listings")}
               />
             </label>
-          ))}
-        </div>
+            <div className="space-y-2">
+              {GRANULAR.map((g) => (
+                <label
+                  key={g.key}
+                  className="flex items-center justify-between gap-3 rounded-lg border p-3"
+                >
+                  <span className="min-w-0">
+                    <span className="block text-sm">{g.label}</span>
+                    <span className="block text-[11px] text-muted-foreground">
+                      {g.hint}
+                      {!local.showLiveListings ? " · hidden by master switch" : ""}
+                    </span>
+                  </span>
+                  <Switch
+                    checked={local[g.key]}
+                    disabled={saving}
+                    onCheckedChange={(v) => update({ [g.key]: v }, g.label.replace(/^\S+\s/, ""))}
+                  />
+                </label>
+              ))}
+            </div>
+          </>
+        )}
       </CardContent>
     </Card>
   );

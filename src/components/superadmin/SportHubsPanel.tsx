@@ -13,6 +13,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useServerFn } from "@tanstack/react-start";
 import { toast } from "sonner";
 import { Switch } from "@/components/ui/switch";
+import { ErrorState } from "@/components/ui/error-state";
 import {
   superadminListSettings,
   superadminSetSetting,
@@ -78,13 +79,21 @@ export function SportHubsPanel() {
             pages only; no data or permissions change.
           </p>
         </div>
-        <Switch
-          checked={on}
-          disabled={busy || settings.isLoading}
-          onCheckedChange={toggle}
-          aria-label="Sport hubs"
-        />
+        {/* A missing row counts as on, so with no answer the switch would show a guess. */}
+        {settings.data ? (
+          <Switch checked={on} disabled={busy} onCheckedChange={toggle} aria-label="Sport hubs" />
+        ) : null}
       </div>
+      {settings.data ? null : settings.isError ? (
+        <ErrorState
+          className="rounded-lg px-4 py-5"
+          title="Couldn't load the sport hubs setting."
+          description="It's usually temporary — try again in a moment."
+          onRetry={() => void settings.refetch()}
+        />
+      ) : (
+        <p className="text-sm text-muted-foreground">Loading…</p>
+      )}
 
       {activity.isLoading ? (
         <p className="text-sm text-muted-foreground">Loading activity…</p>

@@ -1,14 +1,52 @@
 // @vitest-environment jsdom
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+
+const listSettings = vi.fn();
+const listQueues = vi.fn();
+const setSetting = vi.fn();
 
 vi.mock("@tanstack/react-start", () => ({ useServerFn: (fn: unknown) => fn }));
-vi.mock("@/lib/superadmin.functions", () => ({}));
-vi.mock("@/lib/push.functions", () => ({}));
+vi.mock("@/lib/superadmin.functions", () => ({
+  superadminListSettings: (a: unknown) => listSettings(a),
+  superadminSetSetting: (a: unknown) => setSetting(a),
+  superadminBroadcast: vi.fn(),
+  superadminListQueues: (a: unknown) => listQueues(a),
+}));
+vi.mock("@/lib/push.functions", () => ({ sendTestPushToSelf: vi.fn() }));
+vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
+// The cards that read the same settings list have their own tests; here they would only add more alerts.
+vi.mock("./MaintenancePanel", () => ({ MaintenancePanel: () => null }));
+vi.mock("./LandingListingsPanel", () => ({ LandingListingsPanel: () => null }));
+vi.mock("./HomeAvailabilityPanel", () => ({ HomeAvailabilityPanel: () => null }));
+vi.mock("./PushOptInButton", () => ({ PushOptInButton: () => null }));
 
-import { SettingRow } from "./OpsTab";
+import { OpsTab, SettingRow } from "./OpsTab";
+
+const SETTINGS_KEY = ["superadmin-settings"];
+const QUEUES_KEY = ["superadmin-queues"];
+
+const settingsAnswer = () => ({
+  settings: [
+    { key: "team_chat", value: { enabled: true }, description: "Team chat", is_public: true },
+    { key: "ai_features", value: {}, description: null, is_public: false },
+  ],
+});
+const queuesAnswer = () => ({
+  joins: [{ id: "j1", game_id: "game-1", status: "pending" }],
+  waitlist: [],
+  orgRequests: [],
+});
 
 afterEach(() => cleanup());
+beforeEach(() => {
+  listSettings.mockReset();
+  listQueues.mockReset();
+  setSetting.mockReset();
+  listSettings.mockResolvedValue(settingsAnswer());
+  listQueues.mockResolvedValue(queuesAnswer());
+});
 
 const row = (key: string, value: unknown = true) =>
   render(
@@ -17,6 +55,16 @@ const row = (key: string, value: unknown = true) =>
       onSave={() => {}}
     />,
   );
+
+function renderTab() {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(
+    <QueryClientProvider client={qc}>
+      <OpsTab />
+    </QueryClientProvider>,
+  );
+  return qc;
+}
 
 describe("Ops feature flags", () => {
   it.each(["signups_enabled", "games_creation_enabled", "reels_enabled", "maintenance_mode"])(
@@ -36,5 +84,118 @@ describe("Ops feature flags", () => {
   it("leaves a flag the app reads unmarked", () => {
     row("team_chat", { enabled: true });
     expect(screen.queryByText("not enforced")).toBeNull();
+  });
+});
+
+/**
+ * The settings card and the live queues each read on their own. A failed read says so and offers "Try again", instead
+ * of an empty list or "Empty". "Add setting" waits for the list: it is an upsert on the key, so typed blind it could
+ * overwrite a setting the list would have shown.
+ */
+describe("OpsTab reads", () => {
+  it("shows an error with Try again when the settings read fails, and no row or Add setting form", async () => {
+    listSettings.mockRejectedValue(new Error("boom"));
+    renderTab();
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("Couldn't load the settings.");
+    expect(alert.textContent).toContain("It's usually temporary — try again in a moment.");
+    expect(alert.textContent).not.toContain("boom");
+    expect(alert.className).toContain("py-5");
+    expect(alert.className).not.toContain("py-10");
+    expect(screen.getByRole("button", { name: "Try again" })).toBeTruthy();
+    expect(screen.queryByText("team_chat")).toBeNull();
+    expect(screen.queryByText(/is edited on the/)).toBeNull();
+    expect(screen.queryByText("Add setting")).toBeNull();
+    expect(screen.queryByPlaceholderText("key_name")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Add" })).toBeNull();
+    // The queues read on their own and still show.
+    expect(await screen.findByText("game-1 · pending")).toBeTruthy();
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+    expect(setSetting).not.toHaveBeenCalled();
+  });
+
+  it("shows Loading, and no Add setting form, while the settings read is pending", async () => {
+    listSettings.mockReturnValue(new Promise(() => {}));
+    renderTab();
+    expect(await screen.findByText("game-1 · pending")).toBeTruthy();
+    expect(screen.getAllByText("Loading…")).toHaveLength(1);
+    expect(screen.queryByText("Add setting")).toBeNull();
+    expect(screen.queryByPlaceholderText("key_name")).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("reads the settings again on Try again, then shows the rows and the form", async () => {
+    let answer!: (v: unknown) => void;
+    listSettings
+      .mockRejectedValueOnce(new Error("boom"))
+      .mockReturnValueOnce(new Promise((r) => (answer = r)));
+    renderTab();
+    expect(await screen.findByText("game-1 · pending")).toBeTruthy();
+    fireEvent.click(await screen.findByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("Loading…")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByText("Add setting")).toBeNull();
+    answer(settingsAnswer());
+    expect(await screen.findByText("team_chat")).toBeTruthy();
+    expect(screen.getByText(/is edited on the/)).toBeTruthy();
+    expect(screen.getByText("Add setting")).toBeTruthy();
+    expect(screen.queryByText("Loading…")).toBeNull();
+    expect(listSettings).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps the rows and the form, with no alert, when a later settings refresh fails", async () => {
+    listSettings.mockResolvedValueOnce(settingsAnswer()).mockRejectedValueOnce(new Error("boom"));
+    const qc = renderTab();
+    expect(await screen.findByText("team_chat")).toBeTruthy();
+    // React Query tells the tab on a later task (setTimeout 0), so that task runs inside act too.
+    await act(async () => {
+      await qc.refetchQueries({ queryKey: SETTINGS_KEY });
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(listSettings).toHaveBeenCalledTimes(2);
+    expect(qc.getQueryState(SETTINGS_KEY)?.status).toBe("error");
+    expect(screen.getByText("team_chat")).toBeTruthy();
+    expect(screen.getByText("Add setting")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("shows an error with Try again when the queues read fails, not three empty queues", async () => {
+    let answer!: (v: unknown) => void;
+    listQueues
+      .mockRejectedValueOnce(new Error("boom"))
+      .mockReturnValueOnce(new Promise((r) => (answer = r)));
+    renderTab();
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("Couldn't load the live queues.");
+    expect(alert.textContent).toContain("It's usually temporary — try again in a moment.");
+    expect(alert.textContent).not.toContain("boom");
+    expect(screen.queryByText("Empty")).toBeNull();
+    expect(screen.queryByText("Join requests")).toBeNull();
+    // The settings card read on its own and still shows.
+    expect(await screen.findByText("team_chat")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    expect(screen.getByText("Loading…")).toBeTruthy();
+    answer(queuesAnswer());
+    expect(await screen.findByText("game-1 · pending")).toBeTruthy();
+    expect(screen.getAllByText("Empty")).toHaveLength(2);
+    expect(listQueues).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps the queues on screen, with no alert, when a later queues refresh fails", async () => {
+    listQueues.mockResolvedValueOnce(queuesAnswer()).mockRejectedValueOnce(new Error("boom"));
+    const qc = renderTab();
+    expect(await screen.findByText("game-1 · pending")).toBeTruthy();
+    // React Query tells the tab on a later task (setTimeout 0), so that task runs inside act too.
+    await act(async () => {
+      await qc.refetchQueries({ queryKey: QUEUES_KEY });
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(listQueues).toHaveBeenCalledTimes(2);
+    expect(qc.getQueryState(QUEUES_KEY)?.status).toBe("error");
+    expect(screen.getByText("game-1 · pending")).toBeTruthy();
+    expect(screen.getAllByText("Empty")).toHaveLength(2);
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 });

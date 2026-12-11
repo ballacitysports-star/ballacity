@@ -112,48 +112,61 @@ export function UsersTab({ currentUserId }: { currentUserId: string }) {
         </Button>
       </form>
 
-      <div className="rounded-lg border divide-y">
-        {users.isLoading ? (
-          <div className="p-4 text-sm text-muted-foreground">Loading…</div>
-        ) : (users.data?.users.length ?? 0) === 0 ? (
-          <div className="p-4 text-sm text-muted-foreground">No accounts found.</div>
+      {!users.data ? (
+        users.isError ? (
+          <ErrorState
+            className="rounded-lg px-4 py-5"
+            title="Couldn't load accounts."
+            description="It's usually temporary — try again in a moment."
+            onRetry={() => void users.refetch()}
+          />
         ) : (
-          users.data!.users.map((u: any) => (
-            <button
-              key={u.id}
-              onClick={() => {
-                setEdits({});
-                setOpenUser(u.id);
-              }}
-              className="w-full text-left p-3 hover:bg-muted/50 flex items-center justify-between gap-3"
-            >
-              <div className="min-w-0">
-                <div className="text-sm font-medium truncate">
-                  {u.display_name}
-                  {u.username ? (
-                    <span className="text-muted-foreground"> @{u.username}</span>
-                  ) : null}
+          <div className="rounded-lg border">
+            <div className="p-4 text-sm text-muted-foreground">Loading…</div>
+          </div>
+        )
+      ) : (
+        <div className="rounded-lg border divide-y">
+          {users.data.users.length === 0 ? (
+            <div className="p-4 text-sm text-muted-foreground">No accounts found.</div>
+          ) : (
+            users.data.users.map((u: any) => (
+              <button
+                key={u.id}
+                onClick={() => {
+                  setEdits({});
+                  setOpenUser(u.id);
+                }}
+                className="w-full text-left p-3 hover:bg-muted/50 flex items-center justify-between gap-3"
+              >
+                <div className="min-w-0">
+                  <div className="text-sm font-medium truncate">
+                    {u.display_name}
+                    {u.username ? (
+                      <span className="text-muted-foreground"> @{u.username}</span>
+                    ) : null}
+                  </div>
+                  <div className="text-xs text-muted-foreground truncate">
+                    {displayEmail(u.email) ?? "no email"} · {u.account_type ?? "unset"}
+                    {u.city ? ` · ${u.city}` : ""}
+                  </div>
                 </div>
-                <div className="text-xs text-muted-foreground truncate">
-                  {displayEmail(u.email) ?? "no email"} · {u.account_type ?? "unset"}
-                  {u.city ? ` · ${u.city}` : ""}
+                <div className="flex items-center gap-1 shrink-0">
+                  {u.suspended_at ? <Badge variant="destructive">Suspended</Badge> : null}
+                  {u.roles.map((r: string) => (
+                    <Badge key={r} variant="secondary">
+                      {r}
+                    </Badge>
+                  ))}
                 </div>
-              </div>
-              <div className="flex items-center gap-1 shrink-0">
-                {u.suspended_at ? <Badge variant="destructive">Suspended</Badge> : null}
-                {u.roles.map((r: string) => (
-                  <Badge key={r} variant="secondary">
-                    {r}
-                  </Badge>
-                ))}
-              </div>
-            </button>
-          ))
-        )}
-      </div>
+              </button>
+            ))
+          )}
+        </div>
+      )}
 
       <div className="flex items-center justify-between text-xs text-muted-foreground">
-        <span>{users.data?.total ?? 0} accounts</span>
+        <span>{users.data ? `${users.data.total} accounts` : null}</span>
         <div className="flex gap-2">
           <Button
             size="sm"
