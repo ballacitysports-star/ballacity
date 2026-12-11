@@ -15,11 +15,15 @@ async function assertAdmin(ctx: { supabase: any; userId: string }) {
 export const adminCheck = createServerFn({ method: "GET" })
   .middleware([requireSupabaseAuth])
   .handler(async ({ context }) => {
-    const { data } = await context.supabase.rpc("has_role", {
+    const { data, error } = await context.supabase.rpc("has_role", {
       _user_id: context.userId,
       _role: "admin",
     });
-    return { isAdmin: !!data, userId: context.userId };
+    // A failed read is not a "no". Throwing lets the admin pages offer "Try again" (after retrying a first check; a
+    // failed re-check offers it at once), instead of sending an admin home as if they were a member. Only an explicit
+    // true grants access.
+    if (error) throw new Error(error.message);
+    return { isAdmin: data === true, userId: context.userId };
   });
 
 export const adminListUsers = createServerFn({ method: "GET" })

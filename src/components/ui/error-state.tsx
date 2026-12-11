@@ -15,6 +15,7 @@ export function ErrorState({
   detail,
   onRetry,
   retryLabel = "Try again",
+  retryBusy = false,
   secondaryAction,
   className,
 }: {
@@ -24,6 +25,8 @@ export function ErrorState({
   detail?: ReactNode;
   onRetry?: () => void;
   retryLabel?: string;
+  /** The retry is running: the button is disabled until it answers. */
+  retryBusy?: boolean;
   /** A link or button — "Go back", "Contact support". */
   secondaryAction?: ReactNode;
   className?: string;
@@ -50,7 +53,9 @@ export function ErrorState({
             <button
               type="button"
               onClick={onRetry}
-              className="rounded-full bg-lime px-5 py-2.5 text-sm font-bold text-primary-foreground"
+              disabled={retryBusy}
+              aria-busy={retryBusy || undefined}
+              className="rounded-full bg-lime px-5 py-2.5 text-sm font-bold text-primary-foreground disabled:cursor-not-allowed disabled:opacity-60"
             >
               {retryLabel}
             </button>

@@ -3,6 +3,7 @@ import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import { OPEN_REPORT_STATUSES, REPORT_STATUS_GROUPS } from "@/lib/report-status";
 import {
   assertComplianceAdmin,
+  isComplianceAdmin,
   COMPLIANCE_LEGAL_TYPES,
   consentSummary,
   dataRightsStatus,
@@ -46,17 +47,17 @@ async function countRows(admin: any, table: string, apply?: (q: any) => any) {
   return count ?? 0;
 }
 
-/** Authorization probe for the compliance dashboard (admin or superadmin). */
+/**
+ * Authorization probe for the compliance dashboard (admin or superadmin). A failed role read throws rather than
+ * answering "not allowed", so /admin/compliance offers "Try again" (after retrying a first check; a failed re-check
+ * offers it at once) instead of sending an admin home as if they were a member.
+ */
 export const complianceAccessCheck = createServerFn({ method: "GET" })
   .middleware([requireSupabaseAuth])
-  .handler(async ({ context }) => {
-    try {
-      await assertComplianceAdmin(context.supabase as never, context.userId);
-      return { allowed: true as const, userId: context.userId };
-    } catch {
-      return { allowed: false as const, userId: context.userId };
-    }
-  });
+  .handler(async ({ context }) => ({
+    allowed: await isComplianceAdmin(context.supabase as never, context.userId),
+    userId: context.userId,
+  }));
 
 export const adminComplianceOverview = createServerFn({ method: "GET" })
   .middleware([requireSupabaseAuth])

@@ -47,7 +47,9 @@ vi.mock("@/lib/legal-consent", () => ({ usePublishedLegalDocuments: () => ({ pub
 vi.mock("@/integrations/supabase/client", () => ({
   supabase: {
     auth: {
-      getSession: async () => ({ data: { session: { user: { id: "admin" } } } }),
+      getSession: async () => ({
+        data: { session: { user: { id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" } } },
+      }),
       onAuthStateChange: () => ({ data: { subscription: { unsubscribe: () => {} } } }),
     },
   },

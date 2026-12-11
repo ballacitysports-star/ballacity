@@ -1,7 +1,7 @@
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { pageHead } from "@/lib/seo";
 import { useServerFn } from "@tanstack/react-start";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
 import {
   LineChart,
@@ -17,6 +17,8 @@ import {
 } from "recharts";
 import { supabase } from "@/integrations/supabase/client";
 import { adminCheck } from "@/lib/admin.functions";
+import { AccessCheckFailed } from "@/components/staff/AccessCheckFailed";
+import { answerForAccount, retryFirstCheckOnly } from "@/lib/access-check-answer";
 import { parseBrowser, type DenialReason } from "@/lib/location-denial-telemetry";
 import {
   LOCATION_ANALYTICS_DEFAULT_DAYS,
@@ -81,7 +83,10 @@ function LocationAnalyticsPage() {
   const navigate = useNavigate();
   const check = useServerFn(adminCheck);
   const [authReady, setAuthReady] = useState(false);
-  const [hasSession, setHasSession] = useState(false);
+  // Whose access is checked. The check is keyed by it, so one account's cached answer (shown while a re-check runs)
+  // is never used for another account signed in later in this tab.
+  const [sessionUserId, setSessionUserId] = useState<string | null>(null);
+  const hasSession = sessionUserId !== null;
 
   const [days, setDays] = useState<string>(String(LOCATION_ANALYTICS_DEFAULT_DAYS));
   const [sport, setSport] = useState<string>("all");
@@ -90,20 +95,29 @@ function LocationAnalyticsPage() {
 
   useEffect(() => {
     supabase.auth.getSession().then(({ data }) => {
-      setHasSession(!!data.session);
+      setSessionUserId(data.session?.user.id ?? null);
       setAuthReady(true);
     });
     const { data: sub } = supabase.auth.onAuthStateChange((_e, session) => {
-      setHasSession(!!session);
+      setSessionUserId(session?.user.id ?? null);
       setAuthReady(true);
     });
     return () => sub.subscription.unsubscribe();
   }, []);
 
-  const { data: adminData, isLoading: checking } = useQuery({
-    queryKey: ["admin-check"],
-    queryFn: () => check({}),
+  const queryClient = useQueryClient();
+  const {
+    data: adminData,
+    isPending: checking,
+    isError: checkFailed,
+    isFetching: checkRunning,
+    refetch: recheck,
+  } = useQuery({
+    queryKey: ["admin-check", sessionUserId],
+    queryFn: () => answerForAccount(sessionUserId, check({})),
     enabled: authReady && hasSession,
+    // A failed re-check is not retried, so the page goes at its first failed read (see retryFirstCheckOnly).
+    retry: retryFirstCheckOnly(queryClient, ["admin-check", sessionUserId]),
   });
 
   useEffect(() => {
@@ -207,7 +221,21 @@ function LocationAnalyticsPage() {
       .sort((a, b) => b.count - a.count);
   }, [filtered]);
 
-  if (!authReady || checking || !adminData?.isAdmin) {
+  // No answer yet, including while offline (the check is paused then, and isLoading would be false).
+  if (!authReady || checking) {
+    return <div className="p-6 text-sm text-muted-foreground">Loading…</div>;
+  }
+  // The check failed: not a "no", so no toast and no trip home, and not "Loading…" forever. A failed re-check (on
+  // refocus, say) replaces the page as well, rather than keep an answer that could not be confirmed.
+  if (checkFailed)
+    return (
+      <AccessCheckFailed
+        onRetry={() => void recheck({ cancelRefetch: false })}
+        busy={checkRunning}
+      />
+    );
+  // A "no", on its way home.
+  if (!adminData?.isAdmin) {
     return <div className="p-6 text-sm text-muted-foreground">Loading…</div>;
   }
 
