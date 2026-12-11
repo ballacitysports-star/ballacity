@@ -56,7 +56,7 @@ The rollback sets the same limit inside its DO block, so it holds when the file 
 (checked: with another session holding a lock on `storage.objects`, it stopped after 5 s, changing nothing).
 
 Tests: `supabase/tests/1002_image_staging_bucket.test.sql` (49 assertions, modelling hosted Storage's writes as read
-from its source on 2026-12-11), `1003_image_direct_upload_switch.test.sql` (73, including the migration file's guard
+from its source on 2026-12-11), `1003_image_direct_upload_switch.test.sql` (75, including the migration file's guard
 refusals by their text, a re-apply after the rollback, and the rollback's refusals, each checked to change nothing). Rollback:
 `docs/rollbacks/20261211100000_private_image_staging.down.sql`. It needs a typed confirmation
 (`app.confirm_private_image_staging_rollback = 'yes'`), and also `app.confirm_reopen_direct_image_uploads = 'yes'` if

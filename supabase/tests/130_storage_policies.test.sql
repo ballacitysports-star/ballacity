@@ -99,7 +99,8 @@ SELECT t.throws($q$INSERT INTO storage.objects (bucket_id, name, owner) VALUES (
 SELECT t.eq(t.changed(format($q$DELETE FROM storage.objects WHERE bucket_id = 'avatars' AND name = %L$q$, t.id('alice') || '/me.png')), 0,
   'and cannot delete another member''s avatar');
 SELECT t.as_anon();
--- an image bucket refuses a visitor before row level security is checked (20261211100000, IMAGE_UPLOAD_SIGNED_OUT)
+-- an image bucket refuses a visitor before row level security is checked (20261211100000, IMAGE_UPLOAD_SIGNED_OUT);
+-- a write policy for anon on storage.objects is caught by check 4 of 00_schema_invariants
 SELECT t.throws($q$INSERT INTO storage.objects (bucket_id, name) VALUES ('avatars', 'anon/x.png')$q$,
   'IMAGE_UPLOAD_SIGNED_OUT', 'a visitor cannot upload anything');
 SELECT t.throws($q$INSERT INTO storage.objects (bucket_id, name) VALUES ('message-attachments', 'anon/x.png')$q$,

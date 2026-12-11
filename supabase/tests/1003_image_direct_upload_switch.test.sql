@@ -328,16 +328,24 @@ SELECT t.like(:'failed'::text || '/' || :'state_after' || '/' || :'LAST_ERROR_ME
   'ROLLBACK: refused while the switch is closed, unless reopening is confirmed too, changing nothing');
 UPDATE public.app_settings SET value = '{"closed": false}'::jsonb WHERE key = 'image_direct_uploads' AND set_config('app.confirm_reopen_direct_image_uploads', 'yes', true) = 'yes';
 SELECT set_config('app.confirm_reopen_direct_image_uploads', '', true);
+SELECT set_config('lock_timeout', '0', true);
 SAVEPOINT rb;
 \set ON_ERROR_STOP 0
 \ir ../../docs/rollbacks/20261211100000_private_image_staging.down.sql
 \set ON_ERROR_STOP 1
 \set failed :ERROR
+SELECT t.eq(current_setting('lock_timeout'), '5s', 'ROLLBACK: it sets its own lock_timeout (5 s)');
 SELECT t.eq(:'failed'::text || '/' || (SELECT count(*) FROM pg_trigger WHERE tgname IN ('a_refuse_direct_public_image_insert', 'a_refuse_direct_public_image_update', 'image_staging_refuse_overwrite', 'a_guard_direct_image_upload_switch'))::text
             || '/' || (SELECT count(*) FROM public.app_settings WHERE key = 'image_direct_uploads')::text
             || '/' || has_schema_privilege('supabase_storage_admin', 'private_sec', 'USAGE')::text
             || '/' || (SELECT count(*) FROM storage.buckets WHERE id = 'image-staging')::text,
   'false/0/0/false/1', 'ROLLBACK: drops the triggers, the switch row, the grant; the bucket stays (Storage refuses SQL deletes)');
+-- A top-level SET LOCAL is ignored under psql -f in autocommit (outside a transaction block); the limit must be set
+-- inside the DO block. Inside this test's transaction both would pass the check above, so pin the file's text too.
+\set rb_top_level_set `grep -c '^ *SET ' docs/rollbacks/20261211100000_private_image_staging.down.sql`
+\set rb_lock_in_do `grep -c "^  PERFORM pg_catalog.set_config('lock_timeout', '5s', true);" docs/rollbacks/20261211100000_private_image_staging.down.sql`
+SELECT t.eq(:'rb_top_level_set' || '/' || :'rb_lock_in_do', '0/1',
+  'ROLLBACK FILE: no top-level SET; the lock_timeout is set inside the DO block, so it holds under psql -f in autocommit');
 SELECT t.as_user(t.id('alice'));
 SELECT t.lives(format($q$INSERT INTO storage.objects (bucket_id, name, owner) VALUES ('avatars', %L, auth.uid())$q$, t.id('alice') || '/after-rollback.jpg'),
   'ROLLBACK: direct uploads work as before the migration');
