@@ -8,6 +8,8 @@ import {
   contentConfig,
   buildOrFilter,
   countRows,
+  isAuthUserNotFound,
+  throwIfFailed,
   EDITABLE_PROFILE_FIELDS,
   USER_DETAIL_PROFILE_COLUMNS,
 } from "@/lib/superadmin.server";
@@ -95,25 +97,27 @@ export const superadminOverview = createServerFn({ method: "GET" })
       countRows(admin, "payment_submissions", (q) => q.eq("status", "pending")),
     ]);
 
+    const recent = await Promise.all([
+      admin.from("profiles").select("account_type"),
+      admin
+        .from("auth_signin_events")
+        .select("id, created_at, provider, event, error_message")
+        .order("created_at", { ascending: false })
+        .limit(10),
+      admin
+        .from("location_denial_events")
+        .select("id, created_at, reason, sport")
+        .order("created_at", { ascending: false })
+        .limit(10),
+      admin
+        .from("admin_audit_log")
+        .select("id, created_at, action, target_type, target_id, reason")
+        .order("created_at", { ascending: false })
+        .limit(10),
+    ]);
+    for (const { error } of recent) throwIfFailed(error, "Couldn't load the overview stats.");
     const [{ data: accountTypes }, { data: signins }, { data: denials }, { data: recentAudit }] =
-      await Promise.all([
-        admin.from("profiles").select("account_type"),
-        admin
-          .from("auth_signin_events")
-          .select("id, created_at, provider, event, error_message")
-          .order("created_at", { ascending: false })
-          .limit(10),
-        admin
-          .from("location_denial_events")
-          .select("id, created_at, reason, sport")
-          .order("created_at", { ascending: false })
-          .limit(10),
-        admin
-          .from("admin_audit_log")
-          .select("id, created_at, action, target_type, target_id, reason")
-          .order("created_at", { ascending: false })
-          .limit(10),
-      ]);
+      recent;
 
     const byType: Record<string, number> = {};
     (accountTypes ?? []).forEach((r: any) => {
@@ -184,18 +188,24 @@ export const superadminListUsers = createServerFn({ method: "POST" })
       else if (or) q = q.or(or);
     }
 
-    const { data: profiles, count } = await q;
+    const { data: profiles, count, error } = await q;
+    throwIfFailed(error, "Couldn't load accounts.");
     const ids = (profiles ?? []).map((p: any) => p.id);
-    const { data: roles } = ids.length
+    const { data: roles, error: rolesError } = ids.length
       ? await admin.from("user_roles").select("user_id, role").in("user_id", ids)
-      : { data: [] as any[] };
+      : { data: [] as any[], error: null };
+    // Without the roles every account would look like a member.
+    throwIfFailed(rolesError, "Couldn't load accounts.");
 
     const roleMap = new Map<string, string[]>();
     (roles ?? []).forEach((r: any) => {
       roleMap.set(r.user_id, [...(roleMap.get(r.user_id) ?? []), r.role]);
     });
 
-    const { data: usersList } = await admin.auth.admin.listUsers({ perPage: 200 });
+    const { data: usersList, error: usersError } = await admin.auth.admin.listUsers({
+      perPage: 200,
+    });
+    throwIfFailed(usersError, "Couldn't load accounts.");
     const emailMap = new Map((usersList?.users ?? []).map((u: any) => [u.id, u.email]));
 
     return {
@@ -216,6 +226,57 @@ export const superadminUserDetail = createServerFn({ method: "POST" })
     const admin = await getAdmin();
     const uid = data.userId;
 
+    const [reads, authRead] = await Promise.all([
+      Promise.all([
+        admin
+          .from("profiles")
+          .select(USER_DETAIL_PROFILE_COLUMNS.join(", "))
+          .eq("id", uid)
+          .maybeSingle(),
+        admin.from("user_roles").select("role").eq("user_id", uid),
+        admin.from("teams").select("id, name, kind, handle, hidden_at").eq("owner_id", uid),
+        admin.from("trainer_orgs").select("id, name, handle, hidden_at").eq("owner_id", uid),
+        admin
+          .from("hosted_games")
+          .select("id, title, sport, date, status, hidden_at")
+          .eq("host_id", uid)
+          .order("date", { ascending: false })
+          .limit(25),
+        admin
+          .from("player_availabilities")
+          .select("id, sports, skill_level, status, hidden_at, created_at")
+          .eq("user_id", uid)
+          .order("created_at", { ascending: false })
+          .limit(25),
+        admin
+          .from("user_reports")
+          .select("id, reporter_id, reported_id, reason, status, created_at")
+          .or(`reporter_id.eq.${uid},reported_id.eq.${uid}`)
+          .order("created_at", { ascending: false })
+          .limit(25),
+        admin
+          .from("user_blocks")
+          .select("id, blocker_id, blocked_id, created_at")
+          .or(`blocker_id.eq.${uid},blocked_id.eq.${uid}`)
+          .limit(25),
+        admin
+          .from("purchases")
+          .select("id, product_id, amount_total, currency, status, created_at")
+          .eq("user_id", uid)
+          .order("created_at", { ascending: false })
+          .limit(25),
+        admin
+          .from("subscriptions")
+          .select("id, product_id, status, current_period_end, cancel_at_period_end")
+          .eq("user_id", uid),
+      ]),
+      admin.auth.admin.getUserById(uid),
+    ]);
+    for (const { error } of reads) throwIfFailed(error, "Couldn't load this account.");
+    // A profile whose sign-in record is gone has no email; any other auth failure is an error.
+    if (!isAuthUserNotFound(authRead.error)) {
+      throwIfFailed(authRead.error, "Couldn't load this account.");
+    }
     const [
       { data: profile },
       { data: roles },
@@ -227,51 +288,8 @@ export const superadminUserDetail = createServerFn({ method: "POST" })
       { data: blocks },
       { data: purchases },
       { data: subs },
-      { data: authUser },
-    ] = await Promise.all([
-      admin
-        .from("profiles")
-        .select(USER_DETAIL_PROFILE_COLUMNS.join(", "))
-        .eq("id", uid)
-        .maybeSingle(),
-      admin.from("user_roles").select("role").eq("user_id", uid),
-      admin.from("teams").select("id, name, kind, handle, hidden_at").eq("owner_id", uid),
-      admin.from("trainer_orgs").select("id, name, handle, hidden_at").eq("owner_id", uid),
-      admin
-        .from("hosted_games")
-        .select("id, title, sport, date, status, hidden_at")
-        .eq("host_id", uid)
-        .order("date", { ascending: false })
-        .limit(25),
-      admin
-        .from("player_availabilities")
-        .select("id, sports, skill_level, status, hidden_at, created_at")
-        .eq("user_id", uid)
-        .order("created_at", { ascending: false })
-        .limit(25),
-      admin
-        .from("user_reports")
-        .select("id, reporter_id, reported_id, reason, status, created_at")
-        .or(`reporter_id.eq.${uid},reported_id.eq.${uid}`)
-        .order("created_at", { ascending: false })
-        .limit(25),
-      admin
-        .from("user_blocks")
-        .select("id, blocker_id, blocked_id, created_at")
-        .or(`blocker_id.eq.${uid},blocked_id.eq.${uid}`)
-        .limit(25),
-      admin
-        .from("purchases")
-        .select("id, product_id, amount_total, currency, status, created_at")
-        .eq("user_id", uid)
-        .order("created_at", { ascending: false })
-        .limit(25),
-      admin
-        .from("subscriptions")
-        .select("id, product_id, status, current_period_end, cancel_at_period_end")
-        .eq("user_id", uid),
-      admin.auth.admin.getUserById(uid),
-    ]);
+    ] = reads;
+    const authUser = authRead.data;
 
     return {
       profile: profile ?? null,
@@ -758,14 +776,7 @@ export const superadminListPayments = createServerFn({ method: "POST" })
     await assertSuperadmin(context);
     const admin = await getAdmin();
     const limit = data.limit ?? 50;
-    const [
-      { data: purchases },
-      { data: subs },
-      { data: submissions },
-      { data: methods },
-      { data: settings },
-      { data: events },
-    ] = await Promise.all([
+    const reads = await Promise.all([
       admin
         .from("purchases")
         .select(
@@ -803,6 +814,15 @@ export const superadminListPayments = createServerFn({ method: "POST" })
         .order("created_at", { ascending: false })
         .limit(limit),
     ]);
+    for (const { error } of reads) throwIfFailed(error, "Couldn't load payments.");
+    const [
+      { data: purchases },
+      { data: subs },
+      { data: submissions },
+      { data: methods },
+      { data: settings },
+      { data: events },
+    ] = reads;
     return {
       purchases: purchases ?? [],
       subscriptions: subs ?? [],
@@ -887,10 +907,12 @@ export const superadminListSettings = createServerFn({ method: "GET" })
   .handler(async ({ context }) => {
     await assertSuperadmin(context);
     const admin = await getAdmin();
-    const { data } = await admin
+    const { data, error } = await admin
       .from("app_settings")
       .select("key, value, description, is_public, updated_at")
       .order("key");
+    // Without this every settings card would show the built-in defaults as stored, with its save controls on.
+    throwIfFailed(error, "Couldn't load the settings.");
     return { settings: data ?? [] };
   });
 
@@ -1026,33 +1048,28 @@ export const superadminListQueues = createServerFn({ method: "GET" })
   .handler(async ({ context }) => {
     await assertSuperadmin(context);
     const admin = await getAdmin();
-    const [{ data: joins }, { data: waitlist }, { data: reels }, { data: orgReqs }] =
-      await Promise.all([
-        admin
-          .from("join_requests")
-          .select("id, game_id, player_id, host_id, status, created_at")
-          .order("created_at", { ascending: false })
-          .limit(50),
-        admin
-          .from("game_position_waitlist")
-          .select("id, game_id, position, user_id, status, created_at")
-          .order("created_at", { ascending: false })
-          .limit(50),
-        admin
-          .from("highlight_reels")
-          .select("id, user_id, title, status, processing_step, attempts, created_at")
-          .order("created_at", { ascending: false })
-          .limit(50),
-        admin
-          .from("org_member_requests")
-          .select("id, org_id, user_id, status, created_at")
-          .order("created_at", { ascending: false })
-          .limit(50),
-      ]);
+    const reads = await Promise.all([
+      admin
+        .from("join_requests")
+        .select("id, game_id, player_id, host_id, status, created_at")
+        .order("created_at", { ascending: false })
+        .limit(50),
+      admin
+        .from("game_position_waitlist")
+        .select("id, game_id, position, user_id, status, created_at")
+        .order("created_at", { ascending: false })
+        .limit(50),
+      admin
+        .from("org_member_requests")
+        .select("id, org_id, user_id, status, created_at")
+        .order("created_at", { ascending: false })
+        .limit(50),
+    ]);
+    for (const { error } of reads) throwIfFailed(error, "Couldn't load the live queues.");
+    const [{ data: joins }, { data: waitlist }, { data: orgReqs }] = reads;
     return {
       joins: joins ?? [],
       waitlist: waitlist ?? [],
-      reels: reels ?? [],
       orgRequests: orgReqs ?? [],
     };
   });
@@ -1085,7 +1102,8 @@ export const superadminAuditLog = createServerFn({ method: "POST" })
       const or = buildOrFilter(["action", "target_id", "reason"], search);
       if (or) q = q.or(or);
     }
-    const { data: rows, count } = await q;
+    const { data: rows, count, error } = await q;
+    throwIfFailed(error, "Couldn't load the audit log.");
     return { rows: rows ?? [], total: count ?? 0 };
   });
 
