@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { QueryClient, QueryClientProvider, onlineManager } from "@tanstack/react-query";
 
 const stats = {
   leads: 0,
@@ -79,6 +79,9 @@ import { DiscoveryTab } from "./DiscoveryTab";
 const counts = { pending: 3, approved: 0, rejected: 0 };
 
 beforeEach(() => {
+  // Drops any queued once-answer a failing test left behind.
+  overview.mockReset();
+  list.mockReset();
   overview.mockResolvedValue({
     areas: [{ id: "atlanta", label: "Atlanta, GA" }],
     searchEnabled: true,
@@ -94,15 +97,17 @@ afterEach(() => {
   cleanup();
   vi.clearAllMocks();
   vi.restoreAllMocks();
+  onlineManager.setOnline(true);
 });
 
 function renderTab() {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  return render(
+  render(
     <QueryClientProvider client={qc}>
       <DiscoveryTab />
     </QueryClientProvider>,
   );
+  return qc;
 }
 
 describe("DiscoveryTab: running a discovery", () => {
@@ -415,5 +420,226 @@ describe("DiscoveryTab: select all and removing approved listings", () => {
     expect(screen.queryByRole("button", { name: "Remove selected listings" })).toBeNull();
     fireEvent.click(screen.getAllByRole("button", { name: "Trainers" }).at(-1)!);
     await waitFor(() => expect(screen.queryByText("2 selected")).toBeNull());
+  });
+});
+
+type ListAnswer = { rows: unknown[]; total: number; counts: typeof counts };
+/** A read that answers only when the test says so. */
+function deferred() {
+  let resolve!: (v: ListAnswer) => void;
+  let reject!: (e: unknown) => void;
+  const promise = new Promise<ListAnswer>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+const isDisabled = (name: string | RegExp, root: HTMLElement = document.body) =>
+  (within(root).getByRole("button", { name }) as HTMLButtonElement).disabled;
+const NOTHING_WAITING = "Nothing waiting. Start a discovery above to find more.";
+const LIST_KEY = ["superadmin-discovery-list", "pending", "", "", 0];
+
+/**
+ * A failed read of the finds says so and offers "Try again"; it never reads as "Nothing waiting…" or "Nothing here.".
+ * Finds from an earlier filter or page stay on screen while the next read runs, but dimmed and with nothing on them
+ * that selects or acts.
+ */
+describe("DiscoveryTab: when the finds read fails or has not answered", () => {
+  it("shows an error with Try again when the read fails, not an empty queue", async () => {
+    list.mockRejectedValue(new Error("boom"));
+    renderTab();
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("Couldn't load finds.");
+    expect(alert.textContent).toContain("It's usually temporary — try again in a moment.");
+    expect(alert.className).toContain("py-5");
+    expect(alert.className).not.toContain("py-10");
+    expect(within(alert).getByRole("button", { name: "Try again" })).toBeTruthy();
+    expect(await screen.findByText(/Web search: on/)).toBeTruthy();
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+    expect(document.body.textContent).not.toContain("boom");
+    expect(screen.queryByText(NOTHING_WAITING)).toBeNull();
+    expect(screen.queryByText("Nothing here.")).toBeNull();
+    expect(screen.queryByLabelText("Select all on this page")).toBeNull();
+    expect(screen.queryByText("Loading…")).toBeNull();
+  });
+
+  it("reads again on Try again, showing Loading meanwhile, then the finds", async () => {
+    const next = deferred();
+    list.mockRejectedValueOnce(new Error("boom")).mockReturnValueOnce(next.promise);
+    renderTab();
+    fireEvent.click(await screen.findByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("Loading…")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByText(NOTHING_WAITING)).toBeNull();
+    next.resolve({ rows: [row({})], total: 1, counts });
+    expect(await screen.findByText("Peach State Hoops")).toBeTruthy();
+    expect(isDisabled("Approve")).toBe(false);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByText("Loading…")).toBeNull();
+    expect(list).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps the finds on screen, with no alert, when a later refresh fails", async () => {
+    list
+      .mockResolvedValueOnce({ rows: [row({})], total: 1, counts })
+      .mockRejectedValueOnce(new Error("boom"));
+    const qc = renderTab();
+    expect(await screen.findByText("Peach State Hoops")).toBeTruthy();
+    // React Query tells the tab on a later task (setTimeout 0), so that task runs inside act too.
+    await act(async () => {
+      await qc.refetchQueries({ queryKey: ["superadmin-discovery-list"] });
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(list).toHaveBeenCalledTimes(2);
+    expect(qc.getQueryState(LIST_KEY)?.status).toBe("error");
+    expect(screen.getByText("Peach State Hoops")).toBeTruthy();
+    expect(isDisabled("Approve")).toBe(false);
+    expect(screen.getByLabelText("Select Peach State Hoops")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByText(/Couldn't load finds/)).toBeNull();
+    expect(document.body.textContent).not.toContain("boom");
+  });
+
+  it("shows Loading, and no empty line, while offline before the first answer", async () => {
+    onlineManager.setOnline(false);
+    const qc = renderTab();
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    // Offline, the read waits (paused) without being sent, so isLoading is false: the tab must not take that for
+    // an answer.
+    expect(qc.getQueryState(LIST_KEY)?.fetchStatus).toBe("paused");
+    expect(list).not.toHaveBeenCalled();
+    expect(screen.getByText("Loading…")).toBeTruthy();
+    expect(screen.queryByText(NOTHING_WAITING)).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("keeps the previous filter's finds dimmed and inert while the next read runs, and drops them if it fails", async () => {
+    list.mockResolvedValueOnce({ rows: [row({})], total: 1, counts });
+    renderTab();
+    expect(await screen.findByText("Peach State Hoops")).toBeTruthy();
+    expect(screen.getByLabelText("Select all on this page")).toBeTruthy();
+    const next = deferred();
+    list.mockReturnValueOnce(next.promise);
+    fireEvent.click(screen.getByRole("button", { name: /Approved/ }));
+    await waitFor(() =>
+      expect(list).toHaveBeenLastCalledWith({
+        data: expect.objectContaining({ status: "approved" }),
+      }),
+    );
+    const card = screen.getByText("Peach State Hoops").closest("li")!;
+    expect(card.closest("ul")!.getAttribute("aria-busy")).toBe("true");
+    expect(card.closest("ul")!.className).toContain("opacity-60");
+    for (const name of ["Approve", "Reject", /Edit/]) expect(isDisabled(name, card)).toBe(true);
+    expect(screen.queryByLabelText("Select Peach State Hoops")).toBeNull();
+    expect(screen.queryByLabelText("Select all on this page")).toBeNull();
+    expect(screen.queryByText("Nothing here.")).toBeNull();
+    expect(screen.queryByText(NOTHING_WAITING)).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+    fireEvent.click(within(card).getByRole("button", { name: "Approve" }));
+    expect(review).not.toHaveBeenCalled();
+
+    next.reject(new Error("boom"));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("Couldn't load finds.");
+    expect(screen.queryByText("Peach State Hoops")).toBeNull();
+    expect(screen.queryByText("Nothing here.")).toBeNull();
+    expect(document.body.textContent).not.toContain("boom");
+  });
+
+  it("makes the finds live again when the next read answers", async () => {
+    const listed = row({
+      id: "a1",
+      name: "Approved Gym 1",
+      status: "approved",
+      created_listing_id: "listing-1",
+    });
+    const gyms = deferred();
+    list.mockImplementation(async ({ data }: { data: { status: string; type?: string } }) =>
+      data.status !== "approved"
+        ? { rows: [], total: 0, counts }
+        : data.type === "gym"
+          ? gyms.promise
+          : { rows: [listed], total: 1, counts },
+    );
+    renderTab();
+    fireEvent.click(await screen.findByRole("button", { name: /Approved/ }));
+    expect(await screen.findByText("Approved Gym 1")).toBeTruthy();
+    expect(isDisabled("Remove listing")).toBe(false);
+
+    fireEvent.click(screen.getAllByRole("button", { name: "Gyms & facilities" }).at(-1)!);
+    await waitFor(() => expect(isDisabled("Remove listing")).toBe(true));
+    expect(screen.queryByLabelText("Select Approved Gym 1")).toBeNull();
+    expect(screen.queryByLabelText("Select all on this page")).toBeNull();
+    // The listing is only a link; it stays.
+    expect(screen.getByRole("link", { name: /View listing/ })).toBeTruthy();
+
+    gyms.resolve({ rows: [listed], total: 1, counts });
+    await waitFor(() => expect(isDisabled("Remove listing")).toBe(false));
+    expect(screen.getByText("Approved Gym 1").closest("ul")!.getAttribute("aria-busy")).toBeNull();
+    expect(screen.getByLabelText("Select Approved Gym 1")).toBeTruthy();
+    expect(screen.getByLabelText("Select all on this page")).toBeTruthy();
+  });
+
+  it("says Nothing here. only from an answer, not while the next filter loads", async () => {
+    renderTab();
+    expect(await screen.findByText(NOTHING_WAITING)).toBeTruthy();
+    const next = deferred();
+    list.mockReturnValueOnce(next.promise);
+    fireEvent.click(screen.getByRole("button", { name: /Approved/ }));
+    await waitFor(() => expect(screen.queryByText(NOTHING_WAITING)).toBeNull());
+    expect(screen.queryByText("Nothing here.")).toBeNull();
+    next.resolve({ rows: [], total: 0, counts });
+    expect(await screen.findByText("Nothing here.")).toBeTruthy();
+  });
+});
+
+describe("DiscoveryTab: when the overview read fails", () => {
+  it("says the areas didn't load, with Try again, instead of checking forever", async () => {
+    overview.mockRejectedValueOnce(new Error("boom"));
+    list.mockResolvedValue({ rows: [row({})], total: 1, counts });
+    renderTab();
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("Couldn't load the discovery areas.");
+    expect(alert.textContent).toContain("It's usually temporary — try again in a moment.");
+    expect(alert.className).toContain("py-5");
+    expect(screen.queryByText(/Web search:/)).toBeNull();
+    expect(isDisabled("Start discovery")).toBe(true);
+    // The finds still load on their own.
+    expect(await screen.findByText("Peach State Hoops")).toBeTruthy();
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+    expect(document.body.textContent).not.toContain("boom");
+
+    fireEvent.click(within(alert).getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText(/Web search: on/)).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(isDisabled("Start discovery")).toBe(false);
+    expect(overview).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps the Web search line, with no alert, when a later overview refresh fails", async () => {
+    overview
+      .mockResolvedValueOnce({
+        areas: [{ id: "atlanta", label: "Atlanta, GA" }],
+        searchEnabled: true,
+        run: null,
+      })
+      .mockRejectedValueOnce(new Error("boom"));
+    const qc = renderTab();
+    expect(await screen.findByText(/Web search: on/)).toBeTruthy();
+    // React Query tells the tab on a later task (setTimeout 0), so that task runs inside act too.
+    await act(async () => {
+      await qc.refetchQueries({ queryKey: ["superadmin-discovery-overview"] });
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(overview).toHaveBeenCalledTimes(2);
+    expect(qc.getQueryState(["superadmin-discovery-overview"])?.status).toBe("error");
+    expect(screen.getByText(/Web search: on/)).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByText(/Couldn't load the discovery areas/)).toBeNull();
+    expect(isDisabled("Start discovery")).toBe(false);
+    expect(document.body.textContent).not.toContain("boom");
   });
 });
