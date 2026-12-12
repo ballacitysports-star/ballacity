@@ -8,7 +8,10 @@ import {
   type ChildSafetyOverview,
 } from "@/lib/child-safety.functions";
 import { CHILD_POLICY_DISCLAIMER, COHORT_META, parseCohort } from "@/lib/child-policy";
+import { useAuth } from "@/hooks/use-auth";
+import { Refusal, answerOrRefusal, isChildSafetyRefusal } from "@/lib/child-safety-refusal";
 import { Button } from "@/components/ui/button";
+import { ErrorState } from "@/components/ui/error-state";
 import { BirthdayCorrectionQueue } from "@/components/child/BirthdayCorrectionQueue";
 import { AdminFamilyPanel } from "@/components/child/AdminFamilyPanel";
 
@@ -31,16 +34,26 @@ export function ChildSafetyPanel() {
   const clearReview = useServerFn(resolveAgeReview);
   const resolveRequest = useServerFn(resolveParentRequest);
   const qc = useQueryClient();
+  const { user, loading } = useAuth();
+  // Whose queues these are. The read is keyed by the signed-in account, so one account's cached queues (minors' names,
+  // cohorts, guardian requests) are never drawn for another account signed in later on this device. Until auth has
+  // resolved to an account nothing is read, and the panel says Loading….
+  const userId = loading ? null : (user?.id ?? null);
 
   const query = useQuery({
-    queryKey: ["admin-child-safety"],
-    queryFn: () => fetchOverview() as Promise<ChildSafetyOverview>,
-    retry: false,
+    queryKey: ["admin-child-safety", userId],
+    queryFn: () =>
+      answerOrRefusal(() => fetchOverview() as Promise<ChildSafetyOverview>, isChildSafetyRefusal),
+    enabled: userId !== null,
+    // A refusal is an answer, shown at once; a failed read is retried (with backoff) while the panel says Loading….
+    retry: 3,
   });
 
+  // The prefix: the signed-in account's read is refetched; any other account's cached read is only marked stale.
   const refresh = () => void qc.invalidateQueries({ queryKey: ["admin-child-safety"] });
 
-  if (query.isError) {
+  // A refusal replaces queues already on screen, and stays when a later refresh fails; only a new answer lifts it.
+  if (query.data instanceof Refusal) {
     return (
       <p className="text-sm text-muted-foreground">
         Not authorized — this section is restricted to moderators and administrators.
@@ -52,8 +65,18 @@ export function ChildSafetyPanel() {
 
   return (
     <div>
-      {query.isLoading || !data ? (
-        <p className="mt-6 page-subtitle">Loading…</p>
+      {!data ? (
+        // A failed refresh keeps the queues on screen; with none yet, it offers Try again, never an empty queue.
+        query.isError ? (
+          <ErrorState
+            className="mt-5 rounded-lg px-4 py-5"
+            title="Couldn't load the child-safety queues."
+            description="It's usually temporary — try again in a moment."
+            onRetry={() => void query.refetch()}
+          />
+        ) : (
+          <p className="mt-6 page-subtitle">Loading…</p>
+        )
       ) : (
         <>
           <section className="mt-5">
