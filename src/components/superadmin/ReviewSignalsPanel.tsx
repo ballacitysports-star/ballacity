@@ -1,6 +1,7 @@
 import { useServerFn } from "@tanstack/react-start";
 import { useQuery } from "@tanstack/react-query";
 import { superadminReviewSignals } from "@/lib/superadmin.functions";
+import { ErrorState } from "@/components/ui/error-state";
 
 /**
  * Read-only abuse signals. They point a human at accounts worth a look; they
@@ -8,18 +9,28 @@ import { superadminReviewSignals } from "@/lib/superadmin.functions";
  */
 export function ReviewSignalsPanel() {
   const load = useServerFn(superadminReviewSignals);
-  const { data, isLoading, error } = useQuery({
+  const { data, isError, refetch } = useQuery({
     queryKey: ["superadmin-review-signals"],
     queryFn: () => load(),
     staleTime: 60_000,
   });
 
-  if (isLoading) return <div className="p-3 text-sm text-muted-foreground">Loading signals…</div>;
-  if (error)
-    return <div className="p-3 text-sm text-destructive">Couldn't load review signals.</div>;
+  // "None found." only from an answer: a failed read says so, and a read still waiting (even offline) shows Loading.
+  // Lists already on screen stay when a later refresh fails.
+  if (!data)
+    return isError ? (
+      <ErrorState
+        className="rounded-lg px-4 py-5"
+        title="Couldn't load the review signals."
+        description="It's usually temporary — try again in a moment."
+        onRetry={() => void refetch()}
+      />
+    ) : (
+      <div className="p-3 text-sm text-muted-foreground">Loading signals…</div>
+    );
 
-  const rings = data?.rings ?? [];
-  const uniform = data?.uniform ?? [];
+  const rings = data.rings;
+  const uniform = data.uniform;
 
   return (
     <div className="rounded-lg border p-3 space-y-3">
