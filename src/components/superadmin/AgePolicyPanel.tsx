@@ -1,10 +1,12 @@
 import { useEffect, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { useServerFn } from "@tanstack/react-start";
 import { toast } from "sonner";
 import { ShieldAlert } from "lucide-react";
+import { ErrorState } from "@/components/ui/error-state";
 import { Switch } from "@/components/ui/switch";
 import { superadminSetSetting } from "@/lib/superadmin.functions";
-import { useAgePolicy } from "@/lib/youth-features";
+import { STORED_AGE_POLICY_KEY, useStoredAgePolicy } from "@/lib/youth-features";
 import {
   CHILD_POLICY_DISCLAIMER,
   MODELED_CONSENT_JURISDICTION,
@@ -108,15 +110,35 @@ function toRow(c: AgePolicyConfig) {
  * permission is enforced by the server function and by RLS on `app_settings`.
  */
 export function AgePolicyPanel() {
-  const { policy, loading, refetch } = useAgePolicy();
+  const { data, isError, refetch } = useStoredAgePolicy();
+
+  // Every save writes the whole row, so nothing renders until the stored row
+  // answers: an editor seeded from defaults would save them over it. A later
+  // failed refresh keeps the editor on the row it already has.
+  if (!data)
+    return isError ? (
+      <ErrorState
+        className="rounded-lg px-4 py-5"
+        title="Couldn't load the age policy."
+        description="It's usually temporary — try again in a moment."
+        onRetry={() => void refetch()}
+      />
+    ) : (
+      <div className="text-sm text-muted-foreground">Loading…</div>
+    );
+  return <AgePolicyEditor stored={data} />;
+}
+
+function AgePolicyEditor({ stored }: { stored: AgePolicyConfig }) {
+  const qc = useQueryClient();
   const setSetting = useServerFn(superadminSetSetting);
-  const [local, setLocal] = useState<AgePolicyConfig>(policy);
+  const [local, setLocal] = useState<AgePolicyConfig>(stored);
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
-    if (!loading) setLocal(policy);
+    setLocal(stored);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loading, JSON.stringify(policy)]);
+  }, [JSON.stringify(stored)]);
 
   const persist = async (next: AgePolicyConfig, label: string) => {
     const prev = local;
@@ -132,7 +154,10 @@ export function AgePolicyPanel() {
         },
       });
       toast.success(`${label} saved`);
-      void refetch();
+      // The saved row goes into the cache before the fresh read, so a failed
+      // read leaves the editor on it and not on the row from before the save.
+      qc.setQueryData(STORED_AGE_POLICY_KEY, next);
+      void qc.invalidateQueries({ queryKey: ["age-policy"] });
     } catch (e) {
       setLocal(prev);
       const code = errorCode(e);
@@ -179,7 +204,7 @@ export function AgePolicyPanel() {
                   min={meta.min}
                   max={meta.max}
                   value={local[key]}
-                  disabled={loading || saving}
+                  disabled={saving}
                   onChange={(e) => setLocal({ ...local, [key]: Number(e.target.value) })}
                   onBlur={() => void persist(local, meta.label)}
                   className="mt-1 w-full rounded-lg border bg-background px-3 py-2 text-sm"
@@ -192,7 +217,7 @@ export function AgePolicyPanel() {
             <span className="text-xs font-medium">Default jurisdiction</span>
             <select
               value={local.jurisdiction}
-              disabled={loading || saving}
+              disabled={saving}
               onChange={(e) =>
                 void persist(
                   { ...local, jurisdiction: e.target.value as Jurisdiction },
@@ -226,7 +251,7 @@ export function AgePolicyPanel() {
           <span className="text-sm">Curfew enabled</span>
           <Switch
             checked={local.notificationCurfew !== null}
-            disabled={loading || saving}
+            disabled={saving}
             aria-label="Overnight notification curfew"
             onCheckedChange={(v) =>
               void persist(
@@ -251,7 +276,7 @@ export function AgePolicyPanel() {
                   min={0}
                   max={23}
                   value={local.notificationCurfew?.[k] ?? 0}
-                  disabled={loading || saving}
+                  disabled={saving}
                   onChange={(e) =>
                     setLocal({
                       ...local,
@@ -282,7 +307,7 @@ export function AgePolicyPanel() {
               </div>
               <Switch
                 checked={local[key]}
-                disabled={loading || saving}
+                disabled={saving}
                 onCheckedChange={(v) => void persist({ ...local, [key]: v }, meta.label)}
                 aria-label={meta.label}
               />
@@ -294,7 +319,7 @@ export function AgePolicyPanel() {
       <button
         type="button"
         onClick={reset}
-        disabled={loading || saving}
+        disabled={saving}
         className="rounded-full border px-4 py-2 text-xs font-semibold disabled:opacity-50"
       >
         Restore recommended defaults
