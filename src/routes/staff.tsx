@@ -5,6 +5,7 @@ import { pageHead } from "@/lib/seo";
 import { useAuth } from "@/hooks/use-auth";
 import { useStaffAccess } from "@/hooks/use-staff-access";
 import { Button } from "@/components/ui/button";
+import { AccessCheckFailed } from "@/components/staff/AccessCheckFailed";
 import { staffDashboards, staffHomeFor, staffTierOf, STAFF_TIER_LABEL } from "@/lib/staff";
 
 export const Route = createFileRoute("/staff")({
@@ -43,7 +44,7 @@ function StaffPage() {
   const router = useRouter();
   const { choose } = Route.useSearch();
   const { user, loading: authLoading } = useAuth();
-  const { access, loading } = useStaffAccess();
+  const { access, loading, failed, retry, retrying } = useStaffAccess();
   const home = staffHomeFor(access);
   const tier = staffTierOf(access);
 
@@ -78,6 +79,10 @@ function StaffPage() {
     );
   }
 
+  // The role read failed: not a "no", so not "No staff access" and no dispatch. Try again reads it again.
+  if (failed && !tier) return <AccessCheckFailed onRetry={retry} busy={retrying} />;
+
+  // The server answered no.
   if (!tier) {
     return (
       <Shell>

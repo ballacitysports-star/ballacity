@@ -3,7 +3,8 @@
  * moderationCheck (/admin/moderation, /admin/audit), listingsCheck (/admin/listings) and complianceAccessCheck
  * (/admin/compliance). A failed role read must not read as "no" (that sends a real admin or moderator home as if their
  * role were gone), and it must never read as "yes" either: it throws, so the page offers "Try again" (after retrying
- * a first check). Only an explicit true grants. These run the real server functions with the database faked, as
+ * a first check). Only an explicit true grants. getMyStaffAccess (the staff links, /staff and the maintenance screen)
+ * follows the same rule for each of its three reads. These run the real server functions with the database faked, as
  * superadmin-check.test.ts does for superadminCheck. A server function is its handler here.
  */
 import { describe, expect, it, vi } from "vitest";
@@ -37,6 +38,7 @@ import { adminCheck } from "./admin.functions";
 import { moderationCheck } from "./moderation.functions";
 import { listingsCheck } from "./listings.functions";
 import { complianceAccessCheck } from "./compliance.functions";
+import { getMyStaffAccess } from "./staff.functions";
 
 type RpcAnswer = { data: unknown; error: { message: string } | null };
 type Run = (arg: { data: unknown; context: unknown }) => Promise<Record<string, unknown>>;
@@ -148,4 +150,75 @@ describe("complianceAccessCheck: admin or superadmin", () => {
   it("throws when is_superadmin fails, even though has_role said yes", async () => {
     await expect(runCompliance(yes, failed)).rejects.toThrow("role read failed");
   });
+});
+
+describe("getMyStaffAccess: each tier from its own read", () => {
+  const ARGS = {
+    is_superadmin: { _user_id: USER },
+    has_role: { _user_id: USER, _role: "admin" },
+    is_moderator: { _user_id: USER },
+  } as const;
+  type Rpc = keyof typeof ARGS;
+  const RPCS = Object.keys(ARGS) as Rpc[];
+  const yes = { data: true, error: null };
+
+  /** Each rpc answers from `answers`, or `otherwise`. */
+  function runStaff(answers: Partial<Record<Rpc, RpcAnswer>>, otherwise: RpcAnswer = yes) {
+    const rpc = vi.fn(async (name: string, _args: Record<string, unknown>) => {
+      return answers[name as Rpc] ?? otherwise;
+    });
+    return {
+      rpc,
+      result: (getMyStaffAccess as unknown as Run)({
+        data: undefined,
+        context: { userId: USER, supabase: { rpc } },
+      }),
+    };
+  }
+
+  it.each(RPCS.flatMap((name) => [null, true].map((data) => [name, data] as const)))(
+    "throws when %s fails (data %s), even though the other two said yes: no lower tier",
+    async (name, data) => {
+      const { result } = runStaff({ [name]: { data, error: { message: `${name} failed` } } });
+      await expect(result).rejects.toThrow(`${name} failed`);
+    },
+  );
+
+  it("answers every tier when all three say true, asking about the signed-in account", async () => {
+    const { rpc, result } = runStaff({});
+    await expect(result).resolves.toEqual({ isSuperadmin: true, isAdmin: true, isModerator: true });
+    expect(rpc).toHaveBeenCalledTimes(3);
+    for (const name of RPCS) expect(rpc).toHaveBeenCalledWith(name, ARGS[name]);
+  });
+
+  it("answers each tier from its own read", async () => {
+    const no = { data: false, error: null };
+    const { result } = runStaff({ is_superadmin: no, is_moderator: no });
+    await expect(result).resolves.toEqual({
+      isSuperadmin: false,
+      isAdmin: true,
+      isModerator: false,
+    });
+  });
+
+  it.each([null, false])("answers no tier when every read says %s", async (data) => {
+    const { result } = runStaff({}, { data, error: null });
+    await expect(result).resolves.toEqual({
+      isSuperadmin: false,
+      isAdmin: false,
+      isModerator: false,
+    });
+  });
+
+  it.each(["true", 1, {}])(
+    "grants no tier for %j, a truthy answer that is not true",
+    async (data) => {
+      const { result } = runStaff({}, { data, error: null });
+      await expect(result).resolves.toEqual({
+        isSuperadmin: false,
+        isAdmin: false,
+        isModerator: false,
+      });
+    },
+  );
 });
