@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { QueryClient, QueryClientProvider, onlineManager } from "@tanstack/react-query";
 
 const listListings = vi.fn(async (_: unknown) => ({ total: 1, rows: [game] }));
 const updateListing = vi.fn(async (_: unknown) => ({ ok: true, changed: ["title"] }));
@@ -36,16 +36,20 @@ import { LiveListingsTab } from "./LiveListingsTab";
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
+  // Drops any queued once-answer a failing test left behind.
+  listListings.mockReset();
   listListings.mockImplementation(async () => ({ total: 1, rows: [game] }));
+  onlineManager.setOnline(true);
 });
 
 function renderTab() {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  return render(
+  render(
     <QueryClientProvider client={qc}>
       <LiveListingsTab />
     </QueryClientProvider>,
   );
+  return qc;
 }
 
 describe("LiveListingsTab", () => {
@@ -152,5 +156,263 @@ describe("LiveListingsTab tryouts and availability", () => {
     fireEvent.mouseDown(screen.getByRole("tab", { name: /Player availability/ }));
     expect(await screen.findByText("Basketball (Rec League · High School), Soccer")).toBeTruthy();
     expect(screen.getByText(/Guest player & Trying out · Austin/)).toBeTruthy();
+  });
+});
+
+type Answer = { total: number; rows: unknown[] };
+/** A read that answers only when the test says so. */
+function deferred() {
+  let resolve!: (v: Answer) => void;
+  let reject!: (e: unknown) => void;
+  const promise = new Promise<Answer>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise: promise as never, resolve, reject };
+}
+
+const isDisabled = (name: string | RegExp) =>
+  (screen.getByRole("button", { name }) as HTMLButtonElement).disabled;
+const COUNT = /^\d+ listings?$/;
+
+/**
+ * A failed read says so and offers "Try again"; it never reads as "No listings match." and "0 listings". Rows from
+ * an earlier filter or page stay on screen while the next read runs, but dimmed and with nothing on them that acts.
+ */
+describe("LiveListingsTab when a read fails or has not answered", () => {
+  it("shows an error with Try again when the read fails, not an empty list", async () => {
+    listListings.mockRejectedValue(new Error("boom"));
+    renderTab();
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("Couldn't load listings.");
+    expect(alert.textContent).toContain("It's usually temporary — try again in a moment.");
+    expect(alert.className).toContain("py-5");
+    expect(alert.className).not.toContain("py-10");
+    expect(document.body.textContent).not.toContain("boom");
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+    expect(screen.getByRole("button", { name: "Try again" })).toBeTruthy();
+    expect(screen.queryByText("No listings match.")).toBeNull();
+    expect(screen.queryByText(COUNT)).toBeNull();
+    expect(screen.queryByText("Loading…")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Hide" })).toBeNull();
+  });
+
+  it("reads again on Try again, showing Loading meanwhile, then the rows", async () => {
+    const next = deferred();
+    listListings.mockRejectedValueOnce(new Error("boom")).mockReturnValueOnce(next.promise);
+    renderTab();
+    fireEvent.click(await screen.findByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("Loading…")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByText("No listings match.")).toBeNull();
+    next.resolve({ total: 1, rows: [game] });
+    expect(await screen.findByText("Friday Run")).toBeTruthy();
+    expect(screen.getByText("1 listing")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByText("Loading…")).toBeNull();
+    expect(listListings).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps the rows on screen, with no alert, when a later refresh fails", async () => {
+    listListings
+      .mockResolvedValueOnce({ total: 1, rows: [game] })
+      .mockRejectedValueOnce(new Error("boom"));
+    const qc = renderTab();
+    expect(await screen.findByText("Friday Run")).toBeTruthy();
+    // React Query tells the tab on a later task (setTimeout 0), so that task runs inside act too.
+    await act(async () => {
+      await qc.refetchQueries({ queryKey: ["superadmin-listings"] });
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(listListings).toHaveBeenCalledTimes(2);
+    expect(qc.getQueryState(["superadmin-listings", "games", "visible", "", 0])?.status).toBe(
+      "error",
+    );
+    expect(screen.getByText("Friday Run")).toBeTruthy();
+    expect(screen.getByText("1 listing")).toBeTruthy();
+    expect(isDisabled("Hide")).toBe(false);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByText(/Couldn't load listings/)).toBeNull();
+    expect(document.body.textContent).not.toContain("boom");
+  });
+
+  it("shows Loading, and no empty line or count, while offline before the first answer", async () => {
+    onlineManager.setOnline(false);
+    const qc = renderTab();
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    // Offline, the read waits (paused) without being sent, so isLoading is false: the tab must not take that for
+    // an answer.
+    expect(qc.getQueryState(["superadmin-listings", "games", "visible", "", 0])?.fetchStatus).toBe(
+      "paused",
+    );
+    expect(listListings).not.toHaveBeenCalled();
+    expect(screen.getByText("Loading…")).toBeTruthy();
+    expect(screen.queryByText("No listings match.")).toBeNull();
+    expect(screen.queryByText(COUNT)).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Hide" })).toBeNull();
+  });
+
+  it("keeps the previous filter's rows dimmed and inert while the next read runs, then shows the answer", async () => {
+    renderTab();
+    expect(await screen.findByText("Friday Run")).toBeTruthy();
+    const next = deferred();
+    listListings.mockReturnValueOnce(next.promise);
+    fireEvent.click(screen.getByRole("button", { name: "Hidden" }));
+    await waitFor(() =>
+      expect(listListings).toHaveBeenLastCalledWith({
+        data: expect.objectContaining({ section: "games", visibility: "hidden" }),
+      }),
+    );
+    const list = screen.getByText("Friday Run").closest("ul")!;
+    expect(list.getAttribute("aria-busy")).toBe("true");
+    expect(list.className).toContain("opacity-60");
+    expect(isDisabled("Hide")).toBe(true);
+    expect(isDisabled(/Edit/)).toBe(true);
+    // The live page is only a link; it stays.
+    expect(screen.getByRole("link", { name: /View live/ })).toBeTruthy();
+    expect(screen.getByText("Loading…")).toBeTruthy();
+    expect(screen.queryByText(COUNT)).toBeNull();
+    expect(screen.queryByText("No listings match.")).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    next.resolve({
+      total: 1,
+      rows: [
+        {
+          ...game,
+          id: "44444444-4444-4444-8444-444444444444",
+          title: "Saturday Run",
+          hidden_at: "2099-10-01T00:00:00Z",
+        },
+      ],
+    });
+    expect(await screen.findByText("Saturday Run")).toBeTruthy();
+    expect(screen.queryByText("Friday Run")).toBeNull();
+    const answered = screen.getByText("Saturday Run").closest("ul")!;
+    expect(answered.getAttribute("aria-busy")).toBeNull();
+    expect(answered.className).not.toContain("opacity-60");
+    expect(isDisabled("Unhide")).toBe(false);
+    expect(isDisabled(/Edit/)).toBe(false);
+    expect(screen.getByText("1 listing")).toBeTruthy();
+    expect(screen.queryByText("Loading…")).toBeNull();
+  });
+
+  it("shows the error, not the previous filter's rows or an empty list, when the next read fails", async () => {
+    renderTab();
+    expect(await screen.findByText("Friday Run")).toBeTruthy();
+    const next = deferred();
+    listListings.mockReturnValueOnce(next.promise);
+    fireEvent.click(screen.getByRole("button", { name: "Hidden" }));
+    expect(isDisabled("Hide")).toBe(true);
+    next.reject(new Error("boom"));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("Couldn't load listings.");
+    expect(screen.queryByText("Friday Run")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Hide" })).toBeNull();
+    expect(screen.queryByText("No listings match.")).toBeNull();
+    expect(screen.queryByText(COUNT)).toBeNull();
+    expect(document.body.textContent).not.toContain("boom");
+  });
+
+  it("says No listings match. only from an answer, not while the next filter loads", async () => {
+    listListings.mockResolvedValueOnce({ total: 0, rows: [] });
+    renderTab();
+    expect(await screen.findByText("No listings match.")).toBeTruthy();
+    expect(screen.getByText("0 listings")).toBeTruthy();
+    const next = deferred();
+    listListings.mockReturnValueOnce(next.promise);
+    fireEvent.click(screen.getByRole("button", { name: "Hidden" }));
+    await waitFor(() => expect(screen.queryByText("No listings match.")).toBeNull());
+    expect(screen.getByText("Loading…")).toBeTruthy();
+    expect(screen.queryByText(COUNT)).toBeNull();
+    next.resolve({ total: 0, rows: [] });
+    expect(await screen.findByText("No listings match.")).toBeTruthy();
+    expect(screen.getByText("0 listings")).toBeTruthy();
+    expect(screen.queryByText("Loading…")).toBeNull();
+  });
+
+  it("never draws one section's rows under another while the new section loads", async () => {
+    renderTab();
+    expect(await screen.findByText("Friday Run")).toBeTruthy();
+    listListings.mockReturnValueOnce(deferred().promise);
+    fireEvent.mouseDown(screen.getByRole("tab", { name: /Tryouts & camps/ }));
+    await waitFor(() =>
+      expect(listListings).toHaveBeenLastCalledWith({
+        data: expect.objectContaining({ section: "tryouts" }),
+      }),
+    );
+    expect(screen.queryByText("Friday Run")).toBeNull();
+    expect(screen.getByText("Loading…")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Hide" })).toBeNull();
+    expect(screen.queryByText("No listings match.")).toBeNull();
+    expect(screen.queryByText(COUNT)).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("drops one section's placeholder rows when another section is picked before they answer", async () => {
+    renderTab();
+    expect(await screen.findByText("Friday Run")).toBeTruthy();
+    listListings.mockReturnValueOnce(deferred().promise).mockReturnValueOnce(deferred().promise);
+    fireEvent.click(screen.getByRole("button", { name: "Hidden" }));
+    await waitFor(() => expect(isDisabled("Hide")).toBe(true));
+    fireEvent.mouseDown(screen.getByRole("tab", { name: /Tryouts & camps/ }));
+    await waitFor(() =>
+      expect(listListings).toHaveBeenLastCalledWith({
+        data: expect.objectContaining({ section: "tryouts" }),
+      }),
+    );
+    expect(screen.queryByText("Friday Run")).toBeNull();
+    expect(screen.getByText("Loading…")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Hide" })).toBeNull();
+    expect(screen.queryByText("No listings match.")).toBeNull();
+    expect(screen.queryByText(COUNT)).toBeNull();
+  });
+
+  it("disables Approve, Edit and Hide on a page's rows while the next page loads", async () => {
+    const held = {
+      id: "22222222-2222-4222-8222-222222222222",
+      kind: "tryout",
+      title: "Fall Tryouts",
+      event_date: "2099-11-01T18:00:00Z",
+      moderation_status: "held",
+      hidden_at: null,
+      owner_name: "Hawks",
+    };
+    const page2 = deferred();
+    listListings.mockImplementation((async ({
+      data,
+    }: {
+      data: { section: string; offset: number };
+    }) =>
+      data.section !== "tryouts"
+        ? { total: 1, rows: [game] }
+        : data.offset === 0
+          ? { total: 30, rows: [held] }
+          : page2.promise) as never);
+    renderTab();
+    expect(await screen.findByText("Friday Run")).toBeTruthy();
+    fireEvent.mouseDown(screen.getByRole("tab", { name: /Tryouts & camps/ }));
+    expect(await screen.findByText("Fall Tryouts")).toBeTruthy();
+    expect(screen.getByText("30 listings")).toBeTruthy();
+    expect(isDisabled("Approve")).toBe(false);
+
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    expect(await screen.findByText("Page 2 of 2")).toBeTruthy();
+    expect(screen.getByText("Fall Tryouts")).toBeTruthy();
+    for (const name of ["Approve", /Edit/, "Hide"]) expect(isDisabled(name)).toBe(true);
+    expect(screen.getByText("Loading…")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+    expect(moderate).not.toHaveBeenCalled();
+
+    page2.resolve({
+      total: 30,
+      rows: [{ ...held, id: "55555555-5555-4555-8555-555555555555", title: "Winter Camp" }],
+    });
+    expect(await screen.findByText("Winter Camp")).toBeTruthy();
+    for (const name of ["Approve", /Edit/, "Hide"]) expect(isDisabled(name)).toBe(false);
+    expect(screen.getByText("30 listings")).toBeTruthy();
   });
 });

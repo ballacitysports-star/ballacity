@@ -38,6 +38,36 @@ export function useAgePolicy() {
   };
 }
 
+/**
+ * The superadmin editor's own cache entry. Under ["age-policy"], defaults that
+ * useAgePolicy cached after a failed read would look like the stored row.
+ */
+export const STORED_AGE_POLICY_KEY = ["age-policy", "stored"] as const;
+
+/**
+ * The stored row, for the superadmin editor. Every save there writes the whole
+ * row, so a failed read throws instead of returning defaults to be saved over
+ * it. Defaults only when no row is stored: the SQL helpers fall back to the
+ * same values.
+ */
+export async function fetchStoredAgePolicy(): Promise<AgePolicyConfig> {
+  const { data, error } = await supabase
+    .from("app_settings")
+    .select("value")
+    .eq("key", "age_policy")
+    .maybeSingle();
+  if (error) throw new Error("age policy read failed");
+  return data ? parseAgePolicy((data as { value: unknown }).value) : { ...DEFAULT_AGE_POLICY };
+}
+
+export function useStoredAgePolicy() {
+  return useQuery({
+    queryKey: STORED_AGE_POLICY_KEY,
+    queryFn: fetchStoredAgePolicy,
+    staleTime: 5 * 60_000,
+  });
+}
+
 /** The signed-in member's own age category (private: self-readable only). */
 export async function fetchMyAgeCategory(): Promise<AgeCategory> {
   const { data: u } = await supabase.auth.getUser();

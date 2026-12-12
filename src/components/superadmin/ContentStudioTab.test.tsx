@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { QueryClient, QueryClientProvider, onlineManager } from "@tanstack/react-query";
 
 const DRAFT_ID = "22222222-2222-4222-8222-222222222222";
 
@@ -86,19 +86,25 @@ vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn(), info: vi.f
 
 import { ContentStudioTab } from "./ContentStudioTab";
 
+const KEY = ["content-studio"];
+
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
+  // clearAllMocks keeps queued Once values, so a test that stops early would leak them into the next one.
+  load.mockReset();
   load.mockImplementation(async () => overview());
+  onlineManager.setOnline(true);
 });
 
 function renderTab() {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  return render(
+  render(
     <QueryClientProvider client={qc}>
       <ContentStudioTab />
     </QueryClientProvider>,
   );
+  return qc;
 }
 
 async function openDraft() {
@@ -185,5 +191,85 @@ describe("ContentStudioTab", () => {
     expect(
       (screen.getByRole("button", { name: /Connect Facebook/ }) as HTMLButtonElement).disabled,
     ).toBe(true);
+  });
+});
+
+/**
+ * A failed read says so in the compact error with "Try again". A read still waiting (even offline) shows Loading, and a
+ * failed refresh after a save or a refocus keeps the studio, and an open dialog with its typed text, on screen.
+ */
+describe("ContentStudioTab when its read fails or waits", () => {
+  it("shows an error with Try again when the read fails", async () => {
+    load.mockRejectedValue(new Error("boom"));
+    renderTab();
+    const alert = await screen.findByRole("alert");
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+    expect(alert.textContent).toContain("Couldn't load Content Studio.");
+    expect(alert.textContent).toContain("It's usually temporary — try again in a moment.");
+    expect(alert.textContent).not.toContain("Something went wrong");
+    expect(alert.className).toContain("py-5");
+    expect(alert.className).not.toContain("py-10");
+    expect(screen.getByRole("button", { name: "Try again" })).toBeTruthy();
+    expect(document.body.textContent).not.toContain("boom");
+    expect(screen.queryByText("Loading Content Studio…")).toBeNull();
+    expect(screen.queryByText("Sunday run")).toBeNull();
+    expect(screen.queryByRole("tab")).toBeNull();
+  });
+
+  it("reads again on Try again, showing Loading meanwhile, then the studio", async () => {
+    let resolve!: (v: ReturnType<typeof overview>) => void;
+    load
+      .mockRejectedValueOnce(new Error("boom"))
+      .mockReturnValueOnce(new Promise((r) => (resolve = r)));
+    renderTab();
+    fireEvent.click(await screen.findByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("Loading Content Studio…")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+    resolve(overview());
+    expect(await screen.findByText("Sunday run")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(load).toHaveBeenCalledTimes(2);
+  });
+
+  it("shows Loading, not an error, while offline before the first answer", async () => {
+    onlineManager.setOnline(false);
+    const qc = renderTab();
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    // Offline, the read waits (paused) without being sent, so isLoading is false.
+    expect(qc.getQueryState(KEY)?.fetchStatus).toBe("paused");
+    expect(load).not.toHaveBeenCalled();
+    expect(screen.getByText("Loading Content Studio…")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByText("Something went wrong")).toBeNull();
+  });
+
+  it("keeps the studio and an open draft with its typed text, with no alert, when a later refresh fails", async () => {
+    const qc = renderTab();
+    const dialog = await openDraft();
+    fireEvent.change(within(dialog).getByLabelText("Message"), {
+      target: { value: "Pickup run Sunday at 10!" },
+    });
+    load.mockRejectedValueOnce(new Error("boom"));
+    // React Query tells the tab on a later task (setTimeout 0), so that task runs inside act too.
+    await act(async () => {
+      await qc.refetchQueries({ queryKey: KEY });
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(load).toHaveBeenCalledTimes(2);
+    expect(qc.getQueryState(KEY)?.status).toBe("error");
+    expect(dialog.isConnected).toBe(true);
+    expect(screen.getByRole("dialog")).toBe(dialog);
+    expect(within(dialog).getByRole("button", { name: "Approve v3" })).toBeTruthy();
+    expect((within(dialog).getByLabelText("Message") as HTMLTextAreaElement).value).toBe(
+      "Pickup run Sunday at 10!",
+    );
+    // The open dialog hides the rest of the page from the accessibility tree, so look there too.
+    const drafts = screen.getByRole("tab", { name: /Drafts/, hidden: true });
+    expect(drafts.getAttribute("aria-selected")).toBe("true");
+    expect(screen.getByText("Drafts awaiting approval")).toBeTruthy();
+    expect(screen.queryByRole("alert", { hidden: true })).toBeNull();
+    expect(document.body.textContent).not.toContain("boom");
   });
 });

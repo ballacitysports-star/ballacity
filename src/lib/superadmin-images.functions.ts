@@ -1,7 +1,7 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
-import { assertSuperadmin, getAdmin, writeAudit } from "@/lib/superadmin.server";
+import { assertSuperadmin, getAdmin, writeAudit, throwIfFailed } from "@/lib/superadmin.server";
 import { IMAGE_BUCKET_KEYS } from "@/lib/image-moderation";
 
 export const superadminListImages = createServerFn({ method: "POST" })
@@ -46,12 +46,13 @@ export const superadminListImages = createServerFn({ method: "POST" })
     const total = list.length > 0 ? Number(list[0].total ?? list.length) : 0;
 
     const ownerIds = Array.from(new Set(list.map((r) => r.owner).filter(Boolean))) as string[];
-    const { data: owners } = ownerIds.length
+    const { data: owners, error: ownersError } = ownerIds.length
       ? await admin
           .from("profiles")
           .select("id, display_name, username, suspended_at")
           .in("id", ownerIds)
-      : { data: [] as any[] };
+      : { data: [] as any[], error: null };
+    throwIfFailed(ownersError, "Couldn't load images.");
     const ownerMap = new Map((owners ?? []).map((o: any) => [o.id, o]));
 
     const images = await Promise.all(
@@ -172,7 +173,8 @@ export const superadminImageStats = createServerFn({ method: "GET" })
   .handler(async ({ context }) => {
     await assertSuperadmin(context);
     const admin = await getAdmin();
-    const { data } = await admin.from("image_moderation").select("status");
+    const { data, error } = await admin.from("image_moderation").select("status");
+    throwIfFailed(error, "Couldn't load the image counts.");
     const counts: Record<string, number> = { pending: 0, kept: 0, quarantined: 0, removed: 0 };
     (data ?? []).forEach((r: any) => {
       counts[r.status] = (counts[r.status] ?? 0) + 1;

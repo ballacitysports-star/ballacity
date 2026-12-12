@@ -111,6 +111,10 @@ export const USER_ERROR_MESSAGES = {
     "This approval link isn't valid or was already used. Ask your child to send a new one.",
   // A host reopening what has ended: a declined request, a reviewed waitlist entry, a settled payment (20261125100000).
   DECISION_FINAL: "That was already decided, so it can't be reopened.",
+  // An old copy of the app writing a picture straight to its bucket after uploads moved to processing (20261211100000).
+  DIRECT_IMAGE_UPLOAD_CLOSED: "Picture uploads have changed. Refresh the page and try again.",
+  // A signed-out session writing into an image bucket (20261211100000); the upload screens need an account.
+  IMAGE_UPLOAD_SIGNED_OUT: "Sign in to upload a picture.",
   DOB_INVALID: "That date of birth isn't valid. Check the month, day and year.",
   DOB_IN_FUTURE: "A date of birth can't be in the future.",
   DOB_REQUIRED: "Enter your date of birth.",

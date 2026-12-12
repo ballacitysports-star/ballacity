@@ -31,6 +31,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { LegalReviewBanner } from "@/components/legal/LegalDocumentBody";
+import { ErrorState } from "@/components/ui/error-state";
 import { errorCode, userErrorMessage } from "@/lib/user-error";
 
 /** Staff screen: the readable sentence, with the error code (when there is one) for support. */
@@ -67,7 +68,11 @@ export function LegalPublishingPanel({ embedded = false }: { embedded?: boolean 
   const remove = useServerFn(adminDeleteLegalDraft);
   const pendingCount = useServerFn(adminLegalReacceptancePending);
 
-  const { data: docs, isLoading } = useQuery({
+  const {
+    data: docs,
+    isError,
+    refetch,
+  } = useQuery({
     queryKey: ["admin-legal-documents"],
     queryFn: () => list({}) as Promise<AdminLegalDocument[]>,
   });
@@ -225,8 +230,18 @@ export function LegalPublishingPanel({ embedded = false }: { embedded?: boolean 
         })}
       </div>
 
-      {isLoading ? (
-        <p className="text-sm text-muted-foreground">Loading documents…</p>
+      {/* With no answer, "No published version" and "Create draft" would be a guess about what is live. */}
+      {!docs ? (
+        isError ? (
+          <ErrorState
+            className="rounded-lg px-4 py-5"
+            title="Couldn't load the legal documents."
+            description="It's usually temporary — try again in a moment."
+            onRetry={() => void refetch()}
+          />
+        ) : (
+          <p className="text-sm text-muted-foreground">Loading documents…</p>
+        )
       ) : (
         <div className="space-y-4">
           <Card>

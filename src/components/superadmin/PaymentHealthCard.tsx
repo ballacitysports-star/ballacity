@@ -10,6 +10,7 @@ import {
 } from "@/lib/payment-health";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { ErrorState } from "@/components/ui/error-state";
 
 function Stat({
   label,
@@ -36,7 +37,7 @@ function Stat({
 export function PaymentHealthCard() {
   const [days, setDays] = useState<number>(90);
   const load = useServerFn(superadminPaymentHealth);
-  const { data, isLoading, isError } = useQuery<PaymentHealth>({
+  const { data, isError, refetch } = useQuery<PaymentHealth>({
     queryKey: ["superadmin-payment-health", days],
     queryFn: () => load({ data: { days } }),
   });
@@ -66,10 +67,19 @@ export function PaymentHealthCard() {
         </p>
       </CardHeader>
       <CardContent className="space-y-4">
-        {isLoading ? (
-          <div className="text-sm text-muted-foreground">Loading…</div>
-        ) : isError || !data ? (
-          <div className="text-sm text-coral">Couldn't load payment health.</div>
+        {/* A read still waiting (even offline) shows Loading and a failed one says so. Numbers already on screen stay
+            when a later refresh fails. */}
+        {!data ? (
+          isError ? (
+            <ErrorState
+              className="rounded-lg px-4 py-5"
+              title="Couldn't load payment health."
+              description="It's usually temporary — try again in a moment."
+              onRetry={() => void refetch()}
+            />
+          ) : (
+            <div className="text-sm text-muted-foreground">Loading…</div>
+          )
         ) : (
           <>
             <div className="grid grid-cols-2 gap-2 lg:grid-cols-4">
