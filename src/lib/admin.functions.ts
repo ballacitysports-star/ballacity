@@ -9,7 +9,7 @@ async function assertAdmin(ctx: { supabase: any; userId: string }) {
     _role: "admin",
   });
   if (error) throw new Error(error.message);
-  if (!data) throw new Error("Forbidden");
+  if (data !== true) throw new Error("Forbidden");
 }
 
 export const adminCheck = createServerFn({ method: "GET" })

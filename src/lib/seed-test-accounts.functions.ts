@@ -34,7 +34,7 @@ export const seedTestAccounts = createServerFn({ method: "POST" })
       _role: "admin",
     });
     if (roleErr) throw new Error(roleErr.message);
-    if (!isAdmin) throw new Error("Forbidden: admin role required");
+    if (isAdmin !== true) throw new Error("Forbidden: admin role required");
 
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
 
