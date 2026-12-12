@@ -7,7 +7,12 @@ import { errorCode, userErrorMessage } from "@/lib/user-error";
 import { ArrowLeft, RefreshCw, ShieldCheck } from "lucide-react";
 import { YouthOversightCard } from "@/components/admin/YouthOversightCard";
 import { AccessCheckFailed } from "@/components/staff/AccessCheckFailed";
-import { answerForAccount, retryFirstCheckOnly } from "@/lib/access-check-answer";
+import {
+  answerForAccount,
+  FIRST_CHECK_RETRIES,
+  firstCheckRetryDelay,
+  retryFirstCheckOnly,
+} from "@/lib/access-check-answer";
 import { pageHead } from "@/lib/seo";
 import { supabase } from "@/integrations/supabase/client";
 import {
@@ -103,8 +108,13 @@ function AdminCompliancePage() {
     queryKey: ["compliance-access", sessionUserId],
     queryFn: () => answerForAccount(sessionUserId, check({})),
     enabled: authReady && hasSession,
-    // A failed re-check is not retried, so the page goes at its first failed read (see retryFirstCheckOnly).
-    retry: retryFirstCheckOnly(queryClient, ["compliance-access", sessionUserId]),
+    // Two retries for the first check; a failed re-check is not retried (see retryFirstCheckOnly).
+    retry: retryFirstCheckOnly(
+      queryClient,
+      ["compliance-access", sessionUserId],
+      FIRST_CHECK_RETRIES,
+    ),
+    retryDelay: firstCheckRetryDelay,
   });
 
   useEffect(() => {
