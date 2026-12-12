@@ -1,7 +1,13 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
-import { assertSuperadmin, getAdmin, writeAudit, countRows } from "@/lib/superadmin.server";
+import {
+  assertSuperadmin,
+  getAdmin,
+  writeAudit,
+  countRows,
+  throwIfFailed,
+} from "@/lib/superadmin.server";
 
 export type ReelWorkerRow = {
   id: string;
@@ -75,6 +81,9 @@ export const superadminReelsWorkerStatus = createServerFn({ method: "GET" })
           .order("created_at", { ascending: true })
           .limit(50),
       ]);
+    for (const { error } of [last, failedRows, stuckRows, exhaustedRows]) {
+      throwIfFailed(error, "Couldn't load the reels worker status.");
+    }
 
     const seen = new Set<string>();
     const problems: ReelWorkerRow[] = [];

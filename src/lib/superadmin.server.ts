@@ -2,6 +2,7 @@
  * Server-only helpers for the superadmin control center.
  * Never import this from client code — it is loaded inside server-fn handlers.
  */
+import { errorInsteadOf } from "@/lib/error-report";
 
 export type SuperadminCtx = { supabase: any; userId: string };
 
@@ -207,9 +208,38 @@ export const USER_DETAIL_PROFILE_COLUMNS = [
   "suspended_reason",
 ] as const;
 
+/**
+ * A failed read is an error, not empty data: throws `words` for the browser and keeps the database error for
+ * error-report-middleware (errorInsteadOf).
+ */
+export function throwIfFailed(error: unknown, words: string): void {
+  if (error) throw errorInsteadOf(error, words);
+}
+
+/**
+ * getUserById's answer for an id with no sign-in record (a profile whose auth user was deleted). GoTrue says 404
+ * with code "user_not_found"; older versions send the 404 with no code and "User not found". Any other 404 (the
+ * gateway's, say) is a failure.
+ */
+export function isAuthUserNotFound(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const { status, code, message } = error as {
+    status?: unknown;
+    code?: unknown;
+    message?: unknown;
+  };
+  if (code === "user_not_found") return true;
+  return status === 404 && code === undefined && message === "User not found";
+}
+
 export async function countRows(admin: any, table: string, apply?: (q: any) => any) {
   let q = admin.from(table).select("*", { count: "exact", head: true });
   if (apply) q = apply(q);
-  const { count } = await q;
-  return count ?? 0;
+  const { count, error, status } = await q;
+  // A failed count is not 0: the attention strip would read as nothing waiting.
+  throwIfFailed(error, "Couldn't load the counts.");
+  // A count that worked always has a number. postgrest-js reads no body for a HEAD, so a 404 (a missing table)
+  // comes back with no error and no count; the report gets the table and status.
+  if (typeof count !== "number") throwIfFailed({ table, status }, "Couldn't load the counts.");
+  return count;
 }
