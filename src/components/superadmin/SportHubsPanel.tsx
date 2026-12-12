@@ -95,10 +95,18 @@ export function SportHubsPanel() {
         <p className="text-sm text-muted-foreground">Loading…</p>
       )}
 
-      {activity.isLoading ? (
-        <p className="text-sm text-muted-foreground">Loading activity…</p>
-      ) : activity.error ? (
-        <p className="text-sm text-destructive">Could not load sport activity.</p>
+      {/* No table without an answer (offline included). A failed later refresh keeps the counts. */}
+      {!activity.data ? (
+        activity.isError ? (
+          <ErrorState
+            className="rounded-lg px-4 py-5"
+            title="Could not load sport activity."
+            description="It's usually temporary — try again in a moment."
+            onRetry={() => void activity.refetch()}
+          />
+        ) : (
+          <p className="text-sm text-muted-foreground">Loading activity…</p>
+        )
       ) : (
         <div className="overflow-x-auto">
           <table className="w-full text-left text-xs">
@@ -122,7 +130,7 @@ export function SportHubsPanel() {
               </tr>
             </thead>
             <tbody>
-              {activity.data?.rows.map((r) => (
+              {activity.data.rows.map((r) => (
                 <tr key={r.sport} className="border-t border-border/60">
                   <th scope="row" className="py-1 pr-3 font-medium">
                     {r.sport}
