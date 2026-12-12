@@ -19,6 +19,8 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
+import { ErrorState } from "@/components/ui/error-state";
+import { useMoveToLastPage } from "@/hooks/use-move-to-last-page";
 import { moderationCheck } from "@/lib/moderation.functions";
 import { AccessCheckFailed } from "@/components/staff/AccessCheckFailed";
 import { answerForAccount, retryFirstCheckOnly } from "@/lib/access-check-answer";
@@ -223,12 +225,27 @@ function AuditLogPage() {
     };
   }, [search, action, category, targetType, actorId, from, to]);
 
-  const { data, isFetching } = useQuery({
+  const {
+    data,
+    isError,
+    isFetching,
+    isPlaceholderData: stale,
+    refetch,
+  } = useQuery({
     queryKey: ["audit-logs", filters, page],
     queryFn: () => list({ data: { ...filters, limit: PAGE_SIZE, offset: page * PAGE_SIZE } }),
     enabled: canRead,
     placeholderData: keepPreviousData,
   });
+  // Only an answer moves the page. A placeholder total always covers the page shown (a filter resets to the first page
+  // and paging waits for an answer), so `!stale` is a backstop.
+  const pastEnd = useMoveToLastPage(
+    page,
+    data && !stale ? data.total : undefined,
+    PAGE_SIZE,
+    setPage,
+    isFetching,
+  );
 
   const actionOptions = useMemo(() => {
     const all = facets?.actions ?? [];
@@ -285,9 +302,11 @@ function AuditLogPage() {
     );
   if (!canRead) return null;
 
+  // Placeholder rows belong to the previous filter or page: shown dimmed, with no count, page count or empty line.
   const total = data?.total ?? 0;
   const entries = data?.entries ?? [];
   const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  const settling = stale || pastEnd;
 
   return (
     <div className="page-shell min-h-dvh space-y-4 py-4 pb-24 sm:py-6">
@@ -448,7 +467,11 @@ function AuditLogPage() {
 
           <div className="flex items-center justify-between gap-2">
             <p className="text-xs text-muted-foreground">
-              {isFetching ? "Loading…" : `${total} ${total === 1 ? "entry" : "entries"}`}
+              {!data
+                ? null
+                : stale || isFetching
+                  ? "Loading…"
+                  : `${total} ${total === 1 ? "entry" : "entries"}`}
             </p>
             <Button variant="ghost" size="sm" onClick={resetFilters}>
               Reset filters
@@ -457,35 +480,59 @@ function AuditLogPage() {
         </CardContent>
       </Card>
 
-      <div className="space-y-2">
-        {entries.length === 0 && !isFetching ? (
+      {/* A failed read must not look like an empty log: the empty line is only said from an answer. */}
+      {!data ? (
+        isError ? (
+          <ErrorState
+            className="rounded-lg px-4 py-5"
+            title="Couldn't load the audit log."
+            description="It's usually temporary — try again in a moment."
+            onRetry={() => void refetch()}
+          />
+        ) : (
           <Card>
             <CardContent className="p-6 text-center text-sm text-muted-foreground">
-              No audit entries match these filters.
+              Loading…
             </CardContent>
           </Card>
-        ) : (
-          entries.map((e: AuditLogEntry) => <EntryRow key={e.id} entry={e} />)
-        )}
-      </div>
+        )
+      ) : (
+        <div
+          aria-busy={stale || undefined}
+          className={stale ? "space-y-2 opacity-60" : "space-y-2"}
+        >
+          {entries.length === 0 ? (
+            settling ? null : (
+              <Card>
+                <CardContent className="p-6 text-center text-sm text-muted-foreground">
+                  No audit entries match these filters.
+                </CardContent>
+              </Card>
+            )
+          ) : (
+            entries.map((e: AuditLogEntry) => <EntryRow key={e.id} entry={e} />)
+          )}
+        </div>
+      )}
 
-      {pages > 1 ? (
+      {pages > 1 || pastEnd ? (
         <div className="flex items-center justify-between">
           <Button
             variant="outline"
             size="sm"
-            disabled={page === 0}
+            disabled={settling || page === 0}
             onClick={() => setPage((p) => Math.max(0, p - 1))}
           >
             Previous
           </Button>
           <span className="text-xs text-muted-foreground">
-            Page {page + 1} of {pages}
+            Page {page + 1}
+            {settling ? null : ` of ${pages}`}
           </span>
           <Button
             variant="outline"
             size="sm"
-            disabled={page + 1 >= pages}
+            disabled={settling || page + 1 >= pages}
             onClick={() => setPage((p) => p + 1)}
           >
             Next
