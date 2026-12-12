@@ -10,7 +10,7 @@ export async function assertSuperadmin(ctx: SuperadminCtx) {
     _user_id: ctx.userId,
   });
   if (error) throw new Error(error.message);
-  if (!data) throw new Error("Forbidden");
+  if (data !== true) throw new Error("Forbidden");
 }
 
 export async function getAdmin() {
