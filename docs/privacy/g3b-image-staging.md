@@ -99,6 +99,10 @@ bucket is unused. The exposure window closes only when all three later steps are
 
 ## Staging rehearsal (before production)
 
+Done 2026-12-12 on staging, 42 of 42 checks passed: `docs/release/records/2026-12-12-g3b-staging.md`. On that
+Storage version our 42501 messages (`STAGED_IMAGE_FINAL`, `DIRECT_IMAGE_UPLOAD_CLOSED`, `IMAGE_UPLOAD_SIGNED_OUT`) reach
+the client unchanged, inside a 403 `AccessDenied`; the app still must not rely on the text.
+
 Recommended before the migration is merged: it rests on hosted Storage behaviour the local suite can only model. On the
 staging project, with real HTTP requests as a test member, and recording the HTTP status and body of each refusal
 (older Storage versions replace a custom 42501 message with a generic one, so the app must not rely on the message
