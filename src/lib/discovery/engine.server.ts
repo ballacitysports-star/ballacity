@@ -31,6 +31,7 @@ import {
   type KnownListing,
 } from "@/lib/discovery/match";
 import { hostKey, normalizeWebUrl } from "@/lib/discovery/urls";
+import { errorInsteadOf } from "@/lib/error-report";
 
 /** The service-role client; its generated types don't cover these tables. */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -126,6 +127,28 @@ const REVISIT_DAYS = 30;
 const LOG_KEEP = 40;
 export const DEFAULT_MAX_PAGES = 80;
 
+/**
+ * What a failed read throws (errorInsteadOf): words, never the database's text. A failed read is
+ * not "no run", "nothing known" or "the lock is taken"; the reporter keeps the failure.
+ */
+const RUNNING_READ_FAILED =
+  "Couldn't check for a discovery run in progress, so nothing was started. Please try again.";
+const STALE_RUN_FAILED =
+  "Couldn't close the discovery run that stopped making progress, so nothing was started. Please try again.";
+const RUN_READ_FAILED = "Couldn't load the discovery run. Please try again.";
+const LOCK_FAILED = "Couldn't check this discovery run, so no step was taken. Resume to try again.";
+const STEP_READ_FAILED =
+  "Couldn't check what discovery has already seen, so this step stopped. Resume to try again.";
+
+/** Reads a step depends on that failed: the run's place is not saved, so Resume redoes the step. */
+const STOPS_STEP = new WeakSet<Error>();
+function stepReadFailed(failure: unknown): Error {
+  const e = errorInsteadOf(failure, STEP_READ_FAILED);
+  STOPS_STEP.add(e);
+  return e;
+}
+const stopsStep = (e: unknown) => e instanceof Error && STOPS_STEP.has(e);
+
 const emptyStats = (): RunStats => ({
   leads: 0,
   pagesRead: 0,
@@ -168,15 +191,17 @@ export async function startRun(
   if (!types.length) throw new Error("Pick at least one type to look for.");
   const maxPages = Math.max(1, Math.min(200, Math.round(input.maxPages ?? DEFAULT_MAX_PAGES)));
 
-  const { data: running } = await admin
+  const { data: running, error: runningError } = await admin
     .from("listing_discovery_runs")
     .select("id, updated_at")
     .eq("status", "running");
+  // Read as "none running", a failure would let a second run start beside the first.
+  if (runningError) throw errorInsteadOf(runningError, RUNNING_READ_FAILED);
   for (const r of (running ?? []) as { id: string; updated_at: string }[]) {
     if (deps.now() - Date.parse(r.updated_at) < STALE_RUN_MS) {
       throw new Error("A discovery run is already in progress. Wait for it to finish or stop it.");
     }
-    await admin
+    const { error: staleError } = await admin
       .from("listing_discovery_runs")
       .update({
         status: "failed",
@@ -184,6 +209,7 @@ export async function startRun(
         finished_at: new Date(deps.now()).toISOString(),
       })
       .eq("id", r.id);
+    if (staleError) throw errorInsteadOf(staleError, STALE_RUN_FAILED);
   }
 
   const tasks: DiscoveryTask[] = [
@@ -233,6 +259,9 @@ async function loadKnown(admin: Db): Promise<{
     admin.from("trainer_orgs").select("id, name, city, website").limit(5000),
     admin.from("listing_candidates").select("id, name, city, website, subject_type").limit(5000),
   ]);
+  // An unread list is not an empty one: every find would look new and be saved again.
+  const failed = teams.error ?? orgs.error ?? cands.error;
+  if (failed) throw stepReadFailed(failed);
   const coachKinds = new Set(["coach", "trainer"]);
   const asTeam = (r: { id: string; name: string; city: string | null }): KnownListing => ({
     kind: "team",
@@ -287,11 +316,13 @@ async function loadKnown(admin: Db): Promise<{
 async function recentlyReadHosts(admin: Db, hosts: string[], nowMs: number): Promise<Set<string>> {
   if (!hosts.length) return new Set();
   const since = new Date(nowMs - REVISIT_DAYS * 86_400_000).toISOString();
-  const { data } = await admin
+  const { data, error } = await admin
     .from("listing_discovery_pages")
     .select("host, outcome")
     .in("host", hosts)
     .gte("fetched_at", since);
+  // Read as "none read lately", a failure would queue every site to be read again.
+  if (error) throw stepReadFailed(error);
   return new Set(
     ((data ?? []) as { host: string; outcome: string }[])
       .filter((r) => r.outcome !== "error")
@@ -308,20 +339,23 @@ export async function stepRun(
   const nowIso = new Date(started).toISOString();
 
   // Take the lock; if another step holds it, report where things stand.
-  const { data: claimed } = await admin
+  const { data: claimed, error: claimError } = await admin
     .from("listing_discovery_runs")
     .update({ lock_until: new Date(started + LOCK_MS).toISOString() })
     .eq("id", input.runId)
     .eq("status", "running")
     .or(`lock_until.is.null,lock_until.lt.${nowIso}`)
     .select("*");
+  // A failed claim is not "another step holds it".
+  if (claimError) throw errorInsteadOf(claimError, LOCK_FAILED);
   const run = ((claimed ?? [])[0] ?? null) as RunRow | null;
   if (!run) {
-    const { data: current } = await admin
+    const { data: current, error: currentError } = await admin
       .from("listing_discovery_runs")
       .select("*")
       .eq("id", input.runId)
       .maybeSingle();
+    if (currentError) throw errorInsteadOf(currentError, LOCK_FAILED);
     if (!current) throw new Error("That run no longer exists.");
     return summarizeRun(current as RunRow, (current as RunRow).status === "running");
   }
@@ -388,6 +422,7 @@ export async function stepRun(
             note(`Search "${task.q}": ${hits.length} results`);
           }
         } catch (e) {
+          if (stopsStep(e)) throw e;
           stats.errors++;
           note(
             `${task.kind === "osm" ? "Map lookup" : `Search "${task.q}"`} failed: ${e instanceof Error ? e.message : "error"}`,
@@ -569,6 +604,16 @@ export async function stepRun(
       }
     }
   } catch (e) {
+    if (stopsStep(e)) {
+      // Leave the run's place unsaved, so Resume redoes the step (finds already saved are not saved
+      // twice); only let go of the lock (if this fails too, the lock runs out on its own).
+      await admin
+        .from("listing_discovery_runs")
+        .update({ lock_until: null })
+        .eq("id", run.id)
+        .eq("status", "running");
+      throw e;
+    }
     status = "failed";
     error = e instanceof Error ? e.message : "The run stopped unexpectedly.";
   }
@@ -596,20 +641,24 @@ export async function stepRun(
   if (saveError) throw new Error(saveError.message);
   const row = ((saved ?? [])[0] ?? null) as RunRow | null;
   if (row) return summarizeRun(row);
-  const { data: current } = await admin
+  const { data: current, error: currentError } = await admin
     .from("listing_discovery_runs")
     .select("*")
     .eq("id", run.id)
     .maybeSingle();
+  // Read as missing, a failure would show a run stopped from another tab as still running.
+  if (currentError) throw errorInsteadOf(currentError, RUN_READ_FAILED);
   return summarizeRun((current ?? run) as RunRow);
 }
 
 export async function latestRun(admin: Db): Promise<RunSummary | null> {
-  const { data } = await admin
+  const { data, error } = await admin
     .from("listing_discovery_runs")
     .select("*")
     .order("created_at", { ascending: false })
     .limit(1);
+  // A failed read is not "no run yet".
+  if (error) throw errorInsteadOf(error, RUN_READ_FAILED);
   const row = ((data ?? [])[0] ?? null) as RunRow | null;
   return row ? summarizeRun(row) : null;
 }
