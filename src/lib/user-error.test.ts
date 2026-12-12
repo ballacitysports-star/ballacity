@@ -103,6 +103,8 @@ const DB_RAISES: readonly string[] = [
   "DECISION_FINAL: a declined request can only be sent again by the player.",
   "DECISION_FINAL: a reviewed waitlist entry cannot be put back to waiting.",
   "DECISION_FINAL: a settled payment can only be reopened by the player.",
+  "DIRECT_IMAGE_UPLOAD_CLOSED: pictures are uploaded through processing. Update the app and try again.",
+  "IMAGE_UPLOAD_SIGNED_OUT: sign in to upload a picture.",
   "DOB_INVALID: enter a valid date of birth.",
   "DOB_IN_FUTURE: enter a date of birth in the past.",
   "DOB_REQUIRED: enter your child's date of birth.",
@@ -381,6 +383,8 @@ const NOT_FOR_MEMBERS = new Set([
   "CONNECTION_NOT_ACTIVE",
   "CONNECTION_NOT_FOUND",
   "DESTINATION_CHANGED",
+  // 20261211100000: the upload switch guard; the switch changes only in a migration, never from a screen.
+  "DIRECT_UPLOAD_SWITCH_GUARDED",
   "DRAFT_CHANGED",
   "DRAFT_LOCKED",
   "DRAFT_NOT_APPROVABLE",
@@ -400,6 +404,8 @@ const NOT_FOR_MEMBERS = new Set([
   "PUSH_SENT_AT_SERVER_ONLY",
   // 20261205100000: a direct API insert of a post report; the app reports a post only through report_post.
   "REPORT_POST_VIA_RPC",
+  // 20261211100000: overwriting a held upload, which the app never does.
+  "STAGED_IMAGE_FINAL",
 ]);
 
 /**
