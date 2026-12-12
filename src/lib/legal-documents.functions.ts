@@ -89,7 +89,10 @@ async function auditLegal(
 
 async function assertAdmin(
   supabase: {
-    rpc: (fn: string, args: Record<string, unknown>) => Promise<{ data: unknown; error: unknown }>;
+    rpc: (
+      fn: string,
+      args: Record<string, unknown>,
+    ) => Promise<{ data: unknown; error: { message: string } | null }>;
   },
   userId: string,
 ) {
@@ -97,6 +100,9 @@ async function assertAdmin(
     supabase.rpc("has_role", { _user_id: userId, _role: "admin" }),
     supabase.rpc("has_role", { _user_id: userId, _role: "superadmin" }),
   ]);
+  // A failed read throws, even when the other read said yes. Only an explicit true grants.
+  if (admin.error) throw new Error(admin.error.message);
+  if (superadmin.error) throw new Error(superadmin.error.message);
   if (admin.data !== true && superadmin.data !== true) throw new Error("Admin access required");
 }
 

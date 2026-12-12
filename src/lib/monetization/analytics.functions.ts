@@ -39,8 +39,9 @@ type PurchaseRow = {
 };
 
 async function assertAdmin(context: { supabase: any; userId: string }) {
-  const { data } = await context.supabase.rpc("is_superadmin", { _user_id: context.userId });
-  if (!data) throw new Error("Superadmin access required");
+  const { data, error } = await context.supabase.rpc("is_superadmin", { _user_id: context.userId });
+  if (error) throw new Error(error.message);
+  if (data !== true) throw new Error("Superadmin access required");
 }
 
 async function loadConfig(supabase: any): Promise<MonetizationConfig> {
@@ -58,9 +59,7 @@ async function loadConfig(supabase: any): Promise<MonetizationConfig> {
 export const monetizationAnalytics = createServerFn({ method: "GET" })
   .middleware([requireSupabaseAuth])
   .inputValidator((data: unknown) =>
-    z
-      .object({ environment: z.enum(["sandbox", "live"]).default("sandbox") })
-      .parse(data ?? {}),
+    z.object({ environment: z.enum(["sandbox", "live"]).default("sandbox") }).parse(data ?? {}),
   )
   .handler(async ({ context, data }) => {
     await assertAdmin(context as any);
@@ -158,9 +157,8 @@ export const monetizationAnalytics = createServerFn({ method: "GET" })
         newLast30d: newCount,
         cancelledLast30d: cancelledCount,
         pastDue: pastDueCount,
-        churnRate: activeCount + cancelledCount > 0
-          ? cancelledCount / (activeCount + cancelledCount)
-          : 0,
+        churnRate:
+          activeCount + cancelledCount > 0 ? cancelledCount / (activeCount + cancelledCount) : 0,
         mrrCents,
         tierMix: Object.fromEntries(tierMix),
         byProduct: Object.fromEntries(byProduct),

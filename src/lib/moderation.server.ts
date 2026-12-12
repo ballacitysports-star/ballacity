@@ -11,5 +11,5 @@ export async function assertModerator(ctx: ModeratorCtx) {
     _user_id: ctx.userId,
   });
   if (error) throw new Error(error.message);
-  if (!data) throw new Error("Forbidden");
+  if (data !== true) throw new Error("Forbidden");
 }
