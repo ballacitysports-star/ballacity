@@ -46,6 +46,7 @@ import { buildMediaRef } from "@/lib/media-refs";
 import { isAllowedImageMime, MAX_IMAGE_BYTES } from "@/lib/image-validation";
 import { finalizeImageUpload } from "@/lib/image-uploads.functions";
 import { useBlockedUsersList } from "@/lib/moderation";
+import { ErrorState } from "@/components/ui/error-state";
 import { Field, formatEndsAt } from "@/components/game-detail/GameDetailBits";
 import { readUntilAnswered } from "@/lib/read-retry";
 import { datetimeLocalValue, instantToSave } from "@/lib/datetime-local-value";
@@ -1213,15 +1214,25 @@ function toLocalInput(ms: number): string {
 }
 
 function BlockedUsersSection({ hostId }: { hostId: string }) {
-  const { users, loading, unblock, unblocking } = useBlockedUsersList();
+  const { users, isError, refetch, unblock, unblocking } = useBlockedUsersList();
 
   if (!hostId) return null;
 
   return (
     <div className="mt-4 rounded-xl border border-border bg-background p-3">
       <div className="micro-label text-muted-foreground mb-2">Blocked accounts</div>
-      {loading ? (
-        <div className="text-xs text-muted-foreground">Loading…</div>
+      {!users ? (
+        // The empty sentence is for a read that answered with none; a failed read offers Try again.
+        isError ? (
+          <ErrorState
+            className="rounded-lg px-3 py-4"
+            title="Couldn't load your blocked accounts."
+            description="It's usually temporary — try again in a moment."
+            onRetry={() => void refetch()}
+          />
+        ) : (
+          <div className="text-xs text-muted-foreground">Loading…</div>
+        )
       ) : users.length === 0 ? (
         <div className="text-xs text-muted-foreground">
           You haven&apos;t blocked anyone. Blocked accounts can&apos;t request a spot in your games,
