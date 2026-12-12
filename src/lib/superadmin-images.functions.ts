@@ -3,6 +3,7 @@ import { z } from "zod";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import { assertSuperadmin, getAdmin, writeAudit } from "@/lib/superadmin.server";
 import { IMAGE_BUCKET_KEYS } from "@/lib/image-moderation";
+import { errorInsteadOf } from "@/lib/error-report";
 
 export const superadminListImages = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
@@ -106,15 +107,23 @@ export const superadminReviewImage = createServerFn({ method: "POST" })
 
     let ownerId: string | null = null;
     let removedRefs = 0;
+    let suspendedOwner = false;
 
     if (action === "remove") {
-      const { data: objRows } = await context.supabase.rpc("admin_list_storage_objects", {
-        _buckets: [bucket],
-        _search: path,
-        _status: "all",
-        _limit: 1,
-        _offset: 0,
-      });
+      const { data: objRows, error: ownerError } = await context.supabase.rpc(
+        "admin_list_storage_objects",
+        {
+          _buckets: [bucket],
+          _search: path,
+          _status: "all",
+          _limit: 1,
+          _offset: 0,
+        },
+      );
+      // Asked to suspend the uploader but can't tell who it is: stop before anything is cleared or removed.
+      if (ownerError && data.suspendOwner) {
+        throw errorInsteadOf(ownerError, "Couldn't look up the uploader. Nothing was removed.");
+      }
       ownerId = ((objRows as any[]) ?? [])[0]?.owner ?? null;
 
       removedRefs = await clearImageReferences(admin, bucket, path);
@@ -123,13 +132,17 @@ export const superadminReviewImage = createServerFn({ method: "POST" })
       if (delErr) throw new Error(delErr.message);
 
       if (data.suspendOwner && ownerId) {
-        await admin
+        // The image is gone by now, so a failed suspension is reported, not thrown. The returned rows tell a
+        // suspension apart from an update that matched no profile.
+        const { data: suspended, error: suspendError } = await admin
           .from("profiles")
           .update({
             suspended_at: new Date().toISOString(),
             suspended_reason: reason ?? "Abusive image upload",
           })
-          .eq("id", ownerId);
+          .eq("id", ownerId)
+          .select("id");
+        suspendedOwner = !suspendError && (suspended?.length ?? 0) > 0;
       }
     }
 
@@ -161,10 +174,11 @@ export const superadminReviewImage = createServerFn({ method: "POST" })
       targetType: "storage_object",
       targetId: `${bucket}/${path}`,
       reason,
-      after: { status, removedRefs, suspendedOwner: !!data.suspendOwner },
+      // What happened, not what was asked for.
+      after: { status, removedRefs, suspendedOwner },
     });
 
-    return { ok: true, status, removedRefs };
+    return { ok: true, status, removedRefs, suspendedOwner };
   });
 
 export const superadminImageStats = createServerFn({ method: "GET" })
