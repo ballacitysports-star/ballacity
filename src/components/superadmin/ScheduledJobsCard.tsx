@@ -12,11 +12,11 @@ import {
   type ScheduledJobsResult,
   type ScheduledJobsUnavailable,
 } from "@/lib/scheduled-jobs";
-import { userErrorMessage } from "@/lib/user-error";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { ErrorState } from "@/components/ui/error-state";
 
 const UNAVAILABLE_DETAIL: Record<ScheduledJobsUnavailable["reason"], string> = {
   not_installed: "pg_cron is not installed here. The E2E sandbox and the CI database have none.",
@@ -32,7 +32,7 @@ const UNAVAILABLE_DETAIL: Record<ScheduledJobsUnavailable["reason"], string> = {
  */
 export function ScheduledJobsCard() {
   const load = useServerFn(superadminScheduledJobs);
-  const { data, isLoading, isError, error } = useQuery<ScheduledJobsResult>({
+  const { data, isError, errorUpdateCount, isFetching, refetch } = useQuery<ScheduledJobsResult>({
     queryKey: ["superadmin-scheduled-jobs"],
     queryFn: () => load({ data: {} }),
     refetchInterval: 120_000,
@@ -57,12 +57,21 @@ export function ScheduledJobsCard() {
         </p>
       </CardHeader>
       <CardContent className="space-y-3">
-        {isLoading ? (
-          <div className="text-sm text-muted-foreground">Loading…</div>
-        ) : isError || !data ? (
-          <div className="text-sm text-destructive">
-            {userErrorMessage(error, "Couldn't load the scheduled jobs.")}
-          </div>
+        {/* A read still waiting (even offline) shows Loading and a failed one says so. The alert stays while a later
+            read runs (the 2-minute poll, a refocus, Try again): with no data that read puts the query back to pending.
+            Jobs already on screen stay when a later poll fails. */}
+        {!data ? (
+          isError || errorUpdateCount > 0 ? (
+            <ErrorState
+              className="rounded-lg px-4 py-5"
+              title="Couldn't load the scheduled jobs."
+              description="It's usually temporary — try again in a moment."
+              onRetry={() => void refetch()}
+              retryBusy={isFetching}
+            />
+          ) : (
+            <div className="text-sm text-muted-foreground">Loading…</div>
+          )
         ) : !data.available ? (
           <div
             className="rounded-lg border border-dashed p-3 text-sm"

@@ -252,8 +252,19 @@ export function ContentStudioTab() {
     window.history.replaceState(null, "", `${window.location.pathname}${qs ? `?${qs}` : ""}`);
   }, []);
 
-  if (q.isLoading) return <LoadingState label="Loading Content Studio…" />;
-  if (q.isError || !q.data) return <ErrorState onRetry={() => q.refetch()} />;
+  // A read still waiting (even offline) shows Loading and a failed one says so. A failed refresh after a save or a
+  // refocus keeps the studio, and any open dialog, on screen.
+  if (!q.data)
+    return q.isError ? (
+      <ErrorState
+        className="rounded-lg px-4 py-5"
+        title="Couldn't load Content Studio."
+        description="It's usually temporary — try again in a moment."
+        onRetry={() => void q.refetch()}
+      />
+    ) : (
+      <LoadingState label="Loading Content Studio…" />
+    );
   const data = q.data;
 
   return (

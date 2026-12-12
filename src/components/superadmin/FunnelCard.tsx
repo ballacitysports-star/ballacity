@@ -20,6 +20,7 @@ import { userErrorMessage } from "@/lib/user-error";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { ErrorState } from "@/components/ui/error-state";
 import { ConfirmAction } from "./ConfirmAction";
 
 const MINORS_LABEL = "Under 18 or age unknown";
@@ -32,7 +33,7 @@ const MINORS_LABEL = "Under 18 or age unknown";
 export function FunnelCard() {
   const [weeks, setWeeks] = useState<FunnelWindow>(8);
   const load = useServerFn(superadminFunnel);
-  const { data, isLoading, isError, error } = useQuery<FunnelResult>({
+  const { data, isError, refetch } = useQuery<FunnelResult>({
     queryKey: ["superadmin-funnel", weeks],
     queryFn: () => load({ data: { weeks } }),
   });
@@ -62,12 +63,19 @@ export function FunnelCard() {
         </p>
       </CardHeader>
       <CardContent className="space-y-3">
-        {isLoading ? (
-          <div className="text-sm text-muted-foreground">Loading…</div>
-        ) : isError || !data ? (
-          <div className="text-sm text-destructive">
-            {userErrorMessage(error, "Couldn't load the funnel.")}
-          </div>
+        {/* A read still waiting (even offline) shows Loading and a failed one says so. A table already on screen stays
+            when a later refresh fails. */}
+        {!data ? (
+          isError ? (
+            <ErrorState
+              className="rounded-lg px-4 py-5"
+              title="Couldn't load the funnel."
+              description="It's usually temporary — try again in a moment."
+              onRetry={() => void refetch()}
+            />
+          ) : (
+            <div className="text-sm text-muted-foreground">Loading…</div>
+          )
         ) : !data.available ? (
           <div
             className="rounded-lg border border-dashed p-3 text-sm"
@@ -208,7 +216,8 @@ function MinorsSwitch({ on }: { on: boolean }) {
     onSuccess: () => {
       toast.success(on ? "Under-18 column turned off" : "Under-18 column turned on");
       setOpen(false);
-      qc.invalidateQueries({ queryKey: ["superadmin-funnel"] });
+      // Reset, not invalidate: if the re-read failed, the card would keep the switch as it was before the save.
+      qc.resetQueries({ queryKey: ["superadmin-funnel"] });
       qc.invalidateQueries({ queryKey: ["superadmin-settings"] });
       qc.invalidateQueries({ queryKey: ["superadmin-audit"] });
     },
