@@ -2,6 +2,7 @@ import { createServerFn } from "@tanstack/react-start";
 import { getRequest } from "@tanstack/react-start/server";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import { z } from "zod";
+import { errorInsteadOf } from "@/lib/error-report";
 
 async function assertAdmin(ctx: { supabase: any; userId: string }) {
   const { data, error } = await ctx.supabase.rpc("has_role", {
@@ -26,18 +27,32 @@ export const adminCheck = createServerFn({ method: "GET" })
     return { isAdmin: data === true, userId: context.userId };
   });
 
+/**
+ * A failed database read in the admin panel's lists below throws words (errorInsteadOf), never the database's text,
+ * and is never answered as an empty list. The panel shows its own "Couldn't load …" with Try again.
+ */
+const USERS_READ_FAILED = "Couldn't load the users.";
+
 export const adminListUsers = createServerFn({ method: "GET" })
   .middleware([requireSupabaseAuth])
   .handler(async ({ context }) => {
     await assertAdmin(context);
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-    const { data: profiles } = await supabaseAdmin
+    const { data: profiles, error } = await supabaseAdmin
       .from("profiles")
       .select("id, display_name, username, sport, created_at")
       .order("created_at", { ascending: false })
       .limit(200);
-    const { data: roles } = await supabaseAdmin.from("user_roles").select("user_id, role");
-    const { data: usersList } = await supabaseAdmin.auth.admin.listUsers({ perPage: 200 });
+    if (error) throw errorInsteadOf(error, USERS_READ_FAILED);
+    const { data: roles, error: rolesError } = await supabaseAdmin
+      .from("user_roles")
+      .select("user_id, role");
+    // Without the roles every account would read as a member, with "Make admin" offered.
+    if (rolesError) throw errorInsteadOf(rolesError, USERS_READ_FAILED);
+    const { data: usersList, error: usersError } = await supabaseAdmin.auth.admin.listUsers({
+      perPage: 200,
+    });
+    if (usersError) throw errorInsteadOf(usersError, USERS_READ_FAILED);
     const emailMap = new Map(usersList?.users.map((u) => [u.id, u.email]) ?? []);
     const roleMap = new Map<string, string[]>();
     (roles ?? []).forEach((r: any) => {
@@ -110,7 +125,7 @@ export const adminListPayments = createServerFn({ method: "GET" })
   .handler(async ({ context }) => {
     await assertAdmin(context);
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-    const [{ data: purchases }, { data: subs }] = await Promise.all([
+    const reads = await Promise.all([
       supabaseAdmin
         .from("purchases")
         .select(
@@ -126,6 +141,9 @@ export const adminListPayments = createServerFn({ method: "GET" })
         .order("created_at", { ascending: false })
         .limit(100),
     ]);
+    const failed = reads[0].error ?? reads[1].error;
+    if (failed) throw errorInsteadOf(failed, "Couldn't load the payments.");
+    const [{ data: purchases }, { data: subs }] = reads;
     return { purchases: purchases ?? [], subscriptions: subs ?? [] };
   });
 
@@ -134,12 +152,13 @@ export const adminListReviews = createServerFn({ method: "GET" })
   .handler(async ({ context }) => {
     await assertAdmin(context);
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-    const { data } = await supabaseAdmin
+    const { data, error } = await supabaseAdmin
       .from("reviews")
       .select("id, reviewer_id, reviewee_name, rating, title, body, flagged, created_at")
       .order("flagged", { ascending: false })
       .order("created_at", { ascending: false })
       .limit(100);
+    if (error) throw errorInsteadOf(error, "Couldn't load the reviews.");
     return { reviews: data ?? [] };
   });
 
@@ -158,11 +177,12 @@ export const adminListGames = createServerFn({ method: "GET" })
   .handler(async ({ context }) => {
     await assertAdmin(context);
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-    const { data } = await supabaseAdmin
+    const { data, error } = await supabaseAdmin
       .from("game_payment_settings")
       .select("id, game_id, host_id, entry_fee, payment_deadline, requires_approval, created_at")
       .order("created_at", { ascending: false })
       .limit(100);
+    if (error) throw errorInsteadOf(error, "Couldn't load the games.");
     return { games: data ?? [] };
   });
 
@@ -171,13 +191,14 @@ export const adminListReels = createServerFn({ method: "GET" })
   .handler(async ({ context }) => {
     await assertAdmin(context);
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-    const { data } = await supabaseAdmin
+    const { data, error } = await supabaseAdmin
       .from("highlight_reels")
       .select(
         "id, user_id, title, video_path, status, attempts, error_message, failed_at, environment, created_at, processing_step, step_progress, last_step_at",
       )
       .order("created_at", { ascending: false })
       .limit(200);
+    if (error) throw errorInsteadOf(error, "Couldn't load the reels.");
     return { reels: data ?? [] };
   });
 
