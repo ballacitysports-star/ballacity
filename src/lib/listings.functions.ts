@@ -2,6 +2,7 @@ import { createServerFn } from "@tanstack/react-start";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import { z } from "zod";
 import { assertModerator } from "@/lib/moderation.server";
+import { errorInsteadOf } from "@/lib/error-report";
 import { getAdmin, writeAudit } from "@/lib/superadmin.server";
 import {
   FACILITY_NOT_FOUND_MESSAGE,
@@ -57,6 +58,17 @@ export type PendingClaim = {
 
 const SUBJECT = z.enum(["team", "gym"]);
 
+/**
+ * What the staff listings panel's reads throw when the database read fails (errorInsteadOf): words, never the
+ * database's text. A failed read is not an empty list, a "Deleted listing" or a count of 0. The panel shows its own
+ * error with "Try again"; a refused feature reads as adminListingErrorMessage's generic sentence.
+ */
+const CLAIMS_READ_FAILED = "Couldn't load the claims. Please try again.";
+const UNCLAIMED_READ_FAILED = "Couldn't load unclaimed listings. Please try again.";
+const FEATURABLE_READ_FAILED = "Couldn't load gyms. Please try again.";
+const FEATURED_COUNT_FAILED =
+  "Couldn't check how many facilities are featured, so nothing was changed. Please try again.";
+
 export const listingsCheck = createServerFn({ method: "GET" })
   .middleware([requireSupabaseAuth])
   .handler(async ({ context }) => {
@@ -106,6 +118,8 @@ export const listUnclaimedListings = createServerFn({ method: "GET" })
         .select("subject_type, subject_id")
         .eq("status", "pending"),
     ]);
+    const failed = teams.error ?? gyms.error ?? claims.error;
+    if (failed) throw errorInsteadOf(failed, UNCLAIMED_READ_FAILED);
 
     const pending = new Map<string, number>();
     for (const c of (claims.data ?? []) as any[]) {
@@ -154,7 +168,7 @@ export const listPendingClaims = createServerFn({ method: "GET" })
     await assertModerator(context);
     const admin = await getAdmin();
 
-    const { data: claims } = await untyped(admin)
+    const { data: claims, error: claimsErr } = await untyped(admin)
       .from("listing_claims")
       .select(
         "id, subject_type, subject_id, user_id, message, evidence_url, created_at, status, relationship, attested_at, info_request",
@@ -162,6 +176,7 @@ export const listPendingClaims = createServerFn({ method: "GET" })
       .in("status", ["pending", "needs_info"])
       .order("created_at", { ascending: true })
       .limit(200);
+    if (claimsErr) throw errorInsteadOf(claimsErr, CLAIMS_READ_FAILED);
     const rows: any[] = claims ?? [];
     if (!rows.length) return [];
 
@@ -170,15 +185,18 @@ export const listPendingClaims = createServerFn({ method: "GET" })
     const [teams, gyms, profiles] = await Promise.all([
       teamIds.length
         ? admin.from("teams").select("id, name").in("id", teamIds)
-        : Promise.resolve({ data: [] as any[] }),
+        : Promise.resolve({ data: [] as any[], error: null }),
       gymIds.length
         ? admin.from("trainer_orgs").select("id, name").in("id", gymIds)
-        : Promise.resolve({ data: [] as any[] }),
+        : Promise.resolve({ data: [] as any[], error: null }),
       admin
         .from("profiles")
         .select("id, display_name, username")
         .in("id", [...new Set(rows.map((r) => r.user_id))]),
     ]);
+    // A failed name lookup would put "Deleted listing" or "Someone" on a claim that can be approved.
+    const lookupErr = teams.error ?? gyms.error ?? profiles.error;
+    if (lookupErr) throw errorInsteadOf(lookupErr, CLAIMS_READ_FAILED);
 
     const names = new Map<string, string>();
     for (const t of teams.data ?? []) names.set(`team:${t.id}`, t.name);
@@ -304,16 +322,24 @@ export const listFeaturableOrgs = createServerFn({ method: "GET" })
       .limit(50);
     if (search) q = q.or(`name.ilike.${like},handle.ilike.${like},city.ilike.${like}`);
     const { data: rows, error } = await q;
-    if (error) throw new Error(error.message);
+    if (error) throw errorInsteadOf(error, FEATURABLE_READ_FAILED);
 
-    const { count } = await admin
+    const {
+      count,
+      error: countErr,
+      status: countStatus,
+    } = await admin
       .from("trainer_orgs")
       .select("id", { count: "exact", head: true })
       .not("featured_at", "is", null);
+    // A HEAD read can fail with no error and no count (a 404 answers 204): no count is not 0 featured.
+    if (countErr || typeof count !== "number") {
+      throw errorInsteadOf(countErr ?? { status: countStatus }, FEATURABLE_READ_FAILED);
+    }
 
     return {
       max: MAX_FEATURED_ORGS,
-      featuredCount: count ?? 0,
+      featuredCount: count,
       orgs: (rows ?? []).map((r): FeaturableOrg => ({
         id: r.id,
         name: r.name,
@@ -343,11 +369,20 @@ export const setOrgFeatured = createServerFn({ method: "POST" })
     if (!!org.featured_at === data.featured) return { ok: true, featuredAt: org.featured_at };
 
     if (data.featured) {
-      const { count } = await admin
+      const {
+        count,
+        error: countErr,
+        status: countStatus,
+      } = await admin
         .from("trainer_orgs")
         .select("id", { count: "exact", head: true })
         .not("featured_at", "is", null);
-      if (!canFeatureAnother(count ?? 0)) {
+      // An unknown count must not skip the cap: refuse before writing anything. A HEAD read can fail with no error
+      // and no count, so a missing count is unknown too, never 0.
+      if (countErr || typeof count !== "number") {
+        throw errorInsteadOf(countErr ?? { status: countStatus }, FEATURED_COUNT_FAILED);
+      }
+      if (!canFeatureAnother(count)) {
         throw new Error(FEATURED_LIMIT_MESSAGE);
       }
     }

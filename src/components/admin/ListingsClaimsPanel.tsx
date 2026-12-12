@@ -18,6 +18,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { ConfirmAction } from "@/components/superadmin/ConfirmAction";
+import { ErrorState } from "@/components/ui/error-state";
 import { ORG_CATEGORIES } from "@/lib/org-listing";
 import {
   CLAIM_RELATIONSHIP_LABEL,
@@ -89,7 +90,11 @@ function ClaimsQueue() {
     what: string;
   } | null>(null);
 
-  const { data: claims, isLoading } = useQuery({
+  const {
+    data: claims,
+    isError,
+    refetch,
+  } = useQuery({
     queryKey: ["listing-claims-queue"],
     queryFn: () => list({}),
   });
@@ -111,8 +116,14 @@ function ClaimsQueue() {
     onError: (e) => toast.error(adminListingErrorMessage(e)),
   });
 
-  if (isLoading) return <Loading />;
-  if (!claims?.length)
+  // A failed or paused read is not an empty queue: claims that can grant roster access would sit unreviewed.
+  if (!claims)
+    return isError ? (
+      <ReadFailed title="Couldn't load the claims." onRetry={() => void refetch()} />
+    ) : (
+      <Loading />
+    );
+  if (!claims.length)
     return <Empty>No claims waiting. Claims filed on unclaimed listings show up here.</Empty>;
 
   return (
@@ -445,7 +456,7 @@ function CreateListing() {
 function UnclaimedList() {
   const list = useServerFn(listUnclaimedListings);
   const [search, setSearch] = useState("");
-  const { data, isLoading } = useQuery({
+  const { data, isError, refetch } = useQuery({
     queryKey: ["unclaimed-listings", search],
     queryFn: () => list({ data: { search: search || undefined } }),
   });
@@ -457,9 +468,13 @@ function UnclaimedList() {
         onChange={(e) => setSearch(e.target.value)}
         placeholder="Search name, handle or city"
       />
-      {isLoading ? (
-        <Loading />
-      ) : !data?.length ? (
+      {!data ? (
+        isError ? (
+          <ReadFailed title="Couldn't load unclaimed listings." onRetry={() => void refetch()} />
+        ) : (
+          <Loading />
+        )
+      ) : !data.length ? (
         <Empty>Nothing unclaimed yet.</Empty>
       ) : (
         data.map((l) => (
@@ -496,7 +511,7 @@ function FeaturedGyms() {
   const list = useServerFn(listFeaturableOrgs);
   const setFeatured = useServerFn(setOrgFeatured);
   const [search, setSearch] = useState("");
-  const { data, isLoading } = useQuery({
+  const { data, isError, refetch } = useQuery({
     queryKey: ["featurable-orgs", search],
     queryFn: () => list({ data: { search: search || undefined } }),
   });
@@ -521,9 +536,13 @@ function FeaturedGyms() {
         onChange={(e) => setSearch(e.target.value)}
         placeholder="Search name, handle or city"
       />
-      {isLoading ? (
-        <Loading />
-      ) : !data?.orgs.length ? (
+      {!data ? (
+        isError ? (
+          <ReadFailed title="Couldn't load gyms." onRetry={() => void refetch()} />
+        ) : (
+          <Loading />
+        )
+      ) : !data.orgs.length ? (
         <Empty>No gyms found.</Empty>
       ) : (
         data.orgs.map((o) => {
@@ -563,6 +582,18 @@ function Loading() {
     <div className="flex items-center gap-2 p-6 text-sm text-muted-foreground">
       <Loader2 className="h-4 w-4 animate-spin" /> Loading…
     </div>
+  );
+}
+
+/** A read that failed with no answer on screen. A failed later refresh keeps the answer and shows nothing. */
+function ReadFailed({ title, onRetry }: { title: string; onRetry: () => void }) {
+  return (
+    <ErrorState
+      className="rounded-lg px-4 py-5"
+      title={title}
+      description="It's usually temporary — try again in a moment."
+      onRetry={onRetry}
+    />
   );
 }
 
