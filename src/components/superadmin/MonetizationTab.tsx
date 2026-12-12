@@ -3,7 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useServerFn } from "@tanstack/react-start";
 import { monetizationAnalytics } from "@/lib/monetization/analytics.functions";
 import { formatCents } from "@/lib/monetization/fees";
-import { errorCode, userErrorMessage } from "@/lib/user-error";
+import { ErrorState } from "@/components/ui/error-state";
 import { MonetizationSettingsPanel } from "@/components/superadmin/MonetizationSettingsPanel";
 
 /** Small labelled figure. Wraps freely so the grid works on a phone. */
@@ -22,7 +22,7 @@ const pct = (n: number) => `${(n * 100).toFixed(1)}%`;
 export function MonetizationTab() {
   const [environment, setEnvironment] = useState<"sandbox" | "live">("sandbox");
   const fetchAnalytics = useServerFn(monetizationAnalytics);
-  const { data, isLoading, error } = useQuery({
+  const { data, isError, refetch } = useQuery({
     queryKey: ["monetization-analytics", environment],
     queryFn: () => fetchAnalytics({ data: { environment } }),
   });
@@ -50,15 +50,20 @@ export function MonetizationTab() {
             ))}
           </div>
 
-          {isLoading ? <p className="text-sm text-muted-foreground">Loading revenue…</p> : null}
-          {error ? (
-            <p className="text-sm text-destructive">
-              {userErrorMessage(error, "Couldn't load revenue. Please try again.")}
-              {errorCode(error) ? ` (${errorCode(error)})` : ""}
-            </p>
-          ) : null}
-
-          {data ? (
+          {/* A read still waiting (even offline) shows Loading and a failed one says so. Figures already on screen
+              stay, with no error beside them, when a later refresh fails. */}
+          {!data ? (
+            isError ? (
+              <ErrorState
+                className="rounded-lg px-4 py-5"
+                title="Couldn't load revenue."
+                description="It's usually temporary — try again in a moment."
+                onRetry={() => void refetch()}
+              />
+            ) : (
+              <p className="text-sm text-muted-foreground">Loading revenue…</p>
+            )
+          ) : (
             <div className="space-y-5">
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
                 <Stat
@@ -132,7 +137,7 @@ export function MonetizationTab() {
 
               <p className="text-xs text-muted-foreground">{data.directHostPaymentsNote}</p>
             </div>
-          ) : null}
+          )}
         </div>
       </div>
     </div>

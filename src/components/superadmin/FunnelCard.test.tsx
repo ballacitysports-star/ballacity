@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { QueryClient, QueryClientProvider, onlineManager } from "@tanstack/react-query";
 import { FUNNEL_COUNT_KEYS, parseFunnelReport, type FunnelResult } from "@/lib/funnel";
 
 vi.mock("@tanstack/react-start", () => ({ useServerFn: (fn: unknown) => fn }));
@@ -15,6 +15,8 @@ const toastError = vi.fn();
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: (m: string) => toastError(m) } }));
 
 import { FunnelCard } from "./FunnelCard";
+
+const KEY = ["superadmin-funnel", 8];
 
 const group = (over: Record<string, unknown> = {}) => ({
   ...Object.fromEntries(FUNNEL_COUNT_KEYS.map((k) => [k, 0])),
@@ -64,16 +66,24 @@ function result(minors: boolean, week: Record<string, unknown> = {}): FunnelResu
 
 function renderCard() {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  return render(
+  render(
     <QueryClientProvider client={qc}>
       <FunnelCard />
     </QueryClientProvider>,
   );
+  return qc;
 }
 
 const row = (label: string) => screen.getByText(label).closest("tr") as HTMLElement;
+const noSwitch = () => {
+  expect(screen.queryByRole("button", { name: "Turn on…" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Turn off…" })).toBeNull();
+};
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  onlineManager.setOnline(true);
+});
 beforeEach(() => {
   loadFunnel.mockReset();
   setMinors.mockReset();
@@ -134,11 +144,105 @@ describe("FunnelCard", () => {
     expect(screen.queryByText(/Turn on/)).toBeNull();
   });
 
-  it("words a refusal through the error catalog, never the raw text", async () => {
+  it("shows a fixed error with Try again when the read fails, never the raw text or the switch", async () => {
     loadFunnel.mockRejectedValue(new Error("SUPERADMIN_ONLY"));
     renderCard();
-    expect(await screen.findByText("You don't have access to that.")).toBeTruthy();
-    expect(screen.queryByText(/SUPERADMIN_ONLY/)).toBeNull();
+    const alert = await screen.findByRole("alert");
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+    expect(alert.textContent).toContain("Couldn't load the funnel.");
+    expect(alert.textContent).toContain("It's usually temporary — try again in a moment.");
+    expect(alert.className).toContain("py-5");
+    expect(alert.className).not.toContain("py-10");
+    expect(screen.getByRole("button", { name: "Try again" })).toBeTruthy();
+    expect(document.body.textContent).not.toContain("SUPERADMIN_ONLY");
+    expect(document.body.textContent).not.toContain("You don't have access to that.");
+    expect(screen.queryByText("Loading…")).toBeNull();
+    expect(screen.queryByRole("table")).toBeNull();
+    noSwitch();
+  });
+
+  it("reads again on Try again, showing Loading meanwhile, then the table", async () => {
+    let resolve!: (v: unknown) => void;
+    loadFunnel
+      .mockRejectedValueOnce(new Error("boom"))
+      .mockReturnValueOnce(new Promise((r) => (resolve = r)));
+    renderCard();
+    fireEvent.click(await screen.findByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("Loading…")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+    noSwitch();
+    resolve(result(false));
+    expect(await screen.findByText("Nov 16 – 21")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Turn on…" })).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(loadFunnel).toHaveBeenCalledTimes(2);
+  });
+
+  it("shows Loading, and no switch, while offline before the first answer", async () => {
+    onlineManager.setOnline(false);
+    const qc = renderCard();
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    // Offline, the read waits (paused) without being sent, so isLoading is false.
+    expect(qc.getQueryState(KEY)?.fetchStatus).toBe("paused");
+    expect(loadFunnel).not.toHaveBeenCalled();
+    expect(screen.getByText("Loading…")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByText(/couldn.t/i)).toBeNull();
+    noSwitch();
+  });
+
+  it("keeps the table and the switch, with no alert, when a later refresh fails", async () => {
+    loadFunnel.mockResolvedValueOnce(result(false)).mockRejectedValueOnce(new Error("boom"));
+    const qc = renderCard();
+    expect(await screen.findByText("Nov 16 – 21")).toBeTruthy();
+    // React Query tells the card on a later task (setTimeout 0), so that task runs inside act too.
+    await act(async () => {
+      await qc.refetchQueries({ queryKey: KEY });
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(loadFunnel).toHaveBeenCalledTimes(2);
+    expect(qc.getQueryState(KEY)?.status).toBe("error");
+    expect(screen.getByRole("table", { name: "Weekly funnel" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Turn on…" })).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(document.body.textContent).not.toContain("boom");
+  });
+
+  it("drops the old switch after a save whose re-read fails, and Try again shows the saved one", async () => {
+    loadFunnel
+      .mockResolvedValueOnce(result(false))
+      .mockRejectedValueOnce(new Error("boom"))
+      .mockResolvedValueOnce(result(true));
+    setMinors.mockResolvedValue({ ok: true });
+    renderCard();
+    fireEvent.click(await screen.findByRole("button", { name: "Turn on…" }));
+    fireEvent.change(screen.getByPlaceholderText("Why are you doing this?"), {
+      target: { value: "Counsel signed off in writing on 2026-11-20" },
+    });
+    fireEvent.change(screen.getAllByRole("textbox").at(-1) as HTMLElement, {
+      target: { value: "COUNSEL" },
+    });
+    const confirm = screen.getByRole("button", { name: "Turn on" }) as HTMLButtonElement;
+    await waitFor(() => expect(confirm.disabled).toBe(false));
+    fireEvent.click(confirm);
+    await waitFor(() =>
+      expect(setMinors).toHaveBeenCalledWith({
+        data: { enabled: true, reason: "Counsel signed off in writing on 2026-11-20" },
+      }),
+    );
+    // The re-read failed: the card says so and shows no switch from before the save.
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("Couldn't load the funnel.");
+    expect(loadFunnel).toHaveBeenCalledTimes(2);
+    noSwitch();
+    expect(screen.queryByText("Off")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("button", { name: "Turn off…" })).toBeTruthy();
+    expect(screen.getByText("On")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(loadFunnel).toHaveBeenCalledTimes(3);
   });
 
   it("turns the column on only with a reason and the typed word", async () => {

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { QueryClient, QueryClientProvider, onlineManager } from "@tanstack/react-query";
 import {
   formatJobTime,
   formatRunDuration,
@@ -16,6 +16,8 @@ vi.mock("@/lib/superadmin.functions", () => ({
 }));
 
 import { ScheduledJobsCard } from "./ScheduledJobsCard";
+
+const KEY = ["superadmin-scheduled-jobs"];
 
 const FAILED_MESSAGE =
   'ERROR: insert on table "delivery_log" violates foreign key for [email] value "[value]"';
@@ -109,16 +111,20 @@ function parsed(raw: unknown = RAW): ScheduledJobsResult {
 
 function renderCard() {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  return render(
+  render(
     <QueryClientProvider client={qc}>
       <ScheduledJobsCard />
     </QueryClientProvider>,
   );
+  return qc;
 }
 
 const jobRow = (name: string) => screen.getByText(name).closest("li") as HTMLElement;
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  onlineManager.setOnline(true);
+});
 beforeEach(() => {
   loadJobs.mockReset();
 });
@@ -278,10 +284,99 @@ describe("ScheduledJobsCard", () => {
     expect(screen.getByText("Loading…")).toBeTruthy();
   });
 
-  it("words a refusal through the error catalog, never the raw text", async () => {
+  it("shows a fixed error with Try again when the read fails, never the raw text", async () => {
     loadJobs.mockRejectedValue(new Error("SUPERADMIN_ONLY"));
     renderCard();
-    expect(await screen.findByText("You don't have access to that.")).toBeTruthy();
-    expect(screen.queryByText(/SUPERADMIN_ONLY/)).toBeNull();
+    const alert = await screen.findByRole("alert");
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+    expect(alert.textContent).toContain("Couldn't load the scheduled jobs.");
+    expect(alert.textContent).toContain("It's usually temporary — try again in a moment.");
+    expect(alert.className).toContain("py-5");
+    expect(alert.className).not.toContain("py-10");
+    expect(screen.getByRole("button", { name: "Try again" })).toBeTruthy();
+    expect(document.body.textContent).not.toContain("SUPERADMIN_ONLY");
+    expect(document.body.textContent).not.toContain("You don't have access to that.");
+    expect(screen.queryByText("Loading…")).toBeNull();
+    expect(screen.queryByText("No scheduled jobs.")).toBeNull();
+    expect(screen.queryByText("All healthy")).toBeNull();
+  });
+
+  it("reads again on Try again, then shows the jobs", async () => {
+    let resolve!: (v: unknown) => void;
+    loadJobs
+      .mockRejectedValueOnce(new Error("boom"))
+      .mockReturnValueOnce(new Promise((r) => (resolve = r)));
+    renderCard();
+    fireEvent.click(await screen.findByRole("button", { name: "Try again" }));
+    resolve(parsed());
+    expect(await screen.findByText("purge-diagnostics")).toBeTruthy();
+    expect(screen.getByText("2 need attention")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(loadJobs).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps the alert, with Try again busy, while the next poll after a failure reads", async () => {
+    let resolve!: (v: unknown) => void;
+    loadJobs
+      .mockRejectedValueOnce(new Error("boom"))
+      .mockReturnValueOnce(new Promise((r) => (resolve = r)));
+    const qc = renderCard();
+    expect(await screen.findByRole("alert")).toBeTruthy();
+    // The 2-minute poll, run now. With no data the read puts the query back to pending.
+    await act(async () => {
+      void qc.refetchQueries({ queryKey: KEY });
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(loadJobs).toHaveBeenCalledTimes(2);
+    expect(qc.getQueryState(KEY)?.status).toBe("pending");
+    expect(screen.getByRole("alert").textContent).toContain("Couldn't load the scheduled jobs.");
+    expect(screen.queryByText("Loading…")).toBeNull();
+    expect((screen.getByRole("button", { name: "Try again" }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+    resolve(parsed());
+    expect(await screen.findByText("purge-diagnostics")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("shows Loading, not an error, while offline before the first answer", async () => {
+    onlineManager.setOnline(false);
+    const qc = renderCard();
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    // Offline, the read waits (paused) without being sent, so isLoading is false.
+    expect(qc.getQueryState(KEY)?.fetchStatus).toBe("paused");
+    expect(loadJobs).not.toHaveBeenCalled();
+    expect(screen.getByText("Loading…")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByText(/couldn.t/i)).toBeNull();
+    expect(screen.queryByText("No scheduled jobs.")).toBeNull();
+  });
+
+  it("keeps the jobs and the header badge, with no alert, when a later poll fails", async () => {
+    loadJobs
+      .mockResolvedValueOnce(parsed({ ...RAW, jobs: [RAW.jobs[1]] }))
+      .mockRejectedValueOnce(new Error("boom"));
+    const qc = renderCard();
+    expect(await screen.findByText("flush-held-notifications")).toBeTruthy();
+    // React Query tells the card on a later task (setTimeout 0), so that task runs inside act too.
+    await act(async () => {
+      await qc.refetchQueries({ queryKey: KEY });
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(loadJobs).toHaveBeenCalledTimes(2);
+    expect(qc.getQueryState(KEY)?.status).toBe("error");
+    expect(screen.getByText("flush-held-notifications")).toBeTruthy();
+    expect(screen.getByText("All healthy")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(document.body.textContent).not.toContain("boom");
+  });
+
+  it("says No scheduled jobs. when the read answers with none", async () => {
+    loadJobs.mockResolvedValue(parsed({ ...RAW, jobs: [] }));
+    renderCard();
+    expect(await screen.findByText("No scheduled jobs.")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 });
