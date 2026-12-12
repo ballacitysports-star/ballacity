@@ -10,6 +10,8 @@ import { useAuth } from "@/hooks/use-auth";
 import { CHILD_POLICY_DISCLAIMER } from "@/lib/child-policy";
 import { lookupMinorInvite, redeemMinorInvite } from "@/lib/family-invites.functions";
 import { Button } from "@/components/ui/button";
+import { ErrorState } from "@/components/ui/error-state";
+import { isValidationError } from "@/lib/error-report";
 
 export const Route = createFileRoute("/family/join/$token")({
   head: () =>
@@ -90,6 +92,8 @@ function FamilyJoinPage() {
   }
 
   const state = query.data?.state;
+  // Only an answer says the invitation is not valid: the lookup's own reply, or a link the server refuses as malformed.
+  const malformedLink = !query.data && query.isError && isValidationError(query.error);
 
   return (
     <Shell>
@@ -98,8 +102,18 @@ function FamilyJoinPage() {
         <h1 className="page-title">Family invitation</h1>
       </div>
 
-      {query.isLoading ? (
-        <p className="mt-3 page-subtitle">Checking your invitation…</p>
+      {!query.data && !malformedLink ? (
+        // No answer yet (offline included): a failed lookup offers Try again, never "isn't valid".
+        query.isError && !query.isFetching ? (
+          <ErrorState
+            className="mt-3 rounded-lg px-4 py-5"
+            title="Couldn't check this invitation."
+            description="It's usually temporary — try again in a moment."
+            onRetry={() => void query.refetch()}
+          />
+        ) : (
+          <p className="mt-3 page-subtitle">Checking your invitation…</p>
+        )
       ) : state === "pending" ? (
         <>
           <p className="mt-3 text-sm">
