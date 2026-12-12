@@ -35,6 +35,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { ErrorState } from "@/components/ui/error-state";
 import {
   Dialog,
   DialogContent,
@@ -286,15 +287,25 @@ export function DiscoveryTab() {
             </Button>
           </div>
 
-          <p className="text-[11px] text-muted-foreground">
-            Web search:{" "}
-            {!overview.data
-              ? "checking…"
-              : overview.data.searchEnabled
-                ? "on"
-                : "off (add FIRECRAWL_API_KEY to turn it on)"}
-            {" · "}Map listings: on
-          </p>
+          {/* With no overview there is no area to start in; say the read failed rather than "checking…" forever. */}
+          {!overview.data && overview.isError ? (
+            <ErrorState
+              className="rounded-lg px-4 py-5"
+              title="Couldn't load the discovery areas."
+              description="It's usually temporary — try again in a moment."
+              onRetry={() => void overview.refetch()}
+            />
+          ) : (
+            <p className="text-[11px] text-muted-foreground">
+              Web search:{" "}
+              {!overview.data
+                ? "checking…"
+                : overview.data.searchEnabled
+                  ? "on"
+                  : "off (add FIRECRAWL_API_KEY to turn it on)"}
+              {" · "}Map listings: on
+            </p>
+          )}
 
           {run && (
             <div className="space-y-2 rounded-lg border p-3" aria-live="polite">
@@ -412,9 +423,11 @@ function ReviewQueue({
     placeholderData: keepPreviousData,
   });
 
-  const rows = (list.data?.rows ?? []) as Candidate[];
-  const counts = list.data?.counts;
-  const pages = Math.max(1, Math.ceil((list.data?.total ?? 0) / PAGE));
+  // Placeholder rows belong to the previous filter or page: shown dimmed, with no action, selection or empty line.
+  const { data, isError, isPlaceholderData: stale, refetch } = list;
+  const rows = (data?.rows ?? []) as Candidate[];
+  const counts = data?.counts;
+  const pages = Math.max(1, Math.ceil((data?.total ?? 0) / PAGE));
 
   const review = useMutation({
     mutationFn: (v: {
@@ -491,7 +504,7 @@ function ReviewQueue({
     review.mutate({ id: c.id, action: "approve", edits, confirmDuplicate: !!c.duplicate_of });
   };
 
-  const total = list.data?.total ?? 0;
+  const total = data?.total ?? 0;
   const selectableRows = rows.filter(isSelectable);
   const allOnPage = selectableRows.length > 0 && selectableRows.every((r) => picked.includes(r.id));
   const toggleAllOnPage = () =>
@@ -562,7 +575,7 @@ function ReviewQueue({
           />
         </div>
 
-        {selectableRows.length > 0 && (
+        {!stale && selectableRows.length > 0 && (
           <div className="flex flex-wrap items-center gap-3 text-xs">
             <label className="flex items-center gap-1.5">
               <input
@@ -629,37 +642,49 @@ function ReviewQueue({
           </div>
         )}
 
-        {list.isError && (
-          <p className="text-sm text-destructive">
-            {asMessage(list.error, "Couldn't load finds. Please try again.")}
-          </p>
-        )}
-
-        <ul className="space-y-2">
-          {rows.map((c) => (
-            <CandidateCard
-              key={c.id}
-              c={c}
-              picked={picked.includes(c.id)}
-              selectable={isSelectable(c)}
-              busy={review.isPending && review.variables?.id === c.id}
-              onPick={() =>
-                setPicked((p) => (p.includes(c.id) ? p.filter((x) => x !== c.id) : [...p, c.id]))
-              }
-              onApprove={() => approve(c)}
-              onReject={() => review.mutate({ id: c.id, action: "reject" })}
-              onRemove={() => setRemoving([c.id])}
-              onEdit={() => setEditing(c)}
+        {/* A failed read must not look like an empty queue: the empty line is only said from an answer. */}
+        {!data ? (
+          isError ? (
+            <ErrorState
+              className="rounded-lg px-4 py-5"
+              title="Couldn't load finds."
+              description="It's usually temporary — try again in a moment."
+              onRetry={() => void refetch()}
             />
-          ))}
-          {!list.isLoading && rows.length === 0 && (
-            <li className="rounded-lg border border-dashed p-6 text-center text-sm text-muted-foreground">
-              {status === "pending"
-                ? "Nothing waiting. Start a discovery above to find more."
-                : "Nothing here."}
-            </li>
-          )}
-        </ul>
+          ) : (
+            <div className="rounded-lg border p-4 text-sm text-muted-foreground">Loading…</div>
+          )
+        ) : (
+          <ul
+            aria-busy={stale || undefined}
+            className={stale ? "space-y-2 opacity-60" : "space-y-2"}
+          >
+            {rows.map((c) => (
+              <CandidateCard
+                key={c.id}
+                c={c}
+                picked={picked.includes(c.id)}
+                selectable={isSelectable(c)}
+                busy={review.isPending && review.variables?.id === c.id}
+                disabled={stale}
+                onPick={() =>
+                  setPicked((p) => (p.includes(c.id) ? p.filter((x) => x !== c.id) : [...p, c.id]))
+                }
+                onApprove={() => approve(c)}
+                onReject={() => review.mutate({ id: c.id, action: "reject" })}
+                onRemove={() => setRemoving([c.id])}
+                onEdit={() => setEditing(c)}
+              />
+            ))}
+            {!stale && rows.length === 0 && (
+              <li className="rounded-lg border border-dashed p-6 text-center text-sm text-muted-foreground">
+                {status === "pending"
+                  ? "Nothing waiting. Start a discovery above to find more."
+                  : "Nothing here."}
+              </li>
+            )}
+          </ul>
+        )}
 
         {pages > 1 && (
           <div className="flex items-center gap-2 text-xs">
@@ -730,6 +755,7 @@ function CandidateCard({
   picked,
   selectable,
   busy,
+  disabled,
   onPick,
   onApprove,
   onReject,
@@ -740,6 +766,8 @@ function CandidateCard({
   picked: boolean;
   selectable: boolean;
   busy: boolean;
+  /** A placeholder find from the previous filter or page: it can't be picked or acted on until the answer arrives. */
+  disabled: boolean;
   onPick: () => void;
   onApprove: () => void;
   onReject: () => void;
@@ -753,7 +781,7 @@ function CandidateCard({
     <li className="rounded-lg border bg-surface p-3">
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="flex min-w-0 gap-2">
-          {selectable && (
+          {selectable && !disabled && (
             <input
               type="checkbox"
               checked={picked}
@@ -794,14 +822,14 @@ function CandidateCard({
         </div>
         {c.status === "pending" && (
           <div className="flex shrink-0 flex-wrap gap-2">
-            <Button size="sm" variant="outline" onClick={onEdit}>
+            <Button size="sm" variant="outline" disabled={disabled} onClick={onEdit}>
               <Pencil className="mr-1 h-3.5 w-3.5" />
               Edit
             </Button>
-            <Button size="sm" disabled={busy} onClick={onApprove}>
+            <Button size="sm" disabled={busy || disabled} onClick={onApprove}>
               Approve
             </Button>
-            <Button size="sm" variant="ghost" disabled={busy} onClick={onReject}>
+            <Button size="sm" variant="ghost" disabled={busy || disabled} onClick={onReject}>
               Reject
             </Button>
           </div>
@@ -814,7 +842,7 @@ function CandidateCard({
                 View listing
               </a>
             </Button>
-            <Button size="sm" variant="destructive" disabled={busy} onClick={onRemove}>
+            <Button size="sm" variant="destructive" disabled={busy || disabled} onClick={onRemove}>
               Remove listing
             </Button>
           </div>

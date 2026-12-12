@@ -9,7 +9,7 @@
 
 import { useEffect, useState } from "react";
 import { useServerFn } from "@tanstack/react-start";
-import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { ExternalLink, Pencil } from "lucide-react";
 import { superadminModerate } from "@/lib/superadmin.functions";
@@ -47,6 +47,7 @@ import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Switch } from "@/components/ui/switch";
 import { Badge } from "@/components/ui/badge";
+import { ErrorState } from "@/components/ui/error-state";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
   Dialog,
@@ -128,7 +129,8 @@ export function LiveListingsTab() {
     queryKey: ["superadmin-listings", section, visibility, query, page],
     queryFn: () =>
       list({ data: { section, visibility, search: query, limit: PAGE, offset: page * PAGE } }),
-    placeholderData: keepPreviousData,
+    // Earlier rows stand in only within the same section, where the row shape and the moderation kind match.
+    placeholderData: (prev, prevQuery) => (prevQuery?.queryKey[1] === section ? prev : undefined),
   });
 
   const toggleHidden = useMutation({
@@ -171,8 +173,10 @@ export function LiveListingsTab() {
       toast.error(staffListingErrorMessage(e, "Couldn't approve this text.")),
   });
 
-  const rows = (listings.data?.rows ?? []) as Listing[];
-  const total = listings.data?.total ?? 0;
+  // Placeholder rows belong to the previous filter or page: shown dimmed, with no action, count or empty line.
+  const { data, isError, isPlaceholderData: stale, refetch } = listings;
+  const rows = (data?.rows ?? []) as Listing[];
+  const total = data?.total ?? 0;
   const pages = Math.max(1, Math.ceil(total / PAGE));
 
   return (
@@ -223,41 +227,50 @@ export function LiveListingsTab() {
           ))}
         </div>
         <span className="text-xs text-muted-foreground">
-          {listings.isLoading ? "Loading…" : `${total} listing${total === 1 ? "" : "s"}`}
+          {!data ? null : stale ? "Loading…" : `${total} listing${total === 1 ? "" : "s"}`}
         </span>
       </div>
 
-      {listings.isError && (
-        <p className="text-sm text-destructive">
-          {staffListingErrorMessage(listings.error, "Couldn't load listings.")}
-        </p>
-      )}
-
-      <ul className="space-y-2">
-        {rows.map((row) => (
-          <ListingCard
-            key={row.id}
-            section={section}
-            row={row}
-            busy={
-              (toggleHidden.isPending && toggleHidden.variables?.id === row.id) ||
-              (approveText.isPending && approveText.variables?.id === row.id)
-            }
-            onToggleHidden={() => toggleHidden.mutate(row)}
-            onApprove={
-              section === "tryouts" && row.moderation_status !== "approved"
-                ? () => approveText.mutate(row)
-                : undefined
-            }
-            onEdit={() => setEditing(row)}
+      {/* A failed read must not look like an empty list: "No listings match." is only said from an answer. */}
+      {!data ? (
+        isError ? (
+          <ErrorState
+            className="rounded-lg px-4 py-5"
+            title="Couldn't load listings."
+            description="It's usually temporary — try again in a moment."
+            onRetry={() => void refetch()}
           />
-        ))}
-        {!listings.isLoading && rows.length === 0 && (
-          <li className="rounded-lg border border-dashed p-6 text-center text-sm text-muted-foreground">
-            No listings match.
-          </li>
-        )}
-      </ul>
+        ) : (
+          <div className="rounded-lg border p-4 text-sm text-muted-foreground">Loading…</div>
+        )
+      ) : (
+        <ul aria-busy={stale || undefined} className={stale ? "space-y-2 opacity-60" : "space-y-2"}>
+          {rows.map((row) => (
+            <ListingCard
+              key={row.id}
+              section={section}
+              row={row}
+              busy={
+                (toggleHidden.isPending && toggleHidden.variables?.id === row.id) ||
+                (approveText.isPending && approveText.variables?.id === row.id)
+              }
+              disabled={stale}
+              onToggleHidden={() => toggleHidden.mutate(row)}
+              onApprove={
+                section === "tryouts" && row.moderation_status !== "approved"
+                  ? () => approveText.mutate(row)
+                  : undefined
+              }
+              onEdit={() => setEditing(row)}
+            />
+          ))}
+          {!stale && rows.length === 0 && (
+            <li className="rounded-lg border border-dashed p-6 text-center text-sm text-muted-foreground">
+              No listings match.
+            </li>
+          )}
+        </ul>
+      )}
 
       {pages > 1 && (
         <div className="flex items-center gap-2 text-xs">
@@ -300,6 +313,7 @@ function ListingCard({
   section,
   row,
   busy,
+  disabled,
   onToggleHidden,
   onApprove,
   onEdit,
@@ -307,6 +321,8 @@ function ListingCard({
   section: ListingSection;
   row: Listing;
   busy: boolean;
+  /** A placeholder row from the previous filter or page: nothing on it acts until the answer arrives. */
+  disabled: boolean;
   onToggleHidden: () => void;
   onApprove?: () => void;
   onEdit: () => void;
@@ -356,18 +372,18 @@ function ListingCard({
             </a>
           </Button>
           {onApprove && (
-            <Button size="sm" variant="default" disabled={busy} onClick={onApprove}>
+            <Button size="sm" variant="default" disabled={busy || disabled} onClick={onApprove}>
               Approve
             </Button>
           )}
-          <Button size="sm" variant="outline" onClick={onEdit}>
+          <Button size="sm" variant="outline" disabled={disabled} onClick={onEdit}>
             <Pencil className="mr-1 h-3.5 w-3.5" />
             Edit
           </Button>
           <Button
             size="sm"
             variant={row.hidden_at ? "default" : "destructive"}
-            disabled={busy}
+            disabled={busy || disabled}
             onClick={onToggleHidden}
           >
             {row.hidden_at ? "Unhide" : "Hide"}
