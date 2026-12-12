@@ -3,6 +3,9 @@ import { useServerFn } from "@tanstack/react-start";
 import { Users } from "lucide-react";
 import { adminFamilyOverview, type AdminFamilyOverview } from "@/lib/child-safety.functions";
 import { COHORT_META } from "@/lib/child-policy";
+import { useAuth } from "@/hooks/use-auth";
+import { Refusal, answerOrRefusal, isChildSafetyRefusal } from "@/lib/child-safety-refusal";
+import { ErrorState } from "@/components/ui/error-state";
 
 /**
  * Admin-side view of every guardian/minor relationship on the platform,
@@ -12,10 +15,17 @@ import { COHORT_META } from "@/lib/child-policy";
  */
 export function AdminFamilyPanel() {
   const fetchFamilies = useServerFn(adminFamilyOverview);
+  const { user, loading } = useAuth();
+  // Keyed by the signed-in account, so one account's cached families (minors' names and cohorts) are never drawn for
+  // another account signed in later on this device. Until auth has resolved to an account nothing is read (Loading…).
+  const userId = loading ? null : (user?.id ?? null);
   const query = useQuery({
-    queryKey: ["admin-family-overview"],
-    queryFn: () => fetchFamilies() as Promise<AdminFamilyOverview>,
-    retry: false,
+    queryKey: ["admin-family-overview", userId],
+    queryFn: () =>
+      answerOrRefusal(() => fetchFamilies() as Promise<AdminFamilyOverview>, isChildSafetyRefusal),
+    enabled: userId !== null,
+    // A refusal is an answer, shown at once; a failed read is retried (with backoff) while the panel says Loading….
+    retry: 3,
   });
 
   const data = query.data;
@@ -27,10 +37,20 @@ export function AdminFamilyPanel() {
         <h2 className="text-sm font-bold">Families</h2>
       </div>
 
-      {query.isLoading ? (
-        <p className="mt-1 text-xs text-muted-foreground">Loading…</p>
-      ) : query.isError || !data ? (
+      {data instanceof Refusal ? (
+        // A refusal replaces rows already on screen, and stays when a later refresh fails.
         <p className="mt-1 text-xs text-muted-foreground">Family data is unavailable.</p>
+      ) : !data ? (
+        query.isError ? (
+          <ErrorState
+            className="mt-5 rounded-lg px-4 py-5"
+            title="Couldn't load the family links."
+            description="It's usually temporary — try again in a moment."
+            onRetry={() => void query.refetch()}
+          />
+        ) : (
+          <p className="mt-1 text-xs text-muted-foreground">Loading…</p>
+        )
       ) : (
         <>
           <div className="mt-2 flex flex-wrap gap-1.5 text-[11px]">

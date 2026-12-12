@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useServerFn } from "@tanstack/react-start";
 import { useAuth } from "@/hooks/use-auth";
+import { answerOrRefusal, isBirthdayQueueRefusal } from "@/lib/child-safety-refusal";
 import {
   getMyBirthdayLock,
   listBirthdayCorrections,
@@ -38,12 +39,16 @@ export function useRequestBirthdayCorrection() {
 export function useBirthdayCorrectionQueue(status: "pending" | "all" = "pending") {
   const fn = useServerFn(listBirthdayCorrections);
   const { session, loading } = useAuth();
+  // Keyed by the signed-in account, so one account's cached queue (members' names and dates of birth) is never drawn
+  // for another account signed in later on this device. Nothing is read without a hydrated session (Loading…).
+  const userId = loading ? null : (session?.user?.id ?? null);
   return useQuery({
-    queryKey: ["birthday-corrections", status],
-    queryFn: () => fn({ data: { status } }),
-    enabled: !loading && Boolean(session),
+    queryKey: ["birthday-corrections", userId, status],
+    queryFn: () => answerOrRefusal(() => fn({ data: { status } }), isBirthdayQueueRefusal),
+    enabled: userId !== null,
     staleTime: 30_000,
-    retry: false,
+    // A refusal is an answer, shown at once; a failed read is retried (with backoff) while the queue says Loading….
+    retry: 3,
   });
 }
 
@@ -53,6 +58,7 @@ export function useReviewBirthdayCorrection() {
   return useMutation({
     mutationFn: (input: { id: string; approve: boolean; notes?: string }) => fn({ data: input }),
     onSuccess: () => {
+      // The prefix: the signed-in account's queue (keyed by account and status) is refetched.
       void qc.invalidateQueries({ queryKey: ["birthday-corrections"] });
       void qc.invalidateQueries({ queryKey: ["birthday-lock"] });
     },

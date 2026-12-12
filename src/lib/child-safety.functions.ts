@@ -1,8 +1,11 @@
 import { createServerFn } from "@tanstack/react-start";
 import { createHash } from "crypto";
 import { z } from "zod";
+import type { SupabaseClient } from "@supabase/supabase-js";
+import type { Database } from "@/integrations/supabase/types";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import { errorInsteadOf } from "@/lib/error-report";
+import { NOT_A_MODERATOR } from "@/lib/child-safety-refusal";
 import {
   DEFAULT_AGE_POLICY,
   parseAgePolicy,
@@ -35,6 +38,12 @@ const CONSENT_TOKEN_TTL_HOURS = 72;
 const CONSENT_LINK_CHECK_FAILED = "Couldn't check this link right now. Please try again.";
 /** What a guardian reads when the adult check could not be made: the age checks' own sentence. */
 const ACCOUNT_STATUS_CHECK_FAILED = "Could not check your account status. Please try again.";
+/** What staff read when the moderator check could not be made: not a "no". */
+const MODERATOR_CHECK_FAILED = "Couldn't check your access right now. Please try again.";
+/** What staff read when a child-safety queue read failed: not an empty queue. */
+const CHILD_SAFETY_QUEUES_FAILED = "Couldn't load the child-safety queues. Please try again.";
+/** What staff read when a family read failed: not "no guardian links". */
+const FAMILY_LINKS_FAILED = "Couldn't load the family links. Please try again.";
 
 /* ------------------------------------------------------------------ */
 /* Shared shapes                                                      */
@@ -79,6 +88,17 @@ async function loadPolicy(supabase: { from: (t: string) => any }): Promise<AgePo
     .select("value")
     .eq("key", "age_policy")
     .maybeSingle();
+  return data ? parseAgePolicy((data as { value: unknown }).value) : DEFAULT_AGE_POLICY;
+}
+
+/** The staff panel's policy read: a failed read throws; the defaults are only for no stored row. */
+async function loadPolicyStrict(supabase: SupabaseClient<Database>): Promise<AgePolicyConfig> {
+  const { data, error } = await supabase
+    .from("app_settings")
+    .select("value")
+    .eq("key", "age_policy")
+    .maybeSingle();
+  if (error) throw errorInsteadOf(error, CHILD_SAFETY_QUEUES_FAILED);
   return data ? parseAgePolicy((data as { value: unknown }).value) : DEFAULT_AGE_POLICY;
 }
 
@@ -740,8 +760,10 @@ export type ChildSafetyOverview = {
 };
 
 async function assertModerator(supabase: any, userId: string) {
-  const { data } = await supabase.rpc("is_moderator", { _user_id: userId });
-  if (data !== true) throw new Error("Not authorized.");
+  const { data, error } = await supabase.rpc("is_moderator", { _user_id: userId });
+  // A failed read is not a "no": it throws a failure, so the panel offers "Try again". Only an explicit true grants.
+  if (error) throw errorInsteadOf(error, MODERATOR_CHECK_FAILED);
+  if (data !== true) throw new Error(NOT_A_MODERATOR);
 }
 
 export const childSafetyOverview = createServerFn({ method: "GET" })
@@ -750,23 +772,31 @@ export const childSafetyOverview = createServerFn({ method: "GET" })
     await assertModerator(context.supabase, context.userId);
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
 
-    const [{ data: profiles }, { data: consents }, { data: reviews }, { data: requests }, policy] =
-      await Promise.all([
-        supabaseAdmin.from("profiles").select("age_cohort"),
-        supabaseAdmin.from("parental_consents").select("status"),
-        supabaseAdmin
-          .from("profiles")
-          .select("id, display_name, age_cohort")
-          .eq("age_review_required", true)
-          .limit(100),
-        supabaseAdmin
-          .from("parent_requests")
-          .select("id, kind, status, child_user_id, created_at, details")
-          .in("status", ["open", "in_progress"])
-          .order("created_at", { ascending: false })
-          .limit(100),
-        loadPolicy(context.supabase),
-      ]);
+    const [
+      { data: profiles, error: profilesError },
+      { data: consents, error: consentsError },
+      { data: reviews, error: reviewsError },
+      { data: requests, error: requestsError },
+      policy,
+    ] = await Promise.all([
+      supabaseAdmin.from("profiles").select("age_cohort"),
+      supabaseAdmin.from("parental_consents").select("status"),
+      supabaseAdmin
+        .from("profiles")
+        .select("id, display_name, age_cohort")
+        .eq("age_review_required", true)
+        .limit(100),
+      supabaseAdmin
+        .from("parent_requests")
+        .select("id, kind, status, child_user_id, created_at, details")
+        .in("status", ["open", "in_progress"])
+        .order("created_at", { ascending: false })
+        .limit(100),
+      loadPolicyStrict(context.supabase),
+    ]);
+    // A failed read is not an empty queue: one failure fails the whole overview.
+    const failed = profilesError ?? consentsError ?? reviewsError ?? requestsError;
+    if (failed) throw errorInsteadOf(failed, CHILD_SAFETY_QUEUES_FAILED);
 
     const tally = (rows: unknown[] | null, key: string) => {
       const out: Record<string, number> = {};
@@ -977,31 +1007,40 @@ export const adminFamilyOverview = createServerFn({ method: "GET" })
     await assertModerator(context.supabase, context.userId);
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
 
-    const [{ data: links }, { data: invites }] = await Promise.all([
-      supabaseAdmin
-        .from("guardian_links")
-        .select("id, parent_user_id, child_user_id, relationship, status, verified_at, created_at")
-        .order("created_at", { ascending: false })
-        .limit(200),
-      supabaseAdmin.from("minor_invites").select("status"),
-    ]);
+    const [{ data: links, error: linksError }, { data: invites, error: invitesError }] =
+      await Promise.all([
+        supabaseAdmin
+          .from("guardian_links")
+          .select(
+            "id, parent_user_id, child_user_id, relationship, status, verified_at, created_at",
+          )
+          .order("created_at", { ascending: false })
+          .limit(200),
+        supabaseAdmin.from("minor_invites").select("status"),
+      ]);
+    // A failed read is not "no guardian links", "Member" or "Consent: not required".
+    const linksFailed = linksError ?? invitesError;
+    if (linksFailed) throw errorInsteadOf(linksFailed, FAMILY_LINKS_FAILED);
 
     const rows = links ?? [];
     const ids = Array.from(new Set(rows.flatMap((r) => [r.parent_user_id, r.child_user_id])));
-    const [{ data: people }, { data: consents }] = await Promise.all([
-      ids.length
-        ? supabaseAdmin.from("profiles").select("id, display_name, age_cohort").in("id", ids)
-        : Promise.resolve({ data: [] as never[] }),
-      rows.length
-        ? supabaseAdmin
-            .from("parental_consents")
-            .select("child_user_id, status")
-            .in(
-              "child_user_id",
-              rows.map((r) => r.child_user_id),
-            )
-        : Promise.resolve({ data: [] as never[] }),
-    ]);
+    const [{ data: people, error: peopleError }, { data: consents, error: consentsError }] =
+      await Promise.all([
+        ids.length
+          ? supabaseAdmin.from("profiles").select("id, display_name, age_cohort").in("id", ids)
+          : Promise.resolve({ data: [] as never[], error: null }),
+        rows.length
+          ? supabaseAdmin
+              .from("parental_consents")
+              .select("child_user_id, status")
+              .in(
+                "child_user_id",
+                rows.map((r) => r.child_user_id),
+              )
+          : Promise.resolve({ data: [] as never[], error: null }),
+      ]);
+    const detailsFailed = peopleError ?? consentsError;
+    if (detailsFailed) throw errorInsteadOf(detailsFailed, FAMILY_LINKS_FAILED);
 
     const nameOf = new Map<string, { name: string; cohort: string }>();
     for (const p of people ?? []) {
