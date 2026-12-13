@@ -15,6 +15,27 @@ import {
 } from "@/lib/events-write";
 import type { AvailabilityAnswer, AvailabilityStatus } from "@/lib/team-availability";
 import { FEATURE_ERROR_MESSAGES, errorCode, knownErrorMessage } from "@/lib/user-error";
+import { errorInsteadOf } from "@/lib/error-report";
+import { PRINTOUT_GUARDIANS_READ_FAILED, PRINTOUT_ROSTER_READ_FAILED } from "@/lib/roster-printout";
+
+/**
+ * What these reads throw when the database read fails (errorInsteadOf): words, never the database's text. A failed
+ * read is not an empty list, "not registered", "not signed", "no guardian needed", default sharing settings or blank
+ * evaluations. The roster printout sends nothing when it cannot read the roster or the guardian links: without them a
+ * minor's own address would be used.
+ */
+const TRYOUTS_READ_FAILED = "Couldn't load tryouts and camps. Please try again.";
+const RSVP_CONTEXT_READ_FAILED = "Couldn't load your registration details. Please try again.";
+const MY_REGISTRATIONS_READ_FAILED = "Couldn't load your tryout registrations. Please try again.";
+const ROSTER_OVERVIEW_READ_FAILED = "Couldn't load roster details. Please try again.";
+const INVITES_READ_FAILED = "Couldn't load invites. Please try again.";
+const APPLICANTS_READ_FAILED = "Couldn't load applicants. Please try again.";
+const SHARING_READ_FAILED = "Couldn't load sharing settings. Please try again.";
+
+/** The first failure among reads answered as { error }, or null when every one answered. */
+function firstError(...reads: { error?: unknown }[]): unknown {
+  return reads.find((r) => r.error)?.error ?? null;
+}
 
 function publicClient() {
   const url = process.env.SUPABASE_URL!;
@@ -84,10 +105,7 @@ export const listUpcomingTryouts = createServerFn({ method: "GET" }).handler(
         .gte("event_date", new Date().toISOString())
         .order("event_date", { ascending: true })
         .limit(12);
-      if (error) {
-        console.error("listUpcomingTryouts", error.message);
-        return [];
-      }
+      if (error) throw error;
       const venues = await fetchPostVenues(
         viewerClient(),
         (data ?? []).map((r: { id: string }) => String(r.id)),
@@ -112,8 +130,8 @@ export const listUpcomingTryouts = createServerFn({ method: "GET" }).handler(
         sports: r.teams?.sports ?? [],
       }));
     } catch (err) {
-      console.error("listUpcomingTryouts failed", err);
-      return [];
+      // Not "No upcoming tryouts yet.": the list offers Try again.
+      throw errorInsteadOf(err, TRYOUTS_READ_FAILED);
     }
   },
 );
@@ -128,6 +146,9 @@ export const getTryoutRsvpContext = createServerFn({ method: "GET" })
       sb.rpc("get_tryout_waiver", { _post_id: data.postId }),
       sb.rpc("guardian_children_overview"),
     ]);
+    // Not "no waiver" or "no children": the dialog offers Try again.
+    const ctxError = firstError(w, kids);
+    if (ctxError) throw errorInsteadOf(ctxError, RSVP_CONTEXT_READ_FAILED);
     const children = ((kids.data ?? []) as any[]).map((k) => ({
       id: k.child_user_id as string,
       name: (k.display_name as string | null) ?? "Child",
@@ -145,8 +166,11 @@ export const getTryoutRsvpContext = createServerFn({ method: "GET" })
             .select("signer_user_id")
             .eq("waiver_id", (w.data as any[])[0].id)
             .in("signer_user_id", ids)
-        : Promise.resolve({ data: [] as any[] }),
+        : Promise.resolve({ data: [] as any[], error: null }),
     ]);
+    // Not "not registered" or "not signed".
+    const regError = firstError(rs, sigs);
+    if (regError) throw errorInsteadOf(regError, RSVP_CONTEXT_READ_FAILED);
     return {
       waiver:
         ((w.data as any[]) ?? [])[0] ??
@@ -167,15 +191,18 @@ export const listMyTryoutRegistrations = createServerFn({ method: "GET" })
   .handler(async ({ context }): Promise<string[]> => {
     const sb = context.supabase;
     const kids = await sb.rpc("guardian_children_overview");
+    // Not "not registered": a registered member would be offered RSVP again.
+    if (kids.error) throw errorInsteadOf(kids.error, MY_REGISTRATIONS_READ_FAILED);
     const ids = [
       context.userId,
       ...((kids.data ?? []) as any[]).map((k) => k.child_user_id as string),
     ];
-    const { data } = await sb
+    const { data, error } = await sb
       .from("tryout_rsvps")
       .select("post_id")
       .in("user_id", ids)
       .eq("status", "registered");
+    if (error) throw errorInsteadOf(error, MY_REGISTRATIONS_READ_FAILED);
     return [...new Set((data ?? []).map((r) => r.post_id as string))];
   });
 
@@ -203,6 +230,8 @@ export const listMyTryoutSignups = createServerFn({ method: "GET" })
   .handler(async ({ context }): Promise<MyTryoutSignup[]> => {
     const sb = context.supabase;
     const kids = await sb.rpc("guardian_children_overview");
+    // A failed read here or below is not "no sign-ups".
+    if (kids.error) throw errorInsteadOf(kids.error, MY_REGISTRATIONS_READ_FAILED);
     const children = ((kids.data ?? []) as any[]).map((k) => ({
       id: k.child_user_id as string,
       name: (k.display_name as string | null) ?? "Child",
@@ -211,19 +240,21 @@ export const listMyTryoutSignups = createServerFn({ method: "GET" })
       [context.userId, "You"],
       ...children.map((c) => [c.id, c.name] as [string, string]),
     ]);
-    const { data: rsvps } = await sb
+    const { data: rsvps, error: rsvpsError } = await sb
       .from("tryout_rsvps")
       .select("post_id,user_id")
       .in("user_id", [...nameOf.keys()])
       .eq("status", "registered");
+    if (rsvpsError) throw errorInsteadOf(rsvpsError, MY_REGISTRATIONS_READ_FAILED);
     const rows = rsvps ?? [];
     if (rows.length === 0) return [];
-    const { data: posts } = await publicClient()
+    const { data: posts, error: postsError } = await publicClient()
       .from("team_posts")
       .select("id,kind,title,event_date,price,cancel_cutoff_min,teams!inner(name)")
       .in("id", [...new Set(rows.map((r) => r.post_id as string))])
       .is("hidden_at", null)
       .gte("event_date", new Date().toISOString());
+    if (postsError) throw errorInsteadOf(postsError, MY_REGISTRATIONS_READ_FAILED);
     const byId = new Map((posts ?? []).map((p: any) => [p.id as string, p]));
     // Asked as the signed-in person: their own and their children's registrations unlock it.
     const venues = await fetchPostVenues(sb, [...byId.keys()]);
@@ -394,6 +425,9 @@ export const getTeamRosterOverview = createServerFn({ method: "GET" })
         .select("post_id,user_id,status,note,set_by")
         .eq("team_id", data.teamId),
     ]);
+    // Not an empty roster, "no waiver published", 0% turnout or no answers.
+    const overviewError = firstError(members, posts, rsvps, waiver, evals, availability);
+    if (overviewError) throw errorInsteadOf(overviewError, ROSTER_OVERVIEW_READ_FAILED);
     const attendedByPost = new Map<string, number>();
     for (const e of evals.data ?? []) {
       if (e.attended) attendedByPost.set(e.post_id, (attendedByPost.get(e.post_id) ?? 0) + 1);
@@ -407,15 +441,18 @@ export const getTeamRosterOverview = createServerFn({ method: "GET" })
     const [profiles, sigs] = await Promise.all([
       ids.length
         ? supabaseAdmin.from("profiles").select("id,display_name,username,avatar_url").in("id", ids)
-        : Promise.resolve({ data: [] as any[] }),
+        : Promise.resolve({ data: [] as any[], error: null }),
       waiver.data && ids.length
         ? supabaseAdmin
             .from("team_waiver_signatures")
             .select("signer_user_id,signed_by,signed_at")
             .eq("waiver_id", waiver.data.id)
             .in("signer_user_id", ids)
-        : Promise.resolve({ data: [] as any[] }),
+        : Promise.resolve({ data: [] as any[], error: null }),
     ]);
+    // Not "Player" for everyone, or every waiver unsigned.
+    const peopleError = firstError(profiles, sigs);
+    if (peopleError) throw errorInsteadOf(peopleError, ROSTER_OVERVIEW_READ_FAILED);
     const name = new Map(
       (profiles.data ?? []).map((p: any) => [
         p.id,
@@ -500,23 +537,29 @@ export const getTeamInviteTracker = createServerFn({ method: "GET" })
         .eq("published", true)
         .maybeSingle(),
     ]);
+    // Not an empty invite list or "No waiver published".
+    const invitesError = firstError(inv, waiver);
+    if (invitesError) throw errorInsteadOf(invitesError, INVITES_READ_FAILED);
     const rows = inv.data ?? [];
     const ids = [...new Set(rows.map((r) => r.invitee_id))];
     const [profiles, sigs, guardians] = await Promise.all([
       ids.length
         ? supabaseAdmin.from("profiles").select("id,display_name,username,avatar_url").in("id", ids)
-        : Promise.resolve({ data: [] as any[] }),
+        : Promise.resolve({ data: [] as any[], error: null }),
       waiver.data && ids.length
         ? supabaseAdmin
             .from("team_waiver_signatures")
             .select("signer_user_id,signed_by")
             .eq("waiver_id", waiver.data.id)
             .in("signer_user_id", ids)
-        : Promise.resolve({ data: [] as any[] }),
+        : Promise.resolve({ data: [] as any[], error: null }),
       ids.length
         ? guardianLinksInForce(supabaseAdmin, ids)
-        : Promise.resolve({ data: [] as any[] }),
+        : Promise.resolve({ data: [] as any[], error: null }),
     ]);
+    // Not "waiver not signed" or "no guardian needed" for a minor.
+    const detailsError = firstError(profiles, sigs, guardians);
+    if (detailsError) throw errorInsteadOf(detailsError, INVITES_READ_FAILED);
     const p = new Map((profiles.data ?? []).map((x: any) => [x.id, x]));
     const s = new Map((sigs.data ?? []).map((x: any) => [x.signer_user_id, !!x.signed_by]));
     const minors = new Set((guardians.data ?? []).map((g: any) => g.child_user_id));
@@ -610,18 +653,20 @@ export const getTryoutResults = createServerFn({ method: "GET" })
     });
     if (!isManager) throw new Error("Only owners, managers and coaches can view this.");
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-    const { data: rsvps } = await supabaseAdmin
+    const { data: rsvps, error: rsvpsError } = await supabaseAdmin
       .from("tryout_rsvps")
       .select("id,user_id,registered_by,status,created_at")
       .eq("team_id", data.teamId)
       .eq("post_id", data.postId)
       .eq("status", "registered");
+    // Not "No applicants yet."
+    if (rsvpsError) throw errorInsteadOf(rsvpsError, APPLICANTS_READ_FAILED);
     const rows = rsvps ?? [];
     const ids = rows.map((r) => r.user_id);
     const [profiles, evals, members, details] = await Promise.all([
       ids.length
         ? supabaseAdmin.from("profiles").select("id,display_name,username,avatar_url").in("id", ids)
-        : Promise.resolve({ data: [] as any[] }),
+        : Promise.resolve({ data: [] as any[], error: null }),
       context.supabase
         .from("tryout_evaluations")
         .select("rsvp_id,attended,score,notes")
@@ -632,15 +677,18 @@ export const getTryoutResults = createServerFn({ method: "GET" })
             .select("user_id,position")
             .eq("team_id", data.teamId)
             .in("user_id", ids)
-        : Promise.resolve({ data: [] as any[] }),
+        : Promise.resolve({ data: [] as any[], error: null }),
       ids.length
         ? context.supabase
             .from("team_roster_details")
             .select("user_id,birth_year")
             .eq("team_id", data.teamId)
             .in("user_id", ids)
-        : Promise.resolve({ data: [] as any[] }),
+        : Promise.resolve({ data: [] as any[], error: null }),
     ]);
+    // Never blank rows: the check-in screen saves whole rows, so blanks would overwrite stored scores and notes.
+    const resultsError = firstError(profiles, evals, members, details);
+    if (resultsError) throw errorInsteadOf(resultsError, APPLICANTS_READ_FAILED);
     const prof = new Map((profiles.data ?? []).map((p: any) => [p.id, p]));
     const ev = new Map((evals.data ?? []).map((e: any) => [e.rsvp_id, e]));
     const mem = new Map((members.data ?? []).map((m: any) => [m.user_id, m]));
@@ -834,23 +882,31 @@ export const emailRosterPrintout = createServerFn({ method: "POST" })
       .eq("team_id", data.teamId)
       .maybeSingle();
     if (!post) throw new Error("Tryout not found.");
-    const { data: members } = await supabaseAdmin
+    const { data: members, error: membersError } = await supabaseAdmin
       .from("team_members")
       .select("user_id,jersey_number,position")
       .eq("team_id", data.teamId)
       .order("jersey_number", { ascending: true, nullsFirst: false });
+    // Not "0 sent", as if the roster were empty.
+    if (membersError) throw errorInsteadOf(membersError, PRINTOUT_ROSTER_READ_FAILED);
     const rows = members ?? [];
     if (!rows.length) return { sent: 0, skipped: 0, failed: 0 };
     const ids = rows.map((m) => m.user_id);
     // The recipient is the guardian only while a link is in force: a player who has turned 18 hears for themself.
-    const [{ data: profs }, { data: links }] = await Promise.all([
+    const [{ data: profs, error: profsError }, links] = await Promise.all([
       supabaseAdmin.from("profiles").select("id,display_name,username").in("id", ids),
       guardianLinksInForce(supabaseAdmin, ids),
     ]);
+    // Both are checked before any email goes out. Without the links every minor would be emailed at their own
+    // address, so an unknown guardian status sends nothing at all.
+    if (links.error || !links.data) {
+      throw errorInsteadOf(links.error ?? links, PRINTOUT_GUARDIANS_READ_FAILED);
+    }
+    if (profsError) throw errorInsteadOf(profsError, PRINTOUT_ROSTER_READ_FAILED);
     const names = new Map(
       (profs ?? []).map((p: any) => [p.id, p.display_name ?? p.username ?? "Player"]),
     );
-    const guardianOf = new Map((links ?? []).map((l: any) => [l.child_user_id, l.parent_user_id]));
+    const guardianOf = new Map(links.data.map((l) => [l.child_user_id, l.parent_user_id]));
     const p: any = post;
     const when = p.event_date
       ? new Date(p.event_date).toLocaleString("en-US", {
@@ -1119,12 +1175,14 @@ export const getTryoutSharing = createServerFn({ method: "GET" })
     });
     if (!isManager) throw new Error("Only owners, managers and coaches can view this.");
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-    const { data: p } = await supabaseAdmin
+    const { data: p, error } = await supabaseAdmin
       .from("team_posts")
       .select("share_scores,share_notes")
       .eq("id", data.postId)
       .eq("team_id", data.teamId)
       .maybeSingle();
+    // Not the defaults: notes shown as private while families can read them.
+    if (error) throw errorInsteadOf(error, SHARING_READ_FAILED);
     return { shareScores: p?.share_scores ?? true, shareNotes: p?.share_notes ?? false };
   });
 
