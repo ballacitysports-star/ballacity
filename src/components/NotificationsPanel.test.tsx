@@ -56,12 +56,18 @@ vi.mock("@/lib/onesignal", () => ({ devicePushSubscriptionState: async () => dev
 const delivery = vi.hoisted(() => ({ load: vi.fn() }));
 vi.mock("@/lib/push-delivery", () => ({ loadPushDeliveryIssues: delivery.load }));
 
+// The Alerts-tab preferences: whether the saved settings answered, and what a save does, per test.
+const prefsStore = vi.hoisted(() => ({
+  status: "answered" as "loading" | "failed" | "answered",
+  retry: vi.fn(),
+  save: vi.fn(async (..._args: unknown[]) => {}),
+}));
 vi.mock("@/lib/notification-prefs", () => ({
   CATEGORY_META: new Proxy({}, { get: (_t, k) => ({ label: String(k), description: "" }) }),
-  setNotifPref: vi.fn(),
+  setNotifPref: (...args: unknown[]) => prefsStore.save(...args),
   useNotifPrefs: () =>
     new Proxy({}, { get: () => ({ inApp: true, push: true }) }) as Record<string, unknown>,
-  useHydrateNotifPrefs: () => {},
+  useHydrateNotifPrefs: () => ({ status: prefsStore.status, retry: prefsStore.retry }),
 }));
 vi.mock("@/lib/notification-actors", () => ({
   useNotificationActorId: () => null,
@@ -127,6 +133,7 @@ afterEach(() => {
   n.permission = "granted";
   n.items = [];
   device.state = "subscribed";
+  prefsStore.status = "answered";
 });
 
 async function renderPanel() {
@@ -411,5 +418,53 @@ describe("NotificationsPanel live list", () => {
     const deliv = rt.opened.find((c) => c.name === "notif-deliv-me");
     expect(deliv).toBeTruthy();
     expect(deliv!.options).toBeUndefined();
+  });
+});
+
+describe("NotificationsPanel notification preferences", () => {
+  const LOAD_FAILED = "Couldn't load your notification settings.";
+  const SAVE_FAILED = "Couldn't save your notification settings. Please try again.";
+
+  it("shows the switches once the saved settings answered", async () => {
+    await renderPanel();
+    expect(screen.getByRole("switch", { name: "gameReminders push" })).toBeTruthy();
+    expect(screen.queryByText(LOAD_FAILED)).toBeNull();
+  });
+
+  it("says Loading…, with no switch, until the saved settings answer", async () => {
+    prefsStore.status = "loading";
+    await renderPanel();
+    expect(screen.getByText("Loading…")).toBeTruthy();
+    expect(screen.queryAllByRole("switch")).toEqual([]);
+  });
+
+  it("a failed read shows an error with Try again and no switch", async () => {
+    prefsStore.status = "failed";
+    await renderPanel();
+    expect(screen.getByText(LOAD_FAILED)).toBeTruthy();
+    expect(screen.queryAllByRole("switch")).toEqual([]);
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(prefsStore.retry).toHaveBeenCalledTimes(1);
+  });
+
+  it("a failed save says so in fixed words, never the raw error", async () => {
+    prefsStore.save.mockRejectedValueOnce({
+      message: "permission denied for table x",
+      code: "42501",
+    });
+    await renderPanel();
+    fireEvent.click(screen.getByRole("switch", { name: "messages push" }));
+    expect(prefsStore.save).toHaveBeenCalledWith("messages", "push", false);
+    await waitFor(() => expect(toasts.error).toHaveBeenCalledWith(SAVE_FAILED));
+    expect(toasts.error).toHaveBeenCalledTimes(1);
+    expect(document.body.textContent).not.toContain("permission denied");
+  });
+
+  it("a save that goes through says nothing", async () => {
+    await renderPanel();
+    fireEvent.click(screen.getByRole("switch", { name: "messages push" }));
+    await act(async () => {});
+    expect(prefsStore.save).toHaveBeenCalledWith("messages", "push", false);
+    expect(toasts.error).not.toHaveBeenCalled();
   });
 });

@@ -940,7 +940,8 @@ function ReelsPage() {
       toast.error(uploadDecision.reason || "A parent or guardian must approve this account first.");
       return;
     }
-    if (!privacyPrefs.ai_disclosure_ack_at) {
+    // Until the privacy read answers (or when it failed) the acknowledgement is unknown: show the disclosure.
+    if (!privacyPrefs?.ai_disclosure_ack_at) {
       setDisclosureOpen(true);
       return;
     }
@@ -948,6 +949,8 @@ function ReelsPage() {
   }
 
   async function ackDisclosure() {
+    // Recorded only onto the member's stored privacy settings; with no answer from the read, nothing is written.
+    if (!privacyPrefs) return;
     try {
       await updatePrivacy({ ai_disclosure_ack_at: new Date().toISOString() });
     } catch {
@@ -961,7 +964,7 @@ function ReelsPage() {
     autoOpened.current = true;
     startUpload();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [autoUpload, user, canGenerate, privacyPrefs.ai_disclosure_ack_at]);
+  }, [autoUpload, user, canGenerate, privacyPrefs?.ai_disclosure_ack_at]);
 
   // Sweep anything abandoned mid-flight (tab closed, cold error) once per visit.
   useEffect(() => {

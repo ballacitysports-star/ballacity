@@ -8,6 +8,7 @@ import { useMyAgeCategory } from "@/lib/youth-features";
 import { isMinorCategory } from "@/lib/age-policy";
 import { pageHead } from "@/lib/seo";
 import { Switch } from "@/components/ui/switch";
+import { ErrorState } from "@/components/ui/error-state";
 import {
   SettingsGroup,
   SettingsLinkRow,
@@ -95,7 +96,7 @@ function OptionList<T extends string>({
 }
 
 function PrivacySettingsPage() {
-  const { prefs, isLoading, saving, update } = useMyPrivacy();
+  const { prefs, isError, refetch, saving, update } = useMyPrivacy();
   const avatar = useAvatarVisibility();
   const { category } = useMyAgeCategory();
   const isMinor = isMinorCategory(category);
@@ -130,17 +131,36 @@ function PrivacySettingsPage() {
           </div>
         ) : null}
 
-        <SettingsGroup title="Profile visibility">
-          <SettingsStaticRow icon={Eye} label="Who can see your profile" />
-          <SettingsStaticRow>
-            <OptionList
-              name="Profile visibility"
-              value={prefs.profile_visibility}
-              options={PROFILE_VISIBILITY_OPTIONS}
-              disabled={isLoading || saving}
-              onChange={(v: ProfileVisibility) => save({ profile_visibility: v })}
+        {!prefs ? (
+          // No answer yet, or a failed read: the controls wait, never showing (or saving) the defaults.
+          isError ? (
+            <ErrorState
+              className="mx-4 mt-4 rounded-lg px-4 py-5"
+              title="Couldn't load your privacy settings."
+              description="It's usually temporary — try again in a moment."
+              onRetry={() => void refetch()}
             />
-          </SettingsStaticRow>
+          ) : (
+            <p className="px-4 pt-6 page-subtitle">Loading…</p>
+          )
+        ) : null}
+
+        {/* Rows that do not need the privacy read show either way (the photo has its own read). */}
+        <SettingsGroup title="Profile visibility">
+          {prefs ? (
+            <>
+              <SettingsStaticRow icon={Eye} label="Who can see your profile" />
+              <SettingsStaticRow>
+                <OptionList
+                  name="Profile visibility"
+                  value={prefs.profile_visibility}
+                  options={PROFILE_VISIBILITY_OPTIONS}
+                  disabled={saving}
+                  onChange={(v: ProfileVisibility) => save({ profile_visibility: v })}
+                />
+              </SettingsStaticRow>
+            </>
+          ) : null}
           <SettingsStaticRow label="Profile photo">
             <div />
           </SettingsStaticRow>
@@ -162,62 +182,68 @@ function PrivacySettingsPage() {
               }}
             />
           </SettingsStaticRow>
-          <SettingsStaticRow
-            label="Show sports & skill levels"
-            description="Hide the sports and levels shown on your public player card."
-            trailing={
-              <Switch
-                checked={prefs.show_sports}
-                disabled={isLoading || saving}
-                onCheckedChange={(v) => save({ show_sports: v })}
-                aria-label="Show sports and skill levels"
+          {prefs ? (
+            <>
+              <SettingsStaticRow
+                label="Show sports & skill levels"
+                description="Hide the sports and levels shown on your public player card."
+                trailing={
+                  <Switch
+                    checked={prefs.show_sports}
+                    disabled={saving}
+                    onCheckedChange={(v) => save({ show_sports: v })}
+                    aria-label="Show sports and skill levels"
+                  />
+                }
               />
-            }
-          />
-          <SettingsStaticRow
-            label="Show games played"
-            description="Hide your game history and participation stats from other players."
-            trailing={
-              <Switch
-                checked={prefs.show_games_played}
-                disabled={isLoading || saving}
-                onCheckedChange={(v) => save({ show_games_played: v })}
-                aria-label="Show games played"
+              <SettingsStaticRow
+                label="Show games played"
+                description="Hide your game history and participation stats from other players."
+                trailing={
+                  <Switch
+                    checked={prefs.show_games_played}
+                    disabled={saving}
+                    onCheckedChange={(v) => save({ show_games_played: v })}
+                    aria-label="Show games played"
+                  />
+                }
               />
-            }
-          />
-          <SettingsStaticRow
-            label="Show online status"
-            description="Let other members see when you were last active. Turn this off and your activity stays private — you can still message and join games."
-            trailing={
-              <Switch
-                checked={prefs.show_online_status}
-                disabled={isLoading || saving}
-                onCheckedChange={(v) => save({ show_online_status: v })}
-                aria-label="Show online status"
+              <SettingsStaticRow
+                label="Show online status"
+                description="Let other members see when you were last active. Turn this off and your activity stays private — you can still message and join games."
+                trailing={
+                  <Switch
+                    checked={prefs.show_online_status}
+                    disabled={saving}
+                    onCheckedChange={(v) => save({ show_online_status: v })}
+                    aria-label="Show online status"
+                  />
+                }
               />
-            }
-          />
+            </>
+          ) : null}
         </SettingsGroup>
 
         <SettingsGroup title="Followers">
-          <SettingsStaticRow
-            icon={UserCheck}
-            label="Private account"
-            description={
-              isMinor
-                ? "Always on under 18. Followers need approval."
-                : "Approve each person who follows you."
-            }
-            trailing={
-              <Switch
-                checked={isMinor || prefs.require_follow_approval}
-                disabled={isLoading || saving || isMinor}
-                onCheckedChange={(v) => save({ require_follow_approval: v })}
-                aria-label="Private account"
-              />
-            }
-          />
+          {prefs ? (
+            <SettingsStaticRow
+              icon={UserCheck}
+              label="Private account"
+              description={
+                isMinor
+                  ? "Always on under 18. Followers need approval."
+                  : "Approve each person who follows you."
+              }
+              trailing={
+                <Switch
+                  checked={isMinor || prefs.require_follow_approval}
+                  disabled={saving || isMinor}
+                  onCheckedChange={(v) => save({ require_follow_approval: v })}
+                  aria-label="Private account"
+                />
+              }
+            />
+          ) : null}
           <SettingsLinkRow
             to="/account/follow-requests"
             label="Followers and requests"
@@ -229,89 +255,97 @@ function PrivacySettingsPage() {
           />
         </SettingsGroup>
 
-        <SettingsGroup title="Location">
-          <SettingsStaticRow icon={MapPin} label="How your location is shared" />
-          <SettingsStaticRow>
-            <OptionList
-              name="Location precision"
-              value={prefs.location_precision}
-              options={LOCATION_PRECISION_OPTIONS}
-              disabled={isLoading || saving}
-              onChange={(v: LocationPrecision) => save({ location_precision: v })}
-            />
-          </SettingsStaticRow>
-          <SettingsStaticRow>
-            <p className="text-xs text-muted-foreground">
-              Your device location is used on your device to find nearby games and is never stored
-              as a live position. Changing this setting applies the next time you save an
-              availability post.
-            </p>
-          </SettingsStaticRow>
-        </SettingsGroup>
+        {prefs ? (
+          <>
+            <SettingsGroup title="Location">
+              <SettingsStaticRow icon={MapPin} label="How your location is shared" />
+              <SettingsStaticRow>
+                <OptionList
+                  name="Location precision"
+                  value={prefs.location_precision}
+                  options={LOCATION_PRECISION_OPTIONS}
+                  disabled={saving}
+                  onChange={(v: LocationPrecision) => save({ location_precision: v })}
+                />
+              </SettingsStaticRow>
+              <SettingsStaticRow>
+                <p className="text-xs text-muted-foreground">
+                  Your device location is used on your device to find nearby games and is never
+                  stored as a live position. Changing this setting applies the next time you save an
+                  availability post.
+                </p>
+              </SettingsStaticRow>
+            </SettingsGroup>
 
-        <SettingsGroup title="Messages & invitations">
-          <SettingsStaticRow icon={MessageSquare} label="Who can message you" />
-          <SettingsStaticRow>
-            <OptionList
-              name="Who can message you"
-              value={prefs.allow_messages}
-              options={CONTACT_SCOPE_OPTIONS}
-              disabled={isLoading || saving}
-              onChange={(v: ContactScope) => save({ allow_messages: v })}
-            />
-          </SettingsStaticRow>
-          <SettingsStaticRow label="Who can invite you to games">
-            <div />
-          </SettingsStaticRow>
-          <SettingsStaticRow>
-            <OptionList
-              name="Who can invite you to games"
-              value={prefs.allow_invites}
-              options={CONTACT_SCOPE_OPTIONS}
-              disabled={isLoading || saving}
-              onChange={(v: ContactScope) => save({ allow_invites: v })}
-            />
-          </SettingsStaticRow>
-          <SettingsStaticRow
-            label="Hosts you've played with can invite you again"
-            description="Hosts of games you played in during the last 90 days can invite you without an availability post. Who can invite you at all still follows the setting above."
-            trailing={
-              <Switch
-                checked={prefs.allow_regular_invites}
-                disabled={isLoading || saving}
-                onCheckedChange={(v) => save({ allow_regular_invites: v })}
-                aria-label="Hosts you've played with can invite you again"
+            <SettingsGroup title="Messages & invitations">
+              <SettingsStaticRow icon={MessageSquare} label="Who can message you" />
+              <SettingsStaticRow>
+                <OptionList
+                  name="Who can message you"
+                  value={prefs.allow_messages}
+                  options={CONTACT_SCOPE_OPTIONS}
+                  disabled={saving}
+                  onChange={(v: ContactScope) => save({ allow_messages: v })}
+                />
+              </SettingsStaticRow>
+              <SettingsStaticRow label="Who can invite you to games">
+                <div />
+              </SettingsStaticRow>
+              <SettingsStaticRow>
+                <OptionList
+                  name="Who can invite you to games"
+                  value={prefs.allow_invites}
+                  options={CONTACT_SCOPE_OPTIONS}
+                  disabled={saving}
+                  onChange={(v: ContactScope) => save({ allow_invites: v })}
+                />
+              </SettingsStaticRow>
+              <SettingsStaticRow
+                label="Hosts you've played with can invite you again"
+                description="Hosts of games you played in during the last 90 days can invite you without an availability post. Who can invite you at all still follows the setting above."
+                trailing={
+                  <Switch
+                    checked={prefs.allow_regular_invites}
+                    disabled={saving}
+                    onCheckedChange={(v) => save({ allow_regular_invites: v })}
+                    aria-label="Hosts you've played with can invite you again"
+                  />
+                }
               />
-            }
-          />
-        </SettingsGroup>
+            </SettingsGroup>
+          </>
+        ) : null}
 
         <SettingsGroup title="Communications & AI">
-          <SettingsStaticRow
-            label="Marketing communications"
-            description="Occasional product news and tips. Game and message alerts are unaffected."
-            trailing={
-              <Switch
-                checked={prefs.marketing_emails}
-                disabled={isLoading || saving}
-                onCheckedChange={(v) => save({ marketing_emails: v })}
-                aria-label="Marketing communications"
+          {prefs ? (
+            <>
+              <SettingsStaticRow
+                label="Marketing communications"
+                description="Occasional product news and tips. Game and message alerts are unaffected."
+                trailing={
+                  <Switch
+                    checked={prefs.marketing_emails}
+                    disabled={saving}
+                    onCheckedChange={(v) => save({ marketing_emails: v })}
+                    aria-label="Marketing communications"
+                  />
+                }
               />
-            }
-          />
-          <SettingsStaticRow
-            icon={Sparkles}
-            label="AI video & highlight processing"
-            description="Allow BallaCity to analyze your uploaded clips to generate titles, captions and coaching notes."
-            trailing={
-              <Switch
-                checked={prefs.ai_processing}
-                disabled={isLoading || saving}
-                onCheckedChange={(v) => save({ ai_processing: v })}
-                aria-label="AI video processing"
+              <SettingsStaticRow
+                icon={Sparkles}
+                label="AI video & highlight processing"
+                description="Allow BallaCity to analyze your uploaded clips to generate titles, captions and coaching notes."
+                trailing={
+                  <Switch
+                    checked={prefs.ai_processing}
+                    disabled={saving}
+                    onCheckedChange={(v) => save({ ai_processing: v })}
+                    aria-label="AI video processing"
+                  />
+                }
               />
-            }
-          />
+            </>
+          ) : null}
           <SettingsStaticRow>
             <p className="text-xs text-muted-foreground">
               See exactly what AI does with your clips, what is kept, and delete AI results or
