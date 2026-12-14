@@ -5,12 +5,14 @@ import {
   STEP_BUDGET_MS,
   TASKS_PER_STEP,
   cancelRun,
+  latestRun,
   startRun,
   stepRun,
   type DiscoveryDeps,
 } from "./engine.server";
 import { osmTasks, searchTasks, areaById } from "./areas";
 import type { Extraction, CleanOrg } from "./extract";
+import { failureBehind } from "@/lib/error-report";
 
 const T0 = Date.parse("2026-10-21T12:00:00Z");
 const USER = "00000000-0000-4000-8000-0000000000aa";
@@ -557,5 +559,249 @@ describe("rendering through Firecrawl is only allowed while a step has time", ()
     await stepRun(db, deps, { runId: id, userId: USER });
     // 25s budget: the first page starts with 25s left (renders), the second with 15s (does not).
     expect(calls).toEqual([true, false]);
+  });
+});
+
+describe("a failed read stops the run or the request instead of acting on an empty answer", () => {
+  const DOWN = { message: 'relation "x" does not exist', code: "42P01" };
+  const RUNNING_READ_FAILED =
+    "Couldn't check for a discovery run in progress, so nothing was started. Please try again.";
+  const STALE_RUN_FAILED =
+    "Couldn't close the discovery run that stopped making progress, so nothing was started. Please try again.";
+  const RUN_READ_FAILED = "Couldn't load the discovery run. Please try again.";
+  const LOCK_FAILED =
+    "Couldn't check this discovery run, so no step was taken. Resume to try again.";
+  const STEP_READ_FAILED =
+    "Couldn't check what discovery has already seen, so this step stopped. Resume to try again.";
+
+  async function rejection(p: Promise<unknown>): Promise<Error> {
+    try {
+      await p;
+    } catch (e) {
+      return e as Error;
+    }
+    throw new Error("expected a rejection");
+  }
+  /** Words for staff, with the database's failure kept behind them for the error report. */
+  function expectWords(e: Error, words: string) {
+    expect(e.message).toBe(words);
+    expect(e.message).not.toMatch(/relation|does not exist|42P01/);
+    expect(failureBehind(e)).toBe(DOWN);
+  }
+  const runRow = (db: FakeDb) => db.rows("listing_discovery_runs")[0];
+  const start = (db: FakeDb, deps = makeDeps()) =>
+    startRun(db, deps, { userId: USER, areaId: "atlanta", types: ["gym"] });
+
+  describe("startRun", () => {
+    it("starts nothing when it can't check for a run in progress", async () => {
+      const db = new FakeDb();
+      db.fail("listing_discovery_runs", "select", DOWN);
+      expectWords(await rejection(start(db)), RUNNING_READ_FAILED);
+      expect(db.rows("listing_discovery_runs")).toEqual([]);
+    });
+
+    it("starts nothing when it can't close a run that stopped making progress", async () => {
+      const db = new FakeDb();
+      await start(db);
+      runRow(db).updated_at = new Date(T0).toISOString();
+      db.fail("listing_discovery_runs", "update", DOWN);
+      const later = makeDeps({ now: () => T0 + 2 * 3_600_000 });
+      expectWords(await rejection(start(db, later)), STALE_RUN_FAILED);
+      expect(db.rows("listing_discovery_runs").map((r) => r.status)).toEqual(["running"]);
+    });
+  });
+
+  describe("latestRun", () => {
+    it("answers the newest run, or null when there is none", async () => {
+      const db = new FakeDb();
+      expect(await latestRun(db)).toBeNull();
+      const run = await start(db);
+      expect((await latestRun(db))?.id).toBe(run.id);
+    });
+
+    it('throws instead of answering "no run"', async () => {
+      const db = new FakeDb();
+      await start(db);
+      db.fail("listing_discovery_runs", "select", DOWN);
+      expectWords(await rejection(latestRun(db)), RUN_READ_FAILED);
+    });
+  });
+
+  describe("stepRun", () => {
+    it("takes no step when the lock can't be claimed, instead of reporting it busy", async () => {
+      const db = new FakeDb();
+      const id = await runWithPages(db, ["https://a.com/"]);
+      const before = structuredClone(runRow(db));
+      db.fail("listing_discovery_runs", "update", DOWN);
+      const deps = makeDeps();
+      expectWords(await rejection(stepRun(db, deps, { runId: id, userId: USER })), LOCK_FAILED);
+      expect(deps.fetchPage).not.toHaveBeenCalled();
+      expect(runRow(db)).toEqual(before);
+    });
+
+    it("does not call a run that can't be read gone or busy", async () => {
+      const db = new FakeDb();
+      const id = await runWithPages(db, ["https://a.com/"]);
+      runRow(db).lock_until = new Date(T0 + 60_000).toISOString();
+      db.fail("listing_discovery_runs", "select", DOWN);
+      expectWords(
+        await rejection(stepRun(db, makeDeps(), { runId: id, userId: USER })),
+        LOCK_FAILED,
+      );
+    });
+
+    it.each(["teams", "trainer_orgs", "listing_candidates"])(
+      "reads no page and saves nothing when what is already listed can't be read (%s)",
+      async (table) => {
+        const db = new FakeDb({
+          trainer_orgs: [
+            { id: "g1", name: "Peach State Hoops LLC", city: "Atlanta", website: null },
+          ],
+        });
+        const id = await runWithPages(db, ["https://peachhoops.com/"]);
+        const before = structuredClone(runRow(db));
+        const heal = db.fail(table, "select", DOWN);
+        const deps = makeDeps();
+        expectWords(
+          await rejection(stepRun(db, deps, { runId: id, userId: USER })),
+          STEP_READ_FAILED,
+        );
+        expect(deps.fetchPage).not.toHaveBeenCalled();
+        expect(candidates(db)).toEqual([]);
+        expect(db.rows("listing_discovery_pages")).toEqual([]);
+        // The run is where it was, with its lock let go, so Resume starts the step again.
+        expect(runRow(db)).toEqual(before);
+
+        heal();
+        await stepRun(db, deps, { runId: id, userId: USER });
+        expect(candidates(db)).toHaveLength(1);
+        expect(candidates(db)[0]).toMatchObject({
+          status: "rejected",
+          reject_reason: "Already listed: Peach State Hoops LLC",
+        });
+      },
+    );
+
+    it("queues nothing and keeps the lookup when the sites read lately can't be checked", async () => {
+      const db = new FakeDb();
+      const run = await start(db);
+      const before = structuredClone(runRow(db));
+      const heal = db.fail("listing_discovery_pages", "select", DOWN);
+      const deps = makeDeps({
+        osmLeads: vi.fn(async () => [
+          { ref: "way/1", website: "https://a.com", hintName: null, hintSport: null },
+        ]),
+      });
+      expectWords(
+        await rejection(stepRun(db, deps, { runId: run.id, userId: USER })),
+        STEP_READ_FAILED,
+      );
+      // Not counted as a failed lookup, and the lookup is still to do.
+      expect(runRow(db)).toEqual(before);
+
+      heal();
+      const out = await stepRun(db, deps, { runId: run.id, userId: USER });
+      expect(out.tasksLeft).toBe(run.tasksLeft - 1);
+      expect(out.pagesLeft).toBe(1);
+      expect(out.stats.errors).toBe(0);
+    });
+
+    it("keeps a directory page queued when the sites it lists can't be checked", async () => {
+      const db = new FakeDb();
+      const id = await runWithPages(db, ["https://guide.com/best-gyms"]);
+      const before = structuredClone(runRow(db));
+      db.fail("listing_discovery_pages", "select", DOWN);
+      const extract = vi.fn(async () => ({
+        pageKind: "directory" as const,
+        orgs: [org({ name: "One", website: "https://one.com" })],
+        dropped: [],
+      }));
+      expectWords(
+        await rejection(stepRun(db, makeDeps({ extract }), { runId: id, userId: USER })),
+        STEP_READ_FAILED,
+      );
+      expect(runRow(db)).toEqual(before);
+      expect(db.rows("listing_discovery_pages")).toEqual([]);
+    });
+
+    it("saves no find twice when a read fails after an earlier page in the step saved one", async () => {
+      const db = new FakeDb();
+      const id = await runWithPages(db, ["https://a.com/", "https://guide.com/list"]);
+      const before = structuredClone(runRow(db));
+      // Only the directory page checks which sites were read lately.
+      const heal = db.fail("listing_discovery_pages", "select", DOWN);
+      const extract = vi.fn(async (input: { pageUrl: string }) =>
+        input.pageUrl.includes("guide.com")
+          ? {
+              pageKind: "directory" as const,
+              orgs: [org({ name: "One", website: "https://one.com" })],
+              dropped: [],
+            }
+          : orgPage(org()),
+      );
+      const deps = makeDeps({ extract });
+      expectWords(
+        await rejection(stepRun(db, deps, { runId: id, userId: USER })),
+        STEP_READ_FAILED,
+      );
+      // The first page's find is saved, but the run's place is not.
+      expect(candidates(db)).toHaveLength(1);
+      expect(runRow(db)).toEqual(before);
+
+      heal();
+      const out = await stepRun(db, deps, { runId: id, userId: USER });
+      expect(candidates(db)).toHaveLength(1);
+      expect(db.rows("listing_discovery_pages").map((r) => r.url)).toEqual([
+        "https://a.com/",
+        "https://guide.com/list",
+      ]);
+      expect(out.pagesLeft).toBe(1);
+    });
+
+    it("keeps the words when the lock can't be let go either, and the lock runs out", async () => {
+      const db = new FakeDb();
+      const run = await start(db);
+      const lead = { ref: "way/1", website: "https://a.com", hintName: null, hintSport: null };
+      const heals: (() => void)[] = [];
+      const osmLeads = vi
+        .fn(async () => [lead])
+        .mockImplementationOnce(async () => {
+          heals.push(
+            db.fail("listing_discovery_runs", "update", { message: "lock release failed" }),
+            db.fail("listing_discovery_pages", "select", DOWN),
+          );
+          return [lead];
+        });
+      expectWords(
+        await rejection(stepRun(db, makeDeps({ osmLeads }), { runId: run.id, userId: USER })),
+        STEP_READ_FAILED,
+      );
+      const lockUntil = runRow(db).lock_until as string;
+      expect(Date.parse(lockUntil)).toBeGreaterThan(T0);
+
+      heals.forEach((heal) => heal());
+      const held = await stepRun(db, makeDeps({ osmLeads }), { runId: run.id, userId: USER });
+      expect(held.busy).toBe(true);
+      expect(held.tasksLeft).toBe(run.tasksLeft);
+      const later = makeDeps({ osmLeads, now: () => Date.parse(lockUntil) + 1 });
+      const out = await stepRun(db, later, { runId: run.id, userId: USER });
+      expect(out.busy).toBe(false);
+      expect(out.tasksLeft).toBe(run.tasksLeft - 1);
+    });
+
+    it("does not show a run stopped mid-step as running when it can't be read again", async () => {
+      const db = new FakeDb();
+      const id = await runWithPages(db, ["https://a.com/"]);
+      const fetchPage = vi.fn(async (url: string) => {
+        await cancelRun(db, id, T0);
+        db.fail("listing_discovery_runs", "select", DOWN);
+        return { ok: true as const, url, page };
+      });
+      expectWords(
+        await rejection(stepRun(db, makeDeps({ fetchPage }), { runId: id, userId: USER })),
+        RUN_READ_FAILED,
+      );
+      expect(runRow(db).status).toBe("cancelled");
+    });
   });
 });

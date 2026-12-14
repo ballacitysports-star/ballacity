@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { onlineManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { DEFAULT_CHILD_CONTROLS } from "@/lib/child-policy";
 import type { GuardianChild } from "@/lib/child-safety.functions";
@@ -13,7 +13,7 @@ import type { GuardianChild } from "@/lib/child-safety.functions";
  * children yet" only for a read that answered with none. Rendered with the real roster hooks; only the server
  * functions and the page's other sections are stubbed.
  */
-const env = vi.hoisted(() => ({ listMyChildren: vi.fn() }));
+const env = vi.hoisted(() => ({ listMyChildren: vi.fn(), getChildFootprint: vi.fn() }));
 
 vi.mock("@tanstack/react-router", () => ({
   createFileRoute: () => (opts: Record<string, unknown>) => ({ options: opts }),
@@ -23,7 +23,7 @@ vi.mock("@tanstack/react-start", () => ({ useServerFn: (fn: unknown) => fn }));
 vi.mock("@/lib/child-safety.functions", () => ({
   listMyChildren: () => env.listMyChildren(),
   listMyParentRequests: vi.fn(async () => []),
-  getChildFootprint: vi.fn(async () => null),
+  getChildFootprint: (a: unknown) => env.getChildFootprint(a),
   createParentRequest: vi.fn(),
   getChildConsentTrail: vi.fn(async () => []),
   getMyChildStatus: vi.fn(async () => null),
@@ -111,8 +111,10 @@ const sam: GuardianChild = {
 };
 
 let qc: QueryClient;
-function show() {
+/** `seed` fills the cache before the page renders, as an earlier visit would have. */
+function show(seed?: (client: QueryClient) => void) {
   qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  seed?.(qc);
   return render(
     <QueryClientProvider client={qc}>
       <ParentCenter />
@@ -127,8 +129,12 @@ function expectNoRosterActions() {
   expect(screen.queryByRole("button", DELETE)).toBeNull();
 }
 
+const FOOTPRINT = { reels: 4, hiddenReels: 1, games: 2, conversations: 3, availabilities: 0 };
+
 beforeEach(() => {
   env.listMyChildren.mockReset();
+  env.getChildFootprint.mockReset();
+  env.getChildFootprint.mockResolvedValue(FOOTPRINT);
 });
 afterEach(() => {
   cleanup();
@@ -244,5 +250,130 @@ describe("Parent Center roster", () => {
     await act(async () => answer([sam]));
     expect(await screen.findByRole("button", SWITCH)).toBeTruthy();
     expect(screen.queryByText(ROSTER_ERROR)).toBeNull();
+  });
+});
+
+/**
+ * The open child's Videos, Games and Chats counts. A failed read used to hide them without a word. They now say
+ * "Loading…" until an answer (offline too), show an error with "Try again" when the read failed with nothing to show,
+ * and stay on screen when a later refresh fails. 0 is shown only when the read answered 0.
+ */
+describe("Parent Center: the child's activity counts", () => {
+  const FOOTPRINT_ERROR = "Couldn't load this child's activity.";
+  const FOOTPRINT_HINT = "It's usually temporary — try again in a moment.";
+  const FOOTPRINT_KEY = ["child-footprint", "c1"];
+
+  /** The open child's panel, once the roster has answered. */
+  async function childPanel() {
+    expect(await screen.findByRole("button", SWITCH)).toBeTruthy();
+    return document.getElementById("child-panel-c1") as HTMLElement;
+  }
+
+  /** The three counts, label by label, as the page shows them. */
+  function counts(panel: HTMLElement) {
+    return ["Videos", "Games", "Chats"].map(
+      (label) => within(panel).queryByText(label)?.previousElementSibling?.textContent ?? null,
+    );
+  }
+
+  /**
+   * The activity block: the element right after the Teams and Upcoming games summary. Other cards in the panel (the
+   * public XP switch) say "Loading…" too, so the Loading checks compare this block's whole text.
+   */
+  function activity(panel: HTMLElement) {
+    const summary = within(panel)
+      .getByText(/Upcoming games/)
+      .closest(".rounded-xl");
+    return summary?.nextElementSibling as HTMLElement;
+  }
+
+  it("shows the counts once the read answers, with 0 only for an answer of 0", async () => {
+    env.listMyChildren.mockResolvedValue([sam]);
+    env.getChildFootprint.mockResolvedValue({ ...FOOTPRINT, games: 0 });
+    show();
+    const panel = await childPanel();
+    await within(panel).findByText("Videos");
+    expect(counts(panel)).toEqual(["4", "0", "3"]);
+    expect(env.getChildFootprint).toHaveBeenCalledWith({ data: { childUserId: "c1" } });
+    expect(within(panel).queryByRole("alert")).toBeNull();
+    expect(activity(panel).textContent).not.toContain("Loading…");
+  });
+
+  it("says Loading…, not counts of 0, until the read answers", async () => {
+    env.listMyChildren.mockResolvedValue([sam]);
+    env.getChildFootprint.mockReturnValue(new Promise(() => {}));
+    show();
+    const panel = await childPanel();
+    expect(activity(panel).textContent).toBe("Loading…");
+    expect(counts(panel)).toEqual([null, null, null]);
+    expect(within(panel).queryByRole("alert")).toBeNull();
+  });
+
+  it("says Loading…, not counts of 0, while React Query holds the read offline", async () => {
+    onlineManager.setOnline(false);
+    env.listMyChildren.mockResolvedValue([sam]);
+    show((client) => client.setQueryData(["guardian-children", "g1"], [sam]));
+    const panel = await childPanel();
+    expect(activity(panel).textContent).toBe("Loading…");
+    expect(qc.getQueryState(FOOTPRINT_KEY)?.fetchStatus).toBe("paused");
+    expect(env.getChildFootprint).not.toHaveBeenCalled();
+    expect(counts(panel)).toEqual([null, null, null]);
+
+    act(() => onlineManager.setOnline(true));
+    await within(panel).findByText("Videos");
+    expect(counts(panel)).toEqual(["4", "2", "3"]);
+  });
+
+  it("shows an error with Try again, not hidden or 0 counts, when the read fails", async () => {
+    env.listMyChildren.mockResolvedValue([sam]);
+    env.getChildFootprint.mockRejectedValue(
+      new Error("canceling statement due to statement timeout"),
+    );
+    show();
+    const panel = await childPanel();
+    const alert = await within(panel).findByRole("alert");
+    expect(within(alert).getByText(FOOTPRINT_ERROR)).toBeTruthy();
+    expect(within(alert).getByText(FOOTPRINT_HINT)).toBeTruthy();
+    expect(within(alert).getByRole("button", { name: "Try again" })).toBeTruthy();
+    expect(alert.className).toContain("py-5");
+    expect(screen.queryByText(/canceling statement/)).toBeNull();
+    expect(counts(panel)).toEqual([null, null, null]);
+    expect(activity(panel).textContent).not.toContain("Loading…");
+    // The rest of the child's panel is still there.
+    expect(screen.getByRole("button", DELETE)).toBeTruthy();
+  });
+
+  it("reads again on Try again, saying Loading… meanwhile, then shows the counts", async () => {
+    env.listMyChildren.mockResolvedValue([sam]);
+    let answer: (v: typeof FOOTPRINT) => void = () => {};
+    env.getChildFootprint
+      .mockRejectedValueOnce(new Error("network down"))
+      .mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+    show();
+    const panel = await childPanel();
+    fireEvent.click(await within(panel).findByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(activity(panel).textContent).toBe("Loading…"));
+    expect(within(panel).queryByRole("alert")).toBeNull();
+
+    await act(async () => answer(FOOTPRINT));
+    await within(panel).findByText("Videos");
+    expect(counts(panel)).toEqual(["4", "2", "3"]);
+    expect(env.getChildFootprint).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps the counts on screen, with no alert, when a later refresh fails", async () => {
+    env.listMyChildren.mockResolvedValue([sam]);
+    env.getChildFootprint.mockResolvedValueOnce(FOOTPRINT).mockRejectedValue(new Error("boom"));
+    show();
+    const panel = await childPanel();
+    await within(panel).findByText("Videos");
+    // React Query tells the page on a later task (setTimeout 0).
+    await act(async () => {
+      await qc.refetchQueries({ queryKey: FOOTPRINT_KEY });
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(qc.getQueryState(FOOTPRINT_KEY)?.status).toBe("error");
+    expect(counts(panel)).toEqual(["4", "2", "3"]);
+    expect(within(panel).queryByRole("alert")).toBeNull();
   });
 });

@@ -1,6 +1,12 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
-import { FACILITY_NOT_FOUND_MESSAGE, FEATURED_LIMIT_MESSAGE } from "@/lib/featured-orgs";
+import {
+  FACILITY_NOT_FOUND_MESSAGE,
+  FACILITY_READ_FAILED_MESSAGE,
+  FEATURED_COUNT_FAILED_MESSAGE,
+  FEATURED_LIMIT_MESSAGE,
+} from "@/lib/featured-orgs";
+import { CLAIM_READ_FAILED_MESSAGE } from "@/lib/listing-claims";
 import { errorText, userErrorMessage } from "@/lib/user-error";
 import { useAuth } from "@/hooks/use-auth";
 import type { ListingSubjectType } from "@/lib/listings.functions";
@@ -57,13 +63,22 @@ export function listingErrorMessage(err: unknown): string {
 /** assertModerator / assertSuperadmin refuse a caller without the role (or who lost it) with this bare text. */
 const FORBIDDEN_TEXT = /^Forbidden\.?$/;
 
+/** What reviewClaim and setOrgFeatured throw (errorInsteadOf) when a read fails and they change nothing. */
+const NOTHING_CHANGED: ReadonlySet<string> = new Set([
+  CLAIM_READ_FAILED_MESSAGE,
+  FACILITY_READ_FAILED_MESSAGE,
+  FEATURED_COUNT_FAILED_MESSAGE,
+]);
+
 /**
  * What the staff listings panel (claims queue, unclaimed listings, featured facilities) shows when an action fails.
  * Staff read the same sentences as listingErrorMessage, plus a short code for the two refusals they may need to
- * report: a facility that is gone and a missing moderator role. Never for member screens.
+ * report: a facility that is gone and a missing moderator role. A review or feature that stopped because a read failed
+ * reads as its own words, so staff know nothing changed. Never for member screens.
  */
 export function adminListingErrorMessage(err: unknown): string {
   const text = errorText(err);
+  if (text && NOTHING_CHANGED.has(text)) return text;
   if (text === FACILITY_NOT_FOUND_MESSAGE)
     return `${FACILITY_NOT_FOUND_MESSAGE} (FACILITY_NOT_FOUND)`;
   if (text && FORBIDDEN_TEXT.test(text)) {
