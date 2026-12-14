@@ -2,6 +2,7 @@ import { createServerFn } from "@tanstack/react-start";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import { normalizeReelStyle } from "@/lib/reel-style";
 import { sanitizePostCopy } from "@/lib/reel-post";
+import { FEATURE_ERROR_MESSAGES } from "@/lib/user-error";
 
 /**
  * AI/video processing is opt-out for adults (Settings → Privacy) and
@@ -532,12 +533,23 @@ export const setReelHidden = createServerFn({ method: "POST" })
     return { reelId: input.reelId, hidden: input.hidden === true };
   })
   .handler(async ({ data, context }) => {
-    const { error } = await context.supabase
+    const { assertReelsCanBeShown, REEL_HELD_MESSAGE } =
+      await import("@/lib/reel-visibility.server");
+    if (!data.hidden) await assertReelsCanBeShown(context, [data.reelId]);
+    const update = context.supabase
       .from("highlight_reels")
       .update({ hidden_at: data.hidden ? new Date().toISOString() : null } as any)
       .eq("id", data.reelId)
       .eq("user_id", context.userId);
+    if (data.hidden) {
+      const { error } = await update;
+      if (error) throw new Error(error.message);
+      return { hidden: data.hidden };
+    }
+    const { data: shown, error } = await update.neq("status", "blocked").select("id");
     if (error) throw new Error(error.message);
+    // Not shown again (the safety check may have held it meanwhile): it stays hidden, so this is no success.
+    if (!(shown ?? []).some((r) => r.id === data.reelId)) throw new Error(REEL_HELD_MESSAGE);
     return { hidden: data.hidden };
   });
 
@@ -722,12 +734,27 @@ export const setReelsHidden = createServerFn({ method: "POST" })
     return { reelIds: reelIds.slice(0, 100), hidden: input.hidden === true };
   })
   .handler(async ({ data, context }) => {
-    const { error } = await context.supabase
+    const { assertReelsCanBeShown } = await import("@/lib/reel-visibility.server");
+    if (!data.hidden) {
+      await assertReelsCanBeShown(context, data.reelIds, FEATURE_ERROR_MESSAGES.reelsCantBeShown);
+    }
+    const update = context.supabase
       .from("highlight_reels")
       .update({ hidden_at: data.hidden ? new Date().toISOString() : null } as any)
       .in("id", data.reelIds)
       .eq("user_id", context.userId);
+    if (data.hidden) {
+      const { error } = await update;
+      if (error) throw new Error(error.message);
+      return { updated: data.reelIds.length, hidden: data.hidden };
+    }
+    const { data: shown, error } = await update.neq("status", "blocked").select("id");
     if (error) throw new Error(error.message);
+    // A reel not shown again (the safety check may have held it meanwhile) stays hidden, so this is no success.
+    const shownIds = new Set((shown ?? []).map((r) => r.id));
+    if (data.reelIds.some((id) => !shownIds.has(id))) {
+      throw new Error(FEATURE_ERROR_MESSAGES.reelsCantBeShown);
+    }
     return { updated: data.reelIds.length, hidden: data.hidden };
   });
 
@@ -751,9 +778,12 @@ export const listPublicReels = createServerFn({ method: "GET" })
   .handler(async ({ data }) => {
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
     const { RECAP_COLUMNS } = await import("@/lib/recaps");
-    const { eligibleUserReelIds, optionalSupabaseUserId, quarantinedMediaPaths, signablePath } =
-      await import("@/lib/reel-visibility.server");
-    const { ownedMediaPathOrNull } = await import("@/lib/media-path-guard");
+    const {
+      eligibleUserReelIds,
+      optionalSupabaseUserId,
+      quarantinedMediaPaths,
+      signableReelMedia,
+    } = await import("@/lib/reel-visibility.server");
 
     const viewerId = await optionalSupabaseUserId();
     const ids = await eligibleUserReelIds(supabaseAdmin, {
@@ -789,14 +819,11 @@ export const listPublicReels = createServerFn({ method: "GET" })
     return Promise.all(
       reels.map(async (r) => {
         const owner = (r.user_id as string) ?? data.userId;
-        const primaryPath = signablePath(
-          ownedMediaPathOrNull(owner, r.playback_path ?? r.video_path),
-          quarantined,
-        );
-        const originalPath = r.playback_path
-          ? signablePath(ownedMediaPathOrNull(owner, r.video_path), quarantined)
-          : null;
-        const thumbPath = signablePath(ownedMediaPathOrNull(owner, r.thumbnail_path), quarantined);
+        const {
+          primary: primaryPath,
+          original: originalPath,
+          thumb: thumbPath,
+        } = signableReelMedia({ ...r, user_id: owner }, quarantined);
 
         const [video, original, thumb] = await Promise.all([
           primaryPath

@@ -257,11 +257,11 @@ function ReelsPanel() {
   const mut = useMutation({
     mutationFn: (v: { id: string; restart?: boolean }) =>
       retry({ data: { id: v.id, restart: v.restart } }),
-    onSuccess: (res: any) => {
-      qc.invalidateQueries({ queryKey: ["admin-reels"] });
-      toast.success(res?.resumed ? "Resumed from last step" : "Reel restarted from scratch");
-    },
+    onSuccess: (res: any) =>
+      toast.success(res?.resumed ? "Resumed from last step" : "Reel restarted from scratch"),
     onError: (e: Error) => toast.error(staffErrorMessage(e, "Couldn't restart this reel.")),
+    // Reload after a failure too, so a reel held or removed meanwhile shows as it is now.
+    onSettled: () => qc.invalidateQueries({ queryKey: ["admin-reels"] }),
   });
   const runMut = useMutation({
     mutationFn: () => run({}),

@@ -19,7 +19,12 @@ export type FamilyClipSummary = {
 };
 
 /** The guardian's per-child opt-in for a reel's child. Off on any doubt. */
-async function childAllows(supabase: any, userId: string, reelId: string | undefined, kind: "link" | "team") {
+async function childAllows(
+  supabase: any,
+  userId: string,
+  reelId: string | undefined,
+  kind: "link" | "team",
+) {
   if (!reelId) return true;
   const { data: reel } = await supabase
     .from("highlight_reels")
@@ -30,10 +35,13 @@ async function childAllows(supabase: any, userId: string, reelId: string | undef
   const childId = (reel as { subject_child_id?: string | null } | null)?.subject_child_id;
   if (!childId) return false;
   const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-  const { data } = await supabaseAdmin.rpc("family_child_allows" as never, {
-    _child: childId,
-    _kind: kind,
-  } as never);
+  const { data } = await supabaseAdmin.rpc(
+    "family_child_allows" as never,
+    {
+      _child: childId,
+      _kind: kind,
+    } as never,
+  );
   return data === true;
 }
 
@@ -42,25 +50,40 @@ async function childAllows(supabase: any, userId: string, reelId: string | undef
  * and the chosen team, plus the parent who added it while they are still a verified
  * guardian and the clip is live. Anything else, or any doubt, is 'none'.
  */
-async function clipAccess(admin: any, reelId: string, viewerId: string): Promise<FamilyClipVia | null> {
-  const { data: access } = await admin.rpc("family_post_viewer_access" as never, {
-    _reel_id: reelId,
-    _viewer: viewerId,
-  } as never);
+async function clipAccess(
+  admin: any,
+  reelId: string,
+  viewerId: string,
+): Promise<FamilyClipVia | null> {
+  const { data: access } = await admin.rpc(
+    "family_post_viewer_access" as never,
+    {
+      _reel_id: reelId,
+      _viewer: viewerId,
+    } as never,
+  );
   const via = familyClipVia(access);
   if (via) return via;
   // A 13-15 player's reel a guardian approved for the viewer's team.
-  const { data: teen } = await admin.rpc("teen_reel_viewer_access" as never, {
-    _reel_id: reelId,
-    _viewer: viewerId,
-  } as never);
+  const { data: teen } = await admin.rpc(
+    "teen_reel_viewer_access" as never,
+    {
+      _reel_id: reelId,
+      _viewer: viewerId,
+    } as never,
+  );
   if (teen === "team") return "team";
   const { data: r } = await admin
     .from("highlight_reels")
     .select("user_id,subject_child_id,status,hidden_at")
     .eq("id", reelId)
     .maybeSingle();
-  const row = r as { user_id: string; subject_child_id: string | null; status: string; hidden_at: string | null } | null;
+  const row = r as {
+    user_id: string;
+    subject_child_id: string | null;
+    status: string;
+    hidden_at: string | null;
+  } | null;
   if (!row || row.user_id !== viewerId || !row.subject_child_id) return null;
   if (row.status !== "completed" || row.hidden_at) return null;
   const { data: ok } = await admin.rpc("is_guardian_of", {
@@ -78,7 +101,9 @@ export const getTeamShareEnabled = createServerFn({ method: "GET" })
     try {
       const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
       const { data } = await supabaseAdmin.rpc("family_team_share_enabled" as never);
-      const allowed = data === true && (await childAllows(context.supabase, context.userId, input.reelId, "team"));
+      const allowed =
+        data === true &&
+        (await childAllows(context.supabase, context.userId, input.reelId, "team"));
       return { enabled: allowed };
     } catch {
       return { enabled: false };
@@ -120,8 +145,7 @@ export const listFamilyPostTeams = createServerFn({ method: "GET" })
     }
     return {
       selected: ((reel as { team_share_team_id?: string | null }).team_share_team_id ?? null) as
-        | string
-        | null,
+        string | null,
       teams,
     };
   });
@@ -192,10 +216,9 @@ export const setChildFamilyView = createServerFn({ method: "POST" })
 
     const { error } = await supabaseAdmin
       .from("child_controls")
-      .upsert(
-        { child_user_id: data.childUserId, family_posts_child_view: data.enabled } as never,
-        { onConflict: "child_user_id" },
-      );
+      .upsert({ child_user_id: data.childUserId, family_posts_child_view: data.enabled } as never, {
+        onConflict: "child_user_id",
+      });
     if (error) throw new Error(error.message);
 
     await supabaseAdmin.from("family_audit_log").insert({
@@ -221,8 +244,14 @@ export const getChildFamilySharing = createServerFn({ method: "GET" })
       .select("family_posts_link_sharing,family_posts_team_sharing")
       .eq("child_user_id", data.childUserId)
       .maybeSingle();
-    const r = row as { family_posts_link_sharing?: boolean; family_posts_team_sharing?: boolean } | null;
-    return { links: r?.family_posts_link_sharing === true, team: r?.family_posts_team_sharing === true };
+    const r = row as {
+      family_posts_link_sharing?: boolean;
+      family_posts_team_sharing?: boolean;
+    } | null;
+    return {
+      links: r?.family_posts_link_sharing === true,
+      team: r?.family_posts_team_sharing === true,
+    };
   });
 
 /**
@@ -335,10 +364,8 @@ export const getFamilyClip = createServerFn({ method: "GET" })
   .handler(async ({ data, context }): Promise<FamilyClip> => {
     try {
       const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-      const { quarantinedMediaPaths, signablePath } = await import(
-        "@/lib/reel-visibility.server"
-      );
-      const { ownedMediaPathOrNull } = await import("@/lib/media-path-guard");
+      const { quarantinedMediaPaths, signableReelMedia } =
+        await import("@/lib/reel-visibility.server");
 
       const via = await clipAccess(supabaseAdmin, data.reelId, context.userId);
       if (!via) return { found: false };
@@ -350,21 +377,13 @@ export const getFamilyClip = createServerFn({ method: "GET" })
         .maybeSingle();
       if (!r) return { found: false };
       const row = r as any;
-      const owner = row.user_id as string;
 
       const quarantined = await quarantinedMediaPaths(supabaseAdmin, [
         row.playback_path,
         row.video_path,
         row.thumbnail_path,
       ]);
-      const primary = signablePath(
-        ownedMediaPathOrNull(owner, row.playback_path ?? row.video_path),
-        quarantined,
-      );
-      const original = row.playback_path
-        ? signablePath(ownedMediaPathOrNull(owner, row.video_path), quarantined)
-        : null;
-      const thumb = signablePath(ownedMediaPathOrNull(owner, row.thumbnail_path), quarantined);
+      const { primary, original, thumb } = signableReelMedia(row, quarantined);
       if (!primary) return { found: false };
 
       const sign = async (p: string | null) =>

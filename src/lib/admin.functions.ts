@@ -1,7 +1,11 @@
 import { createServerFn } from "@tanstack/react-start";
 import { getRequest } from "@tanstack/react-start/server";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
+import type { SupabaseClient } from "@supabase/supabase-js";
+import type { Database } from "@/integrations/supabase/types";
+import { FEATURE_ERROR_MESSAGES, USER_ERROR_MESSAGES } from "@/lib/user-error";
 import { z } from "zod";
+import { errorInsteadOf } from "@/lib/error-report";
 
 async function assertAdmin(ctx: { supabase: any; userId: string }) {
   const { data, error } = await ctx.supabase.rpc("has_role", {
@@ -181,6 +185,31 @@ export const adminListReels = createServerFn({ method: "GET" })
     return { reels: data ?? [] };
   });
 
+/** Shown when an admin asks to re-run a reel held by the safety check. */
+export const REEL_RETRY_HELD_MESSAGE = FEATURE_ERROR_MESSAGES.reelRetryHeld;
+/** Shown when an admin asks to change the status of a reel held by the safety check. */
+export const REEL_CHANGE_HELD_MESSAGE = FEATURE_ERROR_MESSAGES.reelChangeHeld;
+
+/**
+ * Why an admin's update of one reel changed no row, read again because the update's filters don't say: the reel is
+ * held for review (`held`), it is gone, or neither (`failed`, as is a read that fails).
+ */
+async function reelNotUpdatedError(
+  admin: SupabaseClient<Database>,
+  id: string,
+  held: string,
+  failed: string,
+): Promise<Error> {
+  const { data: now, error } = await admin
+    .from("highlight_reels")
+    .select("status")
+    .eq("id", id)
+    .maybeSingle();
+  if (error) return errorInsteadOf(error, failed);
+  if (!now) return new Error(USER_ERROR_MESSAGES.NOT_FOUND);
+  return new Error(now.status === "blocked" ? held : failed);
+}
+
 export const adminRetryReel = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
   .inputValidator((d: { id: string; restart?: boolean }) =>
@@ -189,6 +218,19 @@ export const adminRetryReel = createServerFn({ method: "POST" })
   .handler(async ({ context, data }) => {
     await assertAdmin(context);
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    // A reel held for child safety is never re-run. Fails closed: an unchecked reel is refused.
+    const { data: reel, error: readError } = await supabaseAdmin
+      .from("highlight_reels")
+      .select("status,video_path")
+      .eq("id", data.id)
+      .maybeSingle();
+    if (readError) throw new Error("Couldn't load this reel. Please try again.");
+    if (reel) {
+      if (reel.status === "blocked") throw new Error(REEL_RETRY_HELD_MESSAGE);
+      const { quarantinedMediaPaths } = await import("@/lib/reel-visibility.server");
+      const held = await quarantinedMediaPaths(supabaseAdmin, [reel.video_path]);
+      if (held.size > 0) throw new Error(REEL_RETRY_HELD_MESSAGE);
+    }
     // Default: resume from the last successful step (keep processing_step + step_progress).
     // restart=true: full pipeline restart (clear progress).
     const patch: Record<string, any> = {
@@ -203,10 +245,23 @@ export const adminRetryReel = createServerFn({ method: "POST" })
       patch.step_progress = {};
       patch.last_step_at = null;
     }
-    await supabaseAdmin
+    const RETRY_FAILED = "Couldn't restart this reel. Please try again.";
+    const { data: queued, error } = await supabaseAdmin
       .from("highlight_reels")
       .update(patch as any)
-      .eq("id", data.id);
+      .eq("id", data.id)
+      .neq("status", "blocked")
+      .select("id");
+    if (error) throw errorInsteadOf(error, RETRY_FAILED);
+    // Not queued: held for review meanwhile, or gone. Either way this is no success.
+    if (!queued?.length) {
+      throw await reelNotUpdatedError(
+        supabaseAdmin,
+        data.id,
+        REEL_RETRY_HELD_MESSAGE,
+        RETRY_FAILED,
+      );
+    }
     return { ok: true, resumed: !data.restart };
   });
 
@@ -218,14 +273,27 @@ export const adminMarkReelFailed = createServerFn({ method: "POST" })
   .handler(async ({ context, data }) => {
     await assertAdmin(context);
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-    await supabaseAdmin
+    const MARK_FAILED_FAILED = "Couldn't mark this reel as failed. Please try again.";
+    // A reel held for review keeps its status: marking it failed would drop the hold.
+    const { data: marked, error } = await supabaseAdmin
       .from("highlight_reels")
       .update({
         status: "failed",
         error_message: data.message,
         failed_at: new Date().toISOString(),
       })
-      .eq("id", data.id);
+      .eq("id", data.id)
+      .neq("status", "blocked")
+      .select("id");
+    if (error) throw errorInsteadOf(error, MARK_FAILED_FAILED);
+    if (!marked?.length) {
+      throw await reelNotUpdatedError(
+        supabaseAdmin,
+        data.id,
+        REEL_CHANGE_HELD_MESSAGE,
+        MARK_FAILED_FAILED,
+      );
+    }
     return { ok: true };
   });
 

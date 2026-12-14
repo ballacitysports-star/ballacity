@@ -77,6 +77,7 @@ import { createPortalSession } from "@/utils/payments.functions";
 import { freeTierFor } from "@/lib/catalog";
 import type { AdvancedAnalytics } from "@/lib/reel-analytics";
 import {
+  profileToggleOffered,
   recapAttempt,
   recapProgress,
   recapStepLabel,
@@ -489,7 +490,8 @@ function ReelCard({
               </button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="start">
-              {!isDraft && !reel.subject_child_id && (
+              {/* A hidden reel held by the safety check stays off the profile: no Show for it. */}
+              {profileToggleOffered(reel, { draft: isDraft }) && (
                 <DropdownMenuItem onSelect={() => void toggleHidden()}>
                   {reel.hidden_at ? <Eye className="h-4 w-4" /> : <EyeOff className="h-4 w-4" />}
                   {reel.hidden_at ? "Show on profile" : "Hide from profile"}
