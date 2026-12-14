@@ -113,11 +113,12 @@ function FamilyPostLink({ child }: { child: GuardianChild }) {
   const getShareFn = useServerFn(getChildFamilySharing);
   const setShareFn = useServerFn(setChildFamilySharing);
   const enabled = data?.enabled === true && child.cohort === "child_under_13";
-  const { data: sharing } = useQuery({
+  const sharingQuery = useQuery({
     queryKey: ["child-family-sharing", child.childUserId],
     queryFn: () => getShareFn({ data: { childUserId: child.childUserId } }),
     enabled,
   });
+  const sharing = sharingQuery.data;
   const shareRows = [
     {
       kind: "link" as const,
@@ -132,12 +133,47 @@ function FamilyPostLink({ child }: { child: GuardianChild }) {
       hint: "You can let one team that includes them watch a clip. Never anyone under 13.",
     },
   ];
-  const { data: view } = useQuery({
+  const viewQuery = useQuery({
     queryKey: ["child-family-view", child.childUserId],
     queryFn: () => getViewFn({ data: { childUserId: child.childUserId } }),
     enabled,
   });
+  const view = viewQuery.data;
   if (!enabled) return null;
+  // The switches show only what the database answered: never off (or on) while it is unknown.
+  const settingsFailed =
+    (!sharing && sharingQuery.isError && !sharingQuery.isFetching) ||
+    (!view && viewQuery.isError && !viewQuery.isFetching);
+  // setChildFamilySharing saves OFF before it stops what was shared, and says so in these words when the stop fails.
+  const offUnfinished =
+    "Sharing is off, but some shared items couldn't be stopped. Please try again.";
+  const rereadSharing = async () => {
+    await qc.invalidateQueries({ queryKey: ["child-family-sharing", child.childUserId] });
+    await qc.invalidateQueries({ queryKey: ["family-share-enabled"] });
+    await qc.invalidateQueries({ queryKey: ["family-team-share-enabled"] });
+  };
+  const saveShare = async (kind: "link" | "team", v: boolean) => {
+    try {
+      await setShareFn({ data: { childUserId: child.childUserId, kind, enabled: v } });
+      await rereadSharing();
+      toast.success(
+        v ? "Turned on" : "Turned off, and anything already shared this way has been stopped",
+      );
+    } catch (e) {
+      if (!v && errorText(e) === offUnfinished) {
+        // Try again sends OFF again: turning the switch on to retry would share the items again.
+        // Stays until dismissed: once it fades, the only other retry is ON then OFF.
+        toast.error(offUnfinished, {
+          duration: Infinity,
+          action: { label: "Try again", onClick: () => void saveShare(kind, false) },
+        });
+      } else {
+        toast.error(parentErrorMessage(e, "Couldn't save this setting. Please try again."));
+      }
+      // A failure can follow a saved OFF: re-read, so the switch shows what is stored.
+      await rereadSharing();
+    }
+  };
   return (
     <div className="rounded-xl border border-border p-3">
       <div className="text-sm font-semibold">Add a clip of {child.displayName}</div>
@@ -152,63 +188,67 @@ function FamilyPostLink({ child }: { child: GuardianChild }) {
           Turn on &ldquo;AI video analysis&rdquo; below first. Every clip is analysed by AI.
         </p>
       )}
-      <div className="mt-3 flex items-center justify-between gap-3 border-t border-border pt-3">
-        <div className="min-w-0">
-          <div className="text-xs font-semibold">{child.displayName} can watch these clips</div>
-          <p className="text-[11px] text-muted-foreground">
-            Read-only, on their own account. They can&apos;t edit, delete or share them.
-          </p>
-        </div>
-        <Switch
-          checked={view?.enabled ?? true}
-          onCheckedChange={async (v) => {
-            try {
-              await setViewFn({ data: { childUserId: child.childUserId, enabled: v } });
-              await qc.invalidateQueries({ queryKey: ["child-family-view", child.childUserId] });
-              toast.success("Setting saved");
-            } catch (e) {
-              toast.error(parentErrorMessage(e, "Couldn't save this setting. Please try again."));
-            }
-          }}
-          aria-label={`${child.displayName} can watch family clips`}
-        />
-      </div>
-      {shareRows.map((row) => (
-        <div
-          key={row.kind}
-          className="mt-3 flex items-center justify-between gap-3 border-t border-border pt-3"
-        >
-          <div className="min-w-0">
-            <div className="text-xs font-semibold">{row.label}</div>
-            <p className="text-[11px] text-muted-foreground">
-              {row.hint} Off until you turn it on.
-            </p>
-          </div>
-          <Switch
-            checked={row.checked}
-            onCheckedChange={async (v) => {
-              try {
-                await setShareFn({
-                  data: { childUserId: child.childUserId, kind: row.kind, enabled: v },
-                });
-                await qc.invalidateQueries({
-                  queryKey: ["child-family-sharing", child.childUserId],
-                });
-                await qc.invalidateQueries({ queryKey: ["family-share-enabled"] });
-                await qc.invalidateQueries({ queryKey: ["family-team-share-enabled"] });
-                toast.success(
-                  v
-                    ? "Turned on"
-                    : "Turned off, and anything already shared this way has been stopped",
-                );
-              } catch (e) {
-                toast.error(parentErrorMessage(e, "Couldn't save this setting. Please try again."));
-              }
+      {!sharing || !view ? (
+        settingsFailed ? (
+          <ErrorState
+            className="mt-3 rounded-lg px-4 py-5"
+            title="Couldn't load these sharing settings."
+            description="It's usually temporary — try again in a moment."
+            onRetry={() => {
+              if (!sharing) void sharingQuery.refetch();
+              if (!view) void viewQuery.refetch();
             }}
-            aria-label={`${row.label} for ${child.displayName}`}
           />
-        </div>
-      ))}
+        ) : (
+          <p className="mt-3 border-t border-border pt-3 text-xs text-muted-foreground">Loading…</p>
+        )
+      ) : (
+        <>
+          <div className="mt-3 flex items-center justify-between gap-3 border-t border-border pt-3">
+            <div className="min-w-0">
+              <div className="text-xs font-semibold">{child.displayName} can watch these clips</div>
+              <p className="text-[11px] text-muted-foreground">
+                Read-only, on their own account. They can&apos;t edit, delete or share them.
+              </p>
+            </div>
+            <Switch
+              checked={view.enabled}
+              onCheckedChange={async (v) => {
+                try {
+                  await setViewFn({ data: { childUserId: child.childUserId, enabled: v } });
+                  await qc.invalidateQueries({
+                    queryKey: ["child-family-view", child.childUserId],
+                  });
+                  toast.success("Setting saved");
+                } catch (e) {
+                  toast.error(
+                    parentErrorMessage(e, "Couldn't save this setting. Please try again."),
+                  );
+                }
+              }}
+              aria-label={`${child.displayName} can watch family clips`}
+            />
+          </div>
+          {shareRows.map((row) => (
+            <div
+              key={row.kind}
+              className="mt-3 flex items-center justify-between gap-3 border-t border-border pt-3"
+            >
+              <div className="min-w-0">
+                <div className="text-xs font-semibold">{row.label}</div>
+                <p className="text-[11px] text-muted-foreground">
+                  {row.hint} Off until you turn it on.
+                </p>
+              </div>
+              <Switch
+                checked={row.checked}
+                onCheckedChange={(v) => saveShare(row.kind, v)}
+                aria-label={`${row.label} for ${child.displayName}`}
+              />
+            </div>
+          ))}
+        </>
+      )}
     </div>
   );
 }
@@ -222,34 +262,54 @@ function PublicXpToggle({ child }: { child: GuardianChild }) {
   const qc = useQueryClient();
   const getFn = useServerFn(getChildPublicXp);
   const setFn = useServerFn(setChildPublicXp);
-  const { data } = useQuery({
+  const query = useQuery({
     queryKey: ["child-public-xp", child.childUserId],
     queryFn: () => getFn({ data: { childUserId: child.childUserId } }),
   });
+  const data = query.data;
   return (
-    <div className="flex items-center justify-between gap-3 rounded-xl border border-border p-3">
-      <div className="min-w-0">
-        <div className="text-sm font-semibold">
-          Show {child.displayName}&apos;s level and XP publicly
+    <div className="rounded-xl border border-border p-3">
+      <div className="flex items-center justify-between gap-3">
+        <div className="min-w-0">
+          <div className="text-sm font-semibold">
+            Show {child.displayName}&apos;s level and XP publicly
+          </div>
+          <p className="mt-1 text-xs text-muted-foreground">
+            Their level, XP bar and milestone badges appear on their Player Card. Never game dates,
+            locations, streaks or attendance. Off until you turn it on.
+          </p>
         </div>
-        <p className="mt-1 text-xs text-muted-foreground">
-          Their level, XP bar and milestone badges appear on their Player Card. Never game dates,
-          locations, streaks or attendance. Off until you turn it on.
-        </p>
+        {/* The switch shows only what the database answered: never off while it is unknown. */}
+        {!data ? (
+          query.isError && !query.isFetching ? null : (
+            <span className="shrink-0 text-xs text-muted-foreground">Loading…</span>
+          )
+        ) : (
+          <Switch
+            checked={data.enabled}
+            onCheckedChange={async (v) => {
+              try {
+                await setFn({ data: { childUserId: child.childUserId, enabled: v } });
+                await qc.invalidateQueries({ queryKey: ["child-public-xp", child.childUserId] });
+                toast.success(
+                  v ? "Level and XP are now public" : "Level and XP are no longer public",
+                );
+              } catch (e) {
+                toast.error(parentErrorMessage(e, "Couldn't save this setting. Please try again."));
+              }
+            }}
+            aria-label={`Show ${child.displayName}'s level and XP publicly`}
+          />
+        )}
       </div>
-      <Switch
-        checked={data?.enabled === true}
-        onCheckedChange={async (v) => {
-          try {
-            await setFn({ data: { childUserId: child.childUserId, enabled: v } });
-            await qc.invalidateQueries({ queryKey: ["child-public-xp", child.childUserId] });
-            toast.success(v ? "Level and XP are now public" : "Level and XP are no longer public");
-          } catch (e) {
-            toast.error(parentErrorMessage(e, "Couldn't save this setting. Please try again."));
-          }
-        }}
-        aria-label={`Show ${child.displayName}'s level and XP publicly`}
-      />
+      {!data && query.isError && !query.isFetching ? (
+        <ErrorState
+          className="mt-3 rounded-lg px-4 py-5"
+          title="Couldn't load this setting."
+          description="It's usually temporary — try again in a moment."
+          onRetry={() => void query.refetch()}
+        />
+      ) : null}
     </div>
   );
 }

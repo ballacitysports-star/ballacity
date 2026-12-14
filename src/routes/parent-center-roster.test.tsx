@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { onlineManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { DEFAULT_CHILD_CONTROLS } from "@/lib/child-policy";
 import type { GuardianChild } from "@/lib/child-safety.functions";
@@ -276,6 +276,17 @@ describe("Parent Center: the child's activity counts", () => {
     );
   }
 
+  /**
+   * The activity block: the element right after the Teams and Upcoming games summary. Other cards in the panel (the
+   * public XP switch) say "Loading…" too, so the Loading checks compare this block's whole text.
+   */
+  function activity(panel: HTMLElement) {
+    const summary = within(panel)
+      .getByText(/Upcoming games/)
+      .closest(".rounded-xl");
+    return summary?.nextElementSibling as HTMLElement;
+  }
+
   it("shows the counts once the read answers, with 0 only for an answer of 0", async () => {
     env.listMyChildren.mockResolvedValue([sam]);
     env.getChildFootprint.mockResolvedValue({ ...FOOTPRINT, games: 0 });
@@ -285,7 +296,7 @@ describe("Parent Center: the child's activity counts", () => {
     expect(counts(panel)).toEqual(["4", "0", "3"]);
     expect(env.getChildFootprint).toHaveBeenCalledWith({ data: { childUserId: "c1" } });
     expect(within(panel).queryByRole("alert")).toBeNull();
-    expect(within(panel).queryByText("Loading…")).toBeNull();
+    expect(activity(panel).textContent).not.toContain("Loading…");
   });
 
   it("says Loading…, not counts of 0, until the read answers", async () => {
@@ -293,7 +304,7 @@ describe("Parent Center: the child's activity counts", () => {
     env.getChildFootprint.mockReturnValue(new Promise(() => {}));
     show();
     const panel = await childPanel();
-    expect(within(panel).getByText("Loading…")).toBeTruthy();
+    expect(activity(panel).textContent).toBe("Loading…");
     expect(counts(panel)).toEqual([null, null, null]);
     expect(within(panel).queryByRole("alert")).toBeNull();
   });
@@ -303,7 +314,7 @@ describe("Parent Center: the child's activity counts", () => {
     env.listMyChildren.mockResolvedValue([sam]);
     show((client) => client.setQueryData(["guardian-children", "g1"], [sam]));
     const panel = await childPanel();
-    expect(within(panel).getByText("Loading…")).toBeTruthy();
+    expect(activity(panel).textContent).toBe("Loading…");
     expect(qc.getQueryState(FOOTPRINT_KEY)?.fetchStatus).toBe("paused");
     expect(env.getChildFootprint).not.toHaveBeenCalled();
     expect(counts(panel)).toEqual([null, null, null]);
@@ -327,7 +338,7 @@ describe("Parent Center: the child's activity counts", () => {
     expect(alert.className).toContain("py-5");
     expect(screen.queryByText(/canceling statement/)).toBeNull();
     expect(counts(panel)).toEqual([null, null, null]);
-    expect(within(panel).queryByText("Loading…")).toBeNull();
+    expect(activity(panel).textContent).not.toContain("Loading…");
     // The rest of the child's panel is still there.
     expect(screen.getByRole("button", DELETE)).toBeTruthy();
   });
@@ -341,7 +352,7 @@ describe("Parent Center: the child's activity counts", () => {
     show();
     const panel = await childPanel();
     fireEvent.click(await within(panel).findByRole("button", { name: "Try again" }));
-    expect(await within(panel).findByText("Loading…")).toBeTruthy();
+    await waitFor(() => expect(activity(panel).textContent).toBe("Loading…"));
     expect(within(panel).queryByRole("alert")).toBeNull();
 
     await act(async () => answer(FOOTPRINT));
