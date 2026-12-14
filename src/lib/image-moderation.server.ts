@@ -16,7 +16,7 @@ const REFERENCES: Array<{ table: string; columns: string[]; jsonColumns?: string
   { table: "team_posts", columns: ["image_url"] },
 ];
 
-/** Clear every DB reference pointing at `bucket/path`. Returns rows touched. */
+/** Clear every DB reference pointing at `bucket/path`. Returns rows touched: a failed update is not counted. */
 export async function clearImageReferences(admin: any, bucket: string, path: string) {
   const marker = `${bucket}/${path}`;
   let touched = 0;
@@ -25,14 +25,14 @@ export async function clearImageReferences(admin: any, bucket: string, path: str
     for (const col of ref.columns) {
       const { data: hits } = await admin.from(ref.table).select("id").like(col, `%${marker}%`);
       if (hits?.length) {
-        await admin
+        const { error } = await admin
           .from(ref.table)
           .update({ [col]: null })
           .in(
             "id",
             hits.map((h: any) => h.id),
           );
-        touched += hits.length;
+        if (!error) touched += hits.length;
       }
     }
     for (const col of ref.jsonColumns ?? []) {
@@ -47,11 +47,11 @@ export async function clearImageReferences(admin: any, bucket: string, path: str
               : typeof item?.url === "string" && item.url.includes(marker)),
         );
         if (next.length !== arr.length) {
-          await admin
+          const { error } = await admin
             .from(ref.table)
             .update({ [col]: next })
             .eq("id", (row as any).id);
-          touched += 1;
+          if (!error) touched += 1;
         }
       }
     }

@@ -1,5 +1,6 @@
 import { createServerFn } from "@tanstack/react-start";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
+import { errorInsteadOf } from "@/lib/error-report";
 
 /**
  * User-facing controls over AI analyses of their own videos: view them, delete
@@ -79,10 +80,13 @@ export const listMyAiAnalyses = createServerFn({ method: "GET" })
     }));
   });
 
+const DELETE_ANALYSIS_FAILED = "Couldn't delete these AI results. Please try again.";
+
 /**
  * Deletes the AI analysis for one of the caller's clips while keeping the video.
  * Also removes the derived material the analysis was made from (sampled frames
- * and the extracted audio) so nothing analyzable is left behind.
+ * and the extracted audio) so nothing analyzable is left behind. If those files
+ * can't be removed nothing is cleared, so a retry still finds them.
  */
 export const deleteMyAiAnalysis = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
@@ -97,7 +101,7 @@ export const deleteMyAiAnalysis = createServerFn({ method: "POST" })
       .eq("id", data.reelId)
       .eq("user_id", context.userId)
       .maybeSingle();
-    if (error) throw new Error(error.message);
+    if (error) throw errorInsteadOf(error, DELETE_ANALYSIS_FAILED);
     if (!reel) throw new Error("Clip not found");
     if ((reel as any).status === "processing") {
       throw new Error("This clip is still being analyzed — try again once it finishes.");
@@ -109,7 +113,11 @@ export const deleteMyAiAnalysis = createServerFn({ method: "POST" })
       ...((((reel as any).frame_paths as string[] | null) ?? []) as string[]),
     ].filter((p): p is string => typeof p === "string" && p.length > 0);
     if (derived.length > 0) {
-      await supabaseAdmin.storage.from("highlight-videos").remove(derived);
+      // A file already gone is not an error, so a retry after a failure is safe.
+      const { error: removeError } = await supabaseAdmin.storage
+        .from("highlight-videos")
+        .remove(derived);
+      if (removeError) throw errorInsteadOf(removeError, DELETE_ANALYSIS_FAILED);
     }
 
     const { error: updError } = await supabaseAdmin
@@ -139,6 +147,6 @@ export const deleteMyAiAnalysis = createServerFn({ method: "POST" })
       } as never)
       .eq("id", data.reelId)
       .eq("user_id", context.userId);
-    if (updError) throw new Error(updError.message);
+    if (updError) throw errorInsteadOf(updError, DELETE_ANALYSIS_FAILED);
     return { deleted: true };
   });

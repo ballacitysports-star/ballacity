@@ -2,7 +2,8 @@
  * The reads behind the staff listings panel (claims queue, unclaimed listings, featured gyms). A failed database read
  * is not an empty queue, a "Deleted listing", a "Someone" or a count of 0: it throws words, never the database's text,
  * with the failure behind them for the error reporter. setOrgFeatured refuses to feature, and writes nothing, when it
- * cannot count the featured facilities, so the cap is never skipped. These run the real server functions with the
+ * cannot count the featured facilities, so the cap is never skipped. reviewClaim stops before any rpc or audit entry
+ * when it cannot read the claim, so no entry names a blank target. These run the real server functions with the
  * database faked, as staff-access-checks.test.ts does. A server function is its handler here.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -40,6 +41,11 @@ type Resolve = (table: string, calls: Call[]) => Answer;
 
 const assertModerator = vi.fn(async (_ctx: unknown) => {});
 const writeAudit = vi.fn(async (..._args: unknown[]) => {});
+/** The moderator's own client's rpc (reviewClaim's approve, deny and request-info). */
+const rpc = vi.fn(async (_name: string, _args: Record<string, unknown>) => ({
+  data: null as unknown,
+  error: null as unknown,
+}));
 let resolve: Resolve = () => ({ data: [], error: null });
 let built: { table: string; calls: Call[] }[] = [];
 
@@ -86,6 +92,7 @@ import {
   listFeaturableOrgs,
   listPendingClaims,
   listUnclaimedListings,
+  reviewClaim,
   setOrgFeatured,
 } from "./listings.functions";
 import { failureBehind } from "./error-report";
@@ -93,7 +100,13 @@ import { FEATURED_LIMIT_MESSAGE } from "./featured-orgs";
 
 type Run = (arg: { data: unknown; context: unknown }) => Promise<unknown>;
 const call = (fn: unknown, data?: unknown) =>
-  (fn as Run)({ data, context: { userId: USER, supabase: {} } });
+  (fn as Run)({
+    data,
+    context: {
+      userId: USER,
+      supabase: { rpc: (name: string, args: Record<string, unknown>) => rpc(name, args) },
+    },
+  });
 
 /** The database's own text, which must never reach the browser. */
 const RAW = {
@@ -106,6 +119,8 @@ const UNCLAIMED_WORDS = "Couldn't load unclaimed listings. Please try again.";
 const GYMS_WORDS = "Couldn't load gyms. Please try again.";
 const COUNT_WORDS =
   "Couldn't check how many facilities are featured, so nothing was changed. Please try again.";
+const FACILITY_WORDS = "Couldn't load the facility. Nothing was changed. Please try again.";
+const CLAIM_WORDS = "Couldn't load the claim. Nothing was changed. Please try again.";
 
 /** Runs `p`, expecting it to throw `words` with `behind` (RAW by default) behind it and none of RAW's text. */
 async function expectWords(p: Promise<unknown>, words: string, behind: unknown = RAW) {
@@ -128,6 +143,8 @@ const wrote = () => built.some((b) => has(b.calls, "update"));
 beforeEach(() => {
   assertModerator.mockClear();
   writeAudit.mockClear();
+  rpc.mockReset();
+  rpc.mockResolvedValue({ data: null, error: null });
   built = [];
   resolve = () => ({ data: [], error: null });
 });
@@ -329,6 +346,21 @@ describe("setOrgFeatured", () => {
       throw new Error("unexpected query");
     };
 
+  it.each([true, false])(
+    "changes nothing, and counts nothing, when the facility read fails (featured: %s)",
+    async (featured) => {
+      resolve = (_table, calls) => {
+        if (has(calls, "maybeSingle")) return { data: null, error: RAW };
+        throw new Error("unexpected query");
+      };
+      await expectWords(call(setOrgFeatured, { orgId: ORG, featured }), FACILITY_WORDS);
+      expect(built.some((b) => isCount(b.calls))).toBe(false);
+      expect(wrote()).toBe(false);
+      expect(writeAudit).not.toHaveBeenCalled();
+      expect(assertModerator).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it("refuses to feature, and writes nothing, when the featured count fails", async () => {
     resolve = db(null, { count: null, error: RAW });
     await expectWords(call(setOrgFeatured, { orgId: ORG, featured: true }), COUNT_WORDS);
@@ -376,4 +408,108 @@ describe("setOrgFeatured", () => {
     expect(built.some((b) => isCount(b.calls))).toBe(false);
     expect(wrote()).toBe(true);
   });
+});
+
+describe("reviewClaim", () => {
+  const CLAIM = "66666666-6666-4666-8666-666666666666";
+  /** The claim snapshot (a maybeSingle on listing_claims) answers `snapshot`; nothing else is read. */
+  const snapshotDb =
+    (snapshot: Answer): Resolve =>
+    (table, calls) => {
+      if (table === "listing_claims" && has(calls, "maybeSingle")) return snapshot;
+      throw new Error(`unexpected query on ${table}`);
+    };
+  const claimOf = (subjectType: "team" | "gym", subjectId: string) => ({
+    data: { subject_type: subjectType, subject_id: subjectId, user_id: "u1" },
+    error: null,
+  });
+
+  it.each([
+    { action: "approve" },
+    { action: "deny", reason: "Not the coach" },
+    { action: "request_info", reason: "Which club do you coach?" },
+  ])(
+    "stops with words, before any rpc or audit entry, when the claim read fails ($action)",
+    async (input) => {
+      resolve = snapshotDb({ data: null, error: RAW });
+      await expectWords(call(reviewClaim, { claimId: CLAIM, ...input }), CLAIM_WORDS);
+      expect(rpc).not.toHaveBeenCalled();
+      expect(writeAudit).not.toHaveBeenCalled();
+      expect(assertModerator).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("approves, and audits the claimed team with its claimant as the owner", async () => {
+    resolve = snapshotDb(claimOf("team", "t1"));
+    await expect(call(reviewClaim, { claimId: CLAIM, action: "approve" })).resolves.toEqual({
+      ok: true,
+    });
+    expect(rpc).toHaveBeenCalledWith("approve_listing_claim", { _claim: CLAIM });
+    expect(writeAudit).toHaveBeenCalledTimes(1);
+    expect(writeAudit).toHaveBeenCalledWith(admin, USER, {
+      action: "listing.claim_approve",
+      targetType: "team",
+      targetId: "t1",
+      reason: null,
+      before: { ownerId: null },
+      after: { ownerId: "u1", claimId: CLAIM },
+    });
+  });
+
+  it("denies, and audits the claimed gym", async () => {
+    resolve = snapshotDb(claimOf("gym", "g1"));
+    await expect(
+      call(reviewClaim, { claimId: CLAIM, action: "deny", reason: "Not the coach" }),
+    ).resolves.toEqual({ ok: true });
+    expect(rpc).toHaveBeenCalledWith("deny_listing_claim", {
+      _claim: CLAIM,
+      _reason: "Not the coach",
+    });
+    expect(writeAudit).toHaveBeenCalledTimes(1);
+    expect(writeAudit).toHaveBeenCalledWith(admin, USER, {
+      action: "listing.claim_deny",
+      targetType: "org",
+      targetId: "g1",
+      reason: "Not the coach",
+      before: { ownerId: null },
+      after: { ownerId: null, claimId: CLAIM },
+    });
+  });
+
+  it("asks the claimant for more information, and audits the claimed team", async () => {
+    resolve = snapshotDb(claimOf("team", "t1"));
+    await expect(
+      call(reviewClaim, { claimId: CLAIM, action: "request_info", reason: "Which club?" }),
+    ).resolves.toEqual({ ok: true });
+    expect(rpc).toHaveBeenCalledWith("request_listing_claim_info", {
+      _claim: CLAIM,
+      _note: "Which club?",
+    });
+    expect(writeAudit).toHaveBeenCalledTimes(1);
+    expect(writeAudit).toHaveBeenCalledWith(admin, USER, {
+      action: "listing.claim_request_info",
+      targetType: "team",
+      targetId: "t1",
+      reason: "Which club?",
+      after: { claimId: CLAIM, status: "needs_info" },
+    });
+  });
+
+  it.each([
+    { action: "approve", fn: "approve_listing_claim" },
+    { action: "deny", reason: "Not the coach", fn: "deny_listing_claim" },
+    { action: "request_info", reason: "Which club?", fn: "request_listing_claim_info" },
+  ])(
+    "leaves a claim the read did not find to the rpc, which refuses it, and audits nothing ($action)",
+    async ({ fn, ...input }) => {
+      resolve = snapshotDb({ data: null, error: null });
+      rpc.mockResolvedValueOnce({ data: null, error: { message: "CLAIM_NOT_FOUND" } });
+      await expect(call(reviewClaim, { claimId: CLAIM, ...input })).rejects.toThrow(
+        "CLAIM_NOT_FOUND",
+      );
+      expect(rpc).toHaveBeenCalledTimes(1);
+      expect(rpc.mock.calls[0][0]).toBe(fn);
+      expect(writeAudit).not.toHaveBeenCalled();
+    },
+  );
 });

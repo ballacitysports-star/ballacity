@@ -7,7 +7,12 @@ import { pageHead } from "@/lib/seo";
 import { supabase } from "@/integrations/supabase/client";
 import { superadminCheck } from "@/lib/superadmin.functions";
 import { AccessCheckFailed } from "@/components/staff/AccessCheckFailed";
-import { answerForAccount, retryFirstCheckOnly } from "@/lib/access-check-answer";
+import {
+  answerForAccount,
+  FIRST_CHECK_RETRIES,
+  firstCheckRetryDelay,
+  retryFirstCheckOnly,
+} from "@/lib/access-check-answer";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -76,8 +81,12 @@ function SuperadminPage() {
     queryFn: () => answerForAccount(sessionUserId, check({})),
     enabled: authReady && hasSession,
     // Two retries for the first check; a failed re-check is not retried (see retryFirstCheckOnly).
-    retry: retryFirstCheckOnly(queryClient, ["superadmin-check", sessionUserId], 2),
-    retryDelay: (n) => 800 * (n + 1),
+    retry: retryFirstCheckOnly(
+      queryClient,
+      ["superadmin-check", sessionUserId],
+      FIRST_CHECK_RETRIES,
+    ),
+    retryDelay: firstCheckRetryDelay,
   });
 
   useEffect(() => {

@@ -31,6 +31,7 @@ import {
 import { isMissingFunctionError } from "@/lib/managed-profile-names";
 import { parseScheduledJobs, type ScheduledJobsResult } from "@/lib/scheduled-jobs";
 import { broadcastFailedPartway } from "@/lib/announcement-broadcast";
+import { errorInsteadOf } from "@/lib/error-report";
 
 export const superadminCheck = createServerFn({ method: "GET" })
   .middleware([requireSupabaseAuth])
@@ -347,12 +348,22 @@ export const superadminSetRole = createServerFn({ method: "POST" })
       throw new Error("You cannot remove your own superadmin role.");
     }
     const admin = await getAdmin();
-    if (data.grant) {
-      await admin
-        .from("user_roles")
-        .upsert({ user_id: data.userId, role: data.role }, { onConflict: "user_id,role" });
-    } else {
-      await admin.from("user_roles").delete().eq("user_id", data.userId).eq("role", data.role);
+    const { data: rows, error } = data.grant
+      ? await admin
+          .from("user_roles")
+          .upsert({ user_id: data.userId, role: data.role }, { onConflict: "user_id,role" })
+      : await admin
+          .from("user_roles")
+          .delete()
+          .eq("user_id", data.userId)
+          .eq("role", data.role)
+          // The removed rows, so a revoke that matched none can be told apart.
+          .select("user_id");
+    // A failed write is an error, never a success, and is not audited as a change.
+    if (error) throw errorInsteadOf(error, "Couldn't change the role.");
+    // Revoking a role the user does not have changed nothing: say so, and audit nothing (as adminSetRole does).
+    if (!data.grant && !rows?.length) {
+      throw new Error(`This user does not have the ${data.role} role.`);
     }
     await writeAudit(admin, context.userId, {
       action: data.grant ? "role.grant" : "role.revoke",
@@ -381,11 +392,13 @@ export const superadminSuspendUser = createServerFn({ method: "POST" })
       throw new Error("You cannot suspend your own account.");
     }
     const admin = await getAdmin();
-    const { data: before } = await admin
+    const { data: before, error: beforeError } = await admin
       .from("profiles")
       .select("suspended_at, suspended_reason")
       .eq("id", data.userId)
       .maybeSingle();
+    // The audit records the state before: without it, change nothing.
+    if (beforeError) throw errorInsteadOf(beforeError, "Couldn't update this user.");
 
     const patch = data.suspend
       ? { suspended_at: new Date().toISOString(), suspended_reason: data.reason ?? null }
@@ -397,11 +410,17 @@ export const superadminSuspendUser = createServerFn({ method: "POST" })
       .eq("id", data.userId);
     if (error) throw new Error(error.message);
 
+    // The suspension is saved by now, so a failed sign-out is reported, not thrown. rpc answers { error }; it does not
+    // throw for a database error. Null when restoring, which signs nobody out.
+    let sessionsRevoked: boolean | null = null;
     if (data.suspend) {
       try {
-        await admin.rpc("admin_revoke_user_sessions", { _user_id: data.userId });
+        const { error: revokeError } = await admin.rpc("admin_revoke_user_sessions", {
+          _user_id: data.userId,
+        });
+        sessionsRevoked = !revokeError;
       } catch {
-        /* best effort */
+        sessionsRevoked = false;
       }
     }
 
@@ -411,9 +430,10 @@ export const superadminSuspendUser = createServerFn({ method: "POST" })
       targetId: data.userId,
       reason: data.reason ?? null,
       before,
-      after: patch,
+      // The audit redacts keys that name a session (audit-log.server.ts), so the row says signedOut.
+      after: sessionsRevoked === null ? patch : { ...patch, signedOut: sessionsRevoked },
     });
-    return { ok: true };
+    return { ok: true, sessionsRevoked };
   });
 
 export const superadminDeleteUser = createServerFn({ method: "POST" })
@@ -427,11 +447,13 @@ export const superadminDeleteUser = createServerFn({ method: "POST" })
       throw new Error("You cannot delete your own account here.");
     }
     const admin = await getAdmin();
-    const { data: before } = await admin
+    const { data: before, error: beforeError } = await admin
       .from("profiles")
       .select("display_name, username, account_type")
       .eq("id", data.userId)
       .maybeSingle();
+    // The audit records who was deleted: without it, delete nothing.
+    if (beforeError) throw errorInsteadOf(beforeError, "Couldn't delete this account.");
     const { purgeUserAccount } = await import("@/lib/account-purge.server");
     await purgeUserAccount(data.userId);
     await writeAudit(admin, context.userId, {
@@ -464,11 +486,13 @@ export const superadminUpdateProfile = createServerFn({ method: "POST" })
     }
     if (Object.keys(patch).length === 0) throw new Error("Nothing to update.");
 
-    const { data: before } = await admin
+    const { data: before, error: beforeError } = await admin
       .from("profiles")
       .select(EDITABLE_PROFILE_FIELDS.join(", "))
       .eq("id", data.userId)
       .maybeSingle();
+    // The audit records the fields before: without them, change nothing.
+    if (beforeError) throw errorInsteadOf(beforeError, "Couldn't save the profile changes.");
 
     const { error } = await admin
       .from("profiles")
@@ -662,11 +686,13 @@ export const superadminModerate = createServerFn({ method: "POST" })
     }
 
     const db = admin as any;
-    const { data: before } = await db
+    const { data: before, error: beforeError } = await db
       .from(cfg.table)
       .select(cfg.select)
       .eq(cfg.idCol, data.id)
       .maybeSingle();
+    // The audit records the item before: without it, change nothing.
+    if (beforeError) throw errorInsteadOf(beforeError, "Couldn't apply that action.");
 
     const { error } = await db
       .from(cfg.table)
@@ -863,11 +889,13 @@ export const superadminSetSubmissionStatus = createServerFn({ method: "POST" })
   .handler(async ({ context, data }) => {
     await assertSuperadmin(context);
     const admin = await getAdmin();
-    const { data: before } = await admin
+    const { data: before, error: beforeError } = await admin
       .from("payment_submissions")
       .select("id, status, reviewer_notes")
       .eq("id", data.id)
       .maybeSingle();
+    // The audit records the status before: without it, change nothing.
+    if (beforeError) throw errorInsteadOf(beforeError, "Couldn't update this payment.");
     const { error } = await admin
       .from("payment_submissions")
       .update({
@@ -964,11 +992,13 @@ export const superadminSetSetting = createServerFn({ method: "POST" })
       throw new Error("FUNNEL_MINOR_COUNTS_LOCKED: change it from the Funnel card.");
     }
     const admin = await getAdmin();
-    const { data: before } = await admin
+    const { data: before, error: beforeError } = await admin
       .from("app_settings")
       .select("key, value, is_public")
       .eq("key", data.key)
       .maybeSingle();
+    // The audit records the value before: without it, change nothing. A key with no row yet has no error.
+    if (beforeError) throw errorInsteadOf(beforeError, "Couldn't save that change.");
     const row: Record<string, unknown> = {
       key: data.key,
       value: data.value as any,

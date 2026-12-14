@@ -1,6 +1,8 @@
 import { createServerFn } from "@tanstack/react-start";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
+import { errorInsteadOf } from "@/lib/error-report";
 import { familyClipVia, teamShareErrorMessage, type FamilyClipVia } from "@/lib/family-clips";
+import { knownErrorMessage } from "@/lib/user-error";
 
 /**
  * Who besides the parent can watch a family post: the linked child (read-only) and
@@ -9,6 +11,18 @@ import { familyClipVia, teamShareErrorMessage, type FamilyClipVia } from "@/lib/
  * team, a safety hold, an ended guardian link or a switch turned off stops access
  * at once. Nothing here widens row-level security or storage access.
  */
+
+const SHARING_LOAD_FAILED = "Couldn't load your sharing settings. Please try again.";
+const SETTING_SAVE_FAILED = "Couldn't save this setting. Please try again.";
+/** OFF was saved, but ending what the switch shared did not finish. The Parent Center matches these words. */
+const SHARING_OFF_UNFINISHED =
+  "Sharing is off, but some shared items couldn't be stopped. Please try again.";
+
+/** A refusal with our own words reads as them; any other failure reads as SETTING_SAVE_FAILED, never raw text. */
+function saveFailure(error: unknown): Error {
+  const known = knownErrorMessage(error);
+  return known ? new Error(known) : errorInsteadOf(error, SETTING_SAVE_FAILED);
+}
 
 export type FamilyClipSummary = {
   id: string;
@@ -19,7 +33,12 @@ export type FamilyClipSummary = {
 };
 
 /** The guardian's per-child opt-in for a reel's child. Off on any doubt. */
-async function childAllows(supabase: any, userId: string, reelId: string | undefined, kind: "link" | "team") {
+async function childAllows(
+  supabase: any,
+  userId: string,
+  reelId: string | undefined,
+  kind: "link" | "team",
+) {
   if (!reelId) return true;
   const { data: reel } = await supabase
     .from("highlight_reels")
@@ -30,10 +49,13 @@ async function childAllows(supabase: any, userId: string, reelId: string | undef
   const childId = (reel as { subject_child_id?: string | null } | null)?.subject_child_id;
   if (!childId) return false;
   const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-  const { data } = await supabaseAdmin.rpc("family_child_allows" as never, {
-    _child: childId,
-    _kind: kind,
-  } as never);
+  const { data } = await supabaseAdmin.rpc(
+    "family_child_allows" as never,
+    {
+      _child: childId,
+      _kind: kind,
+    } as never,
+  );
   return data === true;
 }
 
@@ -42,25 +64,40 @@ async function childAllows(supabase: any, userId: string, reelId: string | undef
  * and the chosen team, plus the parent who added it while they are still a verified
  * guardian and the clip is live. Anything else, or any doubt, is 'none'.
  */
-async function clipAccess(admin: any, reelId: string, viewerId: string): Promise<FamilyClipVia | null> {
-  const { data: access } = await admin.rpc("family_post_viewer_access" as never, {
-    _reel_id: reelId,
-    _viewer: viewerId,
-  } as never);
+async function clipAccess(
+  admin: any,
+  reelId: string,
+  viewerId: string,
+): Promise<FamilyClipVia | null> {
+  const { data: access } = await admin.rpc(
+    "family_post_viewer_access" as never,
+    {
+      _reel_id: reelId,
+      _viewer: viewerId,
+    } as never,
+  );
   const via = familyClipVia(access);
   if (via) return via;
   // A 13-15 player's reel a guardian approved for the viewer's team.
-  const { data: teen } = await admin.rpc("teen_reel_viewer_access" as never, {
-    _reel_id: reelId,
-    _viewer: viewerId,
-  } as never);
+  const { data: teen } = await admin.rpc(
+    "teen_reel_viewer_access" as never,
+    {
+      _reel_id: reelId,
+      _viewer: viewerId,
+    } as never,
+  );
   if (teen === "team") return "team";
   const { data: r } = await admin
     .from("highlight_reels")
     .select("user_id,subject_child_id,status,hidden_at")
     .eq("id", reelId)
     .maybeSingle();
-  const row = r as { user_id: string; subject_child_id: string | null; status: string; hidden_at: string | null } | null;
+  const row = r as {
+    user_id: string;
+    subject_child_id: string | null;
+    status: string;
+    hidden_at: string | null;
+  } | null;
   if (!row || row.user_id !== viewerId || !row.subject_child_id) return null;
   if (row.status !== "completed" || row.hidden_at) return null;
   const { data: ok } = await admin.rpc("is_guardian_of", {
@@ -78,7 +115,9 @@ export const getTeamShareEnabled = createServerFn({ method: "GET" })
     try {
       const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
       const { data } = await supabaseAdmin.rpc("family_team_share_enabled" as never);
-      const allowed = data === true && (await childAllows(context.supabase, context.userId, input.reelId, "team"));
+      const allowed =
+        data === true &&
+        (await childAllows(context.supabase, context.userId, input.reelId, "team"));
       return { enabled: allowed };
     } catch {
       return { enabled: false };
@@ -120,8 +159,7 @@ export const listFamilyPostTeams = createServerFn({ method: "GET" })
     }
     return {
       selected: ((reel as { team_share_team_id?: string | null }).team_share_team_id ?? null) as
-        | string
-        | null,
+        string | null,
       teams,
     };
   });
@@ -165,12 +203,13 @@ export const getChildFamilyView = createServerFn({ method: "GET" })
     return { childUserId: input.childUserId };
   })
   .handler(async ({ data, context }) => {
-    // Row-level security lets a guardian read their child's controls.
-    const { data: row } = await context.supabase
+    // Row-level security lets a guardian read their child's controls. No row is the default; a failed read is an error.
+    const { data: row, error } = await context.supabase
       .from("child_controls")
       .select("family_posts_child_view")
       .eq("child_user_id", data.childUserId)
       .maybeSingle();
+    if (error) throw errorInsteadOf(error, SHARING_LOAD_FAILED);
     const v = (row as { family_posts_child_view?: boolean } | null)?.family_posts_child_view;
     return { enabled: v !== false };
   });
@@ -184,19 +223,20 @@ export const setChildFamilyView = createServerFn({ method: "POST" })
   .handler(async ({ data, context }) => {
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
     // The guardian relationship is verified on the server, never trusted from the UI.
-    const { data: ok } = await supabaseAdmin.rpc("is_guardian_of", {
+    const { data: ok, error: checkError } = await supabaseAdmin.rpc("is_guardian_of", {
       _parent: context.userId,
       _child: data.childUserId,
     } as never);
+    // A failed check is an error, never the refusal; only an explicit true passes.
+    if (checkError) throw errorInsteadOf(checkError, SETTING_SAVE_FAILED);
     if (ok !== true) throw new Error("Only a verified parent or guardian can change this.");
 
     const { error } = await supabaseAdmin
       .from("child_controls")
-      .upsert(
-        { child_user_id: data.childUserId, family_posts_child_view: data.enabled } as never,
-        { onConflict: "child_user_id" },
-      );
-    if (error) throw new Error(error.message);
+      .upsert({ child_user_id: data.childUserId, family_posts_child_view: data.enabled } as never, {
+        onConflict: "child_user_id",
+      });
+    if (error) throw saveFailure(error);
 
     await supabaseAdmin.from("family_audit_log").insert({
       actor_user_id: context.userId,
@@ -215,14 +255,21 @@ export const getChildFamilySharing = createServerFn({ method: "GET" })
     return { childUserId: input.childUserId };
   })
   .handler(async ({ data, context }) => {
-    // Row-level security lets a guardian read their child's controls.
-    const { data: row } = await context.supabase
+    // Row-level security lets a guardian read their child's controls. No row is the default; a failed read is an error.
+    const { data: row, error } = await context.supabase
       .from("child_controls")
       .select("family_posts_link_sharing,family_posts_team_sharing")
       .eq("child_user_id", data.childUserId)
       .maybeSingle();
-    const r = row as { family_posts_link_sharing?: boolean; family_posts_team_sharing?: boolean } | null;
-    return { links: r?.family_posts_link_sharing === true, team: r?.family_posts_team_sharing === true };
+    if (error) throw errorInsteadOf(error, SHARING_LOAD_FAILED);
+    const r = row as {
+      family_posts_link_sharing?: boolean;
+      family_posts_team_sharing?: boolean;
+    } | null;
+    return {
+      links: r?.family_posts_link_sharing === true,
+      team: r?.family_posts_team_sharing === true,
+    };
   });
 
 /**
@@ -238,10 +285,12 @@ export const setChildFamilySharing = createServerFn({ method: "POST" })
   })
   .handler(async ({ data, context }) => {
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-    const { data: ok } = await supabaseAdmin.rpc("is_guardian_of", {
+    const { data: ok, error: checkError } = await supabaseAdmin.rpc("is_guardian_of", {
       _parent: context.userId,
       _child: data.childUserId,
     } as never);
+    // A failed check is an error, never the refusal; only an explicit true passes.
+    if (checkError) throw errorInsteadOf(checkError, SETTING_SAVE_FAILED);
     if (ok !== true) throw new Error("Only a verified parent or guardian can change this.");
 
     const column = data.kind === "link" ? "family_posts_link_sharing" : "family_posts_team_sharing";
@@ -250,36 +299,42 @@ export const setChildFamilySharing = createServerFn({ method: "POST" })
       .upsert({ child_user_id: data.childUserId, [column]: data.enabled } as never, {
         onConflict: "child_user_id",
       });
-    if (error) throw new Error(error.message);
+    if (error) throw saveFailure(error);
 
-    if (!data.enabled) {
-      const { data: reels } = await supabaseAdmin
-        .from("highlight_reels")
-        .select("id")
-        .eq("subject_child_id", data.childUserId);
-      const ids = ((reels ?? []) as { id: string }[]).map((r) => r.id);
-      if (ids.length > 0) {
-        if (data.kind === "link") {
-          await supabaseAdmin
-            .from("family_post_links" as never)
-            .update({ revoked_at: new Date().toISOString() } as never)
-            .in("reel_id", ids)
-            .is("revoked_at", null);
-        } else {
-          await supabaseAdmin
-            .from("highlight_reels")
-            .update({ team_share_team_id: null } as never)
-            .in("id", ids);
-        }
-      }
-    }
-
+    // The change is saved, so it is logged now, whatever happens to the stop below.
     await supabaseAdmin.from("family_audit_log").insert({
       actor_user_id: context.userId,
       child_user_id: data.childUserId,
       action: "family_post.sharing_changed",
       context: { kind: data.kind, enabled: data.enabled },
     } as never);
+
+    // OFF is saved first: the link resolver and team check re-read it on every view, so access
+    // ends at once. Ending what it shared keeps it ended if the switch is turned on again. If that
+    // fails, OFF is still saved: say so, never "couldn't save" and never "stopped".
+    if (!data.enabled) {
+      const { data: reels, error: reelsError } = await supabaseAdmin
+        .from("highlight_reels")
+        .select("id")
+        .eq("subject_child_id", data.childUserId);
+      if (reelsError) throw errorInsteadOf(reelsError, SHARING_OFF_UNFINISHED);
+      const ids = ((reels ?? []) as { id: string }[]).map((r) => r.id);
+      if (ids.length > 0) {
+        const { error: stopError } =
+          data.kind === "link"
+            ? await supabaseAdmin
+                .from("family_post_links" as never)
+                .update({ revoked_at: new Date().toISOString() } as never)
+                .in("reel_id", ids)
+                .is("revoked_at", null)
+            : await supabaseAdmin
+                .from("highlight_reels")
+                .update({ team_share_team_id: null } as never)
+                .in("id", ids);
+        if (stopError) throw errorInsteadOf(stopError, SHARING_OFF_UNFINISHED);
+      }
+    }
+
     return { ok: true };
   });
 
@@ -335,9 +390,7 @@ export const getFamilyClip = createServerFn({ method: "GET" })
   .handler(async ({ data, context }): Promise<FamilyClip> => {
     try {
       const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-      const { quarantinedMediaPaths, signablePath } = await import(
-        "@/lib/reel-visibility.server"
-      );
+      const { quarantinedMediaPaths, signablePath } = await import("@/lib/reel-visibility.server");
       const { ownedMediaPathOrNull } = await import("@/lib/media-path-guard");
 
       const via = await clipAccess(supabaseAdmin, data.reelId, context.userId);

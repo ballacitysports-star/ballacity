@@ -23,6 +23,10 @@ import { ConfirmAction } from "./ConfirmAction";
 import { errorCode, userErrorMessage } from "@/lib/user-error";
 
 const ROLES = ["superadmin", "admin", "moderator"] as const;
+
+const SUSPENDED_STILL_SIGNED_IN =
+  "Suspended, but their open sessions could not be signed out. Use Force sign-out to try again.";
+
 const EDITABLE = [
   "display_name",
   "username",
@@ -77,8 +81,13 @@ export function UsersTab({ currentUserId }: { currentUserId: string }) {
 
   const action = useMutation({
     mutationFn: async (fn: () => Promise<unknown>) => fn(),
-    onSuccess: () => {
-      toast.success("Done");
+    onSuccess: (res: unknown) => {
+      // A suspension is saved even when signing the account out fails; Force sign-out can be tried again.
+      if ((res as { sessionsRevoked?: unknown } | null)?.sessionsRevoked === false) {
+        toast.warning(SUSPENDED_STILL_SIGNED_IN);
+      } else {
+        toast.success("Done");
+      }
       setConfirm(null);
       invalidate();
     },
