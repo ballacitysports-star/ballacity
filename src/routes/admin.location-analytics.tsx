@@ -18,7 +18,12 @@ import {
 import { supabase } from "@/integrations/supabase/client";
 import { adminCheck } from "@/lib/admin.functions";
 import { AccessCheckFailed } from "@/components/staff/AccessCheckFailed";
-import { answerForAccount, retryFirstCheckOnly } from "@/lib/access-check-answer";
+import {
+  answerForAccount,
+  FIRST_CHECK_RETRIES,
+  firstCheckRetryDelay,
+  retryFirstCheckOnly,
+} from "@/lib/access-check-answer";
 import { parseBrowser, type DenialReason } from "@/lib/location-denial-telemetry";
 import {
   LOCATION_ANALYTICS_DEFAULT_DAYS,
@@ -117,8 +122,9 @@ function LocationAnalyticsPage() {
     queryKey: ["admin-check", sessionUserId],
     queryFn: () => answerForAccount(sessionUserId, check({})),
     enabled: authReady && hasSession,
-    // A failed re-check is not retried, so the page goes at its first failed read (see retryFirstCheckOnly).
-    retry: retryFirstCheckOnly(queryClient, ["admin-check", sessionUserId]),
+    // Two retries for the first check; a failed re-check is not retried (see retryFirstCheckOnly).
+    retry: retryFirstCheckOnly(queryClient, ["admin-check", sessionUserId], FIRST_CHECK_RETRIES),
+    retryDelay: firstCheckRetryDelay,
   });
 
   useEffect(() => {
