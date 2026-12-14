@@ -15,12 +15,14 @@ import { Loader2, Lock, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { errorText, userErrorMessage } from "@/lib/user-error";
 import { Button } from "@/components/ui/button";
+import { ErrorState } from "@/components/ui/error-state";
 import { REEL_PRIVACY_PATH, TEEN_RESTRICTION } from "@/lib/teen-reel-privacy";
 import {
   deleteTeenReel,
   getTeenReelPlayback,
   listTeenReels,
   setTeenReelTeam,
+  TEEN_REEL_DELETE_FAILED,
   type TeenReelRow,
   type TeenReelTeam,
 } from "@/lib/teen-reels.functions";
@@ -30,6 +32,7 @@ const OWN_TEEN_REEL_SENTENCES: ReadonlySet<string> = new Set([
   "Only a verified parent or guardian can do this.",
   "Reel approvals are for players aged 13 to 15.",
   "That reel isn't available.",
+  TEEN_REEL_DELETE_FAILED,
 ]);
 
 function ReelItem({
@@ -208,7 +211,7 @@ export function TeenReelReview({
   const qc = useQueryClient();
   const listFn = useServerFn(listTeenReels);
   const key = ["teen-reels", childUserId];
-  const { data, isLoading } = useQuery({
+  const { data, isError, refetch } = useQuery({
     queryKey: key,
     queryFn: () => listFn({ data: { childUserId } }),
     retry: false,
@@ -224,9 +227,19 @@ export function TeenReelReview({
           Reel privacy policy
         </Link>
       </p>
-      {isLoading ? (
-        <Loader2 className="mt-3 h-4 w-4 animate-spin text-muted-foreground" />
-      ) : !data || data.reels.length === 0 ? (
+      {!data ? (
+        // A failed read (or a refusal) is never "No reels yet."; a failed refresh keeps the list.
+        isError ? (
+          <ErrorState
+            className="mt-3 rounded-lg px-4 py-5"
+            title="Couldn't load the reels."
+            description="It's usually temporary — try again in a moment."
+            onRetry={() => void refetch()}
+          />
+        ) : (
+          <Loader2 className="mt-3 h-4 w-4 animate-spin text-muted-foreground" />
+        )
+      ) : data.reels.length === 0 ? (
         <p className="mt-3 text-xs text-muted-foreground">No reels yet.</p>
       ) : (
         <ul className="mt-3 space-y-2">

@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { QueryClient } from "@tanstack/react-query";
-import { answerForAccount, retryFirstCheckOnly } from "./access-check-answer";
+import {
+  answerForAccount,
+  FIRST_CHECK_RETRIES,
+  firstCheckRetryDelay,
+  retryFirstCheckOnly,
+} from "./access-check-answer";
 
 describe("answerForAccount", () => {
   it("passes on the answer for the signed-in account, yes or no", async () => {
@@ -67,5 +72,35 @@ describe("retryFirstCheckOnly", () => {
     expect(retryFirstCheckOnly(queryClient, KEY)(0, failed)).toBe(false);
     // Another account's key holds nothing yet, so its first check still retries.
     expect(retryFirstCheckOnly(queryClient, ["admin-check", "user-2"])(0, failed)).toBe(true);
+  });
+});
+
+describe("the staff pages' first-check retries", () => {
+  const KEY = ["admin-check", "user-1"];
+  const failed = new Error("role read failed");
+
+  it("retries a first check twice, 0.8 s and then 1.6 s apart", () => {
+    expect(FIRST_CHECK_RETRIES).toBe(2);
+    expect([0, 1].map((n) => firstCheckRetryDelay(n))).toEqual([800, 1600]);
+  });
+
+  it("retries the first check for failures 0 and 1, not 2, whatever the client's own retry", () => {
+    for (const retry of [false, 0, 5, true] as const) {
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry } } });
+      const firstCheck = retryFirstCheckOnly(queryClient, KEY, FIRST_CHECK_RETRIES);
+      expect([0, 1, 2].map((n) => firstCheck(n, failed))).toEqual([true, true, false]);
+    }
+  });
+
+  it("does not retry at all once the key holds an answer", () => {
+    const queryClient = new QueryClient();
+    const reCheck = retryFirstCheckOnly(queryClient, KEY, FIRST_CHECK_RETRIES);
+    for (const answer of [
+      { isAdmin: true, userId: "user-1" },
+      { isAdmin: false, userId: "user-1" },
+    ]) {
+      queryClient.setQueryData(KEY, answer);
+      expect([0, 1, 2].map((n) => reCheck(n, failed))).toEqual([false, false, false]);
+    }
   });
 });

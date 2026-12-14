@@ -1,12 +1,15 @@
 /**
  * The staff child-safety reads (/admin/child-safety and the superadmin Youth tab): childSafetyOverview,
- * adminFamilyOverview and resolveParentRequest's moderator check.
+ * adminFamilyOverview and resolveParentRequest's moderator check, and the queue writes (resolveAgeReview,
+ * resolveParentRequest).
  *
  * A failed read is not an answer. assertModerator used to drop is_moderator's error, so a failed role read threw the
  * same "Not authorized." as a real no; the overviews dropped every table read's error, so a failed read showed empty
  * queues, "No guardian links yet." and "Consent: not required". Each now throws a fixed sentence with the failure
- * behind it (errorInsteadOf). Only an explicit true grants, and a refusal never reads a row. These run the real server
- * functions with the database faked. A server function is its handler here.
+ * behind it (errorInsteadOf). Only an explicit true grants, and a refusal never reads a row. A queue write that failed
+ * throws fixed words with the failure behind it, never database text, and an update that changed no row is refused,
+ * never answered ok. These run the real server functions with the database faked. A server function is its handler
+ * here.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { failureBehind } from "@/lib/error-report";
@@ -16,7 +19,7 @@ import { isChildSafetyRefusal } from "@/lib/child-safety-refusal";
 const USER = "44444444-4444-4444-8444-444444444444";
 const REQUEST = "55555555-5555-4555-8555-555555555555";
 
-type Read = { data: unknown; error: unknown };
+type Read = { data: unknown; error: unknown; status?: number };
 
 const h = vi.hoisted(() => ({
   /** Each read's answer, by `table(columns)`; a read with none answers no rows. */
@@ -88,12 +91,16 @@ const fns = await import("./child-safety.functions");
 
 type Run = (arg: { data: unknown; context: unknown }) => Promise<unknown>;
 
-/** Runs a server function as the signed-in USER, whose is_moderator call answers `moderator`. */
-function run(fn: unknown, moderator: Read, data?: unknown) {
+/**
+ * Runs a server function as the signed-in USER, whose is_moderator call answers `moderator`; `rpcs` answers other
+ * calls by name.
+ */
+function run(fn: unknown, moderator: Read, data?: unknown, rpcs: Record<string, Read> = {}) {
   const ownAsked: string[] = [];
   const rpc = vi.fn(async (name: string, _args?: Record<string, unknown>) => {
     if (name === "is_moderator") return moderator;
     if (name === "my_child_context") return { data: [{ cohort: "adult" }], error: null };
+    if (rpcs[name]) return rpcs[name];
     throw new Error(`unexpected call of ${name}`);
   });
   const result = (fn as Run)({
@@ -118,6 +125,11 @@ const timeout = () => ({ code: "57014", message: "canceling statement due to sta
 const failed = (error = timeout()): Read => ({ data: null, error });
 
 const MODERATOR_CHECK_FAILED = "Couldn't check your access right now. Please try again.";
+const AGE_REVIEW_FAILED = "Couldn't save the age review. Please try again.";
+const REQUEST_FAILED = "Couldn't update the request. Please try again.";
+const REQUEST_GONE = "That request no longer exists.";
+/** resolveParentRequest's update, which answers the ids of the rows it changed. */
+const REQUEST_WRITE = "parent_requests(id)";
 const QUEUES_FAILED = "Couldn't load the child-safety queues. Please try again.";
 const FAMILY_FAILED = "Couldn't load the family links. Please try again.";
 
@@ -192,11 +204,87 @@ describe.each(GUARDED)("$name: the moderator check", ({ fn, data }) => {
 });
 
 describe("resolveParentRequest", () => {
+  const input = { id: REQUEST, status: "completed" };
+
   it("updates the request for a moderator", async () => {
+    h.reads[REQUEST_WRITE] = { data: [{ id: REQUEST }], error: null };
     const { result } = run(fns.resolveParentRequest, YES, { id: REQUEST, status: "completed" });
     await expect(result).resolves.toEqual({ ok: true });
     expect(h.updates).toHaveLength(1);
     expect(h.updates[0]).toMatchObject({ status: "completed", handled_by: USER });
+    expect(h.adminAsked).toEqual([REQUEST_WRITE]);
+  });
+
+  it("refuses, and never answers ok, when the update changed no row", async () => {
+    h.reads[REQUEST_WRITE] = { data: [], error: null };
+    const err = await rejection(run(fns.resolveParentRequest, YES, input).result);
+    expect(err.message).toBe(REQUEST_GONE);
+    // A refusal is an answer: nothing behind it for the reporter.
+    expect(failureBehind(err)).toBe(err);
+    expect(h.updates).toHaveLength(1);
+  });
+
+  it("throws fixed words with the failure behind them, never database text, when the update fails", async () => {
+    const writeError = timeout();
+    h.reads[REQUEST_WRITE] = failed(writeError);
+    const err = await rejection(run(fns.resolveParentRequest, YES, input).result);
+    expect(err.message).toBe(REQUEST_FAILED);
+    expect(err.message).not.toContain("canceling statement");
+    expect(isChildSafetyRefusal(err)).toBe(false);
+    expect(failureBehind(err)).toBe(writeError);
+  });
+
+  it("throws the same fixed words, not ok and not 'no longer exists', when the update answers nothing", async () => {
+    h.reads[REQUEST_WRITE] = { data: null, error: null, status: 204 };
+    const err = await rejection(run(fns.resolveParentRequest, YES, input).result);
+    expect(err.message).toBe(REQUEST_FAILED);
+    expect(failureBehind(err)).toEqual({ status: 204 });
+  });
+});
+
+describe("resolveAgeReview", () => {
+  const USER_UNDER_REVIEW = "66666666-6666-4666-8666-666666666666";
+  const input = { userId: USER_UNDER_REVIEW, approve: true };
+  const OK: Read = { data: null, error: null };
+
+  it.each([true, false])(
+    "clears the review through clear_age_review (approve: %s)",
+    async (approve) => {
+      const { rpc, result } = run(
+        fns.resolveAgeReview,
+        YES,
+        { userId: USER_UNDER_REVIEW, approve },
+        { clear_age_review: OK },
+      );
+      await expect(result).resolves.toEqual({ ok: true });
+      expect(rpc).toHaveBeenCalledWith("clear_age_review", {
+        _user: USER_UNDER_REVIEW,
+        _approve: approve,
+      });
+    },
+  );
+
+  it("refuses with exactly 'Not authorized.' when clear_age_review raises NOT_AUTHORIZED", async () => {
+    const refusal = { code: "P0001", message: "NOT_AUTHORIZED" };
+    const { result } = run(fns.resolveAgeReview, YES, input, {
+      clear_age_review: { data: null, error: refusal },
+    });
+    const err = await rejection(result);
+    expect(err.message).toBe("Not authorized.");
+    expect(isChildSafetyRefusal(err)).toBe(true);
+    expect(failureBehind(err)).toBe(err);
+  });
+
+  it("throws fixed words with the failure behind them, never database text, when clear_age_review fails", async () => {
+    const rpcError = timeout();
+    const { result } = run(fns.resolveAgeReview, YES, input, {
+      clear_age_review: { data: null, error: rpcError },
+    });
+    const err = await rejection(result);
+    expect(err.message).toBe(AGE_REVIEW_FAILED);
+    expect(err.message).not.toContain("canceling statement");
+    expect(isChildSafetyRefusal(err)).toBe(false);
+    expect(failureBehind(err)).toBe(rpcError);
   });
 });
 

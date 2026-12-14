@@ -1,11 +1,11 @@
 import { useState } from "react";
-import { errorCode, userErrorMessage } from "@/lib/user-error";
 import { Link } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import { ErrorState } from "@/components/ui/error-state";
 import { adminYouthOversight, type YouthOversight } from "@/lib/compliance.functions";
 import { COHORT_META } from "@/lib/child-policy";
 import {
@@ -48,7 +48,7 @@ export function YouthOversightCard() {
   const load = useServerFn(adminYouthOversight);
   const [days, setDays] = useState<number>(30);
 
-  const { data, isLoading, isError, error } = useQuery({
+  const { data, isError, refetch } = useQuery({
     queryKey: ["admin-youth-oversight", days],
     queryFn: () => load({ data: { days } }) as Promise<YouthOversight>,
   });
@@ -82,16 +82,19 @@ export function YouthOversightCard() {
         </div>
       </CardHeader>
       <CardContent className="space-y-4">
-        {isLoading ? <p className="text-sm text-muted-foreground">Loading youth metrics…</p> : null}
-        {isError ? (
-          <p className="text-sm text-destructive">
-            {/* Admin screen: the code for support, never the raw database text (WP 4.0). */}
-            {userErrorMessage(error, "Could not load youth metrics.")}
-            {errorCode(error) ? ` (${errorCode(error)})` : ""}
-          </p>
-        ) : null}
-
-        {backlog && data ? (
+        {/* No counts without an answer (offline included). A failed later refresh keeps the report. */}
+        {!backlog || !data ? (
+          isError ? (
+            <ErrorState
+              className="rounded-lg px-4 py-5"
+              title="Could not load youth metrics."
+              description="It's usually temporary — try again in a moment."
+              onRetry={() => void refetch()}
+            />
+          ) : (
+            <p className="text-sm text-muted-foreground">Loading youth metrics…</p>
+          )
+        ) : (
           <>
             <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
               <Metric
@@ -185,7 +188,7 @@ export function YouthOversightCard() {
               </span>
             </div>
           </>
-        ) : null}
+        )}
       </CardContent>
     </Card>
   );

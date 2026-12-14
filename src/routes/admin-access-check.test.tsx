@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import type { ReactElement, ReactNode } from "react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider, onlineManager } from "@tanstack/react-query";
 
@@ -12,6 +12,10 @@ import { QueryClient, QueryClientProvider, onlineManager } from "@tanstack/react
  * the same way, rather than keep an answer that could not be confirmed, and with no answer yet (offline, say) the page
  * says "Loading…" rather than nothing. An answer is only ever used for the signed-in account: the check is keyed by
  * the account, and an answer for another account is not taken.
+ *
+ * As on /superadmin, a failed first check is retried twice (FIRST_CHECK_RETRIES, whatever the client's own retry),
+ * 0.8 s and then 1.6 s apart (firstCheckRetryDelay), so it settles after about 2.4 s. A failed re-check is not retried.
+ * The waits are 1 ms here, except in the test of the real waits.
  */
 
 const checks = vi.hoisted(() => ({
@@ -23,6 +27,18 @@ const checks = vi.hoisted(() => ({
 const navigate = vi.hoisted(() => vi.fn());
 /** The pages' auth listeners, so a test can sign another account in. */
 const authListeners = vi.hoisted(() => [] as Array<(event: string, session: unknown) => void>);
+/** Whether the first check waits the real firstCheckRetryDelay between retries, rather than 1 ms. */
+const retryWaits = vi.hoisted(() => ({ real: false }));
+
+// The retry count and retryFirstCheckOnly are the real ones; only the wait is shortened, unless a test asks for it.
+vi.mock("@/lib/access-check-answer", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/access-check-answer")>();
+  return {
+    ...actual,
+    firstCheckRetryDelay: (failureCount: number) =>
+      retryWaits.real ? actual.firstCheckRetryDelay(failureCount) : 1,
+  };
+});
 
 vi.mock("@tanstack/react-router", () => ({
   createFileRoute: () => (options: unknown) => ({ options }),
@@ -121,6 +137,7 @@ vi.mock("sonner", () => ({
 }));
 
 import { toast } from "sonner";
+import { FIRST_CHECK_RETRIES, firstCheckRetryDelay } from "@/lib/access-check-answer";
 import { Route as AdminIndex } from "@/routes/admin.index";
 import { Route as AdminLegal } from "@/routes/admin.legal";
 import { Route as AdminLocationAnalytics } from "@/routes/admin.location-analytics";
@@ -228,8 +245,8 @@ function show(
   Page: () => ReactElement,
   queries: { retry: number | false; retryDelay?: number } = { retry: false },
 ) {
-  // By default no retries, so a failed first check settles at once. In the app the first check keeps React Query's
-  // default retries (3), which the pages take from the client, as here.
+  // By default the client retries nothing. The access check does not take its retries from the client: a first check
+  // is retried FIRST_CHECK_RETRIES times whatever the client says (React Query's default 3 in the app), 1 ms apart here.
   const qc = new QueryClient({ defaultOptions: { queries } });
   clients.push(qc);
   render(
@@ -254,12 +271,17 @@ describe.each(PAGES)("$path access check", (page) => {
   });
 
   it("checks again on Try again, and shows the page once the check says yes", async () => {
-    page.check.mockRejectedValueOnce(new Error("role read failed")).mockResolvedValue(page.yes);
+    // The first check and both its retries fail.
+    page.check
+      .mockRejectedValueOnce(new Error("role read failed"))
+      .mockRejectedValueOnce(new Error("role read failed"))
+      .mockRejectedValueOnce(new Error("role read failed"))
+      .mockResolvedValue(page.yes);
     show(page.Page);
 
     fireEvent.click(await screen.findByRole("button", { name: "Try again" }));
     expect(await screen.findByText(page.console)).toBeTruthy();
-    expect(page.check).toHaveBeenCalledTimes(2);
+    expect(page.check).toHaveBeenCalledTimes(4);
     expect(screen.queryByText(COULD_NOT_VERIFY)).toBeNull();
     expect(toast.error).not.toHaveBeenCalled();
     expect(navigate).not.toHaveBeenCalled();
@@ -267,12 +289,17 @@ describe.each(PAGES)("$path access check", (page) => {
 
   it("still refuses a real no: the toast, and home", async () => {
     page.check.mockResolvedValue(page.no);
-    show(page.Page);
+    // A client that retries its reads: a "no" is an answer, not a failure, so it is read once.
+    show(page.Page, { retry: 5, retryDelay: 1 });
 
     await waitFor(() => expect(toast.error).toHaveBeenCalledWith(page.refusal));
     expect(navigate).toHaveBeenCalledWith({ to: "/" });
     expect(screen.queryByText(COULD_NOT_VERIFY)).toBeNull();
     expect(screen.queryByText(page.console)).toBeNull();
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(page.check).toHaveBeenCalledTimes(1);
   });
 
   it("replaces the page with 'couldn't verify' when a later re-check fails, and Try again brings it back", async () => {
@@ -305,26 +332,45 @@ describe.each(PAGES)("$path access check", (page) => {
     expect(navigate).not.toHaveBeenCalled();
   });
 
-  it("retries the first check as the client says, and shows the page once a retry says yes", async () => {
+  it("retries the first check twice, and shows the page once a retry says yes", async () => {
     page.check
       .mockRejectedValueOnce(new Error("role read failed"))
       .mockRejectedValueOnce(new Error("role read failed"))
       .mockResolvedValue(page.yes);
-    show(page.Page, { retry: 2, retryDelay: 1 });
+    // The client itself retries nothing.
+    show(page.Page);
 
     expect(await screen.findByText(page.console)).toBeTruthy();
-    expect(page.check).toHaveBeenCalledTimes(3);
+    expect(page.check).toHaveBeenCalledTimes(1 + FIRST_CHECK_RETRIES);
     expect(screen.queryByText(COULD_NOT_VERIFY)).toBeNull();
     expect(toast.error).not.toHaveBeenCalled();
     expect(navigate).not.toHaveBeenCalled();
   });
+
+  it.each([false, 5] as const)(
+    "makes exactly 3 reads of a failing first check before 'couldn't verify', with the client's retry at %s",
+    async (retry) => {
+      page.check.mockRejectedValue(new Error("role read failed"));
+      show(page.Page, { retry, retryDelay: 1 });
+
+      expect(await screen.findByText(COULD_NOT_VERIFY)).toBeTruthy();
+      // No read after it either: the first try and two retries, then the page stops.
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 20));
+      });
+      expect(page.check).toHaveBeenCalledTimes(3);
+      expect(screen.queryByText(page.console)).toBeNull();
+      expect(toast.error).not.toHaveBeenCalled();
+      expect(navigate).not.toHaveBeenCalled();
+    },
+  );
 
   it("does not retry a failed re-check: the page goes at its first failed read", async () => {
     page.check
       .mockResolvedValueOnce(page.yes)
       .mockRejectedValueOnce(new Error("role read failed"))
       .mockResolvedValue(page.yes);
-    // The app's 3 retries, made quick here.
+    // A client that retries its reads (3 times, made quick here) does not make the re-check retry either.
     const qc = show(page.Page, { retry: 3, retryDelay: 1 });
     expect(await screen.findByText(page.console)).toBeTruthy();
 
@@ -412,5 +458,48 @@ describe.each(PAGES)("$path access check", (page) => {
     expect(page.check).not.toHaveBeenCalled();
     expect(screen.queryByText(page.console)).toBeNull();
     expect(screen.queryByText(COULD_NOT_VERIFY)).toBeNull();
+  });
+});
+
+describe.each(PAGES)("$path first-check retry waits", (page) => {
+  beforeEach(() => {
+    retryWaits.real = true;
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    retryWaits.real = false;
+  });
+
+  /** Moves the clock on, letting the page and its check run as it goes. */
+  const wait = (ms: number) =>
+    act(async () => {
+      await vi.advanceTimersByTimeAsync(ms);
+    });
+
+  it("waits the shared 0.8 s, then 1.6 s, so a failing first check settles after about 2.4 s", async () => {
+    page.check.mockRejectedValue(new Error("role read failed"));
+    const qc = show(page.Page);
+
+    await wait(0);
+    expect(page.check).toHaveBeenCalledTimes(1);
+    expect(qc.getQueryCache().find({ queryKey: page.key })?.options.retryDelay).toBe(
+      firstCheckRetryDelay,
+    );
+    // React Query's own waits (1 s, then 2 s) would read at 1 s and 3 s.
+    await wait(700);
+    expect(page.check).toHaveBeenCalledTimes(1);
+    await wait(200);
+    expect(page.check).toHaveBeenCalledTimes(2);
+    await wait(1400);
+    expect(page.check).toHaveBeenCalledTimes(2);
+    expect(screen.getByText("Loading…")).toBeTruthy();
+    expect(screen.queryByText(COULD_NOT_VERIFY)).toBeNull();
+    await wait(200);
+    expect(page.check).toHaveBeenCalledTimes(3);
+    expect(screen.getByText(COULD_NOT_VERIFY)).toBeTruthy();
+    expect(screen.queryByText(page.console)).toBeNull();
+    expect(toast.error).not.toHaveBeenCalled();
+    expect(navigate).not.toHaveBeenCalled();
   });
 });
