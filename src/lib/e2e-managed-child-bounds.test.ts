@@ -99,6 +99,7 @@ describe("passwordGrant (bounded node-side grant)", () => {
   it.each([
     ["no answer (the request failed)", new TypeError("fetch failed")],
     ["a server error", json(503, { msg: SECRET })],
+    ["a 500", json(500, { msg: SECRET })],
     ["a rate limit", json(429, { msg: SECRET })],
   ])("retries once after %s and returns the second answer's session", async (_, first) => {
     const { calls, fetchFn } = scripted([first, json(200, grantBody({ expires_at: 42 }))]);
@@ -147,6 +148,8 @@ describe("passwordGrant (bounded node-side grant)", () => {
       await vi.advanceTimersByTimeAsync(1);
       expect(calls).toHaveLength(2);
       await expect(pending).resolves.toMatchObject({ access_token: "access-1" });
+      // Each try's timeout is cleared once it has an answer: nothing is left to fire.
+      expect(vi.getTimerCount()).toBe(0);
     } finally {
       vi.useRealTimers();
     }
@@ -162,6 +165,23 @@ describe("passwordGrant (bounded node-side grant)", () => {
     );
     expect((error as Error).message).not.toContain(SECRET);
   });
+
+  it.each([
+    ["no refresh token", grantBody({ refresh_token: undefined })],
+    ["a user with no id", grantBody({ user: {} })],
+    ["no user", grantBody({ user: undefined })],
+  ])(
+    "counts a 200 with %s as no usable session: it retries once, then names it",
+    async (_, body) => {
+      const { calls, fetchFn } = scripted([json(200, body), json(200, body)]);
+      const error = await grant(fetchFn).catch((e: unknown) => e);
+      expect(calls).toHaveLength(2);
+      expect(error).toBeInstanceOf(GrantFailed);
+      expect((error as Error).message).toMatch(
+        /: 200 after \d+ ms with no usable session, then 200 after \d+ ms with no usable session\.$/,
+      );
+    },
+  );
 
   it("names status and timing only, never what the answer said", async () => {
     const refused = scripted([json(400, { error_description: `Invalid login ${SECRET}` })]);
@@ -398,6 +418,7 @@ describe("deleteManagedChildrenNamed (cleanup fallback)", () => {
   /** A request that never answers ("hang": it fails only once its signal aborts) or fails outright (an Error). */
   type NoAnswer = "hang" | Error;
   type Exact = { status: number; body: string };
+  type DeleteAnswer = "done" | "refused" | "done, still listed" | Exact | NoAnswer;
 
   /**
    * A sandbox and dev server: the guardian's children, the module, and the server function. `answer` is what each
@@ -409,11 +430,11 @@ describe("deleteManagedChildrenNamed (cleanup fallback)", () => {
   function fakeBackend(
     children: { child_user_id: string; display_name: string }[],
     {
-      answer = "done",
+      answer: answers = "done",
       listAnswers = [],
       moduleAnswer,
     }: {
-      answer?: "done" | "refused" | "done, still listed" | Exact | NoAnswer;
+      answer?: DeleteAnswer | DeleteAnswer[];
       listAnswers?: (number | Exact | NoAnswer)[];
       moduleAnswer?: Exact | NoAnswer;
     } = {},
@@ -447,6 +468,7 @@ describe("deleteManagedChildrenNamed (cleanup fallback)", () => {
       if (!id) throw new Error(`unexpected ${url}`);
       const { data } = fromJSON<{ data: { childUserId: string } }>(JSON.parse(String(init.body)));
       posts.push({ id, childUserId: data.childUserId, headers: new Headers(init.headers) });
+      const answer = Array.isArray(answers) ? answers[posts.length - 1] : answers;
       if (isNoAnswer(answer)) return noAnswer(answer, init);
       if (id === ids.deleteManagedChild && answer === "done") {
         const i = children.findIndex((c) => c.child_user_id === data.childUserId);
@@ -565,6 +587,28 @@ describe("deleteManagedChildrenNamed (cleanup fallback)", () => {
       problems: [`a delete answered ${status}`],
     });
     expect(describeFallback(result)).not.toContain(SECRET);
+  });
+
+  it("keeps going after a failed delete: the next test child is still deleted", async () => {
+    const children = [
+      { child_user_id: "c1", display_name: "Eetwoemanaged T." },
+      { child_user_id: "c2", display_name: "Eetwoemanaged T." },
+    ];
+    const { posts, fetchFn } = fakeBackend(children, {
+      answer: [{ status: 500, body: JSON.stringify({ message: SECRET }) }, "done"],
+    });
+    const result = await run(fetchFn);
+    expect(posts.map((p) => p.childUserId)).toEqual(["c1", "c2"]);
+    expect(result).toEqual({
+      found: 2,
+      deleted: 1,
+      left: 1,
+      problems: ["a delete answered 500"],
+    });
+    expect(children.map((c) => c.child_user_id)).toEqual(["c1"]);
+    expect(describeFallback(result)).toBe(
+      "Server-side cleanup: found 2, deleted 1, 1 left (a delete answered 500).",
+    );
   });
 
   it("reports what the second list read finds, not what the deletes answered: a child still listed is left", async () => {
@@ -806,6 +850,13 @@ describe("deleteManagedChildrenNamed (cleanup fallback)", () => {
       posts: 0,
       result: { found: 1, deleted: 0, left: 1, problems: ["reading the module answered 404"] },
       text: "Server-side cleanup: found 1, deleted 0, 1 left (reading the module answered 404).",
+    },
+    {
+      request: "a module read that answers 500, even with the module's ids in its body",
+      options: { moduleAnswer: { status: 500, body: `${moduleSource}\n// ${SECRET}` } },
+      posts: 0,
+      result: { found: 1, deleted: 0, left: 1, problems: ["reading the module answered 500"] },
+      text: "Server-side cleanup: found 1, deleted 0, 1 left (reading the module answered 500).",
     },
     {
       request: "a module with no delete id",
