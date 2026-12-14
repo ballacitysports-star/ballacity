@@ -1,7 +1,24 @@
-import { expect, test, type Page } from "@playwright/test";
+import {
+  expect,
+  test,
+  type Locator,
+  type Page,
+  type Request,
+  type Response as PageResponse,
+} from "@playwright/test";
+import type { Session } from "@supabase/supabase-js";
 import { answerBackgroundServerFns } from "./helpers/background-server-fns";
+import { GRANT_BUDGET_MS, GrantFailed, passwordGrant } from "./helpers/bounded-grant";
 import { HAS_BACKEND, account, signInAs } from "./helpers/fixture-auth";
+import { storeSession } from "./helpers/fixture-session";
+import {
+  FALLBACK_BASE_BUDGET_MS,
+  FALLBACK_DELETE_TIMEOUT_MS,
+  deleteManagedChildrenNamed,
+  describeFallback,
+} from "./helpers/managed-child-fallback";
 import { answerParentCenterPanels } from "./helpers/parent-center-panels";
+import { RequestLog, describeStuckPage } from "./helpers/wait-diagnostics";
 
 /**
  * A parent adds a child who has no email or password (a "managed child"),
@@ -14,7 +31,9 @@ import { answerParentCenterPanels } from "./helpers/parent-center-panels";
  * when either is missing — it never fails a run because the backend is behind.
  *
  * Runs against the shared project, so the child it creates is always deleted
- * again, through the same Parent Center action a parent would use.
+ * again, through the same Parent Center action a parent would use. When that
+ * cleanup fails, the test child is deleted from the test process through the
+ * server function the Parent Center calls, and the test still fails.
  */
 
 test.skip(!HAS_BACKEND, "Requires backend env (VITE_SUPABASE_URL / SUPABASE_URL).");
@@ -34,10 +53,27 @@ const CHILD_FIRST = "Eetwoemanaged";
 const MAX_MANAGED = 10;
 
 test.describe("Add your child form", () => {
+  // These tests are about the form and the Parent Center, not about signing in: the real sign-in form is covered by
+  // fixture-auth-flows.spec.ts and every other signInAs caller. The browser's own grant has no time limit, and while
+  // the shared sandbox was slow it held the first test here on /auth past signInAs's 30 s wait. So the host signs in
+  // once, in the test process with a bounded grant (one retry only on no answer, 5xx or 429), and each test's browser
+  // is given that session the way openAs does. Nothing is answered for it: the auth check, the root gate's checks and
+  // every read on these pages stay real.
+  let hostSession: Session;
+  test.beforeAll(async () => {
+    const host = account("host");
+    hostSession = await passwordGrant({
+      supabaseUrl: SUPABASE_URL,
+      publishableKey: PUBLISHABLE_KEY,
+      email: host.email,
+      password: host.password,
+    });
+  });
+
   test("needs a name, a birthday and the guardian's confirmation — not a sport", async ({
     page,
   }) => {
-    await signInAs(page, "host");
+    await storeSession(page, hostSession);
     await page.goto("/players/add?from=parent", { waitUntil: "domcontentloaded" });
     await expect(page.getByRole("heading", { name: /add your child/i })).toBeVisible({
       timeout: 15_000,
@@ -59,7 +95,7 @@ test.describe("Add your child form", () => {
   });
 
   test("refuses an adult birthday", async ({ page }) => {
-    await signInAs(page, "host");
+    await storeSession(page, hostSession);
     await page.goto("/players/add?from=parent", { waitUntil: "domcontentloaded" });
     await page.locator("#first-name").fill(CHILD_FIRST);
     await page.locator("#dob").fill("2000-01-01");
@@ -73,7 +109,7 @@ test.describe("Add your child form", () => {
   test("Add your child, reached from onboarding, can be skipped for the Parent Center", async ({
     page,
   }) => {
-    await signInAs(page, "host");
+    await storeSession(page, hostSession);
     await page.goto("/players/add?from=parent", { waitUntil: "domcontentloaded" });
     await expect(page.getByRole("heading", { name: /add your child/i })).toBeVisible({
       timeout: 15_000,
@@ -128,6 +164,156 @@ test.describe("managed child, end to end", () => {
   const childCard = (page: Page, first: string) =>
     page.locator('button[id^="child-tab-"]', { hasText: new RegExp(first) });
 
+  /** How long the roster gets to show, before and after the one reload. */
+  const ROSTER_WAIT_MS = 20_000;
+  const RELOAD_TIMEOUT_MS = 30_000;
+
+  /** Follow the page's server-function and auth requests while cleanup runs, for the messages below. */
+  function watchRequests(page: Page) {
+    const log = new RequestLog();
+    const onRequest = (r: Request) => log.started(r, r.url());
+    const onResponse = (res: PageResponse) => log.answered(res.request(), res.status());
+    const onFinished = (r: Request) => log.ended(r);
+    const onFailed = (r: Request) => log.ended(r, r.failure()?.errorText ?? "failed");
+    page.on("request", onRequest);
+    page.on("response", onResponse);
+    page.on("requestfinished", onFinished);
+    page.on("requestfailed", onFailed);
+    return {
+      log,
+      stop: () => {
+        page.off("request", onRequest);
+        page.off("response", onResponse);
+        page.off("requestfinished", onFinished);
+        page.off("requestfailed", onFailed);
+      },
+    };
+  }
+
+  /**
+   * Where the Parent Center stood: its URL, which of its loading states it showed, the requests still running, and
+   * every answer of listMyChildren (the roster read). Paths, statuses and timings only.
+   */
+  async function describeParentCenter(page: Page, log: RequestLog): Promise<string> {
+    const shown = (l: Locator) =>
+      l
+        .first()
+        .isVisible()
+        .catch(() => false);
+    return describeStuckPage({
+      url: page.url(),
+      shown: {
+        '"Your family" heading': await shown(page.getByRole("heading", { name: /^your family$/i })),
+        '"Loading…"': await shown(page.getByText("Loading…", { exact: true })),
+        "the account loader": await shown(
+          page.getByText(/^(?:Loading your account…|Signing you in…)$/),
+        ),
+      },
+      log,
+      watch: "listMyChildren",
+    });
+  }
+
+  /** Run a check; when it fails, add where the Parent Center stood to its message. */
+  async function withPageState(page: Page, log: RequestLog, check: () => Promise<void>) {
+    try {
+      await check();
+    } catch (error) {
+      throw new Error(
+        `${error instanceof Error ? error.message : String(error)}\n\n${await describeParentCenter(page, log)}`,
+        { cause: error },
+      );
+    }
+  }
+
+  /**
+   * Wait for `target` on /parent. If it has not shown within 20 s, note where the page stood, reload once and wait
+   * 20 s more, adding both to the test's budget. One reload per cleanup (`cleanup.reloaded`): a wait that fails after
+   * it fails at once. Cleanup only, never the journey under test, and what it waits for must still show before anything
+   * is counted or deleted. Each failure says where the page stood.
+   */
+  async function showsWithOneReload(
+    page: Page,
+    target: Locator,
+    log: RequestLog,
+    cleanup: { reloaded: boolean },
+  ) {
+    try {
+      await expect(target).toBeVisible({ timeout: ROSTER_WAIT_MS });
+      return;
+    } catch (error) {
+      if (cleanup.reloaded)
+        throw new Error(
+          [
+            `The Parent Center did not show its roster (or the child's banner) within ${ROSTER_WAIT_MS / 1000} s, ` +
+              "and this cleanup has already reloaded once.",
+            await describeParentCenter(page, log),
+            "",
+            error instanceof Error ? error.message : String(error),
+          ].join("\n"),
+          { cause: error },
+        );
+    }
+    cleanup.reloaded = true;
+    const before = await describeParentCenter(page, log);
+    test.setTimeout(test.info().timeout + RELOAD_TIMEOUT_MS + ROSTER_WAIT_MS + 10_000);
+    try {
+      await page.reload({ waitUntil: "domcontentloaded", timeout: RELOAD_TIMEOUT_MS });
+      await expect(target).toBeVisible({ timeout: ROSTER_WAIT_MS });
+    } catch (error) {
+      throw new Error(
+        [
+          `The Parent Center did not show its roster (or the child's banner) within ${ROSTER_WAIT_MS / 1000} s, ` +
+            "nor after one reload.",
+          "Before the reload:",
+          before,
+          "After it:",
+          await describeParentCenter(page, log),
+          "",
+          error instanceof Error ? error.message : String(error),
+        ].join("\n"),
+        { cause: error },
+      );
+    }
+    test.info().annotations.push({
+      type: "cleanup-reloaded",
+      description: `The roster showed only after one reload. Before it:\n${before}`,
+    });
+  }
+
+  /**
+   * Delete the guardian's test children from the test process, through the server function the Parent Center's
+   * delete button calls, with the guardian's own token from a bounded grant. Never throws; says what it did.
+   */
+  async function deleteLeftoversFromTestProcess(baseURL: string | undefined): Promise<string> {
+    test.setTimeout(test.info().timeout + GRANT_BUDGET_MS + FALLBACK_BASE_BUDGET_MS);
+    const host = account("host");
+    let session: Session;
+    try {
+      session = await passwordGrant({
+        supabaseUrl: SUPABASE_URL,
+        publishableKey: PUBLISHABLE_KEY,
+        email: host.email,
+        password: host.password,
+      });
+    } catch (error) {
+      return `Server-side cleanup could not sign the guardian in (${
+        error instanceof GrantFailed ? error.message : "the grant failed"
+      }).`;
+    }
+    const result = await deleteManagedChildrenNamed({
+      baseUrl: baseURL ?? "http://localhost:8080",
+      supabaseUrl: SUPABASE_URL,
+      publishableKey: PUBLISHABLE_KEY,
+      accessToken: session.access_token,
+      name: CHILD_FIRST,
+      max: MAX_MANAGED,
+      onPlan: (children) =>
+        test.setTimeout(test.info().timeout + children * FALLBACK_DELETE_TIMEOUT_MS),
+    });
+    return describeFallback(result);
+  }
+
   /**
    * Delete every test child this guardian has, not just one.
    *
@@ -139,7 +325,25 @@ test.describe("managed child, end to end", () => {
    * ever grew (eight in CI by 2026-11-13) — and the guardian's managed-child
    * limits refuse new children once enough pile up.
    */
-  async function deleteTestChildren(page: Page) {
+  async function deleteTestChildren(page: Page, baseURL: string | undefined) {
+    const requests = watchRequests(page);
+    try {
+      await deleteTestChildrenOnPage(page, requests.log);
+    } catch (error) {
+      // A child left on the shared project fails the next spec that reads this guardian's family
+      // (managed-handover.spec.ts). Delete it the other way, then fail all the same: the Parent Center delete is part of
+      // what this test proves.
+      const fallback = await deleteLeftoversFromTestProcess(baseURL);
+      throw new Error(
+        `The Parent Center cleanup failed. ${fallback}\n\n${error instanceof Error ? error.message : String(error)}`,
+        { cause: error },
+      );
+    } finally {
+      requests.stop();
+    }
+  }
+
+  async function deleteTestChildrenOnPage(page: Page, log: RequestLog) {
     await page.goto("/parent", { waitUntil: "domcontentloaded" });
     // The roster loads after the page; wait until it has settled (some child
     // card, or the empty state) rather than sampling once.
@@ -157,7 +361,8 @@ test.describe("managed child, end to end", () => {
     // guardian first. Wait for whichever the page shows rather than giving the
     // banner a fixed 5 s to appear, which every clean run paid twice.
     const back = page.getByRole("button", { name: /^back to /i });
-    await expect(back.or(roster).or(rosterError).first()).toBeVisible({ timeout: 20_000 });
+    const cleanup = { reloaded: false };
+    await showsWithOneReload(page, back.or(roster).or(rosterError).first(), log, cleanup);
     // The roster can paint a moment before the banner while the page is still
     // in the child's identity: give the banner a short look before deciding.
     const inChild = await back
@@ -168,13 +373,15 @@ test.describe("managed child, end to end", () => {
       await back.click();
       await expect(page).toHaveURL(/\/parent/, { timeout: 30_000 });
     }
-    await expect(roster.or(rosterError).first()).toBeVisible({ timeout: 20_000 });
+    await showsWithOneReload(page, roster.or(rosterError).first(), log, cleanup);
     // Count only once a read has answered: cards and "No children yet" show only then. Waiting for the error to go
     // away is not enough, because a re-read swaps the error card for "Loading…", where the count is 0 too.
-    await expect(
-      roster.first(),
-      "the Parent Center could not load the roster, so what is left on the project is unknown",
-    ).toBeVisible({ timeout: 5_000 });
+    await withPageState(page, log, () =>
+      expect(
+        roster.first(),
+        "the Parent Center could not load the roster, so what is left on the project is unknown",
+      ).toBeVisible({ timeout: 5_000 }),
+    );
     const cards = childCard(page, CHILD_FIRST);
     const leftovers = await cards.count();
     expect(
@@ -206,7 +413,7 @@ test.describe("managed child, end to end", () => {
     }
   }
 
-  test("add, switch in, switch back, delete", async ({ page }) => {
+  test("add, switch in, switch back, delete", async ({ page, baseURL }) => {
     // This journey is a chain of full page loads and two identity switches
     // (sign in, /parent, /players/add, /parent, into the child's /profile,
     // /settings, back to /parent, /parent again for cleanup). Each one has to
@@ -219,27 +426,29 @@ test.describe("managed child, end to end", () => {
     // the default 60 s no longer holds it. The waits inside keep their own
     // limits; this is the budget for the whole chain of them.
     test.setTimeout(120_000);
-    // Chromium opens at most 6 connections to the Vite dev server over HTTP/1.1, and each
-    // server-function call holds one while the dev server waits on the sandbox. With the child's
-    // panel open, the Parent Center has about a dozen display reads in flight, so the switch into
-    // the child queues twice: startManagedSession waits behind them, and after verifyOtp (whose
-    // SIGNED_IN re-fetches every query) the dynamic import of three dev modules the switch needs
-    // before it navigates waits again. This is likely why the switch missed the 30 s wait below
-    // in CI run 46933313499: offline, at 2-3 s per sandbox call, the same queueing fails that
-    // wait every time and answering these reads passes it every time. Above about 3.5 s per
-    // call, the switch's own 6-7 sandbox calls plus verifyOtp outlast the 30 s by themselves. The
-    // cleanup's roster missing its 20 s wait (46781275177) may be the same queueing on /parent;
-    // that one has not been reproduced.
-    // So the root layout's background calls (on every page, the child's included) and the Parent
+    // The root layout's background calls (on every page, the child's included) and the Parent
     // Center's display-only panel reads (on /parent only), which this spec checks none of, are
     // answered in the browser. The roster, the add, the switch both ways, the delete, the root
     // gate's checks and the child's own page reads stay real.
+    // What is known. Offline, at 2-3 s per sandbox call, the switch into the child missed its 30 s
+    // URL wait below every time while those reads were real, and passed every time with them
+    // answered; CI run 46933313499 missed the same wait. Above about 3.5 s per call, the switch's
+    // own 6-7 sandbox calls plus verifyOtp outlast the 30 s by themselves. Queueing behind
+    // Chromium's 6 connections to the dev server was the explanation offered then; it has not been
+    // shown in CI, where few calls still reach the dev server once these are answered. What CI
+    // shows is that this spec's intermittent failures come in runs where the shared sandbox is slow
+    // for a stretch of the suite: every test that makes real sandbox calls is slower then,
+    // including a signed-out test that answers nothing in the browser. The cleanup's roster
+    // missing its 20 s wait (46781275177, before these answers were added, and once since) is one
+    // of those; which step of the /parent load used the 20 s is not known. deleteTestChildren now
+    // says where the page stood, reloads once, and if cleanup still fails deletes the child from
+    // the test process before failing. What causes the slow stretch is not known either.
     await answerBackgroundServerFns(page);
     await answerParentCenterPanels(page);
     await signInAs(page, "host");
     // Start from a guardian with no test child, so the one created below is
     // the only card that can match.
-    await deleteTestChildren(page);
+    await deleteTestChildren(page, baseURL);
     let flowFailed = false;
     let flowError: unknown;
     try {
@@ -293,12 +502,13 @@ test.describe("managed child, end to end", () => {
       flowError = error;
     }
     try {
-      await deleteTestChildren(page);
+      await deleteTestChildren(page, baseURL);
     } catch (cleanupError) {
       // When the flow passed, a failed cleanup fails the test. When the flow
       // already failed, its error is the one to report, so the cleanup error
-      // is attached as an annotation instead; the next run's opening cleanup
-      // removes whatever was left.
+      // is attached as an annotation instead. Either way deleteTestChildren
+      // has already tried the server-side delete, and the next run's opening
+      // cleanup removes whatever is still left.
       if (!flowFailed) throw cleanupError;
       test.info().annotations.push({
         type: "cleanup-failed",
