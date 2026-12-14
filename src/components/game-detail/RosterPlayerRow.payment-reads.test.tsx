@@ -538,9 +538,12 @@ describe("RosterPlayerRow: the host's own review against reads already out", () 
 });
 
 describe("RosterPlayerRow: what the player is told when the host verifies", () => {
-  /** The host verifies a pending claim and the server answers with this `placed`. */
-  async function verifyWith(placed: boolean | null) {
-    env.reviewPaymentAction.mockResolvedValueOnce({ ...reviewed("verified"), placed });
+  /** The host verifies a pending claim and the server answers with this `placed` ("missing": no `placed` at all). */
+  async function verifyWith(placed: boolean | null | "missing") {
+    const { placed: _placed, ...withoutPlaced } = reviewed("verified");
+    env.reviewPaymentAction.mockResolvedValueOnce(
+      placed === "missing" ? withoutPlaced : { ...withoutPlaced, placed },
+    );
     renderRow();
     await answer(await mountRead(), sub("pending"));
     fireEvent.click(screen.getByRole("button", { name: /verify payment/i }));
@@ -565,6 +568,20 @@ describe("RosterPlayerRow: what the player is told when the host verifies", () =
   it("a place the server could not confirm (a check before placing failed) is never 'all set'", async () => {
     await verifyWith(null);
     await waitFor(() => expect(env.toast.success).toHaveBeenCalledWith("Payment verified."));
+    expect(env.createNotification).toHaveBeenCalledTimes(1);
+    expect(env.createNotification).toHaveBeenCalledWith(
+      notice("The host confirmed your payment. Check the game page for your spot on the roster."),
+    );
+    expect(JSON.stringify(env.createNotification.mock.calls)).not.toContain("all set");
+  });
+
+  it("an answer that says nothing of the place (no `placed`) is never 'all set' either", async () => {
+    // ReviewPaymentResult.placed is optional: an answer without it does not say the player holds the place.
+    await verifyWith("missing");
+    await waitFor(() => expect(env.toast.success).toHaveBeenCalledWith("Payment verified."));
+    await expect(env.reviewPaymentAction.mock.results[0]!.value).resolves.not.toHaveProperty(
+      "placed",
+    );
     expect(env.createNotification).toHaveBeenCalledTimes(1);
     expect(env.createNotification).toHaveBeenCalledWith(
       notice("The host confirmed your payment. Check the game page for your spot on the roster."),

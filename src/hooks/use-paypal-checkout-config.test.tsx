@@ -124,6 +124,65 @@ describe("usePayPalCheckoutConfig", () => {
     await act(async () => answers.g2!(CFG));
     expect(result.current).toEqual({ config: CFG, settled: true, failed: false });
   });
+
+  /**
+   * A lookup the page no longer waits on (the host's Retry, or another game) that fails late is not the new lookup
+   * failing: the new one is still pending, or has answered, and must not read as "Couldn't reach the payment service."
+   */
+  describe("a superseded lookup that fails late", () => {
+    type Lookup = { resolve: (v: typeof CFG) => void; reject: (e: unknown) => void };
+    function heldLookups() {
+      const lookups: Lookup[] = [];
+      const fetchConfig = vi.fn(
+        () =>
+          new Promise<typeof CFG>((resolve, reject) => {
+            lookups.push({ resolve, reject });
+          }),
+      );
+      return { lookups, fetchConfig };
+    }
+    const supersede = {
+      "after Retry": (rerender: (p: { id: string; attempt: number }) => void) =>
+        rerender({ id: "g1", attempt: 1 }),
+      "after the game changes": (rerender: (p: { id: string; attempt: number }) => void) =>
+        rerender({ id: "g2", attempt: 0 }),
+    };
+
+    it.each(Object.keys(supersede) as (keyof typeof supersede)[])(
+      "%s: the new lookup is not marked failed, before or after it answers",
+      async (how) => {
+        const { lookups, fetchConfig } = heldLookups();
+        const { result, rerender } = renderHook(
+          ({ id, attempt }: { id: string; attempt: number }) =>
+            usePayPalCheckoutConfig(id, fetchConfig, attempt),
+          { initialProps: { id: "g1", attempt: 0 } },
+        );
+        supersede[how](rerender);
+        expect(fetchConfig).toHaveBeenCalledTimes(2);
+        await act(async () => lookups[0]!.reject(new Error("server down")));
+        expect(result.current).toEqual({ config: null, settled: false, failed: false });
+        await act(async () => lookups[1]!.resolve(CFG));
+        expect(result.current).toEqual({ config: CFG, settled: true, failed: false });
+      },
+    );
+
+    it.each(Object.keys(supersede) as (keyof typeof supersede)[])(
+      "%s: a failure after the new lookup answered leaves its answer as it was",
+      async (how) => {
+        const { lookups, fetchConfig } = heldLookups();
+        const { result, rerender } = renderHook(
+          ({ id, attempt }: { id: string; attempt: number }) =>
+            usePayPalCheckoutConfig(id, fetchConfig, attempt),
+          { initialProps: { id: "g1", attempt: 0 } },
+        );
+        supersede[how](rerender);
+        await act(async () => lookups[1]!.resolve(CFG));
+        expect(result.current).toEqual({ config: CFG, settled: true, failed: false });
+        await act(async () => lookups[0]!.reject(new Error("server down")));
+        expect(result.current).toEqual({ config: CFG, settled: true, failed: false });
+      },
+    );
+  });
 });
 
 describe("payOptionsView", () => {

@@ -529,6 +529,31 @@ describe("addPaidPlayerToRoster when a check fails (a failed read is not an answ
     },
   );
 
+  // A PostgREST code (PGRST + three digits) is longer than a SQLSTATE, but it is PostgREST's own answer to the insert, as
+  // paypal.functions.ts reads it: the request was refused, nothing was written, so it is a refusal both sides are told.
+  it("an insert PostgREST refused with its own PGRST code is a refusal, not a lost answer", async () => {
+    db.rows.game_payment_settings = { requires_approval: false };
+    db.insertError = {
+      code: "PGRST204",
+      message: "Could not find the 'position' column of 'game_participants' in the schema cache",
+    };
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const result = await addPaidPlayerToRoster("g1", "p1");
+    error.mockRestore();
+    expect(result).toEqual({ added: false, reason: "refused", noticeSent: true });
+    expect(holdsPlace(result)).toBe(false);
+    expect(placedAfterVerify(result)).toBe(false);
+    expect(reports).toEqual([]);
+    const [host, player] = notPlaced();
+    expect(host).toMatchObject({ user_id: "host-1", title: "Paid, not on the roster · Pat" });
+    expect(host.body).toMatch(
+      /couldn't be added to the roster: the game's joining rules don't allow it\./,
+    );
+    expect(player).toMatchObject({ user_id: "p1" });
+    // PostgREST's own text reaches neither side.
+    expect(JSON.stringify(notPlaced())).not.toMatch(/schema cache|PGRST/);
+  });
+
   it("control: real answers are unchanged (no settings row is request-to-join, a real 'not approved' is told)", async () => {
     await expect(addPaidPlayerToRoster("g1", "p1")).resolves.toEqual({
       added: false,
