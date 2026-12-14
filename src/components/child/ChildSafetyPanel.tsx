@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useServerFn } from "@tanstack/react-start";
 import { toast } from "sonner";
@@ -9,11 +10,38 @@ import {
 } from "@/lib/child-safety.functions";
 import { CHILD_POLICY_DISCLAIMER, COHORT_META, parseCohort } from "@/lib/child-policy";
 import { useAuth } from "@/hooks/use-auth";
-import { Refusal, answerOrRefusal, isChildSafetyRefusal } from "@/lib/child-safety-refusal";
+import {
+  AGE_REVIEW_FAILED,
+  MODERATOR_CHECK_FAILED,
+  NOT_A_MODERATOR,
+  PARENT_REQUEST_FAILED,
+  PARENT_REQUEST_GONE,
+  Refusal,
+  answerOrRefusal,
+  isChildSafetyRefusal,
+} from "@/lib/child-safety-refusal";
+import { errorCode, errorText, userErrorMessage } from "@/lib/user-error";
 import { Button } from "@/components/ui/button";
 import { ErrorState } from "@/components/ui/error-state";
 import { BirthdayCorrectionQueue } from "@/components/child/BirthdayCorrectionQueue";
 import { AdminFamilyPanel } from "@/components/child/AdminFamilyPanel";
+
+/** The sentences resolveAgeReview and resolveParentRequest throw themselves; shown as they are. */
+const OWN_QUEUE_SENTENCES: ReadonlySet<string> = new Set([
+  NOT_A_MODERATOR,
+  MODERATOR_CHECK_FAILED,
+  AGE_REVIEW_FAILED,
+  PARENT_REQUEST_FAILED,
+  PARENT_REQUEST_GONE,
+]);
+
+/** Staff-facing error text: our own sentence, else the plain sentence plus the error's code for support. */
+function queueErrorMessage(e: unknown, fallback: string): string {
+  const text = errorText(e) ?? "";
+  if (OWN_QUEUE_SENTENCES.has(text)) return text;
+  const code = errorCode(e);
+  return `${userErrorMessage(e, fallback)}${code ? ` (${code})` : ""}`;
+}
 
 function Stat({ label, value }: { label: string; value: number | string }) {
   return (
@@ -51,6 +79,34 @@ export function ChildSafetyPanel() {
 
   // The prefix: the signed-in account's read is refetched; any other account's cached read is only marked stale.
   const refresh = () => void qc.invalidateQueries({ queryKey: ["admin-child-safety"] });
+
+  // Rows with a write in flight: their buttons are disabled until it answers, so nothing is sent twice.
+  const [pending, setPending] = useState<ReadonlySet<string>>(() => new Set());
+  // Rows whose write went through, with the queues' answer they were drawn from: they stay disabled until the queues
+  // answer again, so a row already handled is not sent twice while the refetch is out (or after it fails).
+  const [done, setDone] = useState<ReadonlyMap<string, number>>(() => new Map());
+  const busy = (row: string) => pending.has(row) || done.get(row) === query.dataUpdatedAt;
+  const write = async (row: string, save: () => Promise<unknown>, ok: string, fallback: string) => {
+    setPending((rows) => new Set(rows).add(row));
+    try {
+      await save();
+      const answeredAt = qc.getQueryState(["admin-child-safety", userId])?.dataUpdatedAt ?? 0;
+      setDone((rows) => new Map(rows).set(row, answeredAt));
+      toast.success(ok);
+      refresh();
+    } catch (e) {
+      // A failed write says so, and is never shown as done.
+      toast.error(queueErrorMessage(e, fallback));
+      // A request that is gone is stale on screen: read the queues again so it goes away.
+      if (errorText(e) === PARENT_REQUEST_GONE) refresh();
+    } finally {
+      setPending((rows) => {
+        const next = new Set(rows);
+        next.delete(row);
+        return next;
+      });
+    }
+  };
 
   // A refusal replaces queues already on screen, and stays when a later refresh fails; only a new answer lifts it.
   if (query.data instanceof Refusal) {
@@ -116,22 +172,30 @@ export function ChildSafetyPanel() {
                       <Button
                         size="sm"
                         variant="outline"
-                        onClick={async () => {
-                          await clearReview({ data: { userId: r.userId, approve: true } });
-                          toast.success("Age change applied");
-                          refresh();
-                        }}
+                        disabled={busy(`review:${r.userId}`)}
+                        onClick={() =>
+                          void write(
+                            `review:${r.userId}`,
+                            () => clearReview({ data: { userId: r.userId, approve: true } }),
+                            "Age change applied",
+                            AGE_REVIEW_FAILED,
+                          )
+                        }
                       >
                         Approve
                       </Button>
                       <Button
                         size="sm"
                         variant="ghost"
-                        onClick={async () => {
-                          await clearReview({ data: { userId: r.userId, approve: false } });
-                          toast.success("Kept the restricted age group");
-                          refresh();
-                        }}
+                        disabled={busy(`review:${r.userId}`)}
+                        onClick={() =>
+                          void write(
+                            `review:${r.userId}`,
+                            () => clearReview({ data: { userId: r.userId, approve: false } }),
+                            "Kept the restricted age group",
+                            AGE_REVIEW_FAILED,
+                          )
+                        }
                       >
                         Keep restricted
                       </Button>
@@ -164,11 +228,15 @@ export function ChildSafetyPanel() {
                           key={s}
                           size="sm"
                           variant="outline"
-                          onClick={async () => {
-                            await resolveRequest({ data: { id: r.id, status: s } });
-                            toast.success("Request updated");
-                            refresh();
-                          }}
+                          disabled={busy(`request:${r.id}`)}
+                          onClick={() =>
+                            void write(
+                              `request:${r.id}`,
+                              () => resolveRequest({ data: { id: r.id, status: s } }),
+                              "Request updated",
+                              PARENT_REQUEST_FAILED,
+                            )
+                          }
                         >
                           {s.replace("_", " ")}
                         </Button>

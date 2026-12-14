@@ -9,6 +9,15 @@ import { USER_ERROR_MESSAGES } from "@/lib/user-error";
 /** What assertModerator throws for an account that is not a moderator or administrator. */
 export const NOT_A_MODERATOR = "Not authorized.";
 
+/** What assertModerator throws when the moderator check could not be made: not a "no". */
+export const MODERATOR_CHECK_FAILED = "Couldn't check your access right now. Please try again.";
+/** What resolveAgeReview throws when an age review could not be saved. */
+export const AGE_REVIEW_FAILED = "Couldn't save the age review. Please try again.";
+/** What resolveParentRequest throws when a guardian request could not be updated. */
+export const PARENT_REQUEST_FAILED = "Couldn't update the request. Please try again.";
+/** What resolveParentRequest throws when the guardian request to update is gone: nothing was changed. */
+export const PARENT_REQUEST_GONE = "That request no longer exists.";
+
 /**
  * requireSupabaseAuth's "Unauthorized: …" (not signed in, or a bad token), a "Forbidden"-family text, or
  * assertModerator's no. The exact sentence only: "Not authorized for this child account." is the guardian check's.
