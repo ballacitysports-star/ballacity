@@ -233,4 +233,51 @@ describe("signableReelMedia", () => {
     );
     expect(out).toEqual({ primary: CLEAN, original: null, thumb: null });
   });
+
+  const OTHER = "u2/1700000000003-other.mp4";
+
+  it("keeps the owner-folder rule for the video files: none outside the owner's folder is signed", () => {
+    const out = signableReelMedia(
+      {
+        user_id: "u1",
+        video_path: OTHER,
+        playback_path: `${OTHER}.h264.mp4`,
+        thumbnail_path: `${OTHER}.frame1.jpg`,
+      },
+      new Set(),
+    );
+    expect(out).toEqual({ primary: null, original: null, thumb: null });
+  });
+
+  it("keeps the owner-folder rule for the original even when the playback copy is the owner's", () => {
+    const out = signableReelMedia(
+      {
+        user_id: "u1",
+        video_path: OTHER,
+        playback_path: `${CLEAN}.h264.mp4`,
+        thumbnail_path: `${CLEAN}.frame1.jpg`,
+      },
+      new Set(),
+    );
+    expect(out).toEqual({
+      primary: `${CLEAN}.h264.mp4`,
+      original: null,
+      thumb: `${CLEAN}.frame1.jpg`,
+    });
+  });
+
+  it("signs nothing of a reel with no owner", () => {
+    for (const user_id of [null, undefined]) {
+      const out = signableReelMedia(
+        {
+          user_id,
+          video_path: CLEAN,
+          playback_path: `${CLEAN}.h264.mp4`,
+          thumbnail_path: `${CLEAN}.frame1.jpg`,
+        },
+        new Set(),
+      );
+      expect(out).toEqual({ primary: null, original: null, thumb: null });
+    }
+  });
 });
