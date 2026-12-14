@@ -55,7 +55,6 @@ import {
   type RestoreStep,
 } from "@/lib/moderation-restore";
 import { reportStatusesFor } from "@/lib/report-status";
-import { errorInsteadOf } from "@/lib/error-report";
 
 /** setReportStatus's words for a read that failed (the browser never gets the database's text). */
 const REPORT_NOT_UPDATED = "Couldn't update the report. Please try again.";

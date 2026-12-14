@@ -134,29 +134,32 @@ export function LegalPublishingPanel({ embedded = false }: { embedded?: boolean 
       toast.success("Published");
       setConfirmDoc(null);
       setAffected(null);
-      invalidate();
     },
     onError: (e: unknown) =>
       toast.error(staffErrorMessage(e, "Couldn't publish this legal document.")),
+    // Reload after a refusal too, so the list shows the versions that are really there.
+    onSettled: invalidate,
   });
 
   const unpublishMutation = useMutation({
     mutationFn: (id: string) => unpublish({ data: { id, reason: "Unpublished from admin" } }),
     onSuccess: () => {
       toast.success("Unpublished — users now see no live version of this document");
-      invalidate();
     },
     onError: (e: unknown) =>
       toast.error(staffErrorMessage(e, "Couldn't unpublish this legal document.")),
+    // Reload after a refusal too, so the list shows the versions that are really there.
+    onSettled: invalidate,
   });
 
   const deleteMutation = useMutation({
     mutationFn: (id: string) => remove({ data: { id } }),
     onSuccess: () => {
       toast.success("Draft deleted");
-      invalidate();
     },
     onError: (e: unknown) => toast.error(staffErrorMessage(e, "Couldn't delete this draft.")),
+    // Reload after a refusal too, so a draft published or deleted elsewhere leaves the list.
+    onSettled: invalidate,
   });
 
   const openConfirm = async (doc: AdminLegalDocument) => {
