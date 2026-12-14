@@ -7,7 +7,12 @@ import { errorCode, userErrorMessage } from "@/lib/user-error";
 import { ArrowLeft, RefreshCw, ShieldCheck } from "lucide-react";
 import { YouthOversightCard } from "@/components/admin/YouthOversightCard";
 import { AccessCheckFailed } from "@/components/staff/AccessCheckFailed";
-import { answerForAccount, retryFirstCheckOnly } from "@/lib/access-check-answer";
+import {
+  answerForAccount,
+  FIRST_CHECK_RETRIES,
+  firstCheckRetryDelay,
+  retryFirstCheckOnly,
+} from "@/lib/access-check-answer";
 import { pageHead } from "@/lib/seo";
 import { supabase } from "@/integrations/supabase/client";
 import {
@@ -24,6 +29,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { ErrorState } from "@/components/ui/error-state";
 
 export const Route = createFileRoute("/admin/compliance")({
   head: () =>
@@ -103,8 +109,13 @@ function AdminCompliancePage() {
     queryKey: ["compliance-access", sessionUserId],
     queryFn: () => answerForAccount(sessionUserId, check({})),
     enabled: authReady && hasSession,
-    // A failed re-check is not retried, so the page goes at its first failed read (see retryFirstCheckOnly).
-    retry: retryFirstCheckOnly(queryClient, ["compliance-access", sessionUserId]),
+    // Two retries for the first check; a failed re-check is not retried (see retryFirstCheckOnly).
+    retry: retryFirstCheckOnly(
+      queryClient,
+      ["compliance-access", sessionUserId],
+      FIRST_CHECK_RETRIES,
+    ),
+    retryDelay: firstCheckRetryDelay,
   });
 
   useEffect(() => {
@@ -139,7 +150,7 @@ function ComplianceDashboard() {
   const load = useServerFn(adminComplianceOverview);
   const markReviewed = useServerFn(adminMarkComplianceReviewed);
 
-  const { data, isLoading, isFetching } = useQuery({
+  const { data, isError, isFetching, refetch } = useQuery({
     queryKey: ["admin-compliance-overview"],
     queryFn: () => load({}) as Promise<ComplianceOverview>,
   });
@@ -191,9 +202,19 @@ function ComplianceDashboard() {
         ) : null}
       </header>
 
-      {isLoading ? <p className="text-sm text-muted-foreground">Loading readiness…</p> : null}
-
-      {data ? (
+      {/* No statuses or counts without an answer (offline included). A failed later refresh keeps the snapshot. */}
+      {!data ? (
+        isError ? (
+          <ErrorState
+            className="rounded-lg px-4 py-5"
+            title="Couldn't load compliance readiness."
+            description="It's usually temporary — try again in a moment."
+            onRetry={() => void refetch()}
+          />
+        ) : (
+          <p className="text-sm text-muted-foreground">Loading readiness…</p>
+        )
+      ) : (
         <>
           <Card>
             <CardHeader>
@@ -330,7 +351,7 @@ function ComplianceDashboard() {
             Snapshot generated {new Date(data.generatedAt).toLocaleString()}.
           </p>
         </>
-      ) : null}
+      )}
     </div>
   );
 }

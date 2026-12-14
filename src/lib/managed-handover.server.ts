@@ -69,17 +69,28 @@ async function admin() {
   return supabaseAdmin;
 }
 
+/** What the link page says when the lookup itself failed: never "not valid", the link may be fine. */
+const HANDOVER_LOOKUP_FAILED = "Couldn't check this link. Please try again.";
+
 /** What the landing page shows the person holding the link. Never the address, never anything else of the account. */
 export async function lookupHandover(token: string): Promise<HandoverLookup> {
-  const db = await admin();
-  const { data, error } = (await db.rpc(
-    "managed_handover_lookup" as never,
-    {
-      _token_hash: hashHandoverToken(token),
-    } as never,
-  )) as RpcResult;
-  // Not applied yet, or any read failure: the link simply is not valid. The page offers sign-in, never an error.
-  if (error) return { valid: false, code: "HANDOVER_INVALID" };
+  let answer: RpcResult;
+  try {
+    const db = await admin();
+    answer = (await db.rpc(
+      "managed_handover_lookup" as never,
+      {
+        _token_hash: hashHandoverToken(token),
+      } as never,
+    )) as RpcResult;
+  } catch (e) {
+    throw errorInsteadOf(e, HANDOVER_LOOKUP_FAILED);
+  }
+  const { data, error } = answer;
+  // Not applied yet: no link can have been issued, so it is not valid. The page offers sign-in.
+  if (isMissingFunctionError(error)) return { valid: false, code: "HANDOVER_INVALID" };
+  // Any other failure is not an answer about the link: the page offers Try again, never sign-in.
+  if (error) throw errorInsteadOf(error, HANDOVER_LOOKUP_FAILED);
   const r = (data ?? {}) as Record<string, unknown>;
   if (r["valid"] !== true) {
     return {

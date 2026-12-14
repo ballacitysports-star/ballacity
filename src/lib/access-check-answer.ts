@@ -19,6 +19,14 @@ export async function answerForAccount<T extends { userId: string }>(
   return answer;
 }
 
+/** How many times the staff pages retry an account's first access check before they say "couldn't verify". */
+export const FIRST_CHECK_RETRIES = 2;
+
+/** The wait before each retry of a first access check: 800 ms, then 1600 ms. */
+export function firstCheckRetryDelay(failureCount: number): number {
+  return 800 * (failureCount + 1);
+}
+
 /**
  * The retry setting for an access check. The first check for an account keeps its retries (the client's, or
  * `firstCheckRetries`), and the page says "Loading…" while they run. A re-check of an answer the page already holds is
