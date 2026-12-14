@@ -135,14 +135,16 @@ export function LeaveFlowButton({
         // On an open game a request to the parent stays pending through payment; it goes too, as the game page's own
         // leave does, so a later join asks the parent again.
         await cancelMyJoinRequest(gameId).catch(() => {});
-        leaveGame(gameId);
+        // The roster row's delete has to be confirmed before the player or the host hears that the spot is free; a
+        // refused or unreachable delete lands in the catch below.
+        await leaveGame(gameId);
         void notifyHostOfLeave(gameId, gameTitle);
       } else {
         // The approved request goes before the roster row, and a failure stops the leave with the spot kept: left
         // behind with no roster row it would seat the player again on their next visit.
         await withdrawMyApprovedJoinRequest(gameId);
         await cancelMyJoinRequest(gameId).catch(() => {});
-        leaveGame(gameId);
+        await leaveGame(gameId);
         void notifyHostOfLeave(gameId, gameTitle);
       }
       toast.success(copy.success);

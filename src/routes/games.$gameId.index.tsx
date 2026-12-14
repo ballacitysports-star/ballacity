@@ -137,7 +137,7 @@ import { PlayerFlowPill } from "@/components/PlayerFlowPill";
 import { LeaveFlowButton } from "@/components/LeaveFlowButton";
 import { useHasActiveGuardian } from "@/lib/use-has-guardian";
 import { hostTeamLink, useGameHost } from "@/lib/game-host-team";
-import { getJoinGuardianNeeds } from "@/lib/join-guardian.functions";
+import { useJoinGuardianNeeds } from "@/hooks/use-join-guardian-needs";
 import { joinWait, playerWaitCopy } from "@/lib/join-guardian-status";
 import { refundTermsDisplay } from "@/lib/refund-policy";
 import { useGameJoinPolicy } from "@/hooks/use-game-join-policy";
@@ -160,9 +160,11 @@ import { SeriesSessionsStrip } from "@/components/SeriesSessionsStrip";
 import { ShareSheet } from "@/components/ShareSheet";
 import { buildGameShare } from "@/lib/social-share";
 import { useHostedGames, updateHostedGame, deleteHostedGame } from "@/lib/hosted-games-store";
+import { useHostSettingSave } from "@/lib/host-game-controls";
 import { formatSkillValue } from "@/lib/sport-levels";
 import type { Game } from "@/lib/sample-data";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQueryClient } from "@tanstack/react-query";
+import { ErrorState } from "@/components/ui/error-state";
 import { invalidateGameRemovals } from "@/lib/game-removals-query";
 import { useJoinGate, SIGNUP_CUTOFF_PRESETS, cutoffAmountLabel } from "@/lib/live-status";
 import type { JoinGate } from "@/lib/live-status";
@@ -551,20 +553,10 @@ function GameDetail() {
   const isHost = hostsThisGame;
   const hasGuardian = useHasActiveGuardian();
   // Host only: which requests come from a minor with a guardian, and whether the
-  // guardian has approved. Refetched when a request changes.
-  const guardianNeedsQuery = useQuery({
-    queryKey: [
-      "join-guardian-needs",
-      gameId,
-      hostRequests.map((r) => `${r.id}:${r.status}:${r.guardian_approved_at ? 1 : 0}`).join(","),
-    ],
-    enabled: isHost && hostRequests.length > 0,
-    staleTime: 30_000,
-    queryFn: () => getJoinGuardianNeeds({ data: { gameId } }),
-  });
-  const guardianNeedByRequest = new Map(
-    (guardianNeedsQuery.data ?? []).map((n) => [n.requestId, n] as const),
-  );
+  // guardian has approved. Refetched when a request changes. A failed read is
+  // shown as one, above the requests (guardianNeeds.failed).
+  const guardianNeeds = useJoinGuardianNeeds(gameId, hostRequests, isHost);
+  const guardianNeedByRequest = guardianNeeds.byRequest;
 
   const hostReviews = useReviewsFor(hostReviewId(game));
   const hostRep = useMemo(() => computeReputation(hostReviews, "host"), [hostReviews]);
@@ -766,6 +758,8 @@ function GameDetail() {
   const [cancelling, setCancelling] = useState(false);
   // Attendance marking (host only, opens once the game has started).
   const [attendanceBusy, setAttendanceBusy] = useState<string | null>(null);
+  // The host's quick settings (cutoffs, Start game, Close joins): one save at a time.
+  const hostSetting = useHostSettingSave();
 
   const handleRemoveParticipant = async (playerId: string, displayName: string) => {
     if (!game || !isHost) return;
@@ -1180,13 +1174,17 @@ function GameDetail() {
     setMySubs([]);
     // Whether the roster row and the payments have started to go, so a failure before that keeps the spot as it is.
     let tornDown = false;
+    // Whether the roster row's delete has answered without an error: from then on the player is off the roster.
+    let rowGone = false;
     try {
       // Release an approved request before anything else goes, and stop the leave if it cannot be released (after
       // the one retry inside): an approved request left with no roster row would seat the player again on their
       // next visit (the auto-join in refreshStatus) and hold a place on a paid game.
       if (prevReq?.status === "approved") await withdrawMyApprovedJoinRequest(game.id);
       tornDown = true;
-      leaveGame(game.id);
+      // The roster row's one delete. Its outcome is awaited below; until then a refusal is not left unhandled.
+      const rowDelete = leaveGame(game.id);
+      void rowDelete.catch(() => {});
       if (user) removeRosterLocal(user.id);
       // Delete the viewer's unreviewed payment claims for this game, so the host's "pending approval" list clears.
       // Only pending ones: a verified payment is settled by the database when the request or the roster row goes
@@ -1197,19 +1195,14 @@ function GameDetail() {
       if (prevReq?.status === "pending") {
         await cancelMyJoinRequest(game.id).catch(() => {});
       }
-      // Also ensure the participant row is gone server-side before we drop
-      // the guard, so the reconcile refetch sees a fully torn-down state.
-      if (user) {
-        await supabase
-          .from("game_participants")
-          .delete()
-          .eq("game_id", game.id)
-          .eq("user_id", user.id)
-          .then(
-            () => undefined,
-            () => undefined,
-          );
-      }
+      // Wait for the roster row's delete before we drop the guard, so the
+      // reconcile refetch sees a fully torn-down state. A refused or
+      // unreachable delete leaves the player on the roster: leaveGame puts the
+      // game back here, the catch puts the page back and says so, and the host
+      // hears nothing. No row matched is not a failure: the own-row rule always
+      // lets a player delete their row, so it is already gone.
+      await rowDelete;
+      rowGone = true;
       trackEvent("leave_game");
       toast("You left the game.");
       // Notify host in real time that a player left. A late leave gets its
@@ -1233,7 +1226,8 @@ function GameDetail() {
       // Rollback optimistic state.
       setMyReq(prevReq);
       setMySubs(prevSubs);
-      if (tornDown && wasJoined) void joinGame(game.id, undefined, viewerPolicy);
+      // Never once the row is confirmed gone: that would seat the player again after they left.
+      if (tornDown && wasJoined && !rowGone) void joinGame(game.id, undefined, viewerPolicy);
       toast.error(
         userErrorMessage(
           e,
@@ -2703,17 +2697,15 @@ function GameDetail() {
                 value={String(game.signupCutoffMin ?? 0)}
                 onChange={(e) => {
                   const v = Number(e.target.value) || 0;
-                  void updateHostedGame(game.id, { signupCutoffMin: v } as never).then(
-                    () =>
-                      toast.success(
-                        v > 0
-                          ? `Signups will close ${cutoffAmountLabel(v)} before start.`
-                          : "Signup cutoff turned off.",
-                      ),
-                    () => toast.error("Couldn't save the signup cutoff. Try again."),
-                  );
+                  hostSetting.save(game.id, { signupCutoffMin: v } as never, {
+                    saved:
+                      v > 0
+                        ? `Signups will close ${cutoffAmountLabel(v)} before start.`
+                        : "Signup cutoff turned off.",
+                    failed: "Couldn't save the signup cutoff. Try again.",
+                  });
                 }}
-                disabled={gate.joinState === "completed"}
+                disabled={hostSetting.saving || gate.joinState === "completed"}
                 className="mt-1 w-full rounded-xl border border-border bg-background px-3 py-2 text-sm disabled:opacity-50"
               >
                 {SIGNUP_CUTOFF_PRESETS.map((p) => (
@@ -2739,14 +2731,15 @@ function GameDetail() {
                 value={String(normalizeCutoff(game.cancelCutoffMin))}
                 onChange={(e) => {
                   const v = Number(e.target.value) || 0;
-                  void updateHostedGame(game.id, { cancelCutoffMin: v } as never).catch(() => {});
-                  toast.success(
-                    v > 0
-                      ? `Cancellations within ${cutoffAmountLabel(v)} of start will count as late.`
-                      : "Players can cancel any time without a late mark.",
-                  );
+                  hostSetting.save(game.id, { cancelCutoffMin: v } as never, {
+                    saved:
+                      v > 0
+                        ? `Cancellations within ${cutoffAmountLabel(v)} of start will count as late.`
+                        : "Players can cancel any time without a late mark.",
+                    failed: "Couldn't save the cancellation cutoff. Try again.",
+                  });
                 }}
-                disabled={gate.joinState === "completed"}
+                disabled={hostSetting.saving || gate.joinState === "completed"}
                 className="mt-1 w-full rounded-xl border border-border bg-background px-3 py-2 text-sm disabled:opacity-50"
               >
                 {CANCEL_CUTOFF_PRESETS.map((p) => (
@@ -2764,7 +2757,7 @@ function GameDetail() {
               <button
                 type="button"
                 onClick={() => setEditOpen(true)}
-                disabled={game.status === "completed"}
+                disabled={hostSetting.saving || game.status === "completed"}
                 className="inline-flex flex-col items-center justify-center gap-1 rounded-xl border border-border bg-background py-2.5 text-xs font-semibold disabled:opacity-50"
               >
                 <Pencil className="h-4 w-4" /> Edit
@@ -2791,14 +2784,17 @@ function GameDetail() {
                       }
                     })();
                   } else {
-                    void updateHostedGame(game.id, {
-                      status: "in_progress",
-                      joinsClosed: true,
-                    }).catch(() => {});
-                    toast.success("Game started. Have fun!");
+                    hostSetting.save(
+                      game.id,
+                      { status: "in_progress", joinsClosed: true },
+                      {
+                        saved: "Game started. Have fun!",
+                        failed: "Couldn't save that change. Try again.",
+                      },
+                    );
                   }
                 }}
-                disabled={game.status === "completed"}
+                disabled={hostSetting.saving || game.status === "completed"}
                 className="inline-flex flex-col items-center justify-center gap-1 rounded-xl border border-lime/40 bg-lime/10 text-lime py-2.5 text-xs font-bold disabled:opacity-50"
               >
                 <Play className="h-4 w-4" />
@@ -2808,10 +2804,18 @@ function GameDetail() {
                 type="button"
                 onClick={() => {
                   const next = !game.joinsClosed;
-                  void updateHostedGame(game.id, { joinsClosed: next }).catch(() => {});
-                  toast.success(next ? "Joining closed." : "Joining reopened.");
+                  hostSetting.save(
+                    game.id,
+                    { joinsClosed: next },
+                    {
+                      saved: next ? "Joining closed." : "Joining reopened.",
+                      failed: "Couldn't save that change. Try again.",
+                    },
+                  );
                 }}
-                disabled={game.status !== "scheduled" && game.status !== undefined}
+                disabled={
+                  hostSetting.saving || (game.status !== "scheduled" && game.status !== undefined)
+                }
                 className="inline-flex flex-col items-center justify-center gap-1 rounded-xl border border-border bg-background py-2.5 text-xs font-semibold disabled:opacity-50"
               >
                 {game.joinsClosed ? (
@@ -2900,6 +2904,15 @@ function GameDetail() {
                 Pickup requests · {hostRequests.filter((r) => r.status === "pending").length}{" "}
                 pending
               </h2>
+              {guardianNeeds.failed ? (
+                // No answer on which requests need a parent too: said, never shown as none.
+                <ErrorState
+                  className="mb-2 rounded-lg px-4 py-5"
+                  title="Couldn't load parent approvals"
+                  description="It's usually temporary — try again in a moment."
+                  onRetry={guardianNeeds.retry}
+                />
+              ) : null}
               <div className="space-y-2">
                 {hostRequests.map((r) => (
                   <HostRequestRow

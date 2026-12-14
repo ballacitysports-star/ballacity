@@ -7,7 +7,8 @@ const h = vi.hoisted(() => ({
   cancel: vi.fn(async (_id: string) => undefined),
   withdraw: vi.fn(async (_id: string) => undefined),
   clearSubs: vi.fn(async (_id: string) => undefined),
-  leave: vi.fn((_id: string) => undefined),
+  // leaveGame: its promise is the roster row delete's outcome.
+  leave: vi.fn(async (_id: string): Promise<void> => undefined),
   notify: vi.fn(async (_id: string, _title: string) => undefined),
   toast: { success: vi.fn(), error: vi.fn() },
 }));
@@ -42,7 +43,8 @@ beforeEach(() => {
   h.clearSubs.mockClear();
   h.withdraw.mockReset();
   h.withdraw.mockImplementation(async (_id: string) => undefined);
-  h.leave.mockClear();
+  h.leave.mockReset();
+  h.leave.mockImplementation(async (_id: string) => undefined);
   h.notify.mockClear();
   h.toast.success.mockClear();
   h.toast.error.mockClear();
@@ -129,4 +131,70 @@ describe("LeaveFlowButton when the approved request cannot be released", () => {
       h.leave.mock.invocationCallOrder[0]!,
     );
   });
+});
+
+/** A promise the test settles by hand. */
+function deferred() {
+  let resolve!: () => void;
+  let reject!: (e: unknown) => void;
+  const promise = new Promise<void>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+// leaveGame's delete used to run in the background: the dialog said "You left the game." and told the host "Their spot
+// is open again." before the roster row's delete had answered, and also when it was refused. Both now wait for it.
+describe("LeaveFlowButton waits for the roster row's delete", () => {
+  it.each([
+    [
+      "confirmed",
+      /leave game/i,
+      /leave game/i,
+      "Couldn't leave the game. You still have your spot. Please try again.",
+    ],
+    ["payment_submitted", /withdraw from game/i, /withdraw/i, "Could not withdraw."],
+  ] as const)(
+    "%s: a refused delete shows the error, no success and no host notice",
+    async (status, open, confirm, error) => {
+      h.status = status;
+      h.leave.mockRejectedValue({ message: "timeout", code: "57014" });
+      const done = vi.fn();
+      render(<LeaveFlowButton gameId="g1" gameTitle="Run" variant="danger" onDone={done} />);
+      fireEvent.click(screen.getByRole("button", { name: open }));
+      fireEvent.click(screen.getAllByRole("button", { name: confirm }).at(-1)!);
+      await waitFor(() => expect(h.toast.error).toHaveBeenCalledWith(error));
+      expect(h.leave).toHaveBeenCalledWith("g1");
+      expect(h.toast.success).not.toHaveBeenCalled();
+      expect(h.notify).not.toHaveBeenCalled();
+      expect(done).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ["confirmed", /leave game/i, /leave game/i, "You left the game."],
+    ["payment_submitted", /withdraw from game/i, /withdraw/i, "You withdrew from the game."],
+  ] as const)(
+    "%s: says it is done and tells the host only once the delete has answered",
+    async (status, open, confirm, success) => {
+      h.status = status;
+      const del = deferred();
+      h.leave.mockImplementation(() => del.promise);
+      const done = vi.fn();
+      render(<LeaveFlowButton gameId="g1" gameTitle="Run" variant="danger" onDone={done} />);
+      fireEvent.click(screen.getByRole("button", { name: open }));
+      fireEvent.click(screen.getAllByRole("button", { name: confirm }).at(-1)!);
+      await waitFor(() => expect(h.leave).toHaveBeenCalledWith("g1"));
+      await new Promise((r) => setTimeout(r, 0));
+      expect(h.toast.success).not.toHaveBeenCalled();
+      expect(h.notify).not.toHaveBeenCalled();
+      del.resolve();
+      await waitFor(() => expect(h.toast.success).toHaveBeenCalledWith(success));
+      expect(h.notify).toHaveBeenCalledTimes(1);
+      expect(h.notify).toHaveBeenCalledWith("g1", "Run");
+      expect(h.toast.error).not.toHaveBeenCalled();
+      expect(done).toHaveBeenCalled();
+    },
+  );
 });

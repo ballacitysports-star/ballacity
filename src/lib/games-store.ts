@@ -438,7 +438,15 @@ export async function joinGame(
   }
 }
 
-export function leaveGame(id: string) {
+/**
+ * Leave a game: it goes from this device's list straight away, and the player's roster row is deleted.
+ *
+ * The promise is that one delete's outcome. It resolves once the delete has answered without an error, and rejects
+ * when the delete is refused or never answers (the game is put back here before it rejects) or when nobody is signed
+ * in to send it for. Whoever tells the player they left, or tells the host the spot is open, waits for it and sends
+ * no delete of its own. A caller that does not wait must still catch it.
+ */
+export function leaveGame(id: string): Promise<void> {
   loadJoinedGames();
   // Clear local optimistic state (may be a no-op for confirmed players who
   // got onto the roster server-side via approval/payment auto-join).
@@ -452,28 +460,32 @@ export function leaveGame(id: string) {
   // Always attempt the DB delete — confirmed players are on the roster
   // even when the local set never tracked them.
   leaving.add(id);
-  void (async () => {
+  return (async () => {
+    let sent = false;
     try {
       const uid = await getCurrentUserId();
-      if (!uid) return;
+      // Signed out: no delete goes, so the leave is not done (and there is no place here to put back).
+      if (!uid) throw new Error("AUTH_REQUIRED");
+      sent = true;
       const { error } = await supabase
         .from("game_participants")
         .delete()
         .eq("game_id", id)
         .eq("user_id", uid);
-      if (error) {
-        if (wasJoined) {
-          // Roll back optimistic local removal on real failure.
-          joined.add(id);
-          saveJoinedGames();
-          emit();
-        }
-        return;
-      }
+      if (error) throw error;
       // The row is gone now. A read sent before this point may still have seen it, so mark the game as changed here
       // (in the same step as it stops counting as leaving) and that read cannot put it back.
       leaving.delete(id);
       markGameChanged(id);
+    } catch (e) {
+      // Refused or unreachable (an error answer or a throw): the row is taken as still there.
+      if (sent && wasJoined) {
+        // Roll back optimistic local removal on real failure.
+        joined.add(id);
+        saveJoinedGames();
+        emit();
+      }
+      throw e;
     } finally {
       // Also when signed out, on a failure or a throw: a game left in this set would never be read from the roster again.
       leaving.delete(id);

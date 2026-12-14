@@ -973,20 +973,69 @@ export async function readHostedGame(id: string, signal?: AbortSignal): Promise<
   return game;
 }
 
-/** Patch a hosted game locally, and mirror the change to the DB. */
+/**
+ * After a failed write (updateHostedGame's `undoOnError`): each patched field that still holds what the patch gave it
+ * goes back to what it was before. Nothing goes back after a change of identity, or once a realtime change or a read
+ * applied since the patch has put this game's row from the database in the cache: that row is what the game has.
+ */
+function undoPatch(
+  id: string,
+  patch: Partial<Game>,
+  before: Game,
+  written: Game,
+  sent: { since: number; identity: number; fullRead: number; byIdRow: number | undefined },
+) {
+  if (sent.identity !== identity) return;
+  if (
+    changedSince(id, sent.since) ||
+    newestFullReadApplied !== sent.fullRead ||
+    byIdRowSentAt.get(id) !== sent.byIdRow
+  ) {
+    return;
+  }
+  let undone = false;
+  cache = cache.map((g) => {
+    if (g.id !== id) return g;
+    const back = { ...g } as Record<string, unknown>;
+    for (const key of Object.keys(patch)) {
+      if (!Object.is(back[key], (written as Record<string, unknown>)[key])) continue;
+      back[key] = (before as Record<string, unknown>)[key];
+      undone = true;
+    }
+    return undone ? (back as Game) : g;
+  });
+  if (undone) emit();
+}
+
+/**
+ * Patch a hosted game locally, and mirror the change to the DB. With `undoOnError`, a failed write puts the patched
+ * fields back here (undoPatch) before it throws; without it they keep the patch. A caller with `undoOnError` sends one
+ * patch of a field at a time (useHostSettingSave): a patch sent while another is out takes that one's unsaved value as
+ * what to go back to.
+ */
 export async function updateHostedGame(
   id: string,
   patch: Partial<Game>,
+  opts: { undoOnError?: boolean } = {},
 ): Promise<Game | undefined> {
   loadLocal();
+  let before: Game | undefined;
   let updated: Game | undefined;
   cache = cache.map((g) => {
     if (g.id !== id) return g;
+    before = g;
     updated = { ...g, ...patch };
     return updated;
   });
-  if (!updated) return undefined;
+  if (!updated || !before) return undefined;
   emit();
+  // What the cache was built from when the patch went out (undoPatch).
+  const sent = {
+    since: changeCount,
+    identity,
+    fullRead: newestFullReadApplied,
+    byIdRow: byIdRowSentAt.get(id),
+  };
 
   // Best-effort DB mirror; RLS restricts to the host.
   const dbPatch: TablesUpdate<"hosted_games"> = {};
@@ -1071,8 +1120,13 @@ export async function updateHostedGame(
     (dbPatch as TablesUpdate<"hosted_games"> & { org_id?: string | null }).org_id = v ?? null;
   }
   if (Object.keys(dbPatch).length > 0) {
-    const { error } = await supabase.from("hosted_games").update(dbPatch).eq("id", id);
-    if (error) throw error;
+    try {
+      const { error } = await supabase.from("hosted_games").update(dbPatch).eq("id", id);
+      if (error) throw error;
+    } catch (err) {
+      if (opts.undoOnError) undoPatch(id, patch, before, updated, sent);
+      throw err;
+    }
   }
   return updated;
 }

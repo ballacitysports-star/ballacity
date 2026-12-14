@@ -3,6 +3,7 @@ import { BackButton } from "@/components/layout/BackButton";
 import { useMessageOrGuardian } from "@/components/messages/useMessageOrGuardian";
 import { pageHead, ogImageUrl } from "@/lib/seo";
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { useReelRealtime } from "@/hooks/use-reel-realtime";
 
 import {
@@ -19,11 +20,11 @@ import {
 import { usePublicPrivacyFlags } from "@/lib/privacy";
 import { useFollow } from "@/lib/follows";
 import { toast } from "sonner";
-import { userErrorMessage } from "@/lib/user-error";
 import { formatAvailabilityWindow } from "@/lib/availability-timeslots";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/hooks/use-auth";
 import { Button } from "@/components/ui/button";
+import { ErrorState } from "@/components/ui/error-state";
 import { SPORTS, HERO_IMAGE } from "@/lib/sample-data";
 import { formatSportLevel, parseSportLevels } from "@/lib/sport-levels";
 
@@ -99,6 +100,38 @@ type ProfileRow = {
   graduating_class: number | null;
   links: any;
 };
+
+/**
+ * The profile and the player's newest open availability, read together. A failed profile read throws (the page offers
+ * Try again); no row is an answer (ProfileUnavailable). A failed availability read leaves the card out, as when there is
+ * none: the page never says there is none.
+ */
+async function readPlayerProfile(
+  userId: string,
+): Promise<{ profile: ProfileRow | null; availability: PlayerAvailability | null }> {
+  const [prof, avail] = await Promise.all([
+    supabase
+      .from("profiles")
+      .select(
+        "id, display_name, avatar_initials, bio, sport, username, city, avatar_url, cover_url, graduating_class, search_radius_mi, links, sport_levels",
+      )
+      .eq("id", userId)
+      .maybeSingle(),
+    supabase
+      .from("player_availabilities" as any)
+      .select("*")
+      .eq("user_id", userId)
+      .eq("status", "open")
+      .order("created_at", { ascending: false })
+      .limit(1)
+      .maybeSingle(),
+  ]);
+  if (prof.error) throw prof.error;
+  return {
+    profile: (prof.data as ProfileRow | null) ?? null,
+    availability: avail.error ? null : ((avail.data as unknown as PlayerAvailability) ?? null),
+  };
+}
 
 type PublicReel = {
   id: string;
@@ -202,12 +235,9 @@ function ReelComments({ reelId }: { reelId: string }) {
 
 function PlayerProfilePage() {
   const { userId } = Route.useParams();
-  const { user } = useAuth();
+  const { user, loading: authLoading } = useAuth();
   const navigate = useNavigate();
-  const [profile, setProfile] = useState<ProfileRow | null>(null);
   const [age, setAge] = useState<number | null>(null);
-  const [availability, setAvailability] = useState<PlayerAvailability | null>(null);
-  const [loading, setLoading] = useState(true);
   const [opening, setOpening] = useState(false);
   const [reviewsOpen, setReviewsOpen] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
@@ -226,38 +256,26 @@ function PlayerProfilePage() {
   const privacyFlags = usePublicPrivacyFlags(userId);
   const showSports = privacyFlags.data?.show_sports ?? true;
 
+  // Read as the signed-in viewer, once the session is known: under RLS the answer depends on who asks.
+  const viewerId = authLoading ? null : (user?.id ?? "anon");
+  const profileQuery = useQuery({
+    queryKey: ["player-profile", userId, viewerId],
+    queryFn: () => readPlayerProfile(userId),
+    enabled: viewerId !== null,
+  });
+  const profile = profileQuery.data?.profile ?? null;
+  const availability = profileQuery.data?.availability ?? null;
+
+  // The age beside the name. A failed read shows no age, as for anyone whose age is not shown.
   useEffect(() => {
     let cancelled = false;
-    setLoading(true);
-    Promise.all([
-      supabase
-        .from("profiles")
-        .select(
-          "id, display_name, avatar_initials, bio, sport, username, city, avatar_url, cover_url, graduating_class, search_radius_mi, links, sport_levels",
-        )
-        .eq("id", userId)
-        .maybeSingle(),
-      supabase
-        .from("player_availabilities" as any)
-        .select("*")
-        .eq("user_id", userId)
-        .eq("status", "open")
-        .order("created_at", { ascending: false })
-        .limit(1)
-        .maybeSingle(),
-    ]).then(([prof, avail]) => {
-      if (cancelled) return;
-      if (prof.error)
-        toast.error(userErrorMessage(prof.error, "Couldn't load this profile. Please try again."));
-      setProfile((prof.data as ProfileRow) ?? null);
-      (supabase.rpc as any)("profile_ages", { _ids: [userId] }).then(
-        ({ data }: { data: { age: number | null }[] | null }) => {
-          if (!cancelled) setAge(data?.[0]?.age ?? null);
-        },
-      );
-      setAvailability((avail.data as unknown as PlayerAvailability) ?? null);
-      setLoading(false);
-    });
+    setAge(null);
+    (supabase.rpc as any)("profile_ages", { _ids: [userId] }).then(
+      ({ data }: { data: { age: number | null }[] | null }) => {
+        if (!cancelled) setAge(data?.[0]?.age ?? null);
+      },
+      () => undefined,
+    );
     return () => {
       cancelled = true;
     };
@@ -281,11 +299,24 @@ function PlayerProfilePage() {
     }
   };
 
-  if (loading) {
+  // No answer yet (loading, paused offline, or retrying): the skeleton. A failed read with no answer offers Try again,
+  // never "unavailable"; a failed later refresh keeps the profile on screen.
+  if (!profileQuery.data) {
     return (
       <div className="page-shell-content pt-6 pb-24">
-        <div className="h-44 animate-pulse rounded-2xl bg-surface/40" />
-        <div className="mt-4 h-40 animate-pulse rounded-2xl border border-border bg-surface/40" />
+        {profileQuery.isError ? (
+          <ErrorState
+            className="rounded-lg px-4 py-5"
+            title="Couldn't load this profile."
+            description="It's usually temporary — try again in a moment."
+            onRetry={() => void profileQuery.refetch()}
+          />
+        ) : (
+          <div data-testid="player-profile-loading">
+            <div className="h-44 animate-pulse rounded-2xl bg-surface/40" />
+            <div className="mt-4 h-40 animate-pulse rounded-2xl border border-border bg-surface/40" />
+          </div>
+        )}
       </div>
     );
   }
