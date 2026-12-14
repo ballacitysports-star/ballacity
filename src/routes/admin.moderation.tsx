@@ -14,6 +14,7 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
 import { Textarea } from "@/components/ui/textarea";
+import { ErrorState } from "@/components/ui/error-state";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import {
   moderationCheck,
@@ -152,7 +153,7 @@ function ReportsTab() {
   const [status, setStatus] = useState<(typeof STATUS_FILTERS)[number]>("new");
   const [subject, setSubject] = useState<(typeof SUBJECT_FILTERS)[number]>("all");
 
-  const { data, isLoading } = useQuery({
+  const { data, isError, refetch } = useQuery({
     queryKey: ["moderation-reports", status, subject],
     queryFn: () => fetchReports({ data: { status, subjectType: subject } }),
   });
@@ -186,11 +187,22 @@ function ReportsTab() {
         ))}
       </div>
 
-      {isLoading ? (
-        <div className="flex items-center gap-2 py-8 text-sm text-muted-foreground">
-          <Loader2 className="h-4 w-4 animate-spin" /> Loading reports…
-        </div>
-      ) : (data?.reports.length ?? 0) === 0 ? (
+      {/* Reports come only from an answer: a read still waiting (even offline) shows Loading, a failed one says so, and
+          reports already on screen stay, with no error beside them, when a later refresh fails. */}
+      {!data ? (
+        isError ? (
+          <ErrorState
+            className="rounded-lg px-4 py-5"
+            title="Couldn't load the reports."
+            description="It's usually temporary — try again in a moment."
+            onRetry={() => void refetch()}
+          />
+        ) : (
+          <div className="flex items-center gap-2 py-8 text-sm text-muted-foreground">
+            <Loader2 className="h-4 w-4 animate-spin" /> Loading reports…
+          </div>
+        )
+      ) : data.reports.length === 0 ? (
         <Card>
           <CardContent className="py-10 text-center text-sm text-muted-foreground">
             <ShieldAlert className="mx-auto mb-2 h-6 w-6" />
@@ -199,7 +211,7 @@ function ReportsTab() {
         </Card>
       ) : (
         <div className="space-y-3">
-          {data!.reports.map((r) => (
+          {data.reports.map((r) => (
             <ReportCard key={r.id} report={r} onDone={refresh} />
           ))}
         </div>
@@ -439,13 +451,21 @@ function ReportCard({ report, onDone }: { report: ModerationReport; onDone: () =
 
 function AuditTab() {
   const fetchAudit = useServerFn(listModerationAudit);
-  const { data, isLoading } = useQuery({
+  const { data, isError, refetch } = useQuery({
     queryKey: ["moderation-audit"],
     queryFn: () => fetchAudit({}),
   });
 
-  if (isLoading)
-    return (
+  // As in ReportsTab: entries come only from an answer, and a failed refresh keeps the ones on screen.
+  if (!data)
+    return isError ? (
+      <ErrorState
+        className="rounded-lg px-4 py-5"
+        title="Couldn't load the audit log."
+        description="It's usually temporary — try again in a moment."
+        onRetry={() => void refetch()}
+      />
+    ) : (
       <div className="flex items-center gap-2 py-8 text-sm text-muted-foreground">
         <Loader2 className="h-4 w-4 animate-spin" /> Loading audit log…
       </div>
@@ -468,7 +488,7 @@ function AuditTab() {
           </tr>
         </thead>
         <tbody>
-          {(data?.entries ?? []).map((e) => (
+          {data.entries.map((e) => (
             <tr key={e.id} className="border-t border-border">
               <td className="p-2 whitespace-nowrap">{new Date(e.createdAt).toLocaleString()}</td>
               <td className="p-2">{e.actorName}</td>
@@ -480,7 +500,7 @@ function AuditTab() {
               <td className="p-2">{e.summary ?? e.reason ?? "—"}</td>
             </tr>
           ))}
-          {(data?.entries.length ?? 0) === 0 ? (
+          {data.entries.length === 0 ? (
             <tr>
               <td className="p-4 text-center text-muted-foreground" colSpan={5}>
                 No moderation actions recorded yet.
