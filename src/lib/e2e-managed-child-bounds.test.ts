@@ -8,11 +8,15 @@ import {
   type GrantFetch,
 } from "../../e2e/helpers/bounded-grant";
 import {
+  FALLBACK_DELETE_TIMEOUT_MS,
+  FALLBACK_LIST_TIMEOUT_MS,
+  FALLBACK_MODULE_TIMEOUT_MS,
   MANAGED_CHILDREN_MODULE,
   deleteManagedChildrenNamed,
   describeFallback,
   serverFnOutcome,
   type FallbackFetch,
+  type FallbackResult,
 } from "../../e2e/helpers/managed-child-fallback";
 import {
   RequestLog,
@@ -63,12 +67,13 @@ function scripted(answers: (Response | Error | "hang")[]) {
   return { calls, fetchFn };
 }
 
+/** Signs in with SECRET as the password, so every error message can be checked for it. */
 const grant = (fetchFn: GrantFetch, timeoutMs = 2_000) =>
   passwordGrant({
     supabaseUrl: SUPA,
     publishableKey: "pk",
     email: "e2e-host@lovable.test",
-    password: "pw",
+    password: SECRET,
     fetch: fetchFn,
     timeoutMs,
     retryDelayMs: 0,
@@ -84,7 +89,7 @@ describe("passwordGrant (bounded node-side grant)", () => {
     expect(calls[0].init.method).toBe("POST");
     expect(JSON.parse(String(calls[0].init.body))).toEqual({
       email: "e2e-host@lovable.test",
-      password: "pw",
+      password: SECRET,
     });
     expect(session.access_token).toBe("access-1");
     expect(session.expires_at).toBeGreaterThanOrEqual(before + 3600);
@@ -110,6 +115,7 @@ describe("passwordGrant (bounded node-side grant)", () => {
     expect((error as Error).message).toMatch(
       /^e2e-host@lovable\.test could not be signed in from the test process: 400 after \d+ ms\.$/,
     );
+    expect((error as Error).message).not.toContain(SECRET);
   });
 
   it("tries at most twice", async () => {
@@ -117,6 +123,7 @@ describe("passwordGrant (bounded node-side grant)", () => {
     const error = await grant(fetchFn).catch((e: unknown) => e);
     expect(calls).toHaveLength(2);
     expect((error as Error).message).toMatch(/: 503 after \d+ ms, then 503 after \d+ ms\.$/);
+    expect((error as Error).message).not.toContain(SECRET);
   });
 
   it.each([
@@ -153,6 +160,7 @@ describe("passwordGrant (bounded node-side grant)", () => {
     expect((error as Error).message).toMatch(
       /: no response after \d+\.\d s, then no response after \d+\.\d s\.$/,
     );
+    expect((error as Error).message).not.toContain(SECRET);
   });
 
   it("names status and timing only, never what the answer said", async () => {
@@ -387,33 +395,59 @@ describe("deleteManagedChildrenNamed (cleanup fallback)", () => {
     .map(([n, id]) => `export const ${n} = createClientRpc("${id}");`)
     .join("\n");
 
+  /** A request that never answers ("hang": it fails only once its signal aborts) or fails outright (an Error). */
+  type NoAnswer = "hang" | Error;
+  type Exact = { status: number; body: string };
+
   /**
    * A sandbox and dev server: the guardian's children, the module, and the server function. `answer` is what each
    * delete answers ("done, still listed": done, but the child stays; a status and body: that exact answer, and the
-   * child stays). `listStatuses` are the list reads' statuses, in order (200 once they run out).
+   * child stays). `listAnswers` are the list reads' answers, in order (a bare status other than 200 comes with a body
+   * naming SECRET; 200 with the children once they run out). `moduleAnswer` replaces the module's source.
+   * `state.aborted` counts the requests that hung until their signal aborted.
    */
   function fakeBackend(
     children: { child_user_id: string; display_name: string }[],
     {
       answer = "done",
-      listStatuses = [],
+      listAnswers = [],
+      moduleAnswer,
     }: {
-      answer?: "done" | "refused" | "done, still listed" | { status: number; body: string };
-      listStatuses?: number[];
+      answer?: "done" | "refused" | "done, still listed" | Exact | NoAnswer;
+      listAnswers?: (number | Exact | NoAnswer)[];
+      moduleAnswer?: Exact | NoAnswer;
     } = {},
   ) {
     const posts: { id: string; childUserId: string; headers: Headers }[] = [];
+    const state = { aborted: 0 };
+    const noAnswer = (how: NoAnswer, init: RequestInit): Promise<Response> =>
+      how instanceof Error
+        ? Promise.reject(how)
+        : new Promise((_, reject) =>
+            init.signal?.addEventListener("abort", () => {
+              state.aborted += 1;
+              reject(new Error("aborted"));
+            }),
+          );
+    const isNoAnswer = (a: unknown): a is NoAnswer => a === "hang" || a instanceof Error;
     const fetchFn: FallbackFetch = async (url, init) => {
       if (url === `${SUPA}/rest/v1/rpc/guardian_children_overview`) {
         expect(new Headers(init.headers).get("authorization")).toBe("Bearer guardian-token");
-        const listStatus = listStatuses.shift() ?? 200;
-        return json(listStatus, listStatus === 200 ? children : { message: SECRET });
+        const next = listAnswers.shift() ?? 200;
+        if (isNoAnswer(next)) return noAnswer(next, init);
+        if (typeof next === "object") return new Response(next.body, { status: next.status });
+        return json(next, next === 200 ? children : { message: SECRET });
       }
-      if (url === `${BASE}/${MANAGED_CHILDREN_MODULE}`) return new Response(moduleSource);
+      if (url === `${BASE}/${MANAGED_CHILDREN_MODULE}`) {
+        if (isNoAnswer(moduleAnswer)) return noAnswer(moduleAnswer, init);
+        if (moduleAnswer) return new Response(moduleAnswer.body, { status: moduleAnswer.status });
+        return new Response(moduleSource);
+      }
       const id = url.startsWith(`${BASE}/_serverFn/`) ? url.slice(`${BASE}/_serverFn/`.length) : "";
       if (!id) throw new Error(`unexpected ${url}`);
       const { data } = fromJSON<{ data: { childUserId: string } }>(JSON.parse(String(init.body)));
       posts.push({ id, childUserId: data.childUserId, headers: new Headers(init.headers) });
+      if (isNoAnswer(answer)) return noAnswer(answer, init);
       if (id === ids.deleteManagedChild && answer === "done") {
         const i = children.findIndex((c) => c.child_user_id === data.childUserId);
         if (i >= 0) children.splice(i, 1);
@@ -431,7 +465,7 @@ describe("deleteManagedChildrenNamed (cleanup fallback)", () => {
         headers: { "content-type": "application/json", "x-tss-serialized": "true" },
       });
     };
-    return { posts, fetchFn };
+    return { posts, fetchFn, state };
   }
 
   const run = (fetchFn: FallbackFetch, onPlan?: (n: number) => void) =>
@@ -547,7 +581,7 @@ describe("deleteManagedChildrenNamed (cleanup fallback)", () => {
   it("says it could not re-read what is left when the second list read fails", async () => {
     const { posts, fetchFn } = fakeBackend(
       [{ child_user_id: "c1", display_name: "Eetwoemanaged T." }],
-      { listStatuses: [200, 500] },
+      { listAnswers: [200, 500] },
     );
     const result = await run(fetchFn);
     expect(posts.map((p) => p.childUserId)).toEqual(["c1"]);
@@ -579,7 +613,7 @@ describe("deleteManagedChildrenNamed (cleanup fallback)", () => {
   it("never throws: a list it cannot read is reported by status, and nothing is deleted", async () => {
     const { posts, fetchFn } = fakeBackend(
       [{ child_user_id: "c1", display_name: "Eetwoemanaged T." }],
-      { listStatuses: [500] },
+      { listAnswers: [500] },
     );
     const result = await run(fetchFn);
     expect(posts).toHaveLength(0);
@@ -587,4 +621,214 @@ describe("deleteManagedChildrenNamed (cleanup fallback)", () => {
       "Server-side cleanup: could not list the guardian's children (listing the children answered 500).",
     );
   });
+
+  const oneTestChild = () => [{ child_user_id: "c1", display_name: "Eetwoemanaged T." }];
+  type Row = {
+    request: string;
+    options: Parameters<typeof fakeBackend>[1];
+    posts: number;
+    result: FallbackResult;
+    text: string;
+  };
+
+  it.each<Row & { bound: number }>([
+    {
+      request: "the first list read",
+      options: { listAnswers: ["hang"] },
+      bound: FALLBACK_LIST_TIMEOUT_MS,
+      posts: 0,
+      result: {
+        found: null,
+        deleted: 0,
+        left: null,
+        problems: ["listing the children answered no response within 20 s"],
+      },
+      text: "Server-side cleanup: could not list the guardian's children (listing the children answered no response within 20 s).",
+    },
+    {
+      request: "the module read",
+      options: { moduleAnswer: "hang" },
+      bound: FALLBACK_MODULE_TIMEOUT_MS,
+      posts: 0,
+      result: {
+        found: 1,
+        deleted: 0,
+        left: 1,
+        problems: ["reading the module answered no response within 15 s"],
+      },
+      text: "Server-side cleanup: found 1, deleted 0, 1 left (reading the module answered no response within 15 s).",
+    },
+    {
+      request: "a delete",
+      options: { answer: "hang" },
+      bound: FALLBACK_DELETE_TIMEOUT_MS,
+      posts: 1,
+      result: {
+        found: 1,
+        deleted: 0,
+        left: 1,
+        problems: ["a delete answered no response within 60 s"],
+      },
+      text: "Server-side cleanup: found 1, deleted 0, 1 left (a delete answered no response within 60 s).",
+    },
+    {
+      request: "the second list read",
+      options: { listAnswers: [200, "hang"] },
+      bound: FALLBACK_LIST_TIMEOUT_MS,
+      posts: 1,
+      result: {
+        found: 1,
+        deleted: 1,
+        left: null,
+        problems: ["listing the children answered no response within 20 s"],
+      },
+      text: "Server-side cleanup: found 1, deleted 1, could not re-read what is left (listing the children answered no response within 20 s).",
+    },
+  ])(
+    "abandons $request when it never answers, at its own bound, and says so",
+    async ({ options, bound, posts: postCount, result, text }) => {
+      vi.useFakeTimers();
+      try {
+        const { posts, fetchFn, state } = fakeBackend(oneTestChild(), options);
+        let settled = false;
+        const pending = run(fetchFn).finally(() => {
+          settled = true;
+        });
+        await vi.advanceTimersByTimeAsync(bound - 1);
+        expect(settled).toBe(false);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(settled).toBe(true);
+        const got = await pending;
+        expect(state.aborted).toBe(1);
+        expect(vi.getTimerCount()).toBe(0);
+        expect(posts).toHaveLength(postCount);
+        expect(got).toEqual(result);
+        expect(describeFallback(got)).toBe(text);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  const failed = () => new TypeError(`fetch failed ${SECRET}`);
+
+  it.each<Row>([
+    {
+      request: "the first list read",
+      options: { listAnswers: [failed()] },
+      posts: 0,
+      result: {
+        found: null,
+        deleted: 0,
+        left: null,
+        problems: ["listing the children answered no response within 20 s"],
+      },
+      text: "Server-side cleanup: could not list the guardian's children (listing the children answered no response within 20 s).",
+    },
+    {
+      request: "the module read",
+      options: { moduleAnswer: failed() },
+      posts: 0,
+      result: {
+        found: 1,
+        deleted: 0,
+        left: 1,
+        problems: ["reading the module answered no response within 15 s"],
+      },
+      text: "Server-side cleanup: found 1, deleted 0, 1 left (reading the module answered no response within 15 s).",
+    },
+    {
+      request: "a delete",
+      options: { answer: failed() },
+      posts: 1,
+      result: {
+        found: 1,
+        deleted: 0,
+        left: 1,
+        problems: ["a delete answered no response within 60 s"],
+      },
+      text: "Server-side cleanup: found 1, deleted 0, 1 left (a delete answered no response within 60 s).",
+    },
+  ])(
+    "never throws when $request fails outright: it returns a result that leaves out the error's text",
+    async ({ options, posts: postCount, result, text }) => {
+      vi.useFakeTimers();
+      try {
+        const { posts, fetchFn } = fakeBackend(oneTestChild(), options);
+        const pending = run(fetchFn);
+        await vi.advanceTimersByTimeAsync(0);
+        await expect(pending).resolves.toEqual(result);
+        const got = await pending;
+        expect(vi.getTimerCount()).toBe(0);
+        expect(posts).toHaveLength(postCount);
+        expect(describeFallback(got)).toBe(text);
+        expect(describeFallback(got)).not.toContain(SECRET);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  const moduleWithoutDelete = Object.entries(ids)
+    .filter(([n]) => n !== "deleteManagedChild")
+    .map(([n, id]) => `export const ${n} = createClientRpc("${id}");`)
+    .concat(`// ${SECRET}`)
+    .join("\n");
+
+  it.each<Row>([
+    {
+      request: "a list answer (200) that is not JSON",
+      options: { listAnswers: [{ status: 200, body: `<!doctype html><p>${SECRET}</p>` }] },
+      posts: 0,
+      result: {
+        found: null,
+        deleted: 0,
+        left: null,
+        problems: ["listing the children answered with no list"],
+      },
+      text: "Server-side cleanup: could not list the guardian's children (listing the children answered with no list).",
+    },
+    {
+      request: "a list answer (200) that is no list",
+      options: { listAnswers: [{ status: 200, body: JSON.stringify({ message: SECRET }) }] },
+      posts: 0,
+      result: {
+        found: null,
+        deleted: 0,
+        left: null,
+        problems: ["listing the children answered with no list"],
+      },
+      text: "Server-side cleanup: could not list the guardian's children (listing the children answered with no list).",
+    },
+    {
+      request: "a module read that answers 404",
+      options: { moduleAnswer: { status: 404, body: `Not found: ${SECRET}` } },
+      posts: 0,
+      result: { found: 1, deleted: 0, left: 1, problems: ["reading the module answered 404"] },
+      text: "Server-side cleanup: found 1, deleted 0, 1 left (reading the module answered 404).",
+    },
+    {
+      request: "a module with no delete id",
+      options: { moduleAnswer: { status: 200, body: moduleWithoutDelete } },
+      posts: 0,
+      result: {
+        found: 1,
+        deleted: 0,
+        left: 1,
+        problems: ["the dev server's module names no deleteManagedChild id"],
+      },
+      text: "Server-side cleanup: found 1, deleted 0, 1 left (the dev server's module names no deleteManagedChild id).",
+    },
+  ])(
+    "deletes nothing after $request, and says so in its own words only",
+    async ({ options, posts: postCount, result, text }) => {
+      const { posts, fetchFn } = fakeBackend(oneTestChild(), options);
+      const got = await run(fetchFn);
+      expect(posts).toHaveLength(postCount);
+      expect(got).toEqual(result);
+      expect(describeFallback(got)).toBe(text);
+      expect(JSON.stringify(got)).not.toContain(SECRET);
+      expect(describeFallback(got)).not.toContain(SECRET);
+    },
+  );
 });
