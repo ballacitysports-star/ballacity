@@ -3,6 +3,7 @@ import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import { z } from "zod";
 import type { AuditAction } from "@/lib/audit-actions";
 import { assertModerator } from "@/lib/moderation.server";
+import { errorInsteadOf } from "@/lib/error-report";
 import { postEditedSinceReport } from "@/lib/post-fingerprint.server";
 import {
   ACTION_NOT_RECORDED,
@@ -403,6 +404,9 @@ function guardianHoldsOf(
   ];
 }
 
+/** What the queue's reads throw when a lookup fails (errorInsteadOf): words, never the database's text. */
+const REPORTS_READ_FAILED = "Couldn't load the reports.";
+
 export const listReports = createServerFn({ method: "GET" })
   .middleware([requireSupabaseAuth])
   .inputValidator((d: { status?: string; subjectType?: string } | undefined) =>
@@ -516,6 +520,10 @@ export const listReports = createServerFn({ method: "GET" })
         ),
       ),
     ]);
+    // The names and evidence on each card: a failed lookup would read as "Unknown", "(attachment only)" or a reel that
+    // is not hidden, so the queue fails instead. A failed posts read is shown as such (postReadFailed).
+    const lookupError = profiles.error ?? games.error ?? messages.error ?? reels.error;
+    if (lookupError) throw errorInsteadOf(lookupError, REPORTS_READ_FAILED);
 
     type Row = Record<string, any>;
     const byId = (res: QueryResult) =>
@@ -1627,12 +1635,14 @@ export const listModerationAudit = createServerFn({ method: "GET" })
       .limit(200);
     if (error) throw new Error(error.message);
     const actorIds = Array.from(new Set((data ?? []).map((r) => r.actor_id).filter(Boolean)));
-    const { data: profiles } = actorIds.length
+    const { data: profiles, error: namesError } = actorIds.length
       ? await supabaseAdmin
           .from("profiles")
           .select("id, display_name")
           .in("id", actorIds as string[])
-      : { data: [] as any[] };
+      : { data: [] as any[], error: null };
+    // A failed name lookup would show every actor as "Unknown admin".
+    if (namesError) throw errorInsteadOf(namesError, "Couldn't load the audit log.");
     const map = new Map((profiles ?? []).map((p: any) => [p.id, p.display_name]));
     return {
       entries: (data ?? []).map((r) => ({

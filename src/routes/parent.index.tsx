@@ -460,7 +460,20 @@ function ChildPanel({ childUserId }: { childUserId: string }) {
         )}
       </div>
 
-      {footprint.data ? (
+      {!footprint.data ? (
+        // Until an answer (offline too) it says Loading; a failed read offers Try again, never 0 videos, games or
+        // chats. A failed later refresh keeps the counts on screen.
+        footprint.isError ? (
+          <ErrorState
+            className="mt-3 rounded-xl px-4 py-5"
+            title="Couldn't load this child's activity."
+            description="It's usually temporary — try again in a moment."
+            onRetry={() => void footprint.refetch()}
+          />
+        ) : (
+          <p className="mt-3 text-xs text-muted-foreground">Loading…</p>
+        )
+      ) : (
         <div className="mt-3 grid grid-cols-3 gap-2 text-center text-xs">
           {[
             ["Videos", footprint.data.reels],
@@ -473,7 +486,7 @@ function ChildPanel({ childUserId }: { childUserId: string }) {
             </div>
           ))}
         </div>
-      ) : null}
+      )}
 
       <div className="mt-4 grid gap-4">
         {child.managed ? <ManagedHandoverCard childUserId={childUserId} /> : null}
