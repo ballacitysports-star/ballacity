@@ -5,7 +5,8 @@ import { act, renderHook } from "@testing-library/react";
 /**
  * Contract: the PayPal config is optional and loads beside the pay screen, with its own deadline. Until it settles
  * (answer, failure or deadline) the page must not treat it as "no PayPal"; after that, a slow, failed or empty answer
- * leaves it null. Retry asks again.
+ * leaves it null. A failure or the deadline is `failed`, which is never "no PayPal" (only an answer is). Retry asks
+ * again.
  */
 
 vi.mock("@/lib/paypal.functions", () => ({ getPayPalCheckoutConfig: vi.fn() }));
@@ -24,13 +25,13 @@ describe("usePayPalCheckoutConfig", () => {
     let resolve!: (v: typeof CFG) => void;
     const fetchConfig = vi.fn(() => new Promise<typeof CFG>((r) => (resolve = r)));
     const { result } = renderHook(() => usePayPalCheckoutConfig("g2", fetchConfig));
-    expect(result.current).toEqual({ config: null, settled: false });
+    expect(result.current).toEqual({ config: null, settled: false, failed: false });
     expect(fetchConfig).toHaveBeenCalledWith("g2");
     await act(async () => resolve(CFG));
-    expect(result.current).toEqual({ config: CFG, settled: true });
+    expect(result.current).toEqual({ config: CFG, settled: true, failed: false });
   });
 
-  it("settles with no config when PayPal is not set up or the lookup fails", async () => {
+  it("settles with no config when PayPal is not set up or the lookup fails, and only the failure is failed", async () => {
     const empty = renderHook(() =>
       usePayPalCheckoutConfig("g2", async () => ({ clientId: null, merchantId: null })),
     );
@@ -40,11 +41,11 @@ describe("usePayPalCheckoutConfig", () => {
       }),
     );
     await act(async () => {});
-    expect(empty.result.current).toEqual({ config: null, settled: true });
-    expect(failing.result.current).toEqual({ config: null, settled: true });
+    expect(empty.result.current).toEqual({ config: null, settled: true, failed: false });
+    expect(failing.result.current).toEqual({ config: null, settled: true, failed: true });
   });
 
-  it("settles at its deadline when the lookup hangs, and still takes a late answer", async () => {
+  it("settles at its deadline as failed when the lookup hangs, and still takes a late answer", async () => {
     vi.useFakeTimers();
     let resolve!: (v: typeof CFG) => void;
     const fetchConfig = vi.fn(() => new Promise<typeof CFG>((r) => (resolve = r)));
@@ -56,9 +57,36 @@ describe("usePayPalCheckoutConfig", () => {
     act(() => {
       vi.advanceTimersByTime(1);
     });
-    expect(result.current).toEqual({ config: null, settled: true });
+    expect(result.current).toEqual({ config: null, settled: true, failed: true });
     await act(async () => resolve(CFG));
-    expect(result.current).toEqual({ config: CFG, settled: true });
+    expect(result.current).toEqual({ config: CFG, settled: true, failed: false });
+  });
+
+  it("a late answer that PayPal is not set up clears the failure, so the page can say so", async () => {
+    vi.useFakeTimers();
+    let resolve!: (v: { clientId: null; merchantId: null }) => void;
+    const fetchConfig = vi.fn(
+      () => new Promise<{ clientId: null; merchantId: null }>((r) => (resolve = r)),
+    );
+    const { result } = renderHook(() => usePayPalCheckoutConfig("g2", fetchConfig, 0, 6000));
+    act(() => {
+      vi.advanceTimersByTime(6000);
+    });
+    expect(result.current.failed).toBe(true);
+    await act(async () => resolve({ clientId: null, merchantId: null }));
+    expect(result.current).toEqual({ config: null, settled: true, failed: false });
+  });
+
+  it("an answer before the deadline is not overruled by it", async () => {
+    vi.useFakeTimers();
+    const { result } = renderHook(() =>
+      usePayPalCheckoutConfig("g2", async () => ({ clientId: null, merchantId: null }), 0, 6000),
+    );
+    await act(async () => {});
+    act(() => {
+      vi.advanceTimersByTime(6000);
+    });
+    expect(result.current).toEqual({ config: null, settled: true, failed: false });
   });
 
   it("asks again when the retry key changes", async () => {
@@ -68,19 +96,19 @@ describe("usePayPalCheckoutConfig", () => {
       { initialProps: { attempt: 0 } },
     );
     await act(async () => {});
-    expect(result.current).toEqual({ config: null, settled: true });
+    expect(result.current).toEqual({ config: null, settled: true, failed: true });
     rerender({ attempt: 1 });
-    expect(result.current.settled).toBe(false);
+    expect(result.current).toEqual({ config: null, settled: false, failed: false });
     await act(async () => {});
     expect(fetchConfig).toHaveBeenCalledTimes(2);
-    expect(result.current).toEqual({ config: CFG, settled: true });
+    expect(result.current).toEqual({ config: CFG, settled: true, failed: false });
   });
 
   it("asks nothing until there is a game", () => {
     const fetchConfig = vi.fn(async () => CFG);
     const { result } = renderHook(() => usePayPalCheckoutConfig(undefined, fetchConfig));
     expect(fetchConfig).not.toHaveBeenCalled();
-    expect(result.current).toEqual({ config: null, settled: true });
+    expect(result.current).toEqual({ config: null, settled: true, failed: false });
   });
 
   it("drops a late answer for a game the page has left", async () => {
@@ -92,16 +120,17 @@ describe("usePayPalCheckoutConfig", () => {
     );
     rerender({ id: "g2" });
     await act(async () => answers.g1!({ clientId: "old", merchantId: "old" }));
-    expect(result.current).toEqual({ config: null, settled: false });
+    expect(result.current).toEqual({ config: null, settled: false, failed: false });
     await act(async () => answers.g2!(CFG));
-    expect(result.current).toEqual({ config: CFG, settled: true });
+    expect(result.current).toEqual({ config: CFG, settled: true, failed: false });
   });
 });
 
 describe("payOptionsView", () => {
-  const pending = { config: null, settled: false };
-  const none = { config: null, settled: true };
-  const ready = { config: CFG, settled: true };
+  const pending = { config: null, settled: false, failed: false };
+  const none = { config: null, settled: true, failed: false };
+  const ready = { config: CFG, settled: true, failed: false };
+  const failed = { config: null, settled: true, failed: true };
 
   it("never says the host has no payment while PayPal is still pending", () => {
     expect(payOptionsView({ hasOtherMethods: false, paypal: pending })).toBe("loading");
@@ -112,5 +141,10 @@ describe("payOptionsView", () => {
     expect(payOptionsView({ hasOtherMethods: true, paypal: pending })).toBe("options");
     expect(payOptionsView({ hasOtherMethods: false, paypal: ready })).toBe("options");
     expect(payOptionsView({ hasOtherMethods: true, paypal: none })).toBe("options");
+    expect(payOptionsView({ hasOtherMethods: true, paypal: failed })).toBe("options");
+  });
+
+  it("a failed or timed-out lookup with nothing else to offer is 'failed', never 'empty'", () => {
+    expect(payOptionsView({ hasOtherMethods: false, paypal: failed })).toBe("failed");
   });
 });

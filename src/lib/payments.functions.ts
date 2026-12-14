@@ -12,8 +12,8 @@ export type ReviewPaymentResult = {
   /**
    * Set when this call verified the payment: whether the player now holds a roster place (true), could not be given
    * one and the host and the player were both sent a "payment_not_placed" notice (false), or neither is known (null:
-   * the placement or its notice failed, or the game is gone), in which case the caller says what it says for any
-   * verified payment.
+   * a check before placing, the placement or its notice failed, or the game is gone), in which case the caller tells
+   * the player the payment is verified without saying they have a place.
    */
   placed?: boolean | null;
   submission: {

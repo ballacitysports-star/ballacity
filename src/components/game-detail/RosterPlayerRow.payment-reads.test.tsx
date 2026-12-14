@@ -71,6 +71,7 @@ vi.mock("@/integrations/supabase/client", () => {
 });
 
 import { RosterPlayerRow } from "./RosterPlayerRow";
+import { PAID_NOT_PLACED_MESSAGE } from "@/lib/payments-policy";
 
 const req = {
   id: "r1",
@@ -533,5 +534,48 @@ describe("RosterPlayerRow: the host's own review against reads already out", () 
     expect(screen.getByText(CHIP.pending)).toBeTruthy();
     expect(env.ping).not.toHaveBeenCalled();
     expect(env.toast.info).not.toHaveBeenCalled();
+  });
+});
+
+describe("RosterPlayerRow: what the player is told when the host verifies", () => {
+  /** The host verifies a pending claim and the server answers with this `placed`. */
+  async function verifyWith(placed: boolean | null) {
+    env.reviewPaymentAction.mockResolvedValueOnce({ ...reviewed("verified"), placed });
+    renderRow();
+    await answer(await mountRead(), sub("pending"));
+    fireEvent.click(screen.getByRole("button", { name: /verify payment/i }));
+  }
+  const notice = (body: string) => ({
+    user_id: "p1",
+    type: "payment_verified",
+    title: "Payment verified for Sunday Run",
+    body,
+    link: "/games/g1",
+  });
+
+  it("'You're all set.' only when the server says the player holds the place", async () => {
+    await verifyWith(true);
+    await waitFor(() => expect(env.toast.success).toHaveBeenCalledWith("Payment verified."));
+    expect(env.createNotification).toHaveBeenCalledTimes(1);
+    expect(env.createNotification).toHaveBeenCalledWith(
+      notice("The host confirmed your payment. You're all set."),
+    );
+  });
+
+  it("a place the server could not confirm (a check before placing failed) is never 'all set'", async () => {
+    await verifyWith(null);
+    await waitFor(() => expect(env.toast.success).toHaveBeenCalledWith("Payment verified."));
+    expect(env.createNotification).toHaveBeenCalledTimes(1);
+    expect(env.createNotification).toHaveBeenCalledWith(
+      notice("The host confirmed your payment. Check the game page for your spot on the roster."),
+    );
+    expect(JSON.stringify(env.createNotification.mock.calls)).not.toContain("all set");
+  });
+
+  it("a place that could not be given: the server's notices only, and the host's warning", async () => {
+    await verifyWith(false);
+    await waitFor(() => expect(env.toast.warning).toHaveBeenCalledWith(PAID_NOT_PLACED_MESSAGE));
+    expect(env.createNotification).not.toHaveBeenCalled();
+    expect(env.toast.success).not.toHaveBeenCalled();
   });
 });
