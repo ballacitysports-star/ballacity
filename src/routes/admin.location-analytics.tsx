@@ -18,7 +18,12 @@ import {
 import { supabase } from "@/integrations/supabase/client";
 import { adminCheck } from "@/lib/admin.functions";
 import { AccessCheckFailed } from "@/components/staff/AccessCheckFailed";
-import { answerForAccount, retryFirstCheckOnly } from "@/lib/access-check-answer";
+import {
+  answerForAccount,
+  FIRST_CHECK_RETRIES,
+  firstCheckRetryDelay,
+  retryFirstCheckOnly,
+} from "@/lib/access-check-answer";
 import { parseBrowser, type DenialReason } from "@/lib/location-denial-telemetry";
 import {
   LOCATION_ANALYTICS_DEFAULT_DAYS,
@@ -35,6 +40,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Badge } from "@/components/ui/badge";
+import { ErrorState } from "@/components/ui/error-state";
 import { toast } from "sonner";
 
 export const Route = createFileRoute("/admin/location-analytics")({
@@ -116,8 +122,9 @@ function LocationAnalyticsPage() {
     queryKey: ["admin-check", sessionUserId],
     queryFn: () => answerForAccount(sessionUserId, check({})),
     enabled: authReady && hasSession,
-    // A failed re-check is not retried, so the page goes at its first failed read (see retryFirstCheckOnly).
-    retry: retryFirstCheckOnly(queryClient, ["admin-check", sessionUserId]),
+    // Two retries for the first check; a failed re-check is not retried (see retryFirstCheckOnly).
+    retry: retryFirstCheckOnly(queryClient, ["admin-check", sessionUserId], FIRST_CHECK_RETRIES),
+    retryDelay: firstCheckRetryDelay,
   });
 
   useEffect(() => {
@@ -138,7 +145,7 @@ function LocationAnalyticsPage() {
 
   const {
     data: events,
-    isLoading,
+    isError: eventsFailed,
     refetch,
   } = useQuery({
     queryKey: ["denial-events", sinceISO],
@@ -326,160 +333,172 @@ function LocationAnalyticsPage() {
         </CardContent>
       </Card>
 
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-        <StatCard label="Total denials" value={filtered.length} />
-        <StatCard
-          label="Unique users"
-          value={new Set(filtered.filter((e) => e.user_id).map((e) => e.user_id)).size}
-        />
-        <StatCard label="Anonymous events" value={filtered.filter((e) => !e.user_id).length} />
-        <StatCard label="Top reason" value={totalsByReason[0]?.reason ?? "—"} small />
-      </div>
+      {/* No counts or charts without an answer (offline included). A failed later refresh keeps the events. */}
+      {!events ? (
+        eventsFailed ? (
+          <ErrorState
+            className="rounded-lg px-4 py-5"
+            title="Couldn't load the denial events."
+            description="It's usually temporary — try again in a moment."
+            onRetry={() => void refetch()}
+          />
+        ) : (
+          <p className="text-sm text-muted-foreground">Loading…</p>
+        )
+      ) : (
+        <>
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+            <StatCard label="Total denials" value={filtered.length} />
+            <StatCard
+              label="Unique users"
+              value={new Set(filtered.filter((e) => e.user_id).map((e) => e.user_id)).size}
+            />
+            <StatCard label="Anonymous events" value={filtered.filter((e) => !e.user_id).length} />
+            <StatCard label="Top reason" value={totalsByReason[0]?.reason ?? "—"} small />
+          </div>
 
-      <Card>
-        <CardHeader className="pb-3">
-          <CardTitle className="text-base">Denials over time by reason</CardTitle>
-        </CardHeader>
-        <CardContent>
-          {isLoading ? (
-            <div className="h-72 grid place-items-center text-sm text-muted-foreground">
-              Loading…
-            </div>
-          ) : trendData.length === 0 ? (
-            <div className="h-72 grid place-items-center text-sm text-muted-foreground">
-              No events in range.
-            </div>
-          ) : (
-            <div className="h-72">
-              <ResponsiveContainer width="100%" height="100%">
-                <LineChart data={trendData} margin={{ top: 8, right: 8, bottom: 0, left: -16 }}>
-                  <CartesianGrid strokeDasharray="3 3" opacity={0.3} />
-                  <XAxis dataKey="date" fontSize={11} />
-                  <YAxis fontSize={11} allowDecimals={false} />
-                  <Tooltip />
-                  <Legend wrapperStyle={{ fontSize: 11 }} />
-                  {REASONS.map((r) => (
-                    <Line
-                      key={r}
-                      type="monotone"
-                      dataKey={r}
-                      stroke={REASON_COLORS[r]}
-                      strokeWidth={2}
-                      dot={false}
-                    />
-                  ))}
-                </LineChart>
-              </ResponsiveContainer>
-            </div>
-          )}
-        </CardContent>
-      </Card>
-
-      <div className="grid md:grid-cols-2 gap-4">
-        <Card>
-          <CardHeader className="pb-3">
-            <CardTitle className="text-base">Totals by reason</CardTitle>
-          </CardHeader>
-          <CardContent>
-            {totalsByReason.length === 0 ? (
-              <p className="text-sm text-muted-foreground">No events.</p>
-            ) : (
-              <div className="h-64">
-                <ResponsiveContainer width="100%" height="100%">
-                  <BarChart
-                    data={totalsByReason}
-                    margin={{ top: 8, right: 8, bottom: 0, left: -16 }}
-                  >
-                    <CartesianGrid strokeDasharray="3 3" opacity={0.3} />
-                    <XAxis
-                      dataKey="reason"
-                      fontSize={10}
-                      interval={0}
-                      angle={-20}
-                      textAnchor="end"
-                      height={60}
-                    />
-                    <YAxis fontSize={11} allowDecimals={false} />
-                    <Tooltip />
-                    <Bar dataKey="count" fill="hsl(var(--primary))" />
-                  </BarChart>
-                </ResponsiveContainer>
-              </div>
-            )}
-          </CardContent>
-        </Card>
-
-        <Card>
-          <CardHeader className="pb-3">
-            <CardTitle className="text-base">Totals by browser</CardTitle>
-          </CardHeader>
-          <CardContent>
-            {totalsByBrowser.length === 0 ? (
-              <p className="text-sm text-muted-foreground">No events.</p>
-            ) : (
-              <div className="h-64">
-                <ResponsiveContainer width="100%" height="100%">
-                  <BarChart
-                    data={totalsByBrowser}
-                    margin={{ top: 8, right: 8, bottom: 0, left: -16 }}
-                  >
-                    <CartesianGrid strokeDasharray="3 3" opacity={0.3} />
-                    <XAxis dataKey="browser" fontSize={11} />
-                    <YAxis fontSize={11} allowDecimals={false} />
-                    <Tooltip />
-                    <Bar dataKey="count" fill="hsl(var(--primary))" />
-                  </BarChart>
-                </ResponsiveContainer>
-              </div>
-            )}
-          </CardContent>
-        </Card>
-      </div>
-
-      <Card>
-        <CardHeader className="pb-3">
-          <CardTitle className="text-base">Recent events</CardTitle>
-        </CardHeader>
-        <CardContent className="overflow-x-auto">
-          <table className="w-full text-xs">
-            <thead className="text-left text-muted-foreground">
-              <tr>
-                <th className="py-2 pr-3">When</th>
-                <th className="py-2 pr-3">Reason</th>
-                <th className="py-2 pr-3">Sport</th>
-                <th className="py-2 pr-3">Browser</th>
-                <th className="py-2 pr-3">Session</th>
-                <th className="py-2 pr-3">Permission</th>
-              </tr>
-            </thead>
-            <tbody>
-              {filtered.slice(0, 50).map((e) => (
-                <tr key={e.id} className="border-t border-border/50">
-                  <td className="py-1.5 pr-3 whitespace-nowrap">
-                    {new Date(e.created_at).toLocaleString()}
-                  </td>
-                  <td className="py-1.5 pr-3">
-                    <Badge variant="secondary" className="text-[10px]">
-                      {e.reason}
-                    </Badge>
-                  </td>
-                  <td className="py-1.5 pr-3">{e.sportLabel}</td>
-                  <td className="py-1.5 pr-3">{e.browser}</td>
-                  <td className="py-1.5 pr-3">{e.sessionType}</td>
-                  <td className="py-1.5 pr-3">{e.permission_state ?? "—"}</td>
-                </tr>
-              ))}
-              {filtered.length === 0 && (
-                <tr>
-                  <td colSpan={6} className="py-4 text-center text-muted-foreground">
-                    No events.
-                  </td>
-                </tr>
+          <Card>
+            <CardHeader className="pb-3">
+              <CardTitle className="text-base">Denials over time by reason</CardTitle>
+            </CardHeader>
+            <CardContent>
+              {trendData.length === 0 ? (
+                <div className="h-72 grid place-items-center text-sm text-muted-foreground">
+                  No events in range.
+                </div>
+              ) : (
+                <div className="h-72">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <LineChart data={trendData} margin={{ top: 8, right: 8, bottom: 0, left: -16 }}>
+                      <CartesianGrid strokeDasharray="3 3" opacity={0.3} />
+                      <XAxis dataKey="date" fontSize={11} />
+                      <YAxis fontSize={11} allowDecimals={false} />
+                      <Tooltip />
+                      <Legend wrapperStyle={{ fontSize: 11 }} />
+                      {REASONS.map((r) => (
+                        <Line
+                          key={r}
+                          type="monotone"
+                          dataKey={r}
+                          stroke={REASON_COLORS[r]}
+                          strokeWidth={2}
+                          dot={false}
+                        />
+                      ))}
+                    </LineChart>
+                  </ResponsiveContainer>
+                </div>
               )}
-            </tbody>
-          </table>
-        </CardContent>
-      </Card>
+            </CardContent>
+          </Card>
+
+          <div className="grid md:grid-cols-2 gap-4">
+            <Card>
+              <CardHeader className="pb-3">
+                <CardTitle className="text-base">Totals by reason</CardTitle>
+              </CardHeader>
+              <CardContent>
+                {totalsByReason.length === 0 ? (
+                  <p className="text-sm text-muted-foreground">No events.</p>
+                ) : (
+                  <div className="h-64">
+                    <ResponsiveContainer width="100%" height="100%">
+                      <BarChart
+                        data={totalsByReason}
+                        margin={{ top: 8, right: 8, bottom: 0, left: -16 }}
+                      >
+                        <CartesianGrid strokeDasharray="3 3" opacity={0.3} />
+                        <XAxis
+                          dataKey="reason"
+                          fontSize={10}
+                          interval={0}
+                          angle={-20}
+                          textAnchor="end"
+                          height={60}
+                        />
+                        <YAxis fontSize={11} allowDecimals={false} />
+                        <Tooltip />
+                        <Bar dataKey="count" fill="hsl(var(--primary))" />
+                      </BarChart>
+                    </ResponsiveContainer>
+                  </div>
+                )}
+              </CardContent>
+            </Card>
+
+            <Card>
+              <CardHeader className="pb-3">
+                <CardTitle className="text-base">Totals by browser</CardTitle>
+              </CardHeader>
+              <CardContent>
+                {totalsByBrowser.length === 0 ? (
+                  <p className="text-sm text-muted-foreground">No events.</p>
+                ) : (
+                  <div className="h-64">
+                    <ResponsiveContainer width="100%" height="100%">
+                      <BarChart
+                        data={totalsByBrowser}
+                        margin={{ top: 8, right: 8, bottom: 0, left: -16 }}
+                      >
+                        <CartesianGrid strokeDasharray="3 3" opacity={0.3} />
+                        <XAxis dataKey="browser" fontSize={11} />
+                        <YAxis fontSize={11} allowDecimals={false} />
+                        <Tooltip />
+                        <Bar dataKey="count" fill="hsl(var(--primary))" />
+                      </BarChart>
+                    </ResponsiveContainer>
+                  </div>
+                )}
+              </CardContent>
+            </Card>
+          </div>
+
+          <Card>
+            <CardHeader className="pb-3">
+              <CardTitle className="text-base">Recent events</CardTitle>
+            </CardHeader>
+            <CardContent className="overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead className="text-left text-muted-foreground">
+                  <tr>
+                    <th className="py-2 pr-3">When</th>
+                    <th className="py-2 pr-3">Reason</th>
+                    <th className="py-2 pr-3">Sport</th>
+                    <th className="py-2 pr-3">Browser</th>
+                    <th className="py-2 pr-3">Session</th>
+                    <th className="py-2 pr-3">Permission</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {filtered.slice(0, 50).map((e) => (
+                    <tr key={e.id} className="border-t border-border/50">
+                      <td className="py-1.5 pr-3 whitespace-nowrap">
+                        {new Date(e.created_at).toLocaleString()}
+                      </td>
+                      <td className="py-1.5 pr-3">
+                        <Badge variant="secondary" className="text-[10px]">
+                          {e.reason}
+                        </Badge>
+                      </td>
+                      <td className="py-1.5 pr-3">{e.sportLabel}</td>
+                      <td className="py-1.5 pr-3">{e.browser}</td>
+                      <td className="py-1.5 pr-3">{e.sessionType}</td>
+                      <td className="py-1.5 pr-3">{e.permission_state ?? "—"}</td>
+                    </tr>
+                  ))}
+                  {filtered.length === 0 && (
+                    <tr>
+                      <td colSpan={6} className="py-4 text-center text-muted-foreground">
+                        No events.
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </CardContent>
+          </Card>
+        </>
+      )}
     </div>
   );
 }

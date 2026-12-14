@@ -20,6 +20,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Badge } from "@/components/ui/badge";
+import { ErrorState } from "@/components/ui/error-state";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -47,7 +48,12 @@ import { usePublishedLegalDocuments } from "@/lib/legal-consent";
 
 import { supabase } from "@/integrations/supabase/client";
 import { AccessCheckFailed } from "@/components/staff/AccessCheckFailed";
-import { answerForAccount, retryFirstCheckOnly } from "@/lib/access-check-answer";
+import {
+  answerForAccount,
+  FIRST_CHECK_RETRIES,
+  firstCheckRetryDelay,
+  retryFirstCheckOnly,
+} from "@/lib/access-check-answer";
 import { errorCode, userErrorMessage } from "@/lib/user-error";
 
 export const Route = createFileRoute("/admin/")({
@@ -88,8 +94,9 @@ function AdminPage() {
     queryKey: ["admin-check", sessionUserId],
     queryFn: () => answerForAccount(sessionUserId, check({})),
     enabled: authReady && hasSession,
-    // A failed re-check is not retried, so the page goes at its first failed read (see retryFirstCheckOnly).
-    retry: retryFirstCheckOnly(queryClient, ["admin-check", sessionUserId]),
+    // Two retries for the first check; a failed re-check is not retried (see retryFirstCheckOnly).
+    retry: retryFirstCheckOnly(queryClient, ["admin-check", sessionUserId], FIRST_CHECK_RETRIES),
+    retryDelay: firstCheckRetryDelay,
   });
 
   useEffect(() => {
@@ -191,10 +198,26 @@ function staffErrorMessage(err: unknown, fallback: string): string {
   return `${userErrorMessage(err, fallback)}${code ? ` (${code})` : ""}`;
 }
 
+/**
+ * A panel's read failed before it had an answer: our own sentence with Try again, never the error's text. Panels show
+ * their content only from an answer, so a read still waiting (even offline) shows Loading, and content already on
+ * screen stays, with no error beside it, when a later refresh fails.
+ */
+function ListReadFailed({ title, onRetry }: { title: string; onRetry: () => void }) {
+  return (
+    <ErrorState
+      className="rounded-lg px-4 py-5"
+      title={title}
+      description="It's usually temporary — try again in a moment."
+      onRetry={onRetry}
+    />
+  );
+}
+
 /** Acceptance counts per legal document version (admins/superadmins only). */
 function LegalConsentPanel() {
   const load = useServerFn(getLegalConsentStats);
-  const { data, isLoading, error } = useQuery({
+  const { data, isError, refetch } = useQuery({
     queryKey: ["legal-consent-stats"],
     queryFn: () => load(),
   });
@@ -212,13 +235,16 @@ function LegalConsentPanel() {
             (d) => `${d.shortTitle} v${effectiveVersion(d.type, published).version}`,
           ).join(" · ")}
         </p>
-        {isLoading ? <p className="text-muted-foreground">Loading…</p> : null}
-        {error ? (
-          <p className="text-destructive">
-            {staffErrorMessage(error, "Couldn't load acceptance counts.")}
-          </p>
-        ) : null}
-        {data && data.length > 0 ? (
+        {!data ? (
+          isError ? (
+            <ListReadFailed
+              title="Couldn't load acceptance counts."
+              onRetry={() => void refetch()}
+            />
+          ) : (
+            <p className="text-muted-foreground">Loading…</p>
+          )
+        ) : data.length > 0 ? (
           <ul className="divide-y divide-border rounded-lg border border-border">
             {data.map((row) => (
               <li
@@ -240,9 +266,9 @@ function LegalConsentPanel() {
               </li>
             ))}
           </ul>
-        ) : !isLoading && !error ? (
+        ) : (
           <p className="text-muted-foreground">No consent records yet.</p>
-        ) : null}
+        )}
       </CardContent>
     </Card>
   );
@@ -253,7 +279,10 @@ function ReelsPanel() {
   const retry = useServerFn(adminRetryReel);
   const run = useServerFn(adminRunReelWorker);
   const qc = useQueryClient();
-  const { data, isLoading } = useQuery({ queryKey: ["admin-reels"], queryFn: () => list({}) });
+  const { data, isError, refetch } = useQuery({
+    queryKey: ["admin-reels"],
+    queryFn: () => list({}),
+  });
   const mut = useMutation({
     mutationFn: (v: { id: string; restart?: boolean }) =>
       retry({ data: { id: v.id, restart: v.restart } }),
@@ -275,9 +304,14 @@ function ReelsPanel() {
     },
     onError: (e: Error) => toast.error(staffErrorMessage(e, "Couldn't run the reels worker.")),
   });
-  if (isLoading) return <p className="text-sm text-muted-foreground p-4">Loading…</p>;
+  if (!data)
+    return isError ? (
+      <ListReadFailed title="Couldn't load the reels." onRetry={() => void refetch()} />
+    ) : (
+      <p className="text-sm text-muted-foreground p-4">Loading…</p>
+    );
 
-  const stuck = (data?.reels ?? []).filter(
+  const stuck = data.reels.filter(
     (r: any) =>
       r.status === "processing" && Date.now() - new Date(r.created_at).getTime() > 10 * 60 * 1000,
   );
@@ -299,17 +333,17 @@ function ReelsPanel() {
             immediately.
           </p>
           <p className="text-muted-foreground text-xs">
-            Stuck &gt;10 min: <strong>{stuck.length}</strong> · Total: {data?.reels.length ?? 0}
+            Stuck &gt;10 min: <strong>{stuck.length}</strong> · Total: {data.reels.length}
           </p>
         </CardContent>
       </Card>
 
       <Card>
         <CardHeader>
-          <CardTitle>Reels ({data?.reels.length ?? 0})</CardTitle>
+          <CardTitle>Reels ({data.reels.length})</CardTitle>
         </CardHeader>
         <CardContent className="space-y-2">
-          {data?.reels.map((r: any) => {
+          {data.reels.map((r: any) => {
             const ageMin = Math.floor((Date.now() - new Date(r.created_at).getTime()) / 60000);
             const isStuck = r.status === "processing" && ageMin > 10;
             const isFailed = r.status === "failed";
@@ -371,7 +405,7 @@ function ReelsPanel() {
               </div>
             );
           })}
-          {!data?.reels.length && <p className="text-muted-foreground text-sm">No reels yet</p>}
+          {!data.reels.length && <p className="text-muted-foreground text-sm">No reels yet</p>}
         </CardContent>
       </Card>
     </div>
@@ -382,7 +416,10 @@ function UsersPanel() {
   const list = useServerFn(adminListUsers);
   const setRole = useServerFn(adminSetRole);
   const qc = useQueryClient();
-  const { data, isLoading } = useQuery({ queryKey: ["admin-users"], queryFn: () => list({}) });
+  const { data, isError, refetch } = useQuery({
+    queryKey: ["admin-users"],
+    queryFn: () => list({}),
+  });
   const mut = useMutation({
     mutationFn: (vars: { userId: string; role: "admin" | "moderator"; grant: boolean }) =>
       setRole({ data: vars }),
@@ -395,18 +432,24 @@ function UsersPanel() {
             e.message
           : staffErrorMessage(e, "Couldn't change the role."),
       ),
-    // Reload after a failure too, so the badges and buttons show the roles the user really has.
-    onSettled: () => qc.invalidateQueries({ queryKey: ["admin-users"] }),
+    // Reload after a failure too, so the badges and buttons show the roles the user really has. The old list is
+    // dropped first: a failed reload shows the error, never the roles from before the change.
+    onSettled: () => qc.resetQueries({ queryKey: ["admin-users"] }),
   });
 
-  if (isLoading) return <p className="text-sm text-muted-foreground p-4">Loading…</p>;
+  if (!data)
+    return isError ? (
+      <ListReadFailed title="Couldn't load the users." onRetry={() => void refetch()} />
+    ) : (
+      <p className="text-sm text-muted-foreground p-4">Loading…</p>
+    );
   return (
     <Card>
       <CardHeader>
-        <CardTitle>Users ({data?.users.length ?? 0})</CardTitle>
+        <CardTitle>Users ({data.users.length})</CardTitle>
       </CardHeader>
       <CardContent className="space-y-2">
-        {data?.users.map((u: any) => (
+        {data.users.map((u: any) => (
           <div
             key={u.id}
             className="flex items-center justify-between border rounded-md p-3 text-sm gap-3 flex-wrap"
@@ -448,16 +491,24 @@ function UsersPanel() {
 
 function PaymentsPanel() {
   const list = useServerFn(adminListPayments);
-  const { data, isLoading } = useQuery({ queryKey: ["admin-payments"], queryFn: () => list({}) });
-  if (isLoading) return <p className="text-sm text-muted-foreground p-4">Loading…</p>;
+  const { data, isError, refetch } = useQuery({
+    queryKey: ["admin-payments"],
+    queryFn: () => list({}),
+  });
+  if (!data)
+    return isError ? (
+      <ListReadFailed title="Couldn't load the payments." onRetry={() => void refetch()} />
+    ) : (
+      <p className="text-sm text-muted-foreground p-4">Loading…</p>
+    );
   return (
     <div className="grid gap-4 md:grid-cols-2">
       <Card>
         <CardHeader>
-          <CardTitle>Subscriptions ({data?.subscriptions.length ?? 0})</CardTitle>
+          <CardTitle>Subscriptions ({data.subscriptions.length})</CardTitle>
         </CardHeader>
         <CardContent className="space-y-2 text-sm">
-          {data?.subscriptions.map((s: any) => (
+          {data.subscriptions.map((s: any) => (
             <div key={s.id} className="border rounded-md p-2">
               <div className="font-medium">{s.product_id}</div>
               <div className="text-xs text-muted-foreground">
@@ -466,15 +517,15 @@ function PaymentsPanel() {
               <div className="text-xs">user: {s.user_id?.slice(0, 8)}…</div>
             </div>
           ))}
-          {!data?.subscriptions.length && <p className="text-muted-foreground">None</p>}
+          {!data.subscriptions.length && <p className="text-muted-foreground">None</p>}
         </CardContent>
       </Card>
       <Card>
         <CardHeader>
-          <CardTitle>Purchases ({data?.purchases.length ?? 0})</CardTitle>
+          <CardTitle>Purchases ({data.purchases.length})</CardTitle>
         </CardHeader>
         <CardContent className="space-y-2 text-sm">
-          {data?.purchases.map((p: any) => (
+          {data.purchases.map((p: any) => (
             <div key={p.id} className="border rounded-md p-2">
               <div className="font-medium">
                 {p.product_id} — ${(p.amount_total / 100).toFixed(2)} {p.currency?.toUpperCase()}
@@ -485,7 +536,7 @@ function PaymentsPanel() {
               <div className="text-xs">{p.customer_email}</div>
             </div>
           ))}
-          {!data?.purchases.length && <p className="text-muted-foreground">None</p>}
+          {!data.purchases.length && <p className="text-muted-foreground">None</p>}
         </CardContent>
       </Card>
     </div>
@@ -496,7 +547,10 @@ function ReviewsPanel() {
   const list = useServerFn(adminListReviews);
   const del = useServerFn(adminDeleteReview);
   const qc = useQueryClient();
-  const { data, isLoading } = useQuery({ queryKey: ["admin-reviews"], queryFn: () => list({}) });
+  const { data, isError, refetch } = useQuery({
+    queryKey: ["admin-reviews"],
+    queryFn: () => list({}),
+  });
   const mut = useMutation({
     mutationFn: (id: string) => del({ data: { id } }),
     onSuccess: () => {
@@ -504,14 +558,19 @@ function ReviewsPanel() {
       toast.success("Deleted");
     },
   });
-  if (isLoading) return <p className="text-sm text-muted-foreground p-4">Loading…</p>;
+  if (!data)
+    return isError ? (
+      <ListReadFailed title="Couldn't load the reviews." onRetry={() => void refetch()} />
+    ) : (
+      <p className="text-sm text-muted-foreground p-4">Loading…</p>
+    );
   return (
     <Card>
       <CardHeader>
-        <CardTitle>Reviews ({data?.reviews.length ?? 0})</CardTitle>
+        <CardTitle>Reviews ({data.reviews.length})</CardTitle>
       </CardHeader>
       <CardContent className="space-y-2">
-        {data?.reviews.map((r: any) => (
+        {data.reviews.map((r: any) => (
           <div
             key={r.id}
             className="border rounded-md p-3 text-sm flex items-start justify-between gap-3"
@@ -529,7 +588,7 @@ function ReviewsPanel() {
             </Button>
           </div>
         ))}
-        {!data?.reviews.length && <p className="text-muted-foreground text-sm">No reviews</p>}
+        {!data.reviews.length && <p className="text-muted-foreground text-sm">No reviews</p>}
       </CardContent>
     </Card>
   );
@@ -545,7 +604,10 @@ function actionLabel(a: PlanEntry["action"]) {
 
 function GamesPanel() {
   const list = useServerFn(adminListGames);
-  const { data, isLoading } = useQuery({ queryKey: ["admin-games"], queryFn: () => list({}) });
+  const { data, isError, refetch } = useQuery({
+    queryKey: ["admin-games"],
+    queryFn: () => list({}),
+  });
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [previewOpen, setPreviewOpen] = useState(false);
   const [preview, setPreview] = useState<MigrationResult | null>(null);
@@ -575,7 +637,12 @@ function GamesPanel() {
     onError: (e: Error) => toast.error(staffErrorMessage(e, "Couldn't run the backfill.")),
   });
 
-  if (isLoading) return <p className="text-sm text-muted-foreground p-4">Loading…</p>;
+  if (!data)
+    return isError ? (
+      <ListReadFailed title="Couldn't load the games." onRetry={() => void refetch()} />
+    ) : (
+      <p className="text-sm text-muted-foreground p-4">Loading…</p>
+    );
   const willClaim = preview?.plan.filter((p) => p.action !== "skip-other-host") ?? [];
   const willSkip = preview?.plan.filter((p) => p.action === "skip-other-host") ?? [];
 
@@ -720,10 +787,10 @@ function GamesPanel() {
 
       <Card>
         <CardHeader>
-          <CardTitle>Games with payment settings ({data?.games.length ?? 0})</CardTitle>
+          <CardTitle>Games with payment settings ({data.games.length})</CardTitle>
         </CardHeader>
         <CardContent className="space-y-2 text-sm">
-          {data?.games.map((g: any) => (
+          {data.games.map((g: any) => (
             <div key={g.id} className="border rounded-md p-3">
               <div className="font-medium">Game {g.game_id}</div>
               <div className="text-xs text-muted-foreground">
@@ -732,7 +799,7 @@ function GamesPanel() {
               </div>
             </div>
           ))}
-          {!data?.games.length && <p className="text-muted-foreground">No paid games yet</p>}
+          {!data.games.length && <p className="text-muted-foreground">No paid games yet</p>}
         </CardContent>
       </Card>
     </div>

@@ -2,23 +2,25 @@
 /**
  * The claims queue, unclaimed listings and featured gyms. A failed read says so and offers "Try again"; it never reads
  * as "No claims waiting…", "Nothing unclaimed yet." or "No gyms found.", and no Feature button is drawn from it. A
- * read paused offline shows Loading. Rows already on screen stay when a later refresh fails.
+ * read paused offline shows Loading. Rows already on screen stay when a later refresh fails. A review that stopped on a
+ * failed read tells the moderator nothing changed, never the raw text.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider, onlineManager } from "@tanstack/react-query";
 
 const loadClaims = vi.fn();
 const loadUnclaimed = vi.fn();
 const loadFeaturable = vi.fn();
 const setFeatured = vi.fn();
+const review = vi.fn();
 
 vi.mock("@tanstack/react-start", () => ({ useServerFn: (fn: unknown) => fn }));
 vi.mock("@/lib/listings.functions", () => ({
   listPendingClaims: (a: unknown) => loadClaims(a),
   listUnclaimedListings: (a: unknown) => loadUnclaimed(a),
   listFeaturableOrgs: (a: unknown) => loadFeaturable(a),
-  reviewClaim: vi.fn(),
+  reviewClaim: (a: unknown) => review(a),
   setOrgFeatured: (a: unknown) => setFeatured(a),
   createUnclaimedListing: vi.fn(),
 }));
@@ -27,6 +29,7 @@ vi.mock("@/hooks/use-auth", () => ({ useAuth: () => ({ user: null }) }));
 vi.mock("@/integrations/supabase/client", () => ({ supabase: {} }));
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 
+import { toast } from "sonner";
 import { ListingsClaimsPanel } from "./ListingsClaimsPanel";
 
 const NO_CLAIMS = "No claims waiting. Claims filed on unclaimed listings show up here.";
@@ -109,6 +112,9 @@ beforeEach(() => {
   loadUnclaimed.mockReset();
   loadFeaturable.mockReset();
   setFeatured.mockReset();
+  review.mockReset();
+  vi.mocked(toast.error).mockClear();
+  vi.mocked(toast.success).mockClear();
   loadClaims.mockResolvedValue([]);
   loadUnclaimed.mockResolvedValue([]);
   loadFeaturable.mockResolvedValue({ max: 6, featuredCount: 0, orgs: [] });
@@ -166,6 +172,34 @@ describe("ListingsClaimsPanel: claims", () => {
       false,
     );
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it.each([
+    [
+      "the words of a review that stopped on a failed read",
+      "Couldn't load the claim. Nothing was changed. Please try again.",
+      "Couldn't load the claim. Nothing was changed. Please try again.",
+    ],
+    [
+      "a generic sentence for raw text",
+      "socket: boom internal",
+      "Something went wrong. Please try again.",
+    ],
+  ])("shows %s when a review fails", async (_what, thrown, shown) => {
+    loadClaims.mockResolvedValue([claim()]);
+    review.mockRejectedValue(new Error(thrown));
+    renderPanel();
+    fireEvent.click(await screen.findByRole("button", { name: "Deny" }));
+    fireEvent.change(screen.getByPlaceholderText("Why are you doing this?"), {
+      target: { value: "Not the coach" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Deny claim" }));
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith(shown));
+    expect(review).toHaveBeenCalledWith({
+      data: { claimId: "c1", action: "deny", reason: "Not the coach" },
+    });
+    expect(vi.mocked(toast.error).mock.calls.flat().join(" ")).not.toContain("boom");
+    expect(toast.success).not.toHaveBeenCalled();
   });
 
   it("says no claims are waiting when the read answers with none", async () => {
