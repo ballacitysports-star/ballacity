@@ -181,8 +181,10 @@ export const reviewPaymentAction = createServerFn({ method: "POST" })
         .select("id, status, screenshot_path, game_id, player_id, host_id")
         .single();
       if (insErr) {
-        // Race: another tab inserted first. Re-read and treat as no-op.
-        const { data: after } = await supabase
+        // Race: another tab inserted first. Re-read: a no-op only when the claim there is verified. Another claim (the
+        // player's own pending one, say) is a change since the page loaded. A failed re-read leaves the insert's own
+        // error, which the client words (a trigger refusal, say); it is never "already marked as paid".
+        const { data: after, error: afterErr } = await supabase
           .from("payment_submissions")
           .select("id, status, screenshot_path, game_id, player_id, host_id")
           .eq("game_id", gameId)
@@ -191,12 +193,15 @@ export const reviewPaymentAction = createServerFn({ method: "POST" })
           .order("submitted_at", { ascending: false })
           .limit(1)
           .maybeSingle();
-        if (after) {
+        if (!afterErr && after?.status === "verified") {
           return {
             ok: true,
             changed: false,
             submission: after as ReviewPaymentResult["submission"],
           };
+        }
+        if (!afterErr && after) {
+          throw new Error("Payment status changed since you loaded the page. Please refresh.");
         }
         throw new Error(insErr.message);
       }
@@ -244,16 +249,25 @@ export const reviewPaymentAction = createServerFn({ method: "POST" })
     if (updErr) throw new Error(updErr.message);
 
     if (!updated) {
-      // Another writer beat us. Re-read and return current state as no-op.
-      const { data: after } = await supabase
+      // Another writer beat us. Re-read: a no-op only when the row now holds `next`. Anything else, or a failed
+      // re-read, is an error, so the caller reads again instead of keeping a status the database does not hold.
+      const [{ errorInsteadOf }, { PAYMENT_SAVE_FAILED_MESSAGE }] = await Promise.all([
+        import("@/lib/error-report"),
+        import("@/lib/payments-policy"),
+      ]);
+      const { data: after, error: afterErr } = await supabase
         .from("payment_submissions")
         .select("id, status, screenshot_path, game_id, player_id, host_id")
         .eq("id", existing.id)
         .maybeSingle();
+      if (afterErr) throw errorInsteadOf(afterErr, PAYMENT_SAVE_FAILED_MESSAGE);
+      if (after?.status !== next) {
+        throw new Error("Payment status changed since you loaded the page. Please refresh.");
+      }
       return {
         ok: true,
         changed: false,
-        submission: (after ?? existing) as ReviewPaymentResult["submission"],
+        submission: after as ReviewPaymentResult["submission"],
       };
     }
 
