@@ -17,6 +17,8 @@ const h = vi.hoisted(() => ({
   failingWrites: new Set<string>(),
   /** Runs once, right after the next read of the table is answered. */
   afterRead: {} as Record<string, () => void>,
+  /** Runs once, right after the next update of the table is answered. */
+  afterWrite: {} as Record<string, () => void>,
   /** Tables whose client call throws before any query is made. */
   throwingFrom: new Set<string>(),
   /** Tables whose queries reject instead of answering. */
@@ -97,7 +99,11 @@ function client() {
         const changed = rows();
         for (const r of changed) Object.assign(r, patch);
         // Like PostgREST: an update hands back the changed rows only when it asks for them.
-        return { data: selected ? changed.map(project) : null, error: null };
+        const updated = selected ? changed.map(project) : null;
+        const afterUpdate = h.afterWrite[table];
+        delete h.afterWrite[table];
+        afterUpdate?.();
+        return { data: updated, error: null };
       }
       const data = rows().map(project);
       const after = h.afterRead[table];
@@ -235,6 +241,7 @@ beforeEach(() => {
   h.failingReads = new Set();
   h.failingWrites = new Set();
   h.afterRead = {};
+  h.afterWrite = {};
   h.throwingFrom = new Set();
   h.rejecting = new Set();
   h.signed = [];
@@ -611,6 +618,26 @@ describe("an admin retry of a held reel is refused", () => {
     expect(h.tables.highlight_reels[0].status).toBe("blocked");
   });
 
+  it("a reel blocked during the save and unblocked before the check is not reported queued", async () => {
+    setReels([
+      reel({
+        status: "failed",
+        error_message: "Stuck in render",
+        failed_at: "2026-12-01T12:00:00Z",
+      }),
+    ]);
+    h.afterRead.highlight_reels = () => (h.tables.highlight_reels[0].status = "blocked");
+    h.afterWrite.highlight_reels = () => (h.tables.highlight_reels[0].status = "failed");
+    const err = await retry().catch((e: unknown) => e);
+    // Not held when read again, so the words ask to try again rather than name a hold.
+    expect((err as Error).message).toBe("Couldn't restart this reel. Please try again.");
+    expect(h.tables.highlight_reels[0]).toMatchObject({
+      status: "failed",
+      error_message: "Stuck in render",
+      failed_at: "2026-12-01T12:00:00Z",
+    });
+  });
+
   it("negative control: a clean failed reel is queued again", async () => {
     holdOriginal();
     setReels([reel({ status: "failed" })]);
@@ -668,6 +695,19 @@ describe("an admin can't mark a held reel failed", () => {
     expect((err as Error).message).toBe("Couldn't mark this reel as failed. Please try again.");
     expect(failureBehind(err)).toEqual({ message: "relation is down" });
     expect(h.tables.highlight_reels[0].status).toBe("blocked");
+  });
+
+  it("a reel blocked during the save and unblocked before the check is not reported marked", async () => {
+    setReels([reel({ status: "blocked", error_message: null, failed_at: null })]);
+    h.afterWrite.highlight_reels = () => (h.tables.highlight_reels[0].status = "processing");
+    const err = await markFailed().catch((e: unknown) => e);
+    // Not held when read again, so the words ask to try again rather than name a hold.
+    expect((err as Error).message).toBe("Couldn't mark this reel as failed. Please try again.");
+    expect(h.tables.highlight_reels[0]).toMatchObject({
+      status: "processing",
+      error_message: null,
+      failed_at: null,
+    });
   });
 
   it("negative control: a reel that is not held is marked failed", async () => {

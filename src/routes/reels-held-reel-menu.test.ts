@@ -5,8 +5,11 @@ import { profileToggleOffered } from "@/lib/recaps";
 /**
  * A reel held by the safety check stays off the profile, so its card does not offer
  * "Show on profile". Whether the toggle is offered is profileToggleOffered's call, tested
- * here directly. The Reels tab is too large to render, so its menu is read from the source,
- * as tabs-live-channels.test.ts does, only to check it asks that helper and nothing else.
+ * here directly. The Reels tab is too large to render, so its source is read as text, as
+ * tabs-live-channels.test.ts does, and checked for this much: the one menu item that calls
+ * toggleHidden is written under profileToggleOffered alone; toggleHidden is named twice (its
+ * definition and that item); "Show on profile" is written once; setReelHidden is named twice
+ * (its import and its call); and setReelsHidden is not named at all.
  */
 const reels = readFileSync("src/routes/_tabs.reels.tsx", "utf8");
 const profile = readFileSync("src/routes/_tabs.profile.tsx", "utf8");
@@ -56,11 +59,14 @@ describe("Reels tab source: the card's Hide / Show on profile item", () => {
     expect(guards()).toEqual(["{profileToggleOffered(reel, { draft: isDraft }) && ("]);
   });
 
-  it("uses toggleHidden only in that item, and names Show on profile and setReelHidden once each", () => {
-    // Every reference: the definition and the one guarded call.
+  it("uses toggleHidden only in that item, writes Show on profile once, and never names setReelsHidden", () => {
+    // The definition and the one guarded call.
     expect(reels.match(/\btoggleHidden\b/g)).toHaveLength(2);
     expect(reels.match(/Show on profile/g)).toHaveLength(1);
+    // The import and the one call.
     expect(reels.match(/\bsetReelHidden\b/g)).toHaveLength(2);
+    // The bulk call has no place on a single reel's card.
+    expect(reels).not.toMatch(/\bsetReelsHidden\b/);
   });
 });
 
