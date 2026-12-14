@@ -1,6 +1,7 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
+import { errorInsteadOf } from "@/lib/error-report";
 
 /**
  * Audit log reads run through the caller's own Supabase session, so RLS
@@ -24,6 +25,10 @@ async function assertAuditExporter(ctx: { supabase: any; userId: string }) {
   if (admin.data !== true && superadmin.data !== true)
     throw new Error("Admin access required to export audit history");
 }
+
+/** Thrown in place of a failed read: the browser never gets the database's text. */
+const LIST_READ_FAILED = "Couldn't load the audit log. Please try again.";
+const FACETS_READ_FAILED = "Couldn't load the audit log filters. Please try again.";
 
 export type AuditLogEntry = {
   id: string;
@@ -88,10 +93,16 @@ function applyFilters(query: any, f: AuditLogFilters) {
   return q;
 }
 
-async function actorNames(supabase: any, rows: any[]) {
+/** Given `failure`, a failed read throws those words rather than name every actor "Unknown admin". */
+async function actorNames(supabase: any, rows: any[], failure?: string) {
   const ids = Array.from(new Set(rows.map((r) => r.actor_id).filter(Boolean))) as string[];
   if (!ids.length) return new Map<string, string>();
-  const { data } = await supabase.from("profiles").select("id, display_name").in("id", ids);
+  const { data, error, status } = await supabase
+    .from("profiles")
+    .select("id, display_name")
+    .in("id", ids);
+  if (failure && (error || !Array.isArray(data)))
+    throw errorInsteadOf(error ?? { status }, failure);
   return new Map<string, string>(
     (data ?? []).map((p: any) => [String(p.id), String(p.display_name ?? "Unknown admin")]),
   );
@@ -127,12 +138,16 @@ export const listAuditLogs = createServerFn({ method: "POST" })
       .select(SELECT, { count: "exact" })
       .order("created_at", { ascending: false })
       .range(offset, offset + limit - 1);
-    const { data: rows, count, error } = await applyFilters(base, data);
-    if (error) throw new Error(error.message);
-    const names = await actorNames(context.supabase, rows ?? []);
+    const { data: rows, count, error, status } = await applyFilters(base, data);
+    // A read can fail with no error and no rows or count (a 404 answers 204): that is not an empty log or a total of 0.
+    if (error || !Array.isArray(rows) || typeof count !== "number") {
+      throw errorInsteadOf(error ?? { status }, LIST_READ_FAILED);
+    }
+    const names = await actorNames(context.supabase, rows, LIST_READ_FAILED);
     return {
-      entries: (rows ?? []).map((r: any) => toEntry(r, names)),
-      total: count ?? 0,
+      // any, as before: the return type check cannot type the database JSON in before, after and metadata.
+      entries: rows.map((r) => toEntry(r, names)) as any[],
+      total: count,
       limit,
       offset,
     };
@@ -143,9 +158,11 @@ export const auditLogFacets = createServerFn({ method: "GET" })
   .middleware([requireSupabaseAuth])
   .handler(async ({ context }) => {
     await assertAuditReader(context);
-    const { data, error } = await context.supabase.rpc("admin_audit_log_facets");
-    if (error) throw new Error(error.message);
-    const rows = (data ?? []) as { kind: string; value: string; label: string; uses: number }[];
+    const { data, error, status } = await context.supabase.rpc("admin_audit_log_facets");
+    // No rows with no error is a failed read too (the function returns a table), not a log with nothing to filter by.
+    if (error || !Array.isArray(data))
+      throw errorInsteadOf(error ?? { status }, FACETS_READ_FAILED);
+    const rows = data as { kind: string; value: string; label: string; uses: number }[];
     const pick = (kind: string) =>
       rows
         .filter((r) => r.kind === kind)

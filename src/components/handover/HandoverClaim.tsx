@@ -5,6 +5,8 @@ import { useServerFn } from "@tanstack/react-start";
 import { toast } from "sonner";
 import { supabase } from "@/integrations/supabase/client";
 import { Button } from "@/components/ui/button";
+import { ErrorState } from "@/components/ui/error-state";
+import { isValidationError } from "@/lib/error-report";
 import { completeManagedHandover, lookupManagedHandover } from "@/lib/managed-handover.functions";
 import { handoverErrorMessage } from "@/lib/managed-handover";
 import { takeParkedGuardianSession } from "@/lib/managed-session";
@@ -57,8 +59,18 @@ export function HandoverClaim({ token }: { token: string }) {
     setBusy(true);
     setFailure(null);
     setPhase("working");
+    let done: { recoveryTokenHash: string | null };
     try {
-      const done = await completeFn({ data: { token, confirmed: true } });
+      done = await completeFn({ data: { token, confirmed: true } });
+    } catch (e) {
+      // Our own words say what happened. Anything else (the answer was lost on the way) may have finished it.
+      setFailure(handoverErrorMessage(e, handoverErrorMessage("HANDOVER_UNSURE")));
+      setPhase("confirm");
+      setBusy(false);
+      return;
+    }
+    // From here the account is theirs: a failure only means signing in another way, never "nothing was changed".
+    try {
       if (!done.recoveryTokenHash) {
         setPhase("signin");
         return;
@@ -75,11 +87,8 @@ export function HandoverClaim({ token }: { token: string }) {
       takeParkedGuardianSession();
       await resetPerUserClientState();
       setPhase("password");
-    } catch (e) {
-      setFailure(
-        handoverErrorMessage(e, "Something went wrong and nothing was changed. Please try again."),
-      );
-      setPhase("confirm");
+    } catch {
+      setPhase("signin");
     } finally {
       setBusy(false);
     }
@@ -109,15 +118,27 @@ export function HandoverClaim({ token }: { token: string }) {
   };
 
   const guardian = lookup.data && lookup.data.valid ? lookup.data.guardianName : null;
+  // Only an answer says the link is not valid: the lookup's own reply, or a link the server refuses as malformed.
+  const malformedLink = !lookup.data && lookup.isError && isValidationError(lookup.error);
 
   return (
     <div className="page-shell-narrow flex min-h-dvh flex-col px-4 pb-12 pt-8">
       <h1 className="bar-title">Take over your BallaCity account</h1>
 
-      {lookup.isLoading ? (
-        <p className="mt-6 text-sm text-muted-foreground" role="status">
-          Checking your link…
-        </p>
+      {!lookup.data && !malformedLink ? (
+        // No answer yet (offline included): a failed lookup offers Try again, never "not valid" or sign-in.
+        lookup.isError && !lookup.isFetching ? (
+          <ErrorState
+            className="mt-6 rounded-lg px-4 py-5"
+            title="Couldn't check this link."
+            description="It's usually temporary — try again in a moment."
+            onRetry={() => void lookup.refetch()}
+          />
+        ) : (
+          <p className="mt-6 text-sm text-muted-foreground" role="status">
+            Checking your link…
+          </p>
+        )
       ) : phase === "signin" ? (
         <div className="mt-6 space-y-3" role="status">
           <p className="text-sm">

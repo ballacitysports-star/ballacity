@@ -6,10 +6,13 @@ import { errorInsteadOf } from "@/lib/error-report";
 import { getAdmin, writeAudit } from "@/lib/superadmin.server";
 import {
   FACILITY_NOT_FOUND_MESSAGE,
+  FACILITY_READ_FAILED_MESSAGE,
+  FEATURED_COUNT_FAILED_MESSAGE,
   FEATURED_LIMIT_MESSAGE,
   MAX_FEATURED_ORGS,
   canFeatureAnother,
 } from "@/lib/featured-orgs";
+import { CLAIM_READ_FAILED_MESSAGE } from "@/lib/listing-claims";
 import {
   UNCLAIMED_LISTING_INPUT,
   createUnclaimedListingRecord,
@@ -61,13 +64,12 @@ const SUBJECT = z.enum(["team", "gym"]);
 /**
  * What the staff listings panel's reads throw when the database read fails (errorInsteadOf): words, never the
  * database's text. A failed read is not an empty list, a "Deleted listing" or a count of 0. The panel shows its own
- * error with "Try again"; a refused feature reads as adminListingErrorMessage's generic sentence.
+ * error with "Try again". A write whose read fails (reviewClaim, setOrgFeatured) changes nothing and throws the words
+ * in listing-claims.ts and featured-orgs.ts, which adminListingErrorMessage shows as they are.
  */
 const CLAIMS_READ_FAILED = "Couldn't load the claims. Please try again.";
 const UNCLAIMED_READ_FAILED = "Couldn't load unclaimed listings. Please try again.";
 const FEATURABLE_READ_FAILED = "Couldn't load gyms. Please try again.";
-const FEATURED_COUNT_FAILED =
-  "Couldn't check how many facilities are featured, so nothing was changed. Please try again.";
 
 export const listingsCheck = createServerFn({ method: "GET" })
   .middleware([requireSupabaseAuth])
@@ -245,12 +247,14 @@ export const reviewClaim = createServerFn({ method: "POST" })
     await assertModerator(context);
     const admin = await getAdmin();
 
-    // Snapshot before the write so the audit entry records what actually changed.
-    const { data: claim } = await untyped(admin)
+    // Snapshot before the write so the audit entry records what actually changed. A failed read stops here, before
+    // any rpc: the entry would name no listing. No row is the rpc's to refuse (CLAIM_NOT_FOUND).
+    const { data: claim, error: claimErr } = await untyped(admin)
       .from("listing_claims")
       .select("subject_type, subject_id, user_id")
       .eq("id", data.claimId)
       .maybeSingle();
+    if (claimErr) throw errorInsteadOf(claimErr, CLAIM_READ_FAILED_MESSAGE);
 
     const rpc = untyped(context.supabase).rpc.bind(context.supabase) as (
       n: string,
@@ -364,7 +368,7 @@ export const setOrgFeatured = createServerFn({ method: "POST" })
       .select("id, name, featured_at")
       .eq("id", data.orgId)
       .maybeSingle();
-    if (orgErr) throw new Error(orgErr.message);
+    if (orgErr) throw errorInsteadOf(orgErr, FACILITY_READ_FAILED_MESSAGE);
     if (!org) throw new Error(FACILITY_NOT_FOUND_MESSAGE);
     if (!!org.featured_at === data.featured) return { ok: true, featuredAt: org.featured_at };
 
@@ -380,7 +384,7 @@ export const setOrgFeatured = createServerFn({ method: "POST" })
       // An unknown count must not skip the cap: refuse before writing anything. A HEAD read can fail with no error
       // and no count, so a missing count is unknown too, never 0.
       if (countErr || typeof count !== "number") {
-        throw errorInsteadOf(countErr ?? { status: countStatus }, FEATURED_COUNT_FAILED);
+        throw errorInsteadOf(countErr ?? { status: countStatus }, FEATURED_COUNT_FAILED_MESSAGE);
       }
       if (!canFeatureAnother(count)) {
         throw new Error(FEATURED_LIMIT_MESSAGE);

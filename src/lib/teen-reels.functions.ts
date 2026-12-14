@@ -3,6 +3,7 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import type { Database } from "@/integrations/supabase/types";
 import { teenReelErrorMessage, teenReelState, type TeenReelState } from "@/lib/teen-reel-privacy";
+import { errorInsteadOf } from "@/lib/error-report";
 
 /**
  * A guardian's view and controls for a 13-15 player's reels.
@@ -16,6 +17,10 @@ import { teenReelErrorMessage, teenReelState, type TeenReelState } from "@/lib/t
  */
 
 type Admin = any;
+
+const LIST_FAILED = "Couldn't load the reels. Please try again.";
+/** What a failed guardian delete throws; TeenReelReview shows it as it is. */
+export const TEEN_REEL_DELETE_FAILED = "Couldn't delete the video. Please try again.";
 
 async function admin(): Promise<Admin> {
   const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
@@ -69,22 +74,26 @@ export const listTeenReels = createServerFn({ method: "GET" })
     const a = await admin();
     await assertGuardianOfTeen(a, context.userId, data.childUserId);
 
-    const [{ data: reels }, { data: members }] = await Promise.all([
-      a
-        .from("highlight_reels")
-        .select(
-          "id,title,ai_title,status,is_draft,hidden_at,created_at,team_share_team_id,guardian_team_approved_by,guardian_team_approved_at",
-        )
-        .eq("user_id", data.childUserId)
-        .is("subject_child_id", null)
-        .order("created_at", { ascending: false })
-        .limit(50),
-      a
-        .from("team_members")
-        .select("team_id, teams(id, name, hidden_at)")
-        .eq("user_id", data.childUserId)
-        .limit(30),
-    ]);
+    const [{ data: reels, error: reelsError }, { data: members, error: membersError }] =
+      await Promise.all([
+        a
+          .from("highlight_reels")
+          .select(
+            "id,title,ai_title,status,is_draft,hidden_at,created_at,team_share_team_id,guardian_team_approved_by,guardian_team_approved_at",
+          )
+          .eq("user_id", data.childUserId)
+          .is("subject_child_id", null)
+          .order("created_at", { ascending: false })
+          .limit(50),
+        a
+          .from("team_members")
+          .select("team_id, teams(id, name, hidden_at)")
+          .eq("user_id", data.childUserId)
+          .limit(30),
+      ]);
+    // A failed read is not "No reels yet" or "not on a team yet".
+    const readError = reelsError ?? membersError;
+    if (readError) throw errorInsteadOf(readError, LIST_FAILED);
 
     const teams: TeenReelTeam[] = [];
     for (const m of (members ?? []) as any[]) {
@@ -228,12 +237,19 @@ export const deleteTeenReel = createServerFn({ method: "POST" })
     await assertGuardianOfTeen(a, context.userId, data.childUserId);
     await ownedReel(a, data.childUserId, data.reelId);
 
-    const { data: reel } = await a
+    // Read as a list, not maybeSingle: maybeSingle answers no row and an empty body alike (no data, status 200).
+    const read = await a
       .from("highlight_reels")
       .select("video_path,playback_path,thumbnail_path,audio_path,frame_paths")
       .eq("id", data.reelId)
-      .maybeSingle();
-    const r = (reel ?? {}) as any;
+      .eq("user_id", data.childUserId);
+    // Without the paths the files would outlive the row: nothing is deleted.
+    if (read.error || !Array.isArray(read.data)) {
+      throw errorInsteadOf(read.error ?? { status: read.status }, TEEN_REEL_DELETE_FAILED);
+    }
+    // Gone since the ownership check: nothing to remove and nothing to audit.
+    if (read.data.length === 0) return { deleted: true, alreadyGone: true };
+    const r = read.data[0] as any;
     const paths = [
       r.video_path,
       r.playback_path,
@@ -241,14 +257,18 @@ export const deleteTeenReel = createServerFn({ method: "POST" })
       r.audio_path,
       ...((r.frame_paths as string[] | null) ?? []),
     ].filter((p): p is string => typeof p === "string" && p.length > 0);
-    if (paths.length > 0) await a.storage.from("highlight-videos").remove(paths);
+    // The row stays until its files are gone, so a retry still finds them (a file already gone is not an error).
+    if (paths.length > 0) {
+      const { error: removeError } = await a.storage.from("highlight-videos").remove(paths);
+      if (removeError) throw errorInsteadOf(removeError, TEEN_REEL_DELETE_FAILED);
+    }
 
     const { error } = await a
       .from("highlight_reels")
       .delete()
       .eq("id", data.reelId)
       .eq("user_id", data.childUserId);
-    if (error) throw new Error(error.message);
+    if (error) throw errorInsteadOf(error, TEEN_REEL_DELETE_FAILED);
 
     await a.from("family_audit_log").insert({
       actor_user_id: context.userId,

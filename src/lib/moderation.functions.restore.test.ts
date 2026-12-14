@@ -1131,7 +1131,8 @@ describe("listReports: what the card says before Restore", () => {
   });
 
   it("says it could not check when a read it needs failed, wherever Restore would touch anything", async () => {
-    for (const failing of ["admin_audit_log", "child_controls", "profiles"]) {
+    // A failed profiles read fails the whole queue instead (moderation.functions.list-reads.test.ts).
+    for (const failing of ["admin_audit_log", "child_controls"]) {
       h.db.user_reports = [
         report({
           id: id(1),
@@ -1145,10 +1146,7 @@ describe("listReports: what the card says before Restore", () => {
       h.db.profiles = [author(), author({ id: "a2" })];
       h.failRead = (table) => table === failing;
       const out = await listReports({ data: { status: "all", subjectType: "all" } });
-      expect(out.reports.map((r) => r.restoreKeeps)).toEqual([
-        [RESTORE_CHECK_FAILED],
-        failing === "child_controls" ? [] : failing === "profiles" ? [RESTORE_CHECK_FAILED] : [],
-      ]);
+      expect(out.reports.map((r) => r.restoreKeeps)).toEqual([[RESTORE_CHECK_FAILED], []]);
     }
   });
 });

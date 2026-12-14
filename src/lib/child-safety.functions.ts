@@ -5,7 +5,13 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import type { Database } from "@/integrations/supabase/types";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import { errorInsteadOf } from "@/lib/error-report";
-import { NOT_A_MODERATOR } from "@/lib/child-safety-refusal";
+import {
+  AGE_REVIEW_FAILED,
+  MODERATOR_CHECK_FAILED,
+  NOT_A_MODERATOR,
+  PARENT_REQUEST_FAILED,
+  PARENT_REQUEST_GONE,
+} from "@/lib/child-safety-refusal";
 import {
   DEFAULT_AGE_POLICY,
   parseAgePolicy,
@@ -38,12 +44,18 @@ const CONSENT_TOKEN_TTL_HOURS = 72;
 const CONSENT_LINK_CHECK_FAILED = "Couldn't check this link right now. Please try again.";
 /** What a guardian reads when the adult check could not be made: the age checks' own sentence. */
 const ACCOUNT_STATUS_CHECK_FAILED = "Could not check your account status. Please try again.";
-/** What staff read when the moderator check could not be made: not a "no". */
-const MODERATOR_CHECK_FAILED = "Couldn't check your access right now. Please try again.";
 /** What staff read when a child-safety queue read failed: not an empty queue. */
 const CHILD_SAFETY_QUEUES_FAILED = "Couldn't load the child-safety queues. Please try again.";
 /** What staff read when a family read failed: not "no guardian links". */
 const FAMILY_LINKS_FAILED = "Couldn't load the family links. Please try again.";
+/** What a guardian reads when is_guardian_of could not be checked: not the refusal. */
+const GUARDIAN_CHECK_FAILED = "Couldn't check your link to this child. Please try again.";
+/** The guardian check's refusal, for an explicit answer that is not true. */
+const NOT_GUARDIAN = "Not authorized for this child account.";
+/** What a guardian reads when a footprint count failed: not 0. */
+const FOOTPRINT_FAILED = "Couldn't load this child's activity. Please try again.";
+/** What a guardian reads when the consent trail read failed: not an empty history. */
+const CONSENT_TRAIL_FAILED = "Couldn't load the approval history. Please try again.";
 
 /* ------------------------------------------------------------------ */
 /* Shared shapes                                                      */
@@ -698,6 +710,20 @@ export const listMyParentRequests = createServerFn({ method: "GET" })
     return (data ?? []) as ParentRequestRow[];
   });
 
+/**
+ * The guardian check for one child's Parent Center reads. Only an explicit true passes; any other answer is the
+ * refusal. A failed check throws a failure instead, so the guardian can try again.
+ */
+async function requireGuardianOf(
+  supabase: SupabaseClient<Database>,
+  parent: string,
+  child: string,
+) {
+  const { data, error } = await supabase.rpc("is_guardian_of", { _parent: parent, _child: child });
+  if (error) throw errorInsteadOf(error, GUARDIAN_CHECK_FAILED);
+  if (data !== true) throw new Error(NOT_GUARDIAN);
+}
+
 /** Counts only — a guardian sees their child's footprint, never other members' data. */
 export type ChildFootprint = {
   reels: number;
@@ -713,11 +739,7 @@ export const getChildFootprint = createServerFn({ method: "POST" })
     z.object({ childUserId: z.string().uuid() }).parse(d),
   )
   .handler(async ({ context, data }): Promise<ChildFootprint> => {
-    const { data: isGuardian } = await context.supabase.rpc("is_guardian_of", {
-      _parent: context.userId,
-      _child: data.childUserId,
-    });
-    if (isGuardian !== true) throw new Error("Not authorized for this child account.");
+    await requireGuardianOf(context.supabase, context.userId, data.childUserId);
 
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
     const child = data.childUserId;
@@ -727,8 +749,12 @@ export const getChildFootprint = createServerFn({ method: "POST" })
         .select("*", { count: "exact", head: true })
         .eq(column, child);
       if (extra) q = extra(q);
-      const { count: c } = await q;
-      return c ?? 0;
+      const { count: c, error, status } = await q;
+      // A failed count is not 0. A HEAD read can fail with no error and no count, so a missing count fails too.
+      if (error || typeof c !== "number") {
+        throw errorInsteadOf(error ?? { status }, FOOTPRINT_FAILED);
+      }
+      return c;
     };
     const [reels, hiddenReels, games, conversations, availabilities] = await Promise.all([
       count("highlight_reels", "user_id"),
@@ -850,7 +876,11 @@ export const resolveAgeReview = createServerFn({ method: "POST" })
       _user: data.userId,
       _approve: data.approve,
     });
-    if (error) throw new Error(error.message);
+    if (error) {
+      // clear_age_review raises NOT_AUTHORIZED for a caller who is not a moderator: the panel's own refusal.
+      if (error.message?.trim() === "NOT_AUTHORIZED") throw new Error(NOT_A_MODERATOR);
+      throw errorInsteadOf(error, AGE_REVIEW_FAILED);
+    }
     return { ok: true };
   });
 
@@ -868,7 +898,11 @@ export const resolveParentRequest = createServerFn({ method: "POST" })
   .handler(async ({ context, data }) => {
     await assertModerator(context.supabase, context.userId);
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-    const { error } = await supabaseAdmin
+    const {
+      data: updated,
+      error,
+      status,
+    } = await supabaseAdmin
       .from("parent_requests")
       .update({
         status: data.status,
@@ -876,8 +910,11 @@ export const resolveParentRequest = createServerFn({ method: "POST" })
         handled_at: new Date().toISOString(),
         resolution_notes: data.notes ?? null,
       })
-      .eq("id", data.id);
-    if (error) throw new Error(error.message);
+      .eq("id", data.id)
+      .select("id");
+    if (error || !updated) throw errorInsteadOf(error ?? { status }, PARENT_REQUEST_FAILED);
+    // No row changed: the request is gone, so nothing was updated.
+    if (updated.length === 0) throw new Error(PARENT_REQUEST_GONE);
     return { ok: true };
   });
 
@@ -945,20 +982,21 @@ export const getChildConsentTrail = createServerFn({ method: "POST" })
     z.object({ childUserId: z.string().uuid() }).parse(d),
   )
   .handler(async ({ context, data }): Promise<ConsentTrailEntry[]> => {
-    const { data: isGuardian } = await context.supabase.rpc("is_guardian_of", {
-      _parent: context.userId,
-      _child: data.childUserId,
-    });
-    if (isGuardian !== true) throw new Error("Not authorized for this child account.");
+    await requireGuardianOf(context.supabase, context.userId, data.childUserId);
 
-    const { data: rows, error } = await context.supabase
+    const {
+      data: rows,
+      error,
+      status,
+    } = await context.supabase
       .from("parental_consent_events")
       .select("id, action, from_status, to_status, method, created_at")
       .eq("child_user_id", data.childUserId)
       .order("created_at", { ascending: false })
       .limit(100);
-    if (error) throw new Error(error.message);
-    return (rows ?? []).map((r) => {
+    // A read with no rows and no error failed too (a 404 can answer 204): it is not an empty history.
+    if (error || !rows) throw errorInsteadOf(error ?? { status }, CONSENT_TRAIL_FAILED);
+    return rows.map((r) => {
       const row = r as {
         id: string;
         action: string;

@@ -48,6 +48,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Switch } from "@/components/ui/switch";
 import { Badge } from "@/components/ui/badge";
 import { ErrorState } from "@/components/ui/error-state";
+import { useMoveToLastPage } from "@/hooks/use-move-to-last-page";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
   Dialog,
@@ -174,10 +175,21 @@ export function LiveListingsTab() {
   });
 
   // Placeholder rows belong to the previous filter or page: shown dimmed, with no action, count or empty line.
-  const { data, isError, isPlaceholderData: stale, refetch } = listings;
+  const { data, isError, isFetching, isPlaceholderData: stale, refetch } = listings;
   const rows = (data?.rows ?? []) as Listing[];
   const total = data?.total ?? 0;
   const pages = Math.max(1, Math.ceil(total / PAGE));
+  // Only an answer moves the page. A placeholder total always covers the page shown (a filter resets to the first page
+  // and paging waits for an answer), so `!stale` is a backstop.
+  const pastEnd = useMoveToLastPage(
+    page,
+    data && !stale ? data.total : undefined,
+    PAGE,
+    setPage,
+    isFetching,
+  );
+  // No page count or paging from the previous filter's total, and no empty page until the move or the fresh answer.
+  const settling = stale || pastEnd;
 
   return (
     <div className="space-y-3">
@@ -264,7 +276,7 @@ export function LiveListingsTab() {
               onEdit={() => setEditing(row)}
             />
           ))}
-          {!stale && rows.length === 0 && (
+          {!settling && rows.length === 0 && (
             <li className="rounded-lg border border-dashed p-6 text-center text-sm text-muted-foreground">
               No listings match.
             </li>
@@ -272,23 +284,24 @@ export function LiveListingsTab() {
         </ul>
       )}
 
-      {pages > 1 && (
+      {(pages > 1 || pastEnd) && (
         <div className="flex items-center gap-2 text-xs">
           <Button
             size="sm"
             variant="outline"
-            disabled={page === 0}
+            disabled={settling || page === 0}
             onClick={() => setPage(page - 1)}
           >
             Previous
           </Button>
           <span>
-            Page {page + 1} of {pages}
+            Page {page + 1}
+            {settling ? null : ` of ${pages}`}
           </span>
           <Button
             size="sm"
             variant="outline"
-            disabled={page + 1 >= pages}
+            disabled={settling || page + 1 >= pages}
             onClick={() => setPage(page + 1)}
           >
             Next

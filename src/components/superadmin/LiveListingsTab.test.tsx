@@ -400,7 +400,8 @@ describe("LiveListingsTab when a read fails or has not answered", () => {
     expect(isDisabled("Approve")).toBe(false);
 
     fireEvent.click(screen.getByRole("button", { name: "Next" }));
-    expect(await screen.findByText("Page 2 of 2")).toBeTruthy();
+    // No page count from the previous page's total while this page loads.
+    expect(await screen.findByText("Page 2")).toBeTruthy();
     expect(screen.getByText("Fall Tryouts")).toBeTruthy();
     for (const name of ["Approve", /Edit/, "Hide"]) expect(isDisabled(name)).toBe(true);
     expect(screen.getByText("Loading…")).toBeTruthy();
@@ -414,5 +415,150 @@ describe("LiveListingsTab when a read fails or has not answered", () => {
     expect(await screen.findByText("Winter Camp")).toBeTruthy();
     for (const name of ["Approve", /Edit/, "Hide"]) expect(isDisabled(name)).toBe(false);
     expect(screen.getByText("30 listings")).toBeTruthy();
+    expect(screen.getByText("Page 2 of 2")).toBeTruthy();
+  });
+});
+
+const offsets = () =>
+  listListings.mock.calls.map(([a]) => (a as { data: { offset: number } }).data.offset);
+/** The tab's search box settles (300 ms after it mounts) and sets the first page: let it, before paging. */
+const searchSettles = () =>
+  act(async () => {
+    await new Promise((r) => setTimeout(r, 350));
+  });
+/** Whether `text` was ever put on screen from now on, even for one render. */
+function watchFor(text: string) {
+  let seen = false;
+  const observer = new MutationObserver((records) => {
+    for (const r of records)
+      for (const node of r.addedNodes) if (node.textContent?.includes(text)) seen = true;
+  });
+  observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+  return () => {
+    observer.disconnect();
+    return seen || !!document.body.textContent?.includes(text);
+  };
+}
+
+/**
+ * The pager counts only from an answer. While a page's rows are placeholder from the previous filter or page, Previous
+ * and Next are off and no page count is given. An answer that leaves the page past the last page (a listing was hidden
+ * from the last page, say) moves to the last page rather than show an empty page reading "No listings match."; a
+ * failed read does not move it.
+ */
+describe("LiveListingsTab pager", () => {
+  /** `total()` games; each page answers one game naming its offset. */
+  function gamesOf(total: () => number) {
+    listListings.mockImplementation((async ({ data }: { data: { offset: number } }) => ({
+      total: total(),
+      rows:
+        data.offset < total()
+          ? [{ ...game, id: `game-${data.offset}`, title: `Run at ${data.offset}` }]
+          : [],
+    })) as never);
+  }
+
+  it("turns paging off, and gives no page count, while the next page loads", async () => {
+    gamesOf(() => 60);
+    renderTab();
+    expect(await screen.findByText("Page 1 of 3")).toBeTruthy();
+    await searchSettles();
+    const next = deferred();
+    listListings.mockReturnValueOnce(next.promise);
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    expect(await screen.findByText("Page 2")).toBeTruthy();
+    expect(screen.queryByText(/ of \d+$/)).toBeNull();
+    expect(isDisabled("Previous")).toBe(true);
+    expect(isDisabled("Next")).toBe(true);
+    expect(screen.getByText("Run at 0").closest("ul")!.getAttribute("aria-busy")).toBe("true");
+
+    next.resolve({ total: 60, rows: [{ ...game, id: "game-25", title: "Run at 25" }] });
+    expect(await screen.findByText("Page 2 of 3")).toBeTruthy();
+    expect(isDisabled("Previous")).toBe(false);
+    expect(isDisabled("Next")).toBe(false);
+    expect(offsets()).toEqual([0, 25]);
+  });
+
+  it("moves to the last page, not an empty page, when hiding the last page's only listing", async () => {
+    let total = 51;
+    gamesOf(() => total);
+    moderate.mockImplementationOnce(async () => {
+      total -= 1;
+      return { ok: true };
+    });
+    renderTab();
+    expect(await screen.findByText("Page 1 of 3")).toBeTruthy();
+    await searchSettles();
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    expect(await screen.findByText("Page 2 of 3")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    expect(await screen.findByText("Run at 50")).toBeTruthy();
+    expect(screen.getByText("Page 3 of 3")).toBeTruthy();
+
+    const sawEmpty = watchFor("No listings match.");
+    fireEvent.click(screen.getByRole("button", { name: "Hide" }));
+    expect(await screen.findByText("Page 2 of 2")).toBeTruthy();
+    expect(await screen.findByText("50 listings")).toBeTruthy();
+    expect(screen.getByText("Run at 25")).toBeTruthy();
+    expect(offsets().at(-1)).toBe(25);
+    expect(sawEmpty()).toBe(false);
+  });
+
+  it("does not move back on a cached answer while the page's fresh read runs", async () => {
+    let total = 26;
+    gamesOf(() => total);
+    moderate.mockImplementationOnce(async () => {
+      total -= 1;
+      return { ok: true };
+    });
+    const qc = renderTab();
+    expect(await screen.findByText("Page 1 of 2")).toBeTruthy();
+    await searchSettles();
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    expect(await screen.findByText("Run at 25")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Hide" }));
+    await waitFor(() => expect(screen.queryByText(/^Page /)).toBeNull());
+    expect(await screen.findByText("25 listings")).toBeTruthy();
+
+    // A listing comes back: page 1's next answer has two pages again, while page 2's cached answer still has one.
+    total = 26;
+    await act(async () => {
+      await qc.refetchQueries({ queryKey: ["superadmin-listings"], type: "active" });
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(await screen.findByText("Page 1 of 2")).toBeTruthy();
+    const next = deferred();
+    listListings.mockReturnValueOnce(next.promise);
+    const sawEmpty = watchFor("No listings match.");
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    expect(await screen.findByText("Page 2")).toBeTruthy();
+    expect(screen.queryByText(/ of \d+$/)).toBeNull();
+    expect(isDisabled("Previous")).toBe(true);
+    expect(isDisabled("Next")).toBe(true);
+
+    next.resolve({ total: 26, rows: [{ ...game, id: "game-25", title: "Run at 25" }] });
+    expect(await screen.findByText("Run at 25")).toBeTruthy();
+    expect(screen.getByText("Page 2 of 2")).toBeTruthy();
+    expect(offsets().at(-1)).toBe(25);
+    expect(sawEmpty()).toBe(false);
+  });
+
+  it("does not move the page on a failed read: Try again reads the same page", async () => {
+    gamesOf(() => 60);
+    renderTab();
+    expect(await screen.findByText("Page 1 of 3")).toBeTruthy();
+    await searchSettles();
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    expect(await screen.findByText("Page 2 of 3")).toBeTruthy();
+    listListings.mockRejectedValueOnce(new Error("boom"));
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("Couldn't load listings.");
+    expect(screen.queryByText("No listings match.")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("Run at 50")).toBeTruthy();
+    expect(screen.getByText("Page 3 of 3")).toBeTruthy();
+    expect(offsets()).toEqual([0, 25, 50, 50]);
   });
 });

@@ -54,6 +54,14 @@ export type CandidateRow = {
 const COLUMNS =
   "id, subject_type, name, city, state, address, website, sports, category, description, source, source_url, confidence, duplicate_of, status, reject_reason, created_listing_id, created_at";
 
+/**
+ * What a failed read throws (errorInsteadOf): words, never the database's text. A failed read is
+ * not an empty list or a count of 0; the reporter keeps the failure.
+ */
+const FINDS_READ_FAILED = "Couldn't load finds. Please try again.";
+const FIND_READ_FAILED = "Couldn't load that find. Please try again.";
+const IDS_READ_FAILED = "Couldn't select the matching finds. Please try again.";
+
 export const CANDIDATE_EDITS = z
   .object({
     name: z.string().trim().min(2).max(120),
@@ -108,16 +116,20 @@ export async function listCandidates(
   const term = (input.search ?? "").replace(/[%,()]/g, " ").trim();
   if (term) q = q.or(`name.ilike.%${term}%,city.ilike.%${term}%`);
   const { data, count, error } = await q;
-  if (error) throw new Error(error.message);
+  if (error) throw errorInsteadOf(error, FINDS_READ_FAILED);
 
   const counts = { pending: 0, approved: 0, rejected: 0 } as Record<CandidateStatus, number>;
   await Promise.all(
     CANDIDATE_STATUSES.map(async (status) => {
-      const { count: n } = await admin
+      const res = await admin
         .from("listing_candidates")
         .select("id", { count: "exact", head: true })
         .eq("status", status);
-      counts[status] = n ?? 0;
+      // A HEAD read can fail with no error and no count (a 404 answers 204): no count is not 0.
+      if (res.error || typeof res.count !== "number") {
+        throw errorInsteadOf(res.error ?? { status: res.status }, FINDS_READ_FAILED);
+      }
+      counts[status] = res.count;
     }),
   );
   return { rows: (data ?? []) as CandidateRow[], total: count ?? 0, counts };
@@ -130,7 +142,7 @@ export async function getCandidate(admin: Db, id: string): Promise<CandidateRow 
     .select(COLUMNS)
     .eq("id", id)
     .maybeSingle();
-  if (error) throw new Error(error.message);
+  if (error) throw errorInsteadOf(error, FIND_READ_FAILED);
   return (data as CandidateRow | null) ?? null;
 }
 
@@ -353,6 +365,6 @@ export async function listCandidateIds(
   const term = (input.search ?? "").replace(/[%,()]/g, " ").trim();
   if (term) q = q.or(`name.ilike.%${term}%,city.ilike.%${term}%`);
   const { data, count, error } = await q;
-  if (error) throw new Error(error.message);
+  if (error) throw errorInsteadOf(error, IDS_READ_FAILED);
   return { ids: ((data ?? []) as { id: string }[]).map((r) => r.id), total: count ?? 0 };
 }

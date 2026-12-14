@@ -5,6 +5,7 @@ import {
   CANDIDATE_EDITS,
   approveCandidate,
   bulkApprovable,
+  getCandidate,
   listCandidateIds,
   listCandidates,
   listingInputFor,
@@ -16,6 +17,7 @@ import {
   type CandidateRow,
 } from "./review.server";
 import type { UnclaimedListingInput } from "@/lib/listings-create.server";
+import { failureBehind } from "@/lib/error-report";
 
 const ME = "00000000-0000-4000-8000-0000000000aa";
 const NOW = "2026-10-21T12:00:00.000Z";
@@ -428,5 +430,99 @@ describe("listCandidateIds", () => {
     const out = await listCandidateIds(db, { status: "pending" });
     expect(out.ids).toHaveLength(SELECT_ALL_MAX);
     expect(out.total).toBe(SELECT_ALL_MAX + 20);
+  });
+});
+
+describe("a failed read is an error, not an empty answer", () => {
+  const DOWN = { message: 'relation "listing_candidates" does not exist', code: "42P01" };
+  const FINDS_READ_FAILED = "Couldn't load finds. Please try again.";
+  const FIND_READ_FAILED = "Couldn't load that find. Please try again.";
+  const IDS_READ_FAILED = "Couldn't select the matching finds. Please try again.";
+  const rows = [
+    cand({ id: ID(60), name: "Alpha Gym" }),
+    cand({ id: ID(61), name: "Live Gym", status: "approved", created_listing_id: "l-61" }),
+  ];
+
+  async function rejection(p: Promise<unknown>): Promise<Error> {
+    try {
+      await p;
+    } catch (e) {
+      return e as Error;
+    }
+    throw new Error("expected a rejection");
+  }
+  /** Words for staff, with the database's failure kept behind them for the error report. */
+  function expectWords(e: Error, words: string) {
+    expect(e.message).toBe(words);
+    expect(e.message).not.toMatch(/relation|does not exist|42P01/);
+    expect(failureBehind(e)).toBe(DOWN);
+  }
+
+  it("lists nothing when the finds can't be read", async () => {
+    const { db } = setup(rows);
+    db.fail("listing_candidates", "select", DOWN);
+    expectWords(
+      await rejection(listCandidates(db, { status: "pending", limit: 25, offset: 0 })),
+      FINDS_READ_FAILED,
+    );
+  });
+
+  it("does not count a status it can't read as 0", async () => {
+    const { db } = setup(rows);
+    db.fail("listing_candidates", "head", DOWN);
+    expectWords(
+      await rejection(listCandidates(db, { status: "pending", limit: 25, offset: 0 })),
+      FINDS_READ_FAILED,
+    );
+  });
+
+  it("does not read a missing count with no error as 0 (a HEAD read's 404)", async () => {
+    const { db } = setup(rows);
+    db.fail("listing_candidates", "head", null);
+    const e = await rejection(listCandidates(db, { status: "pending", limit: 25, offset: 0 }));
+    expect(e.message).toBe(FINDS_READ_FAILED);
+    expect(failureBehind(e)).toEqual({ status: 204 });
+  });
+
+  it("still answers an empty queue with zeros", async () => {
+    const { db } = setup([]);
+    expect(await listCandidates(db, { status: "pending", limit: 25, offset: 0 })).toEqual({
+      rows: [],
+      total: 0,
+      counts: { pending: 0, approved: 0, rejected: 0 },
+    });
+  });
+
+  it("does not call a find that can't be read gone", async () => {
+    const { db } = setup(rows);
+    expect(await getCandidate(db, ID(99))).toBeNull();
+    db.fail("listing_candidates", "select", DOWN);
+    expectWords(await rejection(getCandidate(db, ID(60))), FIND_READ_FAILED);
+  });
+
+  it("approves, rejects and removes nothing when the find can't be read", async () => {
+    const { db, deps, create, row } = setup(rows);
+    const before = structuredClone(db.rows("listing_candidates"));
+    db.fail("listing_candidates", "select", DOWN);
+    const remove = vi.fn(async () => {});
+    expectWords(await rejection(approveCandidate(db, deps, { id: ID(60) })), FIND_READ_FAILED);
+    expectWords(
+      await rejection(rejectCandidate(db, { reviewerId: ME, nowIso: NOW }, { id: ID(60) })),
+      FIND_READ_FAILED,
+    );
+    expectWords(
+      await rejection(removeApprovedCandidate(db, { remove }, { id: ID(61) })),
+      FIND_READ_FAILED,
+    );
+    expect(create).not.toHaveBeenCalled();
+    expect(remove).not.toHaveBeenCalled();
+    expect(db.rows("listing_candidates")).toEqual(before);
+    expect(row(ID(60)).status).toBe("pending");
+  });
+
+  it("selects nothing when the matching finds can't be read", async () => {
+    const { db } = setup(rows);
+    db.fail("listing_candidates", "select", DOWN);
+    expectWords(await rejection(listCandidateIds(db, { status: "pending" })), IDS_READ_FAILED);
   });
 });

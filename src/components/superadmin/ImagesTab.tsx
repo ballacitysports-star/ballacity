@@ -39,6 +39,8 @@ const STATUSES = [
 
 const PAGE_SIZE = 48;
 
+const UPLOADER_NOT_SUSPENDED = "Image removed, but the uploader could not be suspended.";
+
 type ImageRow = {
   bucket: string;
   path: string;
@@ -107,6 +109,10 @@ export function ImagesTab() {
               ? "Image approved"
               : "Image reopened for review",
       );
+      // The image is removed either way; say so when the uploader was not suspended as asked.
+      if (input.action === "remove" && input.suspendOwner && res?.suspendedOwner !== true) {
+        toast.warning(UPLOADER_NOT_SUSPENDED);
+      }
       setTarget(null);
       setReason("");
       setSuspendOwner(false);
