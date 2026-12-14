@@ -57,6 +57,47 @@ describe("ConfirmAction", () => {
     expect(onConfirm).toHaveBeenCalledWith("spam account");
   });
 
+  it("shows a notice as an alert, and none without one", () => {
+    const { rerender } = open({ notice: "Sent to 10 of 20 accounts, then sending failed." });
+    expect(screen.getByRole("alert").textContent).toBe(
+      "Sent to 10 of 20 accounts, then sending failed.",
+    );
+    rerender(
+      <ConfirmAction
+        open
+        onOpenChange={() => {}}
+        title="Delete account permanently"
+        confirmWord="DELETE"
+        confirmLabel="Confirm"
+        onConfirm={() => {}}
+      />,
+    );
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("a new reset key clears the typed word but keeps the reason; the same key keeps both", () => {
+    const props = {
+      open: true,
+      onOpenChange: () => {},
+      title: "Send announcement",
+      confirmWord: "SEND",
+      confirmLabel: "Confirm",
+      onConfirm: () => {},
+    };
+    const { rerender } = render(<ConfirmAction {...props} confirmWordResetKey={0} />);
+    const [reason, word] = boxes();
+    fireEvent.change(reason!, { target: { value: "Facility notice" } });
+    fireEvent.change(word!, { target: { value: "SEND" } });
+    rerender(<ConfirmAction {...props} confirmWordResetKey={0} />);
+    expect(word!.value).toBe("SEND");
+    expect(confirmButton().disabled).toBe(false);
+    rerender(<ConfirmAction {...props} confirmWordResetKey={1} />);
+    expect(word!.value).toBe("");
+    expect(reason!.value).toBe("Facility notice");
+    expect(confirmButton().disabled).toBe(true);
+    expect(screen.getByTestId("confirm-hint").textContent).toBe("Type SEND to continue.");
+  });
+
   it("a dialog that needs no word or reason shows no hint", () => {
     open({ confirmWord: undefined, requireReason: false });
     expect(confirmButton().disabled).toBe(false);

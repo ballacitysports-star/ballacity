@@ -256,6 +256,50 @@ describe("OpsTab broadcast", () => {
     expect(invalidate).not.toHaveBeenCalledWith({ queryKey: ["superadmin-audit"] });
   });
 
+  it("asks for SEND again after sending failed partway, keeping the reason and the server's words on screen", async () => {
+    const PARTWAY = "Sent to 1,000 of 2,400 accounts, then sending failed.";
+    broadcast
+      .mockRejectedValueOnce(new Error(PARTWAY))
+      .mockResolvedValueOnce({ ok: true, sent: 2400 });
+    await sendAnnouncement();
+    const dialog = await screen.findByRole("dialog");
+    await waitFor(() => {
+      expect(within(dialog).getByRole("alert").textContent).toBe(PARTWAY);
+      expect(within(dialog).getByRole("button", { name: "Confirm" })).toBeTruthy();
+    });
+    const [reason, word] = within(dialog).getAllByRole("textbox") as HTMLInputElement[];
+    const confirm = within(dialog).getByRole("button", { name: "Confirm" }) as HTMLButtonElement;
+    expect(word!.value).toBe("");
+    expect(reason!.value).toBe("Facility notice");
+    expect(confirm.disabled).toBe(true);
+    expect(within(dialog).getByTestId("confirm-hint").textContent).toBe("Type SEND to continue.");
+    fireEvent.click(confirm);
+    expect(broadcast).toHaveBeenCalledTimes(1);
+
+    fireEvent.change(word!, { target: { value: "SEND" } });
+    expect(confirm.disabled).toBe(false);
+    fireEvent.click(confirm);
+    await waitFor(() =>
+      expect(toast.success).toHaveBeenCalledWith("Announcement sent to 2400 accounts"),
+    );
+    expect(broadcast).toHaveBeenCalledTimes(2);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  it("drops the partway words when the dialog is closed, so a reopened dialog shows none", async () => {
+    broadcast.mockRejectedValueOnce(
+      new Error("Sent to 1,000 of 2,400 accounts, then sending failed."),
+    );
+    await sendAnnouncement();
+    const dialog = await screen.findByRole("dialog");
+    await waitFor(() => expect(within(dialog).getByRole("alert")).toBeTruthy());
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: "Send announcement" }));
+    const reopened = await screen.findByRole("dialog");
+    expect(within(reopened).queryByRole("alert")).toBeNull();
+  });
+
   it("says how many it went to when it went out", async () => {
     broadcast.mockResolvedValue({ ok: true, sent: 2400 });
     await sendAnnouncement();
