@@ -1226,8 +1226,13 @@ function GameDetail() {
       // Rollback optimistic state.
       setMyReq(prevReq);
       setMySubs(prevSubs);
-      // Never once the row is confirmed gone: that would seat the player again after they left.
-      if (tornDown && wasJoined && !rowGone) void joinGame(game.id, undefined, viewerPolicy);
+      // Never once the row is confirmed gone: that would seat the player again after they left. Nor when nobody was
+      // signed in to send the delete (leaveGame's AUTH_REQUIRED): nothing left the roster, and the join would only
+      // show a second sign-in message under this one.
+      const noDeleteSent = errorCode(e) === "AUTH_REQUIRED";
+      if (tornDown && wasJoined && !rowGone && !noDeleteSent) {
+        void joinGame(game.id, undefined, viewerPolicy);
+      }
       toast.error(
         userErrorMessage(
           e,

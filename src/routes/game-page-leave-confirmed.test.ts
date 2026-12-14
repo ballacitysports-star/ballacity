@@ -57,7 +57,9 @@ vi.mock("@/integrations/supabase/client", () => {
     },
   };
 });
-vi.mock("sonner", () => ({ toast: Object.assign(vi.fn(), { error: vi.fn(), success: vi.fn() }) }));
+// One toast for the page and the store, as in the app (both import sonner's), so a test can count every message shown.
+const toast = vi.hoisted(() => Object.assign(vi.fn(), { error: vi.fn(), success: vi.fn() }));
+vi.mock("sonner", () => ({ toast }));
 
 const page = readFileSync("src/routes/games.$gameId.index.tsx", "utf8");
 
@@ -99,6 +101,7 @@ const NAMES = [
   "createNotification",
   "joinGame",
   "viewerPolicy",
+  "errorCode",
   "userErrorMessage",
   "refreshStatus",
   "refreshMyFlowStatus",
@@ -119,7 +122,7 @@ async function setup(opts: SetupOptions = {}) {
   window.localStorage.setItem(STORAGE_KEY, JSON.stringify(["g1"]));
   const store = await import("@/lib/games-store");
   const { supabase } = await import("@/integrations/supabase/client");
-  const { userErrorMessage } = await import("@/lib/user-error");
+  const { errorCode, userErrorMessage } = await import("@/lib/user-error");
   const verified = [{ id: "s1", status: "verified" }];
   const deps = {
     settings: { host_id: "host-1" },
@@ -146,13 +149,14 @@ async function setup(opts: SetupOptions = {}) {
     cancelMyJoinRequest: vi.fn(async () => {}),
     supabase,
     trackEvent: vi.fn(),
-    toast: Object.assign(vi.fn(), { error: vi.fn(), success: vi.fn() }),
+    toast,
     isLateCancel: () => false,
     myProfile: { name: "Pat" },
     emailLocalPart: () => "pat",
     createNotification: vi.fn(async () => {}),
-    joinGame: store.joinGame,
+    joinGame: vi.fn(store.joinGame),
     viewerPolicy: {},
+    errorCode,
     userErrorMessage,
     refreshStatus: vi.fn(async () => {}),
     refreshMyFlowStatus: vi.fn(),
@@ -172,6 +176,9 @@ async function setup(opts: SetupOptions = {}) {
 
 beforeEach(() => {
   window.localStorage.clear();
+  toast.mockReset();
+  toast.error.mockReset();
+  toast.success.mockReset();
   db.userId = "u1";
   db.deleteAnswers = [];
   db.deletes = 0;
@@ -272,6 +279,20 @@ describe("game page Leave, decided by leaveGame's one roster delete", () => {
     expect(deps.toast.error).toHaveBeenCalledWith("Sign in to continue.");
     expect(deps.toast).not.toHaveBeenCalledWith("You left the game.");
     expect(deps.createNotification).not.toHaveBeenCalled();
+    expect(db.inserts).toBe(0);
+  });
+
+  it("a signed-out session: exactly one message, no delete and no join", async () => {
+    // leaveGame refuses with AUTH_REQUIRED before any delete, so nothing left the roster and nothing needs putting
+    // back. The page used to send joinGame anyway, which said "Sign in to join games." under "Sign in to continue."
+    db.userId = null;
+    const { deps, run } = await setup();
+    await run();
+    expect(toast.error.mock.calls).toEqual([["Sign in to continue."]]);
+    expect(toast).not.toHaveBeenCalled();
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(db.deletes).toBe(0);
+    expect(deps.joinGame).not.toHaveBeenCalled();
     expect(db.inserts).toBe(0);
   });
 });

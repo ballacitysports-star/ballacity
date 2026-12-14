@@ -778,6 +778,24 @@ describe("leaveGame's outcome", () => {
     },
   );
 
+  it.each([
+    ["refused", () => (server.deleteError = { message: "trigger raised" })],
+    ["never answered", () => (server.deleteThrow = new TypeError("Failed to fetch"))],
+  ])("does not add a game this device did not list when the delete is %s", async (_l, fail) => {
+    // The putting back undoes this device's own removal only: a game it never listed was not taken away here.
+    const { store, result } = await mounted(["g1"]);
+    const expected = fail();
+    const { state, done } = leave(store, "g2");
+    await act(async () => {
+      await done;
+    });
+    expect(state.settled).toBe("rejected");
+    expect(state.error).toBe(expected);
+    expect(server.deletes).toEqual(["g2"]);
+    expect(store.isJoined("g2")).toBe(false);
+    expect(result.current).toEqual(["g1"]);
+  });
+
   it("rejects, and sends no delete, when nobody is signed in", async () => {
     const { store } = await mounted(["g1"]);
     server.userId = null;

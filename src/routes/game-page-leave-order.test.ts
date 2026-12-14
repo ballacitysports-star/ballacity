@@ -43,7 +43,9 @@ describe("game page leave", () => {
   it("puts the player back on the roster only when the leave got as far as taking them off, and never once the row is confirmed gone", () => {
     const body = leaveBranch();
     const catchBlock = body.slice(body.indexOf("} catch (e: any) {"), body.indexOf("} finally {"));
-    expect(catchBlock).toContain("if (tornDown && wasJoined && !rowGone) void joinGame(");
+    // Nor when the delete never went because nobody was signed in (game-page-leave-confirmed.test.ts runs this).
+    expect(catchBlock).toContain('const noDeleteSent = errorCode(e) === "AUTH_REQUIRED";');
+    expect(catchBlock).toContain("if (tornDown && wasJoined && !rowGone && !noDeleteSent) {");
     expect(catchBlock).not.toMatch(/if \(wasJoined\) void joinGame\(/);
     expect(catchBlock).not.toMatch(/if \(tornDown && wasJoined\) void joinGame\(/);
   });
