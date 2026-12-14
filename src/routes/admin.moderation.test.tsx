@@ -65,7 +65,7 @@ vi.mock("@/integrations/supabase/client", () => ({
     },
   },
 }));
-vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
+vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn(), warning: vi.fn() } }));
 
 import { toast } from "sonner";
 import { ACTION_NOT_RESOLVED } from "@/lib/moderation-restore";
@@ -104,6 +104,16 @@ describe("the moderation queue after an action", () => {
     const remove = await openQueue();
     fireEvent.click(remove);
     await waitFor(() => expect(toast.success).toHaveBeenCalledWith("Post hidden"));
+    await waitFor(() => expect(listReports).toHaveBeenCalledTimes(2));
+  });
+
+  it("shows a Warn whose notice to the member went unsent as a warning, never a success (finding F3)", async () => {
+    const said = "Warning recorded, but the member couldn't be notified.";
+    applyAction.mockResolvedValueOnce({ ok: true, summary: said, notified: false });
+    await openQueue();
+    fireEvent.click(screen.getByRole("button", { name: "Warn" }));
+    await waitFor(() => expect(toast.warning).toHaveBeenCalledWith(said));
+    expect(toast.success).not.toHaveBeenCalled();
     await waitFor(() => expect(listReports).toHaveBeenCalledTimes(2));
   });
 });

@@ -421,7 +421,8 @@ function PushTester() {
       setResult(r);
       if (r.reason === "not_configured") toast.error("Push provider key isn't configured");
       else if (r.ok) toast.success(`Push delivered to ${r.recipients} device(s)`);
-      else if (!r.linked) toast.error("Your account isn't linked to push yet");
+      // linked null: the lookup failed, which says nothing either way.
+      else if (r.linked === false) toast.error("Your account isn't linked to push yet");
       // The provider's own answer stays in the diagnostic panel below, not in the toast.
       else
         toast.error(r.error ? "Push send failed. See the details below." : "No subscribed devices");
@@ -467,12 +468,16 @@ function PushTester() {
             <Row
               label="Account linked to push provider"
               ok={!!result.linked}
-              value={result.linked ? "Linked" : "Not linked"}
+              value={
+                result.linked === null ? "Couldn't check" : result.linked ? "Linked" : "Not linked"
+              }
             />
             <Row
               label="Subscribed devices"
               ok={(result.enabledSubscriptions ?? 0) > 0}
-              value={String(result.enabledSubscriptions ?? 0)}
+              value={
+                result.linked === null ? "Couldn't check" : String(result.enabledSubscriptions ?? 0)
+              }
             />
             <Row
               label="Devices reached"
@@ -488,7 +493,7 @@ function PushTester() {
             {result.reason === "not_configured" && (
               <p className="text-xs text-destructive">Push provider key is not configured.</p>
             )}
-            {!result.linked && (
+            {result.linked === false && (
               <div className="space-y-2">
                 <p className="text-xs text-muted-foreground">
                   Turn on push for this device here, or in Notifications under “Turn on push

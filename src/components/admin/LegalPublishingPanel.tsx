@@ -11,6 +11,8 @@ import {
   adminLegalReacceptancePending,
   adminPublishLegalDocument,
   adminUnpublishLegalDocument,
+  LEGAL_DRAFT_GONE,
+  LEGAL_VERSION_GONE,
   type AdminLegalDocument,
 } from "@/lib/legal-documents.functions";
 import { MANAGED_LEGAL_LIST, type ManagedLegalType } from "@/lib/legal-catalog";
@@ -32,10 +34,15 @@ import {
 } from "@/components/ui/dialog";
 import { LegalReviewBanner } from "@/components/legal/LegalDocumentBody";
 import { ErrorState } from "@/components/ui/error-state";
-import { errorCode, userErrorMessage } from "@/lib/user-error";
+import { errorCode, errorText, userErrorMessage } from "@/lib/user-error";
+
+/** legal-documents.functions.ts's own refusals: shown as they are. */
+const LEGAL_OWN_MESSAGES: ReadonlySet<string> = new Set([LEGAL_VERSION_GONE, LEGAL_DRAFT_GONE]);
 
 /** Staff screen: the readable sentence, with the error code (when there is one) for support. */
 function staffErrorMessage(e: unknown, fallback: string): string {
+  const text = errorText(e);
+  if (text && LEGAL_OWN_MESSAGES.has(text)) return text;
   const code = errorCode(e);
   return `${userErrorMessage(e, fallback)}${code ? ` (${code})` : ""}`;
 }

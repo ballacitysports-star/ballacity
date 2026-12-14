@@ -54,6 +54,13 @@ import {
   type RestoreStep,
 } from "@/lib/moderation-restore";
 import { reportStatusesFor } from "@/lib/report-status";
+import { errorInsteadOf } from "@/lib/error-report";
+
+/** setReportStatus's words for a read that failed (the browser never gets the database's text). */
+const REPORT_NOT_UPDATED = "Couldn't update the report. Please try again.";
+
+/** Warn's summary when the warning was written but the member's notice could not be (after.notified false). */
+export const WARN_NOT_NOTIFIED = "Warning recorded, but the member couldn't be notified.";
 
 /** Canonical audit action for each moderation outcome. */
 const MODERATION_AUDIT_ACTION = {
@@ -88,6 +95,16 @@ async function audit(
   const { logAdminAction } = await import("@/lib/audit-log.server");
   // Whether the entry was written: logAdminAction never throws, and says logged false when its insert failed.
   return (await logAdminAction(admin, actorId, entry))?.logged === true;
+}
+
+/** Files a failure a handler answers with words instead of throwing (the error middleware never sees it). */
+async function reportCaught(failure: unknown, fn: string): Promise<void> {
+  try {
+    const { reportServerFnError } = await import("@/lib/server-fn-report.server");
+    await reportServerFnError(failure, `/_serverFn/${fn}`);
+  } catch {
+    // Reporting never changes the answer.
+  }
 }
 
 export const moderationCheck = createServerFn({ method: "GET" })
@@ -741,28 +758,34 @@ export const setReportStatus = createServerFn({ method: "POST" })
   .handler(async ({ context, data }) => {
     await assertModerator(context);
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-    const { data: before } = await supabaseAdmin
+    const { data: before, error: beforeErr } = await supabaseAdmin
       .from("user_reports")
       .select("id, status, resolution_notes")
       .eq("id", data.reportId)
       .maybeSingle();
-    const { error } = await supabaseAdmin
+    // A failed read is not an empty note: writing on would erase the notes an action left.
+    if (beforeErr) throw errorInsteadOf(beforeErr, REPORT_NOT_UPDATED);
+    if (!before) throw new Error("Report not found");
+    const { data: updated, error } = await supabaseAdmin
       .from("user_reports")
       .update({
         status: data.status,
-        resolution_notes: data.notes?.trim() || before?.resolution_notes || null,
+        resolution_notes: data.notes?.trim() || before.resolution_notes || null,
         reviewed_by: context.userId,
         reviewed_at: new Date().toISOString(),
       })
-      .eq("id", data.reportId);
+      .eq("id", data.reportId)
+      .select("id");
     if (error) throw new Error(error.message);
+    // Matched no row: the report is gone, so nothing changed and nothing is audited.
+    if (!updated?.length) throw new Error("Report not found");
     await audit(supabaseAdmin, context.userId, {
       action: REPORT_STATUS_AUDIT_ACTION[data.status] ?? "report.status",
       targetType: "report",
       metadata: { status: data.status },
       targetId: data.reportId,
       reason: data.notes?.trim() || null,
-      before: before ? { status: before.status } : null,
+      before: { status: before.status },
       after: { status: data.status },
     });
     return { ok: true };
@@ -1298,8 +1321,9 @@ export const applyModerationAction = createServerFn({ method: "POST" })
     // (moderation-restore.ts).
     const now = new Date().toISOString();
     let summary = "";
-    // What the action wrote, recorded in its audit entry so Restore knows this report's own changes.
-    const wrote: { hiddenAt?: string } & Partial<AccountWrite> = {};
+    // What the action wrote, recorded in its audit entry so Restore knows this report's own changes. notified false:
+    // Warn's notice to the member could not be written.
+    const wrote: { hiddenAt?: string; notified?: false } & Partial<AccountWrite> = {};
     const targetId =
       report.subject_type === "game"
         ? report.game_id
@@ -1379,7 +1403,7 @@ export const applyModerationAction = createServerFn({ method: "POST" })
       if (res.error) throw new Error(res.error.message);
       wrote.actedAt = now;
       if (rowsOf(res).length) wrote.moderationState = "warned";
-      await supabaseAdmin.from("notifications").insert({
+      const notice = await supabaseAdmin.from("notifications").insert({
         user_id: report.reported_id,
         type: "moderation",
         title: "Community guidelines warning",
@@ -1388,6 +1412,11 @@ export const applyModerationAction = createServerFn({ method: "POST" })
           "A moderator reviewed activity on your account and issued a warning. Please review the community guidelines.",
         link: "/terms",
       });
+      // The member's only notice of the warning. The warning stays; the entry and the moderator are told it went unsent.
+      if (notice.error) {
+        wrote.notified = false;
+        await reportCaught(notice.error, "applyModerationAction");
+      }
       summary = wrote.moderationState
         ? ACTION_SUMMARY.warn
         : `${ACTION_SUMMARY.warn}${ALREADY_RESTRICTED_NOTE}`;
@@ -1612,7 +1641,13 @@ export const applyModerationAction = createServerFn({ method: "POST" })
 
     await auditEntry(wrote, recheckFailed ? { recheckFailed: true } : undefined);
 
-    return { ok: true, summary: notesFailed ? `${summary}. ${ACTION_NOTES_NOT_UPDATED}` : summary };
+    // The notes keep Warn's own summary (Restore reads them); the moderator is told the notice went unsent.
+    const told = wrote.notified === false ? WARN_NOT_NOTIFIED : summary;
+    return {
+      ok: true,
+      summary: notesFailed ? `${told.replace(/\.?$/, ".")} ${ACTION_NOTES_NOT_UPDATED}` : told,
+      ...(wrote.notified === false ? { notified: false as const } : {}),
+    };
   });
 
 export const listModerationAudit = createServerFn({ method: "GET" })

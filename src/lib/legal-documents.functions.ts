@@ -5,6 +5,7 @@ import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import type { Database } from "@/integrations/supabase/types";
 import { MANAGED_LEGAL_TYPES } from "@/lib/legal-catalog";
 import type { PublishedLegalDocument } from "@/lib/legal-documents";
+import { errorInsteadOf } from "@/lib/error-report";
 
 const PUBLIC_COLUMNS =
   "id, document_type, title, version, content, summary, requires_reacceptance, effective_date, published, published_at, archived_at";
@@ -48,6 +49,10 @@ export async function loadPublishedLegalDocuments(): Promise<{
     return { published: [] };
   }
 }
+
+/** Staff refusals for a version that is gone, or a draft another admin published or deleted first. */
+export const LEGAL_VERSION_GONE = "This version no longer exists.";
+export const LEGAL_DRAFT_GONE = "This draft was already published or deleted.";
 
 export type AdminLegalDocument = PublishedLegalDocument & {
   created_by: string | null;
@@ -190,17 +195,23 @@ export const adminDeleteLegalDraft = createServerFn({ method: "POST" })
   .inputValidator((d: unknown) => z.object({ id: z.string().uuid() }).parse(d))
   .handler(async ({ context, data }) => {
     await assertAdmin(context.supabase as never, context.userId);
-    const { data: before } = await context.supabase
+    const { data: before, error: readErr } = await context.supabase
       .from("legal_documents")
       .select("document_type, version, effective_date")
       .eq("id", data.id)
       .maybeSingle();
-    const { error } = await context.supabase
+    if (readErr) throw errorInsteadOf(readErr, "Couldn't delete this draft.");
+    if (!before) throw new Error(LEGAL_DRAFT_GONE);
+    const { data: deleted, error } = await context.supabase
       .from("legal_documents")
       .delete()
       .eq("id", data.id)
-      .is("published_at", null);
+      .is("published_at", null)
+      // Return the removed row: the row policy skips a published version without an error.
+      .select("id");
     if (error) throw new Error(error.message);
+    // Nothing was deleted, so nothing is audited.
+    if (!deleted?.length) throw new Error(LEGAL_DRAFT_GONE);
     await auditLegal(context.userId, {
       action: "legal.draft_delete",
       targetId: data.id,
@@ -214,11 +225,14 @@ export const adminPublishLegalDocument = createServerFn({ method: "POST" })
   .inputValidator((d: unknown) => z.object({ id: z.string().uuid() }).parse(d))
   .handler(async ({ context, data }) => {
     await assertAdmin(context.supabase as never, context.userId);
-    const { data: doc } = await context.supabase
+    const { data: doc, error: readErr } = await context.supabase
       .from("legal_documents")
       .select("document_type, version, effective_date, requires_reacceptance")
       .eq("id", data.id)
       .maybeSingle();
+    // Stop before the rpc: the audit entry needs the version it published.
+    if (readErr) throw errorInsteadOf(readErr, "Couldn't publish this legal document.");
+    if (!doc) throw new Error(LEGAL_VERSION_GONE);
     const { error } = await context.supabase.rpc("publish_legal_document", { _id: data.id });
     if (error) throw new Error(error.message);
     await auditLegal(context.userId, {
@@ -237,11 +251,14 @@ export const adminUnpublishLegalDocument = createServerFn({ method: "POST" })
   )
   .handler(async ({ context, data }) => {
     await assertAdmin(context.supabase as never, context.userId);
-    const { data: doc } = await context.supabase
+    const { data: doc, error: readErr } = await context.supabase
       .from("legal_documents")
       .select("document_type, version, effective_date")
       .eq("id", data.id)
       .maybeSingle();
+    // Stop before the rpc: the audit entry needs the version it unpublished.
+    if (readErr) throw errorInsteadOf(readErr, "Couldn't unpublish this legal document.");
+    if (!doc) throw new Error(LEGAL_VERSION_GONE);
     const { error } = await context.supabase.rpc("unpublish_legal_document", {
       _id: data.id,
       _reason: data.reason ?? undefined,

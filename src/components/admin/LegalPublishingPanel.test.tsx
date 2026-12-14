@@ -9,6 +9,7 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { QueryClient, QueryClientProvider, onlineManager } from "@tanstack/react-query";
 
 const listDocs = vi.fn();
+const deleteDraft = vi.fn();
 
 vi.mock("@tanstack/react-start", () => ({ useServerFn: (fn: unknown) => fn }));
 vi.mock("@tanstack/react-router", () => ({
@@ -17,13 +18,16 @@ vi.mock("@tanstack/react-router", () => ({
 vi.mock("@/lib/legal-documents.functions", () => ({
   adminListLegalDocuments: (a: unknown) => listDocs(a),
   adminCreateLegalDraft: vi.fn(),
-  adminDeleteLegalDraft: vi.fn(),
+  adminDeleteLegalDraft: (a: unknown) => deleteDraft(a),
   adminLegalReacceptancePending: vi.fn(),
   adminPublishLegalDocument: vi.fn(),
   adminUnpublishLegalDocument: vi.fn(),
+  LEGAL_VERSION_GONE: "This version no longer exists.",
+  LEGAL_DRAFT_GONE: "This draft was already published or deleted.",
 }));
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 
+import { toast } from "sonner";
 import { LegalPublishingPanel } from "./LegalPublishingPanel";
 
 const FALLBACK =
@@ -59,6 +63,9 @@ function renderPanel() {
 
 beforeEach(() => {
   listDocs.mockReset();
+  deleteDraft.mockReset();
+  vi.mocked(toast.success).mockReset();
+  vi.mocked(toast.error).mockReset();
 });
 afterEach(() => {
   cleanup();
@@ -139,5 +146,44 @@ describe("LegalPublishingPanel", () => {
     expect(screen.getByRole("button", { name: "New version from this" })).toBeTruthy();
     expect(screen.queryByText(FALLBACK)).toBeNull();
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+});
+
+describe("LegalPublishingPanel draft delete", () => {
+  const draftTerms = () => ({
+    ...liveTerms(),
+    id: "d2",
+    version: "2026-12-01",
+    published: false,
+    published_at: null,
+  });
+  const clickDelete = async () => {
+    listDocs.mockResolvedValue([liveTerms(), draftTerms()]);
+    renderPanel();
+    fireEvent.click(await screen.findByRole("button", { name: "Delete" }));
+  };
+
+  it("says a draft another admin published or deleted first was, never 'Draft deleted' (finding F6)", async () => {
+    deleteDraft.mockRejectedValueOnce(new Error("This draft was already published or deleted."));
+    await clickDelete();
+    await vi.waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith("This draft was already published or deleted."),
+    );
+    expect(deleteDraft).toHaveBeenCalledWith({ data: { id: "d2" } });
+    expect(toast.success).not.toHaveBeenCalled();
+  });
+
+  it("shows any other failure in plain words, never the database's text", async () => {
+    deleteDraft.mockRejectedValueOnce(new Error("canceling statement due to statement timeout"));
+    await clickDelete();
+    await vi.waitFor(() => expect(toast.error).toHaveBeenCalledWith("Couldn't delete this draft."));
+    expect(toast.success).not.toHaveBeenCalled();
+  });
+
+  it("says Draft deleted when the delete worked, as before", async () => {
+    deleteDraft.mockResolvedValueOnce({ ok: true });
+    await clickDelete();
+    await vi.waitFor(() => expect(toast.success).toHaveBeenCalledWith("Draft deleted"));
+    expect(toast.error).not.toHaveBeenCalled();
   });
 });

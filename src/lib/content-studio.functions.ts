@@ -14,6 +14,7 @@ import { z } from "zod";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import type { PublishPayload } from "@/lib/content-studio.server";
 import { getAdmin, writeAudit } from "@/lib/superadmin.server";
+import { errorInsteadOf } from "@/lib/error-report";
 import {
   CONTENT_STUDIO_SETTINGS_KEY,
   DRAFT_KINDS,
@@ -672,19 +673,27 @@ export const publishStudioDraft = createServerFn({ method: "POST" })
         _error_message: message,
       });
 
-    const { data: conn } = await admin
+    const { data: conn, error: connErr } = await admin
       .from("social_page_connections")
       .select("id, page_id, status")
       .eq("provider", "facebook")
       .eq("page_id", attempt.destination_page_id)
       .maybeSingle();
-    const { data: tok } = conn
-      ? await admin
-          .from("social_page_tokens")
-          .select("token_ciphertext")
-          .eq("connection_id", conn.id)
-          .maybeSingle()
-      : { data: null };
+    const { data: tok, error: tokErr } =
+      conn && !connErr
+        ? await admin
+            .from("social_page_tokens")
+            .select("token_ciphertext")
+            .eq("connection_id", conn.id)
+            .maybeSingle()
+        : { data: null, error: null };
+    // A failed read says nothing about the token, so it is never recorded as TOKEN_EXPIRED. Nothing was posted: the
+    // attempt is closed as failed (a pending one would keep the draft publishing, with no way to retry it).
+    const readErr = connErr ?? tokErr;
+    if (readErr) {
+      await finish(false, null, "READ_FAILED", "Couldn't load the Page connection.");
+      throw errorInsteadOf(readErr, "Couldn't publish the draft. Please try again.");
+    }
     if (!conn || conn.status !== "active" || !tok) {
       await finish(false, null, "TOKEN_EXPIRED", "No active token for the destination Page");
       return {

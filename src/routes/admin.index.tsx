@@ -492,6 +492,9 @@ function PaymentsPanel() {
   );
 }
 
+/** adminDeleteReview's own sentence for a review removed meanwhile. */
+const REVIEW_ALREADY_REMOVED = "This review was already removed.";
+
 function ReviewsPanel() {
   const list = useServerFn(adminListReviews);
   const del = useServerFn(adminDeleteReview);
@@ -499,10 +502,16 @@ function ReviewsPanel() {
   const { data, isLoading } = useQuery({ queryKey: ["admin-reviews"], queryFn: () => list({}) });
   const mut = useMutation({
     mutationFn: (id: string) => del({ data: { id } }),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["admin-reviews"] });
-      toast.success("Deleted");
-    },
+    onSuccess: () => toast.success("Deleted"),
+    // adminDeleteReview's own sentence for a review that is gone is shown as it is; any other failure in plain words.
+    onError: (e: Error) =>
+      toast.error(
+        e.message === REVIEW_ALREADY_REMOVED
+          ? REVIEW_ALREADY_REMOVED
+          : staffErrorMessage(e, "Couldn't delete this review."),
+      ),
+    // Reload after a failure too, so the list shows the reviews that are really there.
+    onSettled: () => qc.invalidateQueries({ queryKey: ["admin-reviews"] }),
   });
   if (isLoading) return <p className="text-sm text-muted-foreground p-4">Loading…</p>;
   return (

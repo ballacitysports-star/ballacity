@@ -242,7 +242,9 @@ function ReportCard({ report, onDone }: { report: ModerationReport; onDone: () =
     mutationFn: (action: "warn" | "remove_content" | "suspend" | "ban" | "restore") =>
       actionFn({ data: { reportId: report.id, action, reason: notes } }),
     onSuccess: (res: any) => {
-      toast.success(res?.summary ?? "Action applied");
+      // A Warn whose notice to the member went unsent is a warning, not a success.
+      if (res?.notified === false) toast.warning(res.summary);
+      else toast.success(res?.summary ?? "Action applied");
       onDone();
     },
     onError: (e: unknown) => {
