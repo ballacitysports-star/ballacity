@@ -9,7 +9,13 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
-import { assertSuperadmin, buildOrFilter, getAdmin, writeAudit } from "@/lib/superadmin.server";
+import {
+  assertSuperadmin,
+  buildOrFilter,
+  getAdmin,
+  throwIfFailed,
+  writeAudit,
+} from "@/lib/superadmin.server";
 import {
   EDIT_SCHEMAS,
   availabilityColumns,
@@ -48,12 +54,17 @@ const OWNER_COL: Partial<Record<ListingSection, string>> = {
   availability: "user_id",
 };
 
+/** What the tab reads when the list, or a read it needs, failed: never "No listings match." or "Unknown". */
+const LISTINGS_FAILED = "Couldn't load listings.";
+
 /** Ids of people or teams whose name matches, so a search can find "by host/team". */
 async function matchingIds(admin: AdminDb, table: "profiles" | "teams", search: string) {
   const cols = table === "profiles" ? ["display_name", "username"] : ["name", "handle"];
   const or = buildOrFilter(cols, search);
   if (!or) return [];
-  const { data } = await admin.from(table).select("id").or(or).limit(50);
+  const { data, error } = await admin.from(table).select("id").or(or).limit(50);
+  // A failed name lookup would search the text columns only.
+  throwIfFailed(error, LISTINGS_FAILED);
   return ((data ?? []) as { id: string }[]).map((r) => r.id);
 }
 
@@ -159,8 +170,12 @@ export const superadminListListings = createServerFn({ method: "POST" })
       nullsFirst: false,
     });
 
-    const { data: rows, count, error } = await q;
-    if (error) throw new Error(error.message);
+    const { data: rows, count, error, status } = await q;
+    throwIfFailed(error, LISTINGS_FAILED);
+    // A read that worked always has its count; none is a failure, not "0".
+    if (typeof count !== "number") {
+      throwIfFailed({ table: SECTION_TABLE[section], status }, LISTINGS_FAILED);
+    }
     const list = (rows ?? []) as ListingRow[];
 
     // Owner names for the cards (team names come embedded with the post).
@@ -168,17 +183,19 @@ export const superadminListListings = createServerFn({ method: "POST" })
     const ownerIds = ownerCol ? [...new Set(list.map((r) => r[ownerCol]).filter(Boolean))] : [];
     const names = new Map<string, string>();
     if (ownerIds.length) {
-      const { data: profiles } = await admin
+      const { data: profiles, error: ownersError } = await admin
         .from("profiles")
         .select("id, display_name, username")
         .in("id", ownerIds);
+      // A failed read would show every owner as "Unknown".
+      throwIfFailed(ownersError, LISTINGS_FAILED);
       for (const p of (profiles ?? []) as ListingRow[]) {
         names.set(p.id, p.display_name || (p.username ? `@${p.username}` : "Unknown"));
       }
     }
 
     return {
-      total: count ?? 0,
+      total: count,
       rows: list.map((r) => ({
         ...r,
         owner_name: ownerCol ? (names.get(r[ownerCol]) ?? null) : (r.team?.name ?? null),

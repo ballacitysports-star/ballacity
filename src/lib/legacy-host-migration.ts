@@ -19,6 +19,8 @@ export interface MigrationResult {
   claimed: number;
   scanned: number;
   plan: PlanEntry[];
+  /** Games whose settings could not be read or written: not in `plan`, not claimed, tried again next session. */
+  failed: { gameId: string; title: string }[];
   dryRun: boolean;
 }
 
@@ -37,7 +39,13 @@ export async function runLegacyHostMigration(
   userId: string,
   opts: { force?: boolean; dryRun?: boolean } = {},
 ): Promise<MigrationResult> {
-  const empty: MigrationResult = { claimed: 0, scanned: 0, plan: [], dryRun: !!opts.dryRun };
+  const empty: MigrationResult = {
+    claimed: 0,
+    scanned: 0,
+    plan: [],
+    failed: [],
+    dryRun: !!opts.dryRun,
+  };
   if (!userId || typeof window === "undefined") return empty;
   const key = `${RUN_KEY}:${userId}`;
   if (!opts.dryRun && !opts.force && window.localStorage.getItem(key) === "1") return empty;
@@ -50,10 +58,12 @@ export async function runLegacyHostMigration(
     let claimed = 0;
     let scanned = 0;
     const plan: PlanEntry[] = [];
+    const failed: MigrationResult["failed"] = [];
     try {
       const unclaimed = listUnclaimedHostedGames();
       for (const game of unclaimed) {
         scanned++;
+        const planned = plan.length;
         try {
           const existing = await getGamePaymentSettings(game.id);
           const currentHostUserId = (game as any).hostUserId ?? null;
@@ -126,11 +136,14 @@ export async function runLegacyHostMigration(
             claimed++;
           }
         } catch {
-          // best-effort; skip and let the next session retry
+          // Not checked: out of the plan, listed as failed, and tried again next session.
+          plan.length = planned;
+          failed.push({ gameId: game.id, title: game.title ?? game.id });
         }
       }
-      if (!opts.dryRun) window.localStorage.setItem(key, "1");
-      return { claimed, scanned, plan, dryRun: !!opts.dryRun };
+      // Done only when every game was checked; otherwise the next session runs it again.
+      if (!opts.dryRun && failed.length === 0) window.localStorage.setItem(key, "1");
+      return { claimed, scanned, plan, failed, dryRun: !!opts.dryRun };
     } finally {
       if (!opts.dryRun) inFlight = null;
     }

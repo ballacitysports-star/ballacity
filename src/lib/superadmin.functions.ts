@@ -7,6 +7,7 @@ import {
   writeAudit,
   contentConfig,
   buildOrFilter,
+  countByValue,
   countRows,
   isAuthUserNotFound,
   throwIfFailed,
@@ -29,6 +30,7 @@ import {
 } from "@/lib/funnel";
 import { isMissingFunctionError } from "@/lib/managed-profile-names";
 import { parseScheduledJobs, type ScheduledJobsResult } from "@/lib/scheduled-jobs";
+import { broadcastFailedPartway } from "@/lib/announcement-broadcast";
 
 export const superadminCheck = createServerFn({ method: "GET" })
   .middleware([requireSupabaseAuth])
@@ -41,6 +43,9 @@ export const superadminCheck = createServerFn({ method: "GET" })
     if (error) throw new Error(error.message);
     return { isSuperadmin: data === true, userId: context.userId };
   });
+
+/** profiles.account_type's values (profiles_account_type_check); it may also be null. */
+const PROFILE_ACCOUNT_TYPES = ["player", "team", "trainer", "gym", "parent"] as const;
 
 export const superadminOverview = createServerFn({ method: "GET" })
   .middleware([requireSupabaseAuth])
@@ -97,33 +102,30 @@ export const superadminOverview = createServerFn({ method: "GET" })
       countRows(admin, "payment_submissions", (q) => q.eq("status", "pending")),
     ]);
 
-    const recent = await Promise.all([
-      admin.from("profiles").select("account_type"),
-      admin
-        .from("auth_signin_events")
-        .select("id, created_at, provider, event, error_message")
-        .order("created_at", { ascending: false })
-        .limit(10),
-      admin
-        .from("location_denial_events")
-        .select("id, created_at, reason, sport")
-        .order("created_at", { ascending: false })
-        .limit(10),
-      admin
-        .from("admin_audit_log")
-        .select("id, created_at, action, target_type, target_id, reason")
-        .order("created_at", { ascending: false })
-        .limit(10),
+    const [recent, byType] = await Promise.all([
+      Promise.all([
+        admin
+          .from("auth_signin_events")
+          .select("id, created_at, provider, event, error_message")
+          .order("created_at", { ascending: false })
+          .limit(10),
+        admin
+          .from("location_denial_events")
+          .select("id, created_at, reason, sport")
+          .order("created_at", { ascending: false })
+          .limit(10),
+        admin
+          .from("admin_audit_log")
+          .select("id, created_at, action, target_type, target_id, reason")
+          .order("created_at", { ascending: false })
+          .limit(10),
+      ]),
+      // Counted per type, not tallied from every profile row, which stops at PostgREST's max-rows. No type, or one
+      // outside the check constraint, counts as "unset".
+      countByValue(admin, "profiles", "account_type", PROFILE_ACCOUNT_TYPES, { rest: "unset" }),
     ]);
     for (const { error } of recent) throwIfFailed(error, "Couldn't load the overview stats.");
-    const [{ data: accountTypes }, { data: signins }, { data: denials }, { data: recentAudit }] =
-      recent;
-
-    const byType: Record<string, number> = {};
-    (accountTypes ?? []).forEach((r: any) => {
-      const k = r.account_type ?? "unset";
-      byType[k] = (byType[k] ?? 0) + 1;
-    });
+    const [{ data: signins }, { data: denials }, { data: recentAudit }] = recent;
 
     return {
       counts: {
@@ -188,8 +190,12 @@ export const superadminListUsers = createServerFn({ method: "POST" })
       else if (or) q = q.or(or);
     }
 
-    const { data: profiles, count, error } = await q;
+    const { data: profiles, count, error, status } = await q;
     throwIfFailed(error, "Couldn't load accounts.");
+    // A read that worked always has its count; none is a failure, not "0 accounts".
+    if (typeof count !== "number") {
+      throwIfFailed({ table: "profiles", status }, "Couldn't load accounts.");
+    }
     const ids = (profiles ?? []).map((p: any) => p.id);
     const { data: roles, error: rolesError } = ids.length
       ? await admin.from("user_roles").select("user_id, role").in("user_id", ids)
@@ -202,17 +208,26 @@ export const superadminListUsers = createServerFn({ method: "POST" })
       roleMap.set(r.user_id, [...(roleMap.get(r.user_id) ?? []), r.role]);
     });
 
-    const { data: usersList, error: usersError } = await admin.auth.admin.listUsers({
-      perPage: 200,
-    });
-    throwIfFailed(usersError, "Couldn't load accounts.");
-    const emailMap = new Map((usersList?.users ?? []).map((u: any) => [u.id, u.email]));
+    // The email of exactly the accounts on this page (at most `limit`), not of the first page of sign-in records. A
+    // profile whose sign-in record is gone has no email; any other failed lookup is flagged, never "no email".
+    const emails = await Promise.all(
+      ids.map(async (id: string) => {
+        try {
+          const { data: found, error: lookupError } = await admin.auth.admin.getUserById(id);
+          if (isAuthUserNotFound(lookupError)) return { email: null, emailFailed: false };
+          if (lookupError || !found?.user) return { email: null, emailFailed: true };
+          return { email: (found.user.email as string | undefined) || null, emailFailed: false };
+        } catch {
+          return { email: null, emailFailed: true };
+        }
+      }),
+    );
 
     return {
-      total: count ?? 0,
-      users: (profiles ?? []).map((p: any) => ({
+      total: count,
+      users: (profiles ?? []).map((p: any, i: number) => ({
         ...p,
-        email: emailMap.get(p.id) ?? null,
+        ...emails[i],
         roles: roleMap.get(p.id) ?? [],
       })),
     };
@@ -1014,23 +1029,65 @@ export const superadminBroadcast = createServerFn({ method: "POST" })
   .handler(async ({ context, data }) => {
     await assertSuperadmin(context);
     const admin = await getAdmin();
-    let q = admin.from("profiles").select("id").is("suspended_at", null);
-    if (data.audience !== "all") q = q.eq("account_type", data.audience);
-    const { data: targets, error: qErr } = await q;
-    if (qErr) throw new Error(qErr.message);
+    const failedWords = "Couldn't send the announcement.";
+    const pageRows = 1000;
 
-    const rows = (targets ?? []).map((t: any) => ({
-      user_id: t.id,
+    // Every recipient, page by page in id order: one response stops at PostgREST's max-rows (1000 by default). Each
+    // page counts the rows still to come; a list that does not add up to the first count is refused, so nobody in the
+    // audience is left out without a word.
+    const targets: string[] = [];
+    let total: number | null = null;
+    for (;;) {
+      let q = admin.from("profiles").select("id", { count: "exact" }).is("suspended_at", null);
+      if (data.audience !== "all") q = q.eq("account_type", data.audience);
+      const after = targets.at(-1);
+      if (after !== undefined) q = q.gt("id", after);
+      const {
+        data: page,
+        count,
+        error,
+        status,
+      } = await q.order("id", { ascending: true }).range(0, pageRows - 1);
+      throwIfFailed(error, failedWords);
+      if (typeof count !== "number") throwIfFailed({ table: "profiles", status }, failedWords);
+      total ??= count as number;
+      const got = ((page ?? []) as { id: string }[]).map((r) => r.id);
+      if (
+        count !== total - targets.length ||
+        got.length > count ||
+        (got.length === 0 && count > 0)
+      ) {
+        throwIfFailed({ table: "profiles", read: targets.length, count, total }, failedWords);
+      }
+      targets.push(...got);
+      if (targets.length >= total) break;
+    }
+
+    const rows = targets.map((id) => ({
+      user_id: id,
       type: "announcement",
       title: data.title,
       body: data.body ?? null,
       link: data.link ?? null,
     }));
 
+    let sent = 0;
     for (let i = 0; i < rows.length; i += 500) {
       const chunk = rows.slice(i, i + 500);
       const { error } = await admin.from("notifications").insert(chunk as any);
-      if (error) throw new Error(error.message);
+      if (error) {
+        // The chunks before this one went out, and a resend reaches those accounts again: the audit and the words
+        // say how many.
+        await writeAudit(admin, context.userId, {
+          action: "ops.broadcast",
+          targetType: "notification",
+          targetId: data.audience,
+          reason: data.reason ?? null,
+          after: { title: data.title, recipients: rows.length, sent, failed: true },
+        });
+        throwIfFailed(error, sent > 0 ? broadcastFailedPartway(sent, rows.length) : failedWords);
+      }
+      sent += chunk.length;
     }
 
     await writeAudit(admin, context.userId, {

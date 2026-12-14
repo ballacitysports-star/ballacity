@@ -147,7 +147,11 @@ export function UsersTab({ currentUserId }: { currentUserId: string }) {
                     ) : null}
                   </div>
                   <div className="text-xs text-muted-foreground truncate">
-                    {displayEmail(u.email) ?? "no email"} · {u.account_type ?? "unset"}
+                    {/* A failed lookup is not "no email". */}
+                    {u.emailFailed
+                      ? "couldn't load email"
+                      : (displayEmail(u.email) ?? "no email")}{" "}
+                    · {u.account_type ?? "unset"}
                     {u.city ? ` · ${u.city}` : ""}
                   </div>
                 </div>

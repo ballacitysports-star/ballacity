@@ -232,14 +232,51 @@ export function isAuthUserNotFound(error: unknown): boolean {
   return status === 404 && code === undefined && message === "User not found";
 }
 
-export async function countRows(admin: any, table: string, apply?: (q: any) => any) {
+export async function countRows(
+  admin: any,
+  table: string,
+  apply?: (q: any) => any,
+  words = "Couldn't load the counts.",
+) {
   let q = admin.from(table).select("*", { count: "exact", head: true });
   if (apply) q = apply(q);
   const { count, error, status } = await q;
   // A failed count is not 0: the attention strip would read as nothing waiting.
-  throwIfFailed(error, "Couldn't load the counts.");
+  throwIfFailed(error, words);
   // A count that worked always has a number. postgrest-js reads no body for a HEAD, so a 404 (a missing table)
   // comes back with no error and no count; the report gets the table and status.
-  if (typeof count !== "number") throwIfFailed({ table, status }, "Couldn't load the counts.");
+  if (typeof count !== "number") throwIfFailed({ table, status }, words);
   return count;
+}
+
+/**
+ * How many rows of `table` hold each of `values` in `column`, one HEAD count each (countRows): a tally of every row
+ * stops at PostgREST's max-rows (1000 by default). With `rest`, rows holding none of `values`, or no value, count under
+ * that key. Values with no rows are left out, as a tally of the rows leaves them out. Any failed count throws `words`.
+ */
+export async function countByValue(
+  admin: Parameters<typeof countRows>[0],
+  table: string,
+  column: string,
+  values: readonly string[],
+  opts: { rest?: string; words?: string } = {},
+): Promise<Record<string, number>> {
+  const keys = opts.rest ? [...values, opts.rest] : [...values];
+  const counts = await Promise.all(
+    keys.map((key, i) =>
+      countRows(
+        admin,
+        table,
+        i < values.length
+          ? (q) => q.eq(column, key)
+          : (q) => q.or(`${column}.is.null,${column}.not.in.(${values.join(",")})`),
+        opts.words,
+      ),
+    ),
+  );
+  const out: Record<string, number> = {};
+  keys.forEach((key, i) => {
+    if (counts[i] > 0) out[key] = (out[key] ?? 0) + counts[i];
+  });
+  return out;
 }

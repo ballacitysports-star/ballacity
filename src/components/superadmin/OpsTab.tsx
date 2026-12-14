@@ -28,8 +28,9 @@ import { HomeAvailabilityPanel } from "./HomeAvailabilityPanel";
 import { MaintenancePanel } from "./MaintenancePanel";
 import { sendTestPushToSelf } from "@/lib/push.functions";
 import { PushOptInButton } from "./PushOptInButton";
-import { errorCode, userErrorMessage } from "@/lib/user-error";
+import { errorCode, errorText, userErrorMessage } from "@/lib/user-error";
 import { notEnforcedNote } from "@/lib/not-enforced-settings";
+import { broadcastFailedPartwayText } from "@/lib/announcement-broadcast";
 
 /** Staff screen: the readable sentence, with the error code (when there is one) for support. */
 function staffErrorMessage(e: unknown, fallback: string): string {
@@ -115,7 +116,12 @@ export function OpsTab() {
       setLink("");
       qc.invalidateQueries({ queryKey: ["superadmin-audit"] });
     },
-    onError: (e: unknown) => toast.error(staffErrorMessage(e, "Couldn't send the announcement.")),
+    onError: (e: unknown) => {
+      // Sent partway: the server's words say how many got it (a resend reaches them again), and it audited that.
+      const partway = broadcastFailedPartwayText(errorText(e));
+      if (partway) qc.invalidateQueries({ queryKey: ["superadmin-audit"] });
+      toast.error(partway ?? staffErrorMessage(e, "Couldn't send the announcement."));
+    },
   });
 
   return (
