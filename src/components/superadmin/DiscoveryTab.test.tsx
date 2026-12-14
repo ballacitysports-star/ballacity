@@ -643,3 +643,149 @@ describe("DiscoveryTab: when the overview read fails", () => {
     expect(document.body.textContent).not.toContain("boom");
   });
 });
+
+const offsets = () => list.mock.calls.map(([a]) => (a as { data: { offset: number } }).data.offset);
+/** The finds' search box settles (300 ms after it mounts) and sets the first page: let it, before paging. */
+const searchSettles = () =>
+  act(async () => {
+    await new Promise((r) => setTimeout(r, 350));
+  });
+/** Whether `text` was ever put on screen from now on, even for one render. */
+function watchFor(text: string) {
+  let seen = false;
+  const observer = new MutationObserver((records) => {
+    for (const r of records)
+      for (const node of r.addedNodes) if (node.textContent?.includes(text)) seen = true;
+  });
+  observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+  return () => {
+    observer.disconnect();
+    return seen || !!document.body.textContent?.includes(text);
+  };
+}
+
+/**
+ * The finds' pager counts only from an answer. While a page's finds are placeholder from the previous filter or page,
+ * Previous and Next are off and no page count is given. An answer that leaves the page past the last page (the last
+ * page's find was approved, say) moves to the last page rather than show an empty page reading "Nothing waiting…";
+ * a failed read does not move it.
+ */
+describe("DiscoveryTab: the finds pager", () => {
+  /** `pending()` pending finds; each page answers one find naming its offset. */
+  function findsOf(pending: () => number) {
+    list.mockImplementation(async ({ data }: { data: { offset: number } }) => ({
+      rows:
+        data.offset < pending()
+          ? [row({ id: `p${data.offset}`, name: `Gym at ${data.offset}` })]
+          : [],
+      total: pending(),
+      counts: { ...counts, pending: pending() },
+    }));
+  }
+
+  it("turns paging off, and gives no page count, while the next page loads", async () => {
+    findsOf(() => 60);
+    renderTab();
+    expect(await screen.findByText("Page 1 of 3")).toBeTruthy();
+    await searchSettles();
+    const next = deferred();
+    list.mockReturnValueOnce(next.promise);
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    expect(await screen.findByText("Page 2")).toBeTruthy();
+    expect(screen.queryByText(/ of \d+$/)).toBeNull();
+    expect(isDisabled("Previous")).toBe(true);
+    expect(isDisabled("Next")).toBe(true);
+    expect(screen.getByText("Gym at 0").closest("ul")!.getAttribute("aria-busy")).toBe("true");
+
+    next.resolve({ rows: [row({ id: "p25", name: "Gym at 25" })], total: 60, counts });
+    expect(await screen.findByText("Page 2 of 3")).toBeTruthy();
+    expect(isDisabled("Previous")).toBe(false);
+    expect(isDisabled("Next")).toBe(false);
+    expect(offsets()).toEqual([0, 25]);
+  });
+
+  it("moves to the last page, not an empty page, when the last page's only find is approved", async () => {
+    let pending = 26;
+    findsOf(() => pending);
+    review.mockImplementationOnce(async () => {
+      pending -= 1;
+      return { ok: true };
+    });
+    renderTab();
+    expect(await screen.findByText("Page 1 of 2")).toBeTruthy();
+    await searchSettles();
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    expect(await screen.findByText("Gym at 25")).toBeTruthy();
+    expect(screen.getByText("Page 2 of 2")).toBeTruthy();
+
+    const sawEmpty = watchFor(NOTHING_WAITING);
+    fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+    await waitFor(() => expect(screen.queryByText(/^Page /)).toBeNull());
+    expect(await screen.findByText("Gym at 0")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "To review (25)" })).toBeTruthy();
+    expect(offsets().at(-1)).toBe(0);
+    expect(sawEmpty()).toBe(false);
+  });
+
+  it("does not move back on a cached answer while the page's fresh read runs", async () => {
+    let pending = 26;
+    findsOf(() => pending);
+    review.mockImplementationOnce(async () => {
+      pending -= 1;
+      return { ok: true };
+    });
+    const qc = renderTab();
+    expect(await screen.findByText("Page 1 of 2")).toBeTruthy();
+    await searchSettles();
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    expect(await screen.findByText("Gym at 25")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+    await waitFor(() => expect(screen.queryByText(/^Page /)).toBeNull());
+    expect(await screen.findByText("Gym at 0")).toBeTruthy();
+
+    // A discovery run adds a find: page 1's next answer has two pages again, while page 2's cached answer has one.
+    pending = 26;
+    await act(async () => {
+      await qc.refetchQueries({ queryKey: ["superadmin-discovery-list"], type: "active" });
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(await screen.findByText("Page 1 of 2")).toBeTruthy();
+    const next = deferred();
+    list.mockReturnValueOnce(next.promise);
+    const sawEmpty = watchFor(NOTHING_WAITING);
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    expect(await screen.findByText("Page 2")).toBeTruthy();
+    expect(screen.queryByText(/ of \d+$/)).toBeNull();
+    expect(isDisabled("Previous")).toBe(true);
+    expect(isDisabled("Next")).toBe(true);
+
+    next.resolve({
+      rows: [row({ id: "p25", name: "Gym at 25" })],
+      total: 26,
+      counts: { ...counts, pending: 26 },
+    });
+    expect(await screen.findByText("Gym at 25")).toBeTruthy();
+    expect(screen.getByText("Page 2 of 2")).toBeTruthy();
+    expect(offsets().at(-1)).toBe(25);
+    expect(sawEmpty()).toBe(false);
+  });
+
+  it("does not move the page on a failed read: Try again reads the same page", async () => {
+    findsOf(() => 60);
+    renderTab();
+    expect(await screen.findByText("Page 1 of 3")).toBeTruthy();
+    await searchSettles();
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    expect(await screen.findByText("Page 2 of 3")).toBeTruthy();
+    list.mockRejectedValueOnce(new Error("boom"));
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("Couldn't load finds.");
+    expect(screen.queryByText(NOTHING_WAITING)).toBeNull();
+
+    fireEvent.click(within(alert).getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("Gym at 50")).toBeTruthy();
+    expect(screen.getByText("Page 3 of 3")).toBeTruthy();
+    expect(offsets()).toEqual([0, 25, 50, 50]);
+  });
+});

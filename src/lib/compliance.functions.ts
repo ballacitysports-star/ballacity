@@ -1,5 +1,6 @@
 import { createServerFn } from "@tanstack/react-start";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
+import { errorInsteadOf } from "@/lib/error-report";
 import { OPEN_REPORT_STATUSES, REPORT_STATUS_GROUPS } from "@/lib/report-status";
 import {
   assertComplianceAdmin,
@@ -40,11 +41,23 @@ export type ComplianceOverview = {
 
 const MEDIA_BUCKETS = ["reels", "highlight-reels", "data-exports", "private-avatars"];
 
+/**
+ * What these reads throw when a database read fails (errorInsteadOf): words, never the database's text. A failed read
+ * is not an empty list or a count of 0, which the dashboard would show as a readiness status.
+ */
+const OVERVIEW_READ_FAILED = "Couldn't load compliance readiness.";
+const YOUTH_READ_FAILED = "Couldn't load youth metrics.";
+const COUNT_READ_FAILED = "Couldn't load the counts.";
+
 async function countRows(admin: any, table: string, apply?: (q: any) => any) {
   let q = admin.from(table).select("*", { count: "exact", head: true });
   if (apply) q = apply(q);
-  const { count } = await q;
-  return count ?? 0;
+  const { count, error, status } = await q;
+  // A HEAD read can fail with no error and no count (postgrest-js answers a 404 as 204): no count is not 0.
+  if (error || typeof count !== "number") {
+    throw errorInsteadOf(error ?? { table, status }, COUNT_READ_FAILED);
+  }
+  return count;
 }
 
 /**
@@ -90,7 +103,8 @@ export const adminComplianceOverview = createServerFn({ method: "GET" })
           "document_type, version, published, published_at, effective_date, requires_reacceptance, created_at",
         )
         .order("created_at", { ascending: false }),
-      admin.rpc("legal_consent_stats"),
+      // Role-checked by auth.uid(), which the service role lacks: the signed-in admin's own client.
+      context.supabase.rpc("legal_consent_stats"),
       countRows(admin, "profiles"),
       countRows(admin, "user_reports", (q: any) => q.in("status", OPEN_REPORT_STATUSES)),
       countRows(admin, "user_reports", (q: any) =>
@@ -115,6 +129,8 @@ export const adminComplianceOverview = createServerFn({ method: "GET" })
         .maybeSingle(),
       admin.storage.listBuckets(),
     ]);
+    const failed = docsRes.error ?? consentStatsRes.error ?? reviewSetting.error ?? buckets.error;
+    if (failed) throw errorInsteadOf(failed, OVERVIEW_READ_FAILED);
 
     const docs = (docsRes.data ?? []) as Array<LegalDocSnapshot & { created_at: string }>;
     const stats = (consentStatsRes.data ?? []) as Array<{
@@ -133,10 +149,12 @@ export const adminComplianceOverview = createServerFn({ method: "GET" })
       const live = liveOf(type);
       let pending: number | null = null;
       if (live?.requires_reacceptance) {
-        const { data } = await admin.rpc("legal_reacceptance_pending", {
+        // Role-checked by auth.uid() too: the signed-in admin's own client.
+        const { data, error } = await context.supabase.rpc("legal_reacceptance_pending", {
           _document_type: type,
           _version: live.version,
         });
+        if (error) throw errorInsteadOf(error, OVERVIEW_READ_FAILED);
         pending = Number(data ?? 0);
       }
       legal.push(
@@ -294,6 +312,8 @@ export const adminYouthOversight = createServerFn({ method: "GET" })
       countRows(admin, "profiles", (q: any) => q.in("age_cohort", MINOR_COHORTS)),
       countRows(admin, "session_activity"),
     ]);
+    const failed = usageRes.error ?? consentRows.error ?? minorProfiles.error;
+    if (failed) throw errorInsteadOf(failed, YOUTH_READ_FAILED);
 
     const usage: TimeOnPlatformRow[] = (
       (usageRes as { data?: Array<Record<string, unknown>> }).data ?? []

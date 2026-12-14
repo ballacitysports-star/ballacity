@@ -36,6 +36,7 @@ import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { ErrorState } from "@/components/ui/error-state";
+import { useMoveToLastPage } from "@/hooks/use-move-to-last-page";
 import {
   Dialog,
   DialogContent,
@@ -424,10 +425,21 @@ function ReviewQueue({
   });
 
   // Placeholder rows belong to the previous filter or page: shown dimmed, with no action, selection or empty line.
-  const { data, isError, isPlaceholderData: stale, refetch } = list;
+  const { data, isError, isFetching, isPlaceholderData: stale, refetch } = list;
   const rows = (data?.rows ?? []) as Candidate[];
   const counts = data?.counts;
   const pages = Math.max(1, Math.ceil((data?.total ?? 0) / PAGE));
+  // Only an answer moves the page. A placeholder total always covers the page shown (a filter resets to the first page
+  // and paging waits for an answer), so `!stale` is a backstop.
+  const pastEnd = useMoveToLastPage(
+    page,
+    data && !stale ? data.total : undefined,
+    PAGE,
+    setPage,
+    isFetching,
+  );
+  // No page count or paging from the previous filter's total, and no empty page until the move or the fresh answer.
+  const settling = stale || pastEnd;
 
   const review = useMutation({
     mutationFn: (v: {
@@ -676,7 +688,7 @@ function ReviewQueue({
                 onEdit={() => setEditing(c)}
               />
             ))}
-            {!stale && rows.length === 0 && (
+            {!settling && rows.length === 0 && (
               <li className="rounded-lg border border-dashed p-6 text-center text-sm text-muted-foreground">
                 {status === "pending"
                   ? "Nothing waiting. Start a discovery above to find more."
@@ -686,23 +698,24 @@ function ReviewQueue({
           </ul>
         )}
 
-        {pages > 1 && (
+        {(pages > 1 || pastEnd) && (
           <div className="flex items-center gap-2 text-xs">
             <Button
               size="sm"
               variant="outline"
-              disabled={page === 0}
+              disabled={settling || page === 0}
               onClick={() => setPage(page - 1)}
             >
               Previous
             </Button>
             <span>
-              Page {page + 1} of {pages}
+              Page {page + 1}
+              {settling ? null : ` of ${pages}`}
             </span>
             <Button
               size="sm"
               variant="outline"
-              disabled={page + 1 >= pages}
+              disabled={settling || page + 1 >= pages}
               onClick={() => setPage(page + 1)}
             >
               Next

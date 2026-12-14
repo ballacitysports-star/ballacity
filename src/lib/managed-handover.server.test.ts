@@ -64,6 +64,7 @@ vi.mock("@/lib/server-fn-report.server", () => ({
   },
 }));
 
+const { failureBehind } = await import("./error-report");
 const {
   completeHandover,
   hashHandoverToken,
@@ -147,7 +148,7 @@ describe("lookupHandover", () => {
     expect(JSON.stringify(r)).not.toContain("adult@");
   });
 
-  it("reads a dead link, an expired one and a failing read as not valid, never as an error", async () => {
+  it("reads a dead link, an expired one and a missing migration as not valid, never as an error", async () => {
     h.rpc.managed_handover_lookup = () => ({
       data: { valid: false, code: "HANDOVER_EXPIRED" },
       error: null,
@@ -155,11 +156,38 @@ describe("lookupHandover", () => {
     expect(await lookupHandover(TOKEN)).toEqual({ valid: false, code: "HANDOVER_EXPIRED" });
     h.rpc.managed_handover_lookup = () => ({ data: { valid: false }, error: null });
     expect(await lookupHandover(TOKEN)).toEqual({ valid: false, code: "HANDOVER_INVALID" });
+    // Not applied yet: no link can have been issued (e2e/managed-handover.spec.ts runs without the migration too).
     h.rpc.managed_handover_lookup = () => ({
       data: null,
       error: { code: "PGRST202", message: "missing function" },
     });
     expect(await lookupHandover(TOKEN)).toEqual({ valid: false, code: "HANDOVER_INVALID" });
+  });
+
+  it("throws words, never 'not valid', when the lookup fails, with the failure behind them for the reporter", async () => {
+    const raw = { code: "57014", message: "canceling statement due to statement timeout" };
+    h.rpc.managed_handover_lookup = () => ({ data: null, error: raw });
+    const err = await lookupHandover(TOKEN).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toBe("Couldn't check this link. Please try again.");
+    expect(failureBehind(err)).toBe(raw);
+
+    // A lost answer carries no database code: the same.
+    const lost = { message: "TypeError: fetch failed" };
+    h.rpc.managed_handover_lookup = () => ({ data: null, error: lost });
+    const again = await lookupHandover(TOKEN).catch((e: unknown) => e);
+    expect((again as Error).message).toBe("Couldn't check this link. Please try again.");
+    expect(failureBehind(again)).toBe(lost);
+  });
+
+  it("throws the same words when the call itself throws", async () => {
+    const boom = new Error("Missing Supabase environment variable(s): SUPABASE_SERVICE_ROLE_KEY");
+    h.rpc.managed_handover_lookup = () => {
+      throw boom;
+    };
+    const err = await lookupHandover(TOKEN).catch((e: unknown) => e);
+    expect((err as Error).message).toBe("Couldn't check this link. Please try again.");
+    expect(failureBehind(err)).toBe(boom);
   });
 });
 

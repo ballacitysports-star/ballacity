@@ -3,7 +3,13 @@ import { describe, expect, it, vi } from "vitest";
 vi.mock("@/integrations/supabase/client", () => ({ supabase: {} }));
 vi.mock("@/hooks/use-auth", () => ({ useAuth: () => ({ user: null }) }));
 
-import { FACILITY_NOT_FOUND_MESSAGE, FEATURED_LIMIT_MESSAGE } from "@/lib/featured-orgs";
+import {
+  FACILITY_NOT_FOUND_MESSAGE,
+  FACILITY_READ_FAILED_MESSAGE,
+  FEATURED_COUNT_FAILED_MESSAGE,
+  FEATURED_LIMIT_MESSAGE,
+} from "@/lib/featured-orgs";
+import { CLAIM_READ_FAILED_MESSAGE } from "@/lib/listing-claims";
 import { adminListingErrorMessage, listingErrorMessage } from "@/lib/listings";
 
 const GENERIC = "Something went wrong. Please try again.";
@@ -41,6 +47,31 @@ describe("adminListingErrorMessage (staff listings panel)", () => {
       const msg = adminListingErrorMessage(new Error(raw));
       expect(msg).toMatch(/moderator access/);
       expect(msg).toMatch(/\(FORBIDDEN\)$/);
+    }
+  });
+
+  it("shows the words of a review or feature that changed nothing because a read failed", () => {
+    const words = [
+      "Couldn't load the claim. Nothing was changed. Please try again.",
+      "Couldn't load the facility. Nothing was changed. Please try again.",
+      "Couldn't check how many facilities are featured, so nothing was changed. Please try again.",
+    ];
+    expect([
+      CLAIM_READ_FAILED_MESSAGE,
+      FACILITY_READ_FAILED_MESSAGE,
+      FEATURED_COUNT_FAILED_MESSAGE,
+    ]).toEqual(words);
+    for (const w of words) expect(adminListingErrorMessage(new Error(w))).toBe(w);
+  });
+
+  it("reads any other text that looks like those words as the generic sentence", () => {
+    for (const raw of [
+      "Couldn't connect to server",
+      "Couldn't load the claim: relation listing_claims does not exist",
+      "Nothing was changed: socket closed",
+      "Couldn't load the claim. Nothing was changed.",
+    ]) {
+      expect(adminListingErrorMessage(new Error(raw))).toBe(GENERIC);
     }
   });
 

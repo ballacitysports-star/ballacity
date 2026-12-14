@@ -1,6 +1,7 @@
 import { createServerFn } from "@tanstack/react-start";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import { teenReelErrorMessage, teenReelState, type TeenReelState } from "@/lib/teen-reel-privacy";
+import { errorInsteadOf } from "@/lib/error-report";
 
 /**
  * A guardian's view and controls for a 13-15 player's reels.
@@ -14,6 +15,10 @@ import { teenReelErrorMessage, teenReelState, type TeenReelState } from "@/lib/t
  */
 
 type Admin = any;
+
+const LIST_FAILED = "Couldn't load the reels. Please try again.";
+/** What a failed guardian delete throws; TeenReelReview shows it as it is. */
+export const TEEN_REEL_DELETE_FAILED = "Couldn't delete the video. Please try again.";
 
 async function admin(): Promise<Admin> {
   const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
@@ -67,18 +72,26 @@ export const listTeenReels = createServerFn({ method: "GET" })
     const a = await admin();
     await assertGuardianOfTeen(a, context.userId, data.childUserId);
 
-    const [{ data: reels }, { data: members }] = await Promise.all([
-      a
-        .from("highlight_reels")
-        .select(
-          "id,title,ai_title,status,is_draft,hidden_at,created_at,team_share_team_id,guardian_team_approved_by,guardian_team_approved_at",
-        )
-        .eq("user_id", data.childUserId)
-        .is("subject_child_id", null)
-        .order("created_at", { ascending: false })
-        .limit(50),
-      a.from("team_members").select("team_id, teams(id, name, hidden_at)").eq("user_id", data.childUserId).limit(30),
-    ]);
+    const [{ data: reels, error: reelsError }, { data: members, error: membersError }] =
+      await Promise.all([
+        a
+          .from("highlight_reels")
+          .select(
+            "id,title,ai_title,status,is_draft,hidden_at,created_at,team_share_team_id,guardian_team_approved_by,guardian_team_approved_at",
+          )
+          .eq("user_id", data.childUserId)
+          .is("subject_child_id", null)
+          .order("created_at", { ascending: false })
+          .limit(50),
+        a
+          .from("team_members")
+          .select("team_id, teams(id, name, hidden_at)")
+          .eq("user_id", data.childUserId)
+          .limit(30),
+      ]);
+    // A failed read is not "No reels yet" or "not on a team yet".
+    const readError = reelsError ?? membersError;
+    if (readError) throw errorInsteadOf(readError, LIST_FAILED);
 
     const teams: TeenReelTeam[] = [];
     for (const m of (members ?? []) as any[]) {
@@ -98,7 +111,9 @@ export const listTeenReels = createServerFn({ method: "GET" })
         createdAt: String(r.created_at),
         state: teenReelState(r),
         teamId: r.team_share_team_id ?? null,
-        teamName: r.team_share_team_id ? (nameOf.get(String(r.team_share_team_id)) ?? "Team") : null,
+        teamName: r.team_share_team_id
+          ? (nameOf.get(String(r.team_share_team_id)) ?? "Team")
+          : null,
         approvedAt: r.guardian_team_approved_at ?? null,
       })),
     };
@@ -112,7 +127,8 @@ export type TeenReelPlayback =
 export const getTeenReelPlayback = createServerFn({ method: "GET" })
   .middleware([requireSupabaseAuth])
   .inputValidator((input: { childUserId: string; reelId: string }) => {
-    if (!input?.childUserId || !input?.reelId) throw new Error("childUserId and reelId are required");
+    if (!input?.childUserId || !input?.reelId)
+      throw new Error("childUserId and reelId are required");
     return { childUserId: input.childUserId, reelId: input.reelId };
   })
   .handler(async ({ data, context }): Promise<TeenReelPlayback> => {
@@ -137,17 +153,33 @@ export const getTeenReelPlayback = createServerFn({ method: "GET" })
       if (!r) return { found: false };
       const row = r as any;
       const owner = row.user_id as string;
-      const quarantined = await quarantinedMediaPaths(a, [row.playback_path, row.video_path, row.thumbnail_path]);
-      const primary = signablePath(ownedMediaPathOrNull(owner, row.playback_path ?? row.video_path), quarantined);
+      const quarantined = await quarantinedMediaPaths(a, [
+        row.playback_path,
+        row.video_path,
+        row.thumbnail_path,
+      ]);
+      const primary = signablePath(
+        ownedMediaPathOrNull(owner, row.playback_path ?? row.video_path),
+        quarantined,
+      );
       const original = row.playback_path
         ? signablePath(ownedMediaPathOrNull(owner, row.video_path), quarantined)
         : null;
       const thumb = signablePath(ownedMediaPathOrNull(owner, row.thumbnail_path), quarantined);
       if (!primary) return { found: false };
       const sign = async (p: string | null) =>
-        p ? ((await a.storage.from("highlight-videos").createSignedUrl(p, 3600)).data?.signedUrl ?? null) : null;
-      const [videoUrl, fallbackVideoUrl, thumbnailUrl] = await Promise.all([sign(primary), sign(original), sign(thumb)]);
-      return videoUrl ? { found: true, videoUrl, fallbackVideoUrl, thumbnailUrl } : { found: false };
+        p
+          ? ((await a.storage.from("highlight-videos").createSignedUrl(p, 3600)).data?.signedUrl ??
+            null)
+          : null;
+      const [videoUrl, fallbackVideoUrl, thumbnailUrl] = await Promise.all([
+        sign(primary),
+        sign(original),
+        sign(thumb),
+      ]);
+      return videoUrl
+        ? { found: true, videoUrl, fallbackVideoUrl, thumbnailUrl }
+        : { found: false };
     } catch {
       return { found: false };
     }
@@ -161,7 +193,8 @@ export const getTeenReelPlayback = createServerFn({ method: "GET" })
 export const setTeenReelTeam = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
   .inputValidator((input: { childUserId: string; reelId: string; teamId: string | null }) => {
-    if (!input?.childUserId || !input?.reelId) throw new Error("childUserId and reelId are required");
+    if (!input?.childUserId || !input?.reelId)
+      throw new Error("childUserId and reelId are required");
     return { childUserId: input.childUserId, reelId: input.reelId, teamId: input.teamId || null };
   })
   .handler(async ({ data, context }) => {
@@ -170,9 +203,20 @@ export const setTeenReelTeam = createServerFn({ method: "POST" })
     await ownedReel(a, data.childUserId, data.reelId);
 
     const patch = data.teamId
-      ? { team_share_team_id: data.teamId, guardian_team_approved_by: context.userId, guardian_team_approved_at: null }
-      : { team_share_team_id: null, guardian_team_approved_by: null, guardian_team_approved_at: null };
-    const { error } = await a.from("highlight_reels").update(patch as never).eq("id", data.reelId);
+      ? {
+          team_share_team_id: data.teamId,
+          guardian_team_approved_by: context.userId,
+          guardian_team_approved_at: null,
+        }
+      : {
+          team_share_team_id: null,
+          guardian_team_approved_by: null,
+          guardian_team_approved_at: null,
+        };
+    const { error } = await a
+      .from("highlight_reels")
+      .update(patch as never)
+      .eq("id", data.reelId);
     if (error) throw new Error(teenReelErrorMessage(error.message) ?? "Could not save this choice");
 
     await a.from("family_audit_log").insert({
@@ -188,7 +232,8 @@ export const setTeenReelTeam = createServerFn({ method: "POST" })
 export const deleteTeenReel = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
   .inputValidator((input: { childUserId: string; reelId: string }) => {
-    if (!input?.childUserId || !input?.reelId) throw new Error("childUserId and reelId are required");
+    if (!input?.childUserId || !input?.reelId)
+      throw new Error("childUserId and reelId are required");
     return { childUserId: input.childUserId, reelId: input.reelId };
   })
   .handler(async ({ data, context }) => {
@@ -196,19 +241,38 @@ export const deleteTeenReel = createServerFn({ method: "POST" })
     await assertGuardianOfTeen(a, context.userId, data.childUserId);
     await ownedReel(a, data.childUserId, data.reelId);
 
-    const { data: reel } = await a
+    // Read as a list, not maybeSingle: maybeSingle answers no row and an empty body alike (no data, status 200).
+    const read = await a
       .from("highlight_reels")
       .select("video_path,playback_path,thumbnail_path,audio_path,frame_paths")
       .eq("id", data.reelId)
-      .maybeSingle();
-    const r = (reel ?? {}) as any;
-    const paths = [r.video_path, r.playback_path, r.thumbnail_path, r.audio_path, ...((r.frame_paths as string[] | null) ?? [])].filter(
-      (p): p is string => typeof p === "string" && p.length > 0,
-    );
-    if (paths.length > 0) await a.storage.from("highlight-videos").remove(paths);
+      .eq("user_id", data.childUserId);
+    // Without the paths the files would outlive the row: nothing is deleted.
+    if (read.error || !Array.isArray(read.data)) {
+      throw errorInsteadOf(read.error ?? { status: read.status }, TEEN_REEL_DELETE_FAILED);
+    }
+    // Gone since the ownership check: nothing to remove and nothing to audit.
+    if (read.data.length === 0) return { deleted: true, alreadyGone: true };
+    const r = read.data[0] as any;
+    const paths = [
+      r.video_path,
+      r.playback_path,
+      r.thumbnail_path,
+      r.audio_path,
+      ...((r.frame_paths as string[] | null) ?? []),
+    ].filter((p): p is string => typeof p === "string" && p.length > 0);
+    // The row stays until its files are gone, so a retry still finds them (a file already gone is not an error).
+    if (paths.length > 0) {
+      const { error: removeError } = await a.storage.from("highlight-videos").remove(paths);
+      if (removeError) throw errorInsteadOf(removeError, TEEN_REEL_DELETE_FAILED);
+    }
 
-    const { error } = await a.from("highlight_reels").delete().eq("id", data.reelId).eq("user_id", data.childUserId);
-    if (error) throw new Error(error.message);
+    const { error } = await a
+      .from("highlight_reels")
+      .delete()
+      .eq("id", data.reelId)
+      .eq("user_id", data.childUserId);
+    if (error) throw errorInsteadOf(error, TEEN_REEL_DELETE_FAILED);
 
     await a.from("family_audit_log").insert({
       actor_user_id: context.userId,
