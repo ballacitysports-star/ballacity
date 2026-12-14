@@ -2,6 +2,7 @@ import { createServerFn } from "@tanstack/react-start";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import { normalizeReelStyle } from "@/lib/reel-style";
 import { sanitizePostCopy } from "@/lib/reel-post";
+import { errorInsteadOf } from "@/lib/error-report";
 
 /**
  * AI/video processing is opt-out for adults (Settings → Privacy) and
@@ -600,9 +601,45 @@ export const setReelPlaybackPath = createServerFn({ method: "POST" })
     return { playbackPath: data.playbackPath };
   });
 
+/** Every column of a highlight_reels row that points at a file in highlight-videos. */
+const REEL_FILE_COLUMNS = "video_path,playback_path,thumbnail_path,audio_path,frame_paths";
+
+/** The stored files a reel row points at: the original, the H.264 playback copy, thumbnail, audio, frames. */
+function reelFilePaths(row: Record<string, unknown>): string[] {
+  const frames = Array.isArray(row.frame_paths) ? (row.frame_paths as unknown[]) : [];
+  const paths = [row.video_path, row.playback_path, row.thumbnail_path, row.audio_path, ...frames];
+  return [...new Set(paths.filter((p): p is string => typeof p === "string" && p.length > 0))];
+}
+
+/** The storage API takes at most 1000 names per remove call. */
+const REMOVE_BATCH = 1000;
+
+const DELETE_REEL_FAILED = "Couldn't delete the video. Please try again.";
+const DELETE_REELS_FAILED = "Couldn't delete the videos. Please try again.";
+
 /**
- * Permanently deletes one of the caller's reels: removes the stored video,
- * thumbnail, audio, and captured frames, then the row itself.
+ * Removes `paths` from highlight-videos, throwing `words` if any call fails. A path that is already gone
+ * is not an error, so a delete that failed after this can be retried.
+ */
+async function removeReelFiles(
+  admin: {
+    storage: { from(bucket: string): { remove(paths: string[]): PromiseLike<{ error: unknown }> } };
+  },
+  paths: string[],
+  words: string,
+) {
+  for (let i = 0; i < paths.length; i += REMOVE_BATCH) {
+    const { error } = await admin.storage
+      .from("highlight-videos")
+      .remove(paths.slice(i, i + REMOVE_BATCH));
+    if (error) throw errorInsteadOf(error, words);
+  }
+}
+
+/**
+ * Permanently deletes one of the caller's reels: removes the stored video, its
+ * playback copy, thumbnail, audio, and captured frames, then the row itself.
+ * If the files can't be removed the row is kept, so a retry still finds them.
  */
 export const deleteReel = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
@@ -612,32 +649,29 @@ export const deleteReel = createServerFn({ method: "POST" })
   })
   .handler(async ({ data, context }) => {
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-    const { data: reel, error } = await supabaseAdmin
+    // Read as a list, not maybeSingle: maybeSingle answers no row and an empty body alike (no data, status 200).
+    const read = await supabaseAdmin
       .from("highlight_reels")
-      .select("id,user_id,video_path,thumbnail_path,audio_path,frame_paths")
+      .select(`id,user_id,${REEL_FILE_COLUMNS}`)
       .eq("id", data.reelId)
-      .eq("user_id", context.userId)
-      .maybeSingle();
-    if (error) throw new Error(error.message);
+      .eq("user_id", context.userId);
+    // No list and no error is a failed read, never "already gone".
+    if (read.error || !Array.isArray(read.data)) {
+      throw errorInsteadOf(read.error ?? { status: read.status }, DELETE_REEL_FAILED);
+    }
+    const reel = (read.data as Record<string, unknown>[])[0];
     // Already gone (or never existed for this owner): deleting is a no-op, not an error.
     if (!reel) return { deleted: true, alreadyGone: true };
 
-    const paths = [
-      (reel as any).video_path,
-      (reel as any).thumbnail_path,
-      (reel as any).audio_path,
-      ...(((reel as any).frame_paths as string[] | null) ?? []),
-    ].filter((p): p is string => typeof p === "string" && p.length > 0);
-    if (paths.length > 0) {
-      await supabaseAdmin.storage.from("highlight-videos").remove(paths);
-    }
+    const files = reelFilePaths(reel);
+    await removeReelFiles(supabaseAdmin, files, DELETE_REEL_FAILED);
 
     const { error: delError } = await supabaseAdmin
       .from("highlight_reels")
       .delete()
       .eq("id", data.reelId)
       .eq("user_id", context.userId);
-    if (delError) throw new Error(delError.message);
+    if (delError) throw errorInsteadOf(delError, DELETE_REEL_FAILED);
     return { deleted: true };
   });
 
@@ -844,33 +878,29 @@ export const deleteReels = createServerFn({ method: "POST" })
   })
   .handler(async ({ data, context }) => {
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-    const { data: rows, error } = await supabaseAdmin
+    const read = await supabaseAdmin
       .from("highlight_reels")
-      .select("id,video_path,playback_path,thumbnail_path,audio_path,frame_paths")
+      .select(`id,${REEL_FILE_COLUMNS}`)
       .in("id", data.reelIds)
       .eq("user_id", context.userId);
-    if (error) throw new Error(error.message);
+    // No rows and no error is a failed read too, never "nothing to delete".
+    if (read.error || !Array.isArray(read.data)) {
+      throw errorInsteadOf(read.error ?? { status: read.status }, DELETE_REELS_FAILED);
+    }
+    const rows = read.data as Record<string, unknown>[];
 
-    const ids = ((rows ?? []) as any[]).map((r) => r.id as string);
+    const ids = rows.map((r) => String(r.id));
     if (ids.length === 0) return { deleted: 0 };
 
-    const paths = ((rows ?? []) as any[])
-      .flatMap((r) => [
-        r.video_path,
-        r.playback_path,
-        r.thumbnail_path,
-        r.audio_path,
-        ...((r.frame_paths as string[] | null) ?? []),
-      ])
-      .filter((p): p is string => typeof p === "string" && p.length > 0);
-    if (paths.length > 0) await supabaseAdmin.storage.from("highlight-videos").remove(paths);
+    // Every file goes first; if any removal fails no row is deleted, so a retry still finds them.
+    await removeReelFiles(supabaseAdmin, rows.flatMap(reelFilePaths), DELETE_REELS_FAILED);
 
     const { error: delError } = await supabaseAdmin
       .from("highlight_reels")
       .delete()
       .in("id", ids)
       .eq("user_id", context.userId);
-    if (delError) throw new Error(delError.message);
+    if (delError) throw errorInsteadOf(delError, DELETE_REELS_FAILED);
     return { deleted: ids.length };
   });
 
