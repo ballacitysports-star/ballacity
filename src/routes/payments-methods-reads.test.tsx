@@ -328,4 +328,29 @@ describe("payments: changing or deleting a method", () => {
     expect(toast.error).not.toHaveBeenCalled();
     expect(env.listMethods).toHaveBeenCalledTimes(3);
   });
+
+  // The read after a saved change is not quiet (only the read after a failed change is): nothing else has told the
+  // host anything, so a list that could not be read again says so.
+  it.each([
+    ["turning it off", 0],
+    ["deleting it", 1],
+  ])(
+    "when %s is saved and the read after it fails, says the list could not be loaded",
+    async (_action, button) => {
+      await openMethods();
+      env.listMethods.mockRejectedValue(new Error("boom: list read failed"));
+      fireEvent.click(iconButtons()[button]!);
+      await advance(0);
+      expect(env.updateMethod).toHaveBeenCalledTimes(button === 0 ? 1 : 0);
+      expect(env.deleteMethod).toHaveBeenCalledTimes(button === 1 ? 1 : 0);
+      expect(env.listMethods).toHaveBeenCalledTimes(2);
+      expect(toast.error).toHaveBeenCalledTimes(1);
+      expect(toast.error).toHaveBeenCalledWith(
+        "Couldn't load your payment methods. Please try again.",
+      );
+      expect(String(vi.mocked(toast.error).mock.calls[0]![0])).not.toContain("boom");
+      // The list shown before stays.
+      expect(screen.getByText("@host")).toBeTruthy();
+    },
+  );
 });

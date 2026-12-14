@@ -60,6 +60,7 @@ vi.mock("sonner", () => ({ toast: { error: vi.fn(), success: vi.fn(), warning: v
 
 const { UnpaidPlayersPanel } = await import("./UnpaidPlayersPanel");
 const { toast } = await import("sonner");
+const { createNotificationForUser } = await import("@/lib/notifications.functions");
 
 const PAID_UP = "Everyone's paid up";
 const FAILED: Answer = { data: null, error: { message: "boom: relation does not exist" } };
@@ -105,6 +106,7 @@ beforeEach(() => {
   env.notices.length = 0;
   env.failFor.clear();
   for (const fn of [toast.error, toast.success, toast.warning]) vi.mocked(fn).mockClear();
+  vi.mocked(createNotificationForUser).mockClear();
 });
 afterEach(() => cleanup());
 
@@ -248,6 +250,37 @@ describe("UnpaidPlayersPanel: the reminder toast says how many went", () => {
     expect(toast.success).not.toHaveBeenCalled();
     expect(toast.warning).not.toHaveBeenCalled();
     expect(allToasts()).not.toContain("boom");
+  });
+
+  /**
+   * The reminder itself: the same call, word for word, as the old createNotification wrapper made for the panel
+   * (`createNotificationForUser({ data: input })`, src/lib/notifications.ts), one per player.
+   */
+  const reminderFor = (userId: string) => ({
+    data: {
+      user_id: userId,
+      type: "payment_reminder",
+      title: "Payment reminder · Sunday run",
+      body: "Your $10 fee for this game is still unpaid. Tap to pay the host.",
+      link: "/games/g1/pay",
+    },
+  });
+
+  it("Remind sends the player the same reminder the old wrapper sent", async () => {
+    render(<UnpaidPlayersPanel />);
+    await flush();
+    fireEvent.click(screen.getByRole("button", { name: "Remind" }));
+    await toastShown();
+    expect(vi.mocked(createNotificationForUser).mock.calls).toEqual([[reminderFor("p-owes")]]);
+  });
+
+  it("Remind all sends each player that reminder, once", async () => {
+    await remindAll();
+    expect(vi.mocked(createNotificationForUser).mock.calls).toEqual([
+      [reminderFor("p-a")],
+      [reminderFor("p-b")],
+      [reminderFor("p-c")],
+    ]);
   });
 
   it("one player's reminder that did not go: an error for that one, never a success", async () => {
