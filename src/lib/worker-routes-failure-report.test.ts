@@ -287,6 +287,40 @@ describe("the other worker routes (P2-7a)", () => {
     expect(h.reporterCalls).toEqual([]);
   });
 
+  it("notification flush: a row whose status write failed answers 500 with the counts and is filed as settle_failed", async () => {
+    h.flushQueue.mockResolvedValue({
+      processed: 2,
+      sent: 1,
+      cancelled: 1,
+      overdue: 0,
+      unsettled: 1,
+    });
+    expect(await call(FlushRoute, FLUSH)).toEqual({
+      status: 500,
+      body: {
+        ok: false,
+        processed: 2,
+        sent: 1,
+        cancelled: 1,
+        overdue: 0,
+        unsettled: 1,
+        error: "settle_failed",
+      },
+    });
+    expect(h.rows.map((r) => [r.message, r.route])).toEqual([
+      ["flush-held-notifications: settle_failed", FLUSH],
+    ]);
+
+    h.rows.length = 0;
+    h.reporterCalls.length = 0;
+    h.flushQueue.mockResolvedValue({ processed: 1, sent: 1, overdue: 0, unsettled: 0 });
+    expect(await call(FlushRoute, FLUSH)).toEqual({
+      status: 200,
+      body: { ok: true, processed: 1, sent: 1, overdue: 0, unsettled: 0 },
+    });
+    expect(h.reporterCalls).toEqual([]);
+  });
+
   it("release holds: a failed sweep keeps its 500 and is reported once", async () => {
     h.rpc.mockResolvedValue({
       data: null,
