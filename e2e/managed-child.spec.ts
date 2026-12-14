@@ -204,7 +204,8 @@ test.describe("managed child, end to end", () => {
       url: page.url(),
       shown: {
         '"Your family" heading': await shown(page.getByRole("heading", { name: /^your family$/i })),
-        '"Loading…"': await shown(page.getByText("Loading…", { exact: true })),
+        // Several sections of /parent can say "Loading…", not just the roster: this reports only that one of them does.
+        'a "Loading…" text': await shown(page.getByText("Loading…", { exact: true })),
         "the account loader": await shown(
           page.getByText(/^(?:Loading your account…|Signing you in…)$/),
         ),

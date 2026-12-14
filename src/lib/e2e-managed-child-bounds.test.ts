@@ -230,14 +230,18 @@ describe("wait diagnostics", () => {
     t = 20_000;
     const text = describeStuckPage({
       url: `${BASE}/parent?x=${SECRET}#access_token=${SECRET}`,
-      shown: { '"Your family" heading': true, '"Loading…"': true, "the account loader": false },
+      shown: {
+        '"Your family" heading': true,
+        'a "Loading…" text': true,
+        "the account loader": false,
+      },
       log,
       watch: "listMyChildren",
     });
     expect(text).toBe(
       [
         `page: ${BASE}/parent`,
-        'showing: "Your family" heading, "Loading…"; not showing: the account loader',
+        'showing: "Your family" heading, a "Loading…" text; not showing: the account loader',
         "unfinished requests: listMyChildren for 19.0 s, /auth/v1/user for 18.0 s",
         "listMyChildren: 500 after 1.0 s, no answer after 19.0 s",
       ].join("\n"),
@@ -247,7 +251,11 @@ describe("wait diagnostics", () => {
   });
 
   it.each([
-    ["a fragment and no query", `${BASE}/parent#access_token=${SECRET}`],
+    [
+      "a fragment of several keys and no query",
+      `${BASE}/parent#access_token=${SECRET}&refresh_token=${SECRET}`,
+    ],
+    ["a fragment with no token key and no query", `${BASE}/parent#state=${SECRET}`],
     ["a query and no fragment", `${BASE}/parent?code=${SECRET}`],
   ])("keeps a stuck page's URL to origin and path when it has %s", (_, url) => {
     const text = describeStuckPage({
@@ -503,14 +511,16 @@ describe("deleteManagedChildrenNamed (cleanup fallback)", () => {
 
   it.each([
     [
+      500,
       "the server's error on its own, as it sends when the function throws",
       () => serverThrown(new Error(SECRET)),
     ],
-    ["a result envelope with no error", () => serverAnswer(DONE_ENVELOPE)],
-  ])("never counts a delete that answered 500, whatever its body: %s", async (_, body) => {
+    [500, "a result envelope with no error", () => serverAnswer(DONE_ENVELOPE)],
+    [401, "a result envelope with no error", () => serverAnswer(DONE_ENVELOPE)],
+  ])("never counts a delete that answered %i, whatever its body: %s", async (status, _, body) => {
     const { posts, fetchFn } = fakeBackend(
       [{ child_user_id: "c1", display_name: "Eetwoemanaged T." }],
-      { answer: { status: 500, body: await body() } },
+      { answer: { status, body: await body() } },
     );
     const result = await run(fetchFn);
     expect(posts.map((p) => p.childUserId)).toEqual(["c1"]);
@@ -518,7 +528,7 @@ describe("deleteManagedChildrenNamed (cleanup fallback)", () => {
       found: 1,
       deleted: 0,
       left: 1,
-      problems: ["a delete answered 500"],
+      problems: [`a delete answered ${status}`],
     });
     expect(describeFallback(result)).not.toContain(SECRET);
   });
