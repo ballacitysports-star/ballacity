@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
 import type { ReactNode } from "react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { onlineManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 const h = vi.hoisted(() => ({
   lookup: vi.fn(),
@@ -60,7 +60,21 @@ beforeEach(() => {
   h.updateUser.mockResolvedValue({ error: null });
   h.reset.mockResolvedValue(undefined);
 });
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  onlineManager.setOnline(true);
+});
+
+const NOT_VALID = /this link isn't valid any more/i;
+const CHECK_FAILED = "Couldn't check this link.";
+const NOTHING_CHANGED = /nothing was changed/;
+
+/** Nothing on screen says the link is dead or sends the adult to sign in, and nothing can be confirmed. */
+function expectNoVerdict() {
+  expect(screen.queryByText(NOT_VALID)).toBeNull();
+  expect(screen.queryByRole("link", { name: "Go to sign in" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Take over my account" })).toBeNull();
+}
 
 describe("HandoverClaim", () => {
   it("asks the server about the link, and shows who is handing over what, with a masked address", async () => {
@@ -170,5 +184,110 @@ describe("HandoverClaim", () => {
     h.lookup.mockResolvedValue({ valid: false, code: "HANDOVER_INVALID" });
     mount();
     expect(await screen.findByText(/isn't valid any more/)).toBeTruthy();
+  });
+});
+
+describe("HandoverClaim: a lookup with no answer is never 'not valid'", () => {
+  it("offers Try again when the lookup fails, and shows the account once a retry answers", async () => {
+    h.lookup.mockRejectedValueOnce(new Error("Couldn't check this link. Please try again."));
+    let answer: (v: typeof VALID) => void = () => {};
+    h.lookup.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+    mount();
+
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain(CHECK_FAILED);
+    expectNoVerdict();
+
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("Checking your link…")).toBeTruthy();
+    expectNoVerdict();
+    await act(async () => answer(VALID));
+
+    expect(await screen.findByRole("button", { name: "Take over my account" })).toBeTruthy();
+    expect(screen.queryByText(CHECK_FAILED)).toBeNull();
+    expect(h.lookup).toHaveBeenCalledTimes(2);
+  });
+
+  it("never shows the server's text on a failed lookup", async () => {
+    h.lookup.mockRejectedValue(new Error('relation "managed_handovers" does not exist'));
+    mount();
+    expect(await screen.findByText(CHECK_FAILED)).toBeTruthy();
+    expect(document.body.textContent).not.toContain("relation");
+  });
+
+  it("says it is checking while the page is offline, and looks the link up once back online", async () => {
+    onlineManager.setOnline(false);
+    mount();
+    expect(await screen.findByText("Checking your link…")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expectNoVerdict();
+    expect(h.lookup).not.toHaveBeenCalled();
+
+    act(() => onlineManager.setOnline(true));
+    expect(await screen.findByRole("button", { name: "Take over my account" })).toBeTruthy();
+    expect(h.lookup).toHaveBeenCalledTimes(1);
+  });
+
+  it("still says a link that was never issued is not valid, offers sign-in, and offers nothing to confirm", async () => {
+    // The answer e2e/managed-handover.spec.ts relies on.
+    h.lookup.mockResolvedValue({ valid: false, code: "HANDOVER_INVALID" });
+    mount();
+    expect(await screen.findByText(NOT_VALID)).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Go to sign in" }).getAttribute("href")).toBe("/auth");
+    expect(screen.queryByRole("button", { name: "Take over my account" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+  });
+
+  it("still says not valid for a malformed link, which the server refuses as bad input", async () => {
+    h.lookup.mockRejectedValue(
+      new Error(
+        JSON.stringify([
+          {
+            origin: "string",
+            code: "too_small",
+            minimum: 32,
+            inclusive: true,
+            path: ["token"],
+            message: "Too small: expected string to have >=32 characters",
+          },
+        ]),
+      ),
+    );
+    mount();
+    expect(await screen.findByText(NOT_VALID)).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Go to sign in" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+  });
+});
+
+describe("HandoverClaim: a confirmation with no answer is never 'nothing was changed'", () => {
+  it("does not say nothing was changed when the answer was lost on the way: it may have finished", async () => {
+    h.complete.mockRejectedValue(new TypeError("Failed to fetch"));
+    mount();
+    fireEvent.click(await screen.findByRole("checkbox"));
+    fireEvent.click(screen.getByRole("button", { name: "Take over my account" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toMatch(/did not finish cleanly/);
+    expect(alert.textContent).not.toMatch(NOTHING_CHANGED);
+    expect(alert.textContent).not.toContain("Failed to fetch");
+    expect(h.verifyOtp).not.toHaveBeenCalled();
+  });
+
+  it("sends the adult to sign in, never 'nothing was changed', when a step after the server finished fails", async () => {
+    h.reset.mockRejectedValue(new Error("storage unavailable"));
+    mount();
+    fireEvent.click(await screen.findByRole("checkbox"));
+    fireEvent.click(screen.getByRole("button", { name: "Take over my account" }));
+    expect(await screen.findByText(/Your account is yours now/)).toBeTruthy();
+    expect(screen.queryByText(NOTHING_CHANGED)).toBeNull();
+    expect(h.complete).toHaveBeenCalledTimes(1);
+    cleanup();
+
+    h.verifyOtp.mockRejectedValue(new Error("network down"));
+    mount();
+    fireEvent.click(await screen.findByRole("checkbox"));
+    fireEvent.click(screen.getByRole("button", { name: "Take over my account" }));
+    expect(await screen.findByText(/Your account is yours now/)).toBeTruthy();
+    expect(screen.queryByText(NOTHING_CHANGED)).toBeNull();
   });
 });

@@ -5,7 +5,12 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { BackHeader } from "@/components/layout/BackHeader";
 import { AccessCheckFailed } from "@/components/staff/AccessCheckFailed";
-import { answerForAccount, retryFirstCheckOnly } from "@/lib/access-check-answer";
+import {
+  answerForAccount,
+  FIRST_CHECK_RETRIES,
+  firstCheckRetryDelay,
+  retryFirstCheckOnly,
+} from "@/lib/access-check-answer";
 import { pageHead } from "@/lib/seo";
 import { supabase } from "@/integrations/supabase/client";
 import { listingsCheck } from "@/lib/listings.functions";
@@ -55,8 +60,9 @@ function ListingsPage() {
     queryKey: ["listings-check", sessionUserId],
     queryFn: () => answerForAccount(sessionUserId, check({})),
     enabled: authReady && hasSession,
-    // A failed re-check is not retried, so the page goes at its first failed read (see retryFirstCheckOnly).
-    retry: retryFirstCheckOnly(queryClient, ["listings-check", sessionUserId]),
+    // Two retries for the first check; a failed re-check is not retried (see retryFirstCheckOnly).
+    retry: retryFirstCheckOnly(queryClient, ["listings-check", sessionUserId], FIRST_CHECK_RETRIES),
+    retryDelay: firstCheckRetryDelay,
   });
 
   useEffect(() => {

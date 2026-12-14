@@ -7,6 +7,9 @@
 
 type Row = Record<string, unknown>;
 type Filter = (row: Row) => boolean;
+type DbError = { message: string; code?: string };
+/** What a request does: "head" is a count-only select. */
+type FaultKind = "select" | "head" | "insert" | "update" | "upsert";
 
 /** Column defaults, mirroring the migration, applied to every inserted row. */
 const DEFAULTS: Record<string, () => Row> = {
@@ -59,7 +62,7 @@ function orTerm(term: string): Filter {
 
 class Query implements PromiseLike<{
   data: unknown;
-  error: null | { message: string };
+  error: null | DbError;
   count: number | null;
 }> {
   private filters: Filter[] = [];
@@ -72,7 +75,6 @@ class Query implements PromiseLike<{
   private from = 0;
   private to = Infinity;
   private one: "single" | "maybe" | null = null;
-  private failure: string | null = null;
 
   constructor(
     private db: FakeDb,
@@ -154,6 +156,12 @@ class Query implements PromiseLike<{
   }
 
   private run() {
+    const kind: FaultKind = this.mode === "select" ? (this.head ? "head" : "select") : this.mode;
+    const fault = this.db.faultFor(this.table, kind);
+    // A failed request changes nothing.
+    if (fault !== undefined) {
+      return { data: null, error: fault, count: null, status: fault ? 500 : 204 };
+    }
     const rows = this.db.rows(this.table);
     let affected: Row[] = [];
     if (this.mode === "insert") {
@@ -202,7 +210,6 @@ class Query implements PromiseLike<{
     const page = this.mode === "select" ? affected.slice(this.from, this.to + 1) : affected;
     const copy = (r: Row) => structuredClone(r);
 
-    if (this.failure) return { data: null, error: { message: this.failure }, count: null };
     if (this.head) return { data: null, error: null, count: total };
     if (this.one) {
       const first = page[0];
@@ -232,6 +239,7 @@ class Query implements PromiseLike<{
 
 export class FakeDb {
   private data: Record<string, Row[]> = {};
+  private faults = new Map<string, DbError | null>();
   constructor(seed: Record<string, Row[]> = {}) {
     for (const [t, rows] of Object.entries(seed)) this.data[t] = structuredClone(rows);
   }
@@ -240,5 +248,17 @@ export class FakeDb {
   }
   from(table: string) {
     return new Query(this, table);
+  }
+  /**
+   * Test hook: every `kind` request on `table` fails with `error` until the returned function is
+   * called. `null` is how postgrest-js answers a HEAD count on a 404: no error and no count.
+   */
+  fail(table: string, kind: FaultKind, error: DbError | null): () => void {
+    const key = `${table} ${kind}`;
+    this.faults.set(key, error);
+    return () => void this.faults.delete(key);
+  }
+  faultFor(table: string, kind: FaultKind): DbError | null | undefined {
+    return this.faults.get(`${table} ${kind}`);
   }
 }
