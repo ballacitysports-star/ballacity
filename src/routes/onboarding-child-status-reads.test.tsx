@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, render, screen, within } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import { onlineManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { FeatureKey } from "@/lib/child-policy";
 
@@ -9,7 +9,8 @@ import type { FeatureKey } from "@/lib/child-policy";
  * The child's consent screen, the consent banner and useMyChildStatus().can(...) on the real getMyChildStatus, with the
  * database faked. A failed consent read used to come back as "nothing asked yet", so the screen offered a new request
  * that would replace the link the parent already has. Now any of the status reads failing is an error: the screen
- * offers Try again and no form, the banner offers no approval link, and every feature check refuses.
+ * offers Try again and no form, the banner offers no approval link, and every feature check refuses. A later refresh
+ * that fails keeps the answer already held.
  */
 type Read = { data: unknown; error: unknown };
 
@@ -145,6 +146,13 @@ const ASK_AGAIN = "Send a new approval request";
 const WAITING = "Waiting for approval";
 const NOT_NOW = "Not now — let me look around first";
 
+const KEY = ["child-status", "kid"];
+/** What postgrest-js answers for a failed call: it does not throw. */
+const timeout = () => ({
+  data: null,
+  error: { code: "57014", message: "canceling statement due to statement timeout" },
+});
+
 const featureLines = () =>
   within(screen.getByRole("list", { name: "Feature checks" }))
     .getAllByRole("listitem")
@@ -183,10 +191,7 @@ describe("child consent status: every read answers", () => {
 
 describe.each(Object.entries(READS))("child consent status: the %s read fails", (_label, read) => {
   it("shows Try again and no request form, the banner offers no approval, and every feature stays off", async () => {
-    h.reads[read] = {
-      data: null,
-      error: { code: "57014", message: "canceling statement due to statement timeout" },
-    };
+    h.reads[read] = timeout();
     show();
 
     expect(await screen.findByText(FAILED)).toBeTruthy();
@@ -205,4 +210,61 @@ describe.each(Object.entries(READS))("child consent status: the %s read fails", 
     expect(featureLines()).toEqual(FEATURES.map((f) => `${f}: off · ${STATUS_CHECK_FAILED}`));
     expect(document.body.textContent).not.toContain("canceling statement");
   });
+});
+
+describe("child consent status: a later refresh fails", () => {
+  const approvedChild: Record<string, Read> = {
+    [READS.consent]: {
+      data: {
+        ...(ANSWERS[READS.consent].data as object),
+        status: "approved",
+        approved_at: "2026-12-02T00:00:00Z",
+      },
+      error: null,
+    },
+    // The guardian has turned games off.
+    [READS.controls]: { data: { game_participation: false }, error: null },
+  };
+  const adult: Record<string, Read> = {
+    [READS.context]: {
+      data: [{ cohort: "adult", jurisdiction: "US_FEDERAL", has_birthday: true }],
+      error: null,
+    },
+    [READS.consent]: { data: null, error: null },
+  };
+
+  it.each([
+    [
+      "an approved child",
+      approvedChild,
+      [
+        "game_participation: off · A parent or guardian has turned this off.",
+        "game_hosting: off · Not available for Under 13 accounts.",
+        "game_payments: off · Not available for Under 13 accounts.",
+        "direct_messaging: allowed",
+        "comments: allowed",
+        "video_upload: allowed",
+      ],
+    ],
+    ["an adult", adult, FEATURES.map((f) => `${f}: allowed`)],
+  ])(
+    "every feature check for %s keeps its answer from the status held, not the failed check",
+    async (_who, reads, held) => {
+      Object.assign(h.reads, reads);
+      show();
+      await waitFor(() => expect(qc.getQueryState(KEY)?.status).toBe("success"));
+      expect(featureLines()).toEqual(held);
+
+      h.reads[READS.consent] = timeout();
+      await act(async () => {
+        await qc.refetchQueries({ queryKey: KEY });
+        // React Query tells the page on a setTimeout(0) batch: let it run, so the page has seen the failure.
+        await new Promise((r) => setTimeout(r, 0));
+      });
+      expect(qc.getQueryState(KEY)?.status).toBe("error");
+      expect(featureLines()).toEqual(held);
+      expect(document.body.textContent).not.toContain(STATUS_CHECK_FAILED);
+      expect(document.body.textContent).not.toContain("canceling statement");
+    },
+  );
 });

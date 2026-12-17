@@ -117,6 +117,23 @@ type CallSite = {
 };
 
 const SRC = join(__dirname, "..");
+const rel = (file: string) => relative(SRC, file).split(sep).join("/");
+
+/** The app's own source files (tests left out), as [path, text]. */
+function sources() {
+  const out: [string, string][] = [];
+  const walk = (dir: string) => {
+    for (const name of readdirSync(dir)) {
+      const p = join(dir, name);
+      if (statSync(p).isDirectory()) walk(p);
+      else if (/\.(ts|tsx)$/.test(name) && !/\.test\.tsx?$/.test(name)) {
+        out.push([p, readFileSync(p, "utf8")]);
+      }
+    }
+  };
+  walk(SRC);
+  return out;
+}
 
 /**
  * Every notification the app's own code builds, as { file, type expression, link expression }: each
@@ -132,27 +149,35 @@ function callSites() {
     const link = /\blink:\s*([^\n]+?),?\n/.exec(obj)?.[1] ?? null;
     out.push({ file, via, type, link });
   };
-  const walk = (dir: string) => {
-    for (const name of readdirSync(dir)) {
-      const p = join(dir, name);
-      if (statSync(p).isDirectory()) walk(p);
-      else if (/\.(ts|tsx)$/.test(name) && !/\.test\.tsx?$/.test(name)) {
-        const src = readFileSync(p, "utf8");
-        for (const m of src.matchAll(/createNotification\(\{([\s\S]*?)\n\s*\}\)/g)) {
-          add(p, "call", m[1]);
-        }
-        if (!/["']@\/lib\/notifications\.functions["']/.test(src)) continue;
-        // A literal over several lines whose first key is user_id; a type (`user_id: string;`) does not match.
-        for (const m of src.matchAll(/\{\n(\s*user_id:[^\n]*,\n[\s\S]*?)\n\s*\}/g)) {
-          // Already read above as a createNotification call.
-          if (src.slice(0, m.index).endsWith("createNotification(")) continue;
-          if (!/\btype:/.test(m[1]) || !/\blink:/.test(m[1])) continue;
-          add(p, "notice", m[1]);
-        }
-      }
+  for (const [p, src] of sources()) {
+    for (const m of src.matchAll(/createNotification\(\{([\s\S]*?)\n\s*\}\)/g)) {
+      add(p, "call", m[1]);
     }
-  };
-  walk(SRC);
+    if (!/["']@\/lib\/notifications\.functions["']/.test(src)) continue;
+    // A literal over several lines whose first key is user_id; a type (`user_id: string;`) does not match.
+    for (const m of src.matchAll(/\{\n(\s*user_id:[^\n]*,\n[\s\S]*?)\n\s*\}/g)) {
+      // Already read above as a createNotification call.
+      if (src.slice(0, m.index).endsWith("createNotification(")) continue;
+      if (!/\btype:/.test(m[1]) || !/\blink:/.test(m[1])) continue;
+      add(p, "notice", m[1]);
+    }
+  }
+  return out;
+}
+
+/**
+ * Every place the app's code names createNotificationForUser outside its own module, comments left out, as [file, what
+ * follows the name]: each import, and each call with its argument.
+ */
+function sendsForUser() {
+  const out: [string, string][] = [];
+  for (const [p, src] of sources()) {
+    if (rel(p) === "lib/notifications.functions.ts") continue;
+    const code = src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/[^\n]*/g, "$1");
+    for (const m of code.matchAll(/\bcreateNotificationForUser\b(\([^)]*\)|[^\n]*)/g)) {
+      out.push([rel(p), m[1]]);
+    }
+  }
   return out;
 }
 
@@ -168,12 +193,22 @@ describe("the app's call sites stay inside the guard", () => {
 
   it("finds the notices built for createNotificationForUser: the game-day sheet's two", () => {
     expect(
-      sites
-        .filter((s) => s.via === "notice")
-        .map((s) => [relative(SRC, s.file).split(sep).join("/"), s.type, s.link]),
+      sites.filter((s) => s.via === "notice").map((s) => [rel(s.file), s.type, s.link]),
     ).toEqual([
       ["components/games/GameDayActionSheet.tsx", '"game_broadcast"', "`/games/${gameId}`"],
       ["components/games/GameDayActionSheet.tsx", '"payment_reminder"', "`/games/${gameId}/pay`"],
+    ]);
+  });
+
+  // Each send carries data the scan above reads. A new one is added to the scan and to this list.
+  it("sends to createNotificationForUser only data the scan reads", () => {
+    expect(sendsForUser()).toEqual([
+      // sendEach: its notices are the game-day sheet's two, read above.
+      ["components/games/GameDayActionSheet.tsx", ' } from "@/lib/notifications.functions";'],
+      ["components/games/GameDayActionSheet.tsx", "({ data: n })"],
+      // createNotification: each createNotification({ … }) call is read above.
+      ["lib/notifications.ts", ' } = await import("@/lib/notifications.functions");'],
+      ["lib/notifications.ts", "({ data: input })"],
     ]);
   });
 

@@ -31,6 +31,9 @@ import {
   type ParentRequestRow,
 } from "@/lib/child-safety.functions";
 
+/** The server's own sentence for a status read that failed: the reason a feature check gives when no answer is held. */
+export const STATUS_CHECK_FAILED_REASON = "Could not check your account status. Please try again.";
+
 /**
  * What a feature check answers after the status read failed with no earlier answer held: not allowed, in the server's
  * own sentence, never the "allowed" it answers before the first read.
@@ -38,7 +41,7 @@ import {
 const STATUS_CHECK_FAILED: FeatureDecision = {
   allowed: false,
   level: "blocked",
-  reason: "Could not check your account status. Please try again.",
+  reason: STATUS_CHECK_FAILED_REASON,
 };
 
 /**
