@@ -696,14 +696,21 @@ export const publishStudioDraft = createServerFn({ method: "POST" })
             .eq("connection_id", conn.id)
             .maybeSingle()
         : { data: null, error: null };
-    // A failed read says nothing about the token, so it is never recorded as TOKEN_EXPIRED. Nothing was posted: the
-    // attempt is closed as failed (a pending one would keep the draft publishing, with no way to retry it). The answer is
-    // a failed one, like the others, so the studio starts the next publish as a new attempt instead of replaying this
-    // one; the reporter keeps the read's failure.
+    // A failed read says nothing about the token, so it is never recorded as TOKEN_EXPIRED. Nothing was posted, so the
+    // attempt is closed as failed: a pending one would keep the draft publishing, with no way to retry it. If closing it
+    // fails as well, the attempt may stay pending; the reporter keeps that failure too. Either way the answer is a failed
+    // one, like the others, so the studio starts the next publish as a new attempt instead of replaying this one; the
+    // reporter keeps the read's failure.
     const readErr = connErr ?? tokErr;
     if (readErr) {
-      await finish(false, null, "READ_FAILED", PUBLISH_ERROR_MESSAGES.READ_FAILED);
+      const { error: finishErr } = await finish(
+        false,
+        null,
+        "READ_FAILED",
+        PUBLISH_ERROR_MESSAGES.READ_FAILED,
+      );
       await reportCaught(readErr, "publishStudioDraft");
+      if (finishErr) await reportCaught(finishErr, "publishStudioDraft");
       return {
         status: "failed",
         code: "READ_FAILED",

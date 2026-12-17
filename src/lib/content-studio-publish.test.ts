@@ -5,8 +5,9 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
  * about the token, so it is never recorded as TOKEN_EXPIRED and never tells the superadmin to reconnect the Page: the
  * answer is a failed one in fixed words (READ_FAILED; the reporter keeps the database's failure) and nothing is posted.
  * The attempt is closed as READ_FAILED, so the draft can be published again, instead of staying "publishing" for good,
- * and the studio's next request (a new key, as after any failed answer) starts a new attempt. A connection or token that
- * is really missing or inactive is still TOKEN_EXPIRED, and a publish that works is unchanged.
+ * and the studio's next request (a new key, as after any failed answer) starts a new attempt. A failure to close the
+ * attempt goes to the reporter too, and the answer stays the same. A connection or token that is really missing or
+ * inactive is still TOKEN_EXPIRED, and a publish that works is unchanged.
  */
 
 vi.mock("@tanstack/react-start", () => ({
@@ -44,6 +45,8 @@ const h = vi.hoisted(() => ({
   attempts: {} as Record<string, Record<string, unknown>>,
   /** What the handler filed with the error reporter. */
   reported: [] as Array<[unknown, unknown]>,
+  /** What finish_content_publish answers: it records the outcome unless this is set. */
+  finishError: null as { message: string } | null,
 }));
 
 vi.mock("@/lib/superadmin.server", () => {
@@ -71,6 +74,7 @@ vi.mock("@/lib/superadmin.server", () => {
     rpc: async (name: string, args: unknown) => {
       h.calls.push({ name, args });
       if (name === "finish_content_publish") {
+        if (h.finishError) return { data: null, error: h.finishError };
         const a = args as Record<string, unknown>;
         h.attempts[a._attempt as string] = {
           status: a._succeeded ? "succeeded" : "failed",
@@ -153,6 +157,7 @@ beforeEach(() => {
   h.keys = {};
   h.attempts = {};
   h.reported = [];
+  h.finishError = null;
   h.publish.mockReset();
   h.publish.mockResolvedValue({ ok: true, postId: "1_2" });
 });
@@ -187,6 +192,21 @@ describe("publishStudioDraft when the connection or token read fails", () => {
       expect(h.calls.filter((c) => c.name.startsWith("update"))).toEqual([]);
     },
   );
+
+  it("reports a failure to close the attempt as well, and still answers READ_FAILED in the same words", async () => {
+    const FINISH_FAILED = { message: "TypeError: fetch failed" };
+    h.reads.social_page_tokens = { data: null, error: TIMEOUT };
+    h.finishError = FINISH_FAILED;
+    await expect(run()).resolves.toEqual(READ_FAILED);
+    expect(finishes()).toHaveLength(1);
+    // Both failures go to the reporter; neither reaches the answer.
+    expect(h.reported).toEqual([
+      [TIMEOUT, "/_serverFn/publishStudioDraft"],
+      [FINISH_FAILED, "/_serverFn/publishStudioDraft"],
+    ]);
+    expect(h.publish).not.toHaveBeenCalled();
+    expect(h.calls.filter((c) => c.name.startsWith("update"))).toEqual([]);
+  });
 
   it("a second request after READ_FAILED, with the new key the studio sends, starts a new attempt and posts", async () => {
     h.reads.social_page_tokens = { data: null, error: TIMEOUT };

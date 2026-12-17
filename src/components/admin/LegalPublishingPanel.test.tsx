@@ -240,6 +240,42 @@ describe("LegalPublishingPanel reads the list again after a refusal", () => {
     expect(publishDoc).toHaveBeenCalledWith({ data: { id: "d2" } });
     await vi.waitFor(() => expect(listDocs).toHaveBeenCalledTimes(2));
     await vi.waitFor(() => expect(screen.queryByText("Drafts")).toBeNull());
+    // The dialog closes too, instead of staying open on a version that is gone.
+    await vi.waitFor(() => expect(screen.queryByText("Publish this version?")).toBeNull());
+    expect(screen.queryByRole("button", { name: "Publish version" })).toBeNull();
+    expect(toast.success).not.toHaveBeenCalled();
+  });
+
+  it("closes the dialog when the publish is refused for a draft already published or deleted", async () => {
+    listDocs
+      .mockResolvedValueOnce([liveTerms(), draftTerms()])
+      .mockResolvedValueOnce([liveTerms()]);
+    publishDoc.mockRejectedValueOnce(new Error("This draft was already published or deleted."));
+    renderPanel();
+    fireEvent.click(await screen.findByRole("button", { name: "Publish" }));
+    expect(await screen.findByText("Publish this version?")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Publish version" }));
+    await vi.waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith("This draft was already published or deleted."),
+    );
+    await vi.waitFor(() => expect(screen.queryByText("Publish this version?")).toBeNull());
+    expect(screen.queryByRole("button", { name: "Publish version" })).toBeNull();
+    await vi.waitFor(() => expect(listDocs).toHaveBeenCalledTimes(2));
+    expect(toast.success).not.toHaveBeenCalled();
+  });
+
+  it("keeps the dialog open, to try again, when the publish fails for any other reason", async () => {
+    listDocs.mockResolvedValue([liveTerms(), draftTerms()]);
+    publishDoc.mockRejectedValueOnce(new Error("canceling statement due to statement timeout"));
+    renderPanel();
+    fireEvent.click(await screen.findByRole("button", { name: "Publish" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Publish version" }));
+    await vi.waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith("Couldn't publish this legal document."),
+    );
+    await vi.waitFor(() => expect(listDocs).toHaveBeenCalledTimes(2));
+    expect(screen.getByText("Publish this version?")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Publish version" })).toBeTruthy();
     expect(toast.success).not.toHaveBeenCalled();
   });
 

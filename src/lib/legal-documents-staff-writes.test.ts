@@ -4,7 +4,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
  * The legal publishing writes' error handling and audit (findings F5, F6). Publish and unpublish stop on a failed read
  * of the version before the rpc, so their audit entries always name the version they changed; a version that is gone
  * is refused, and so are a publish of a version that is already published and an unpublish of one that is no longer
- * live (the rpc would change nothing). A draft delete that removed no row (another admin published or deleted it
+ * live (the rpc would change nothing). A publish of a version that was published and has since been replaced is refused
+ * too, as the rpc would make it live again. A draft delete that removed no row (another admin published or deleted it
  * first, which the row policy skips without an error) is refused and audits nothing. A failed rpc or delete rejects and
  * audits nothing. A server function is its handler here.
  */
@@ -194,6 +195,20 @@ describe("adminPublishLegalDocument", () => {
     await expect(call(adminPublishLegalDocument, { id: DOC })).rejects.toThrow(LEGAL_DRAFT_GONE);
     expect(state.calls).toEqual([]);
     expect(log.entries).toEqual([]);
+  });
+
+  it("refuses a version that was published and has since been replaced, before the rpc, so it never goes live again", async () => {
+    state.rows = [doc({ ...LIVE, published: false, archived_at: "2026-12-02T00:00:00Z" })];
+    await expect(call(adminPublishLegalDocument, { id: DOC })).rejects.toThrow(LEGAL_DRAFT_GONE);
+    expect(state.calls).toEqual([]);
+    expect(log.entries).toEqual([]);
+  });
+
+  it("still publishes a draft that was never published", async () => {
+    state.rows = [doc({ published: false, published_at: null, archived_at: null })];
+    await expect(call(adminPublishLegalDocument, { id: DOC })).resolves.toEqual({ ok: true });
+    expect(state.calls).toEqual(["publish_legal_document"]);
+    expect(log.entries).toEqual([expect.objectContaining({ action: "legal.publish" })]);
   });
 
   it("rejects when the rpc fails, and audits nothing", async () => {

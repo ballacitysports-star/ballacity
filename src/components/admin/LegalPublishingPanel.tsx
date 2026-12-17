@@ -140,8 +140,15 @@ export function LegalPublishingPanel({ embedded = false }: { embedded?: boolean 
       setConfirmDoc(null);
       setAffected(null);
     },
-    onError: (e: unknown) =>
-      toast.error(staffErrorMessage(e, "Couldn't publish this legal document.")),
+    onError: (e: unknown) => {
+      toast.error(staffErrorMessage(e, "Couldn't publish this legal document."));
+      // The version is gone or no longer a draft: close the dialog rather than leave it on that version.
+      const text = errorText(e);
+      if (text && LEGAL_OWN_MESSAGES.has(text)) {
+        setConfirmDoc(null);
+        setAffected(null);
+      }
+    },
     // Reload after a refusal too, so the list shows the versions that are really there.
     onSettled: invalidate,
   });

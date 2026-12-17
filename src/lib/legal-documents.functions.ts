@@ -229,16 +229,20 @@ export const adminPublishLegalDocument = createServerFn({ method: "POST" })
     await assertAdmin(context.supabase as never, context.userId);
     const { data: doc, error: readErr } = await context.supabase
       .from("legal_documents")
-      .select("document_type, version, effective_date, requires_reacceptance, published")
+      .select(
+        "document_type, version, effective_date, requires_reacceptance, published, published_at",
+      )
       .eq("id", data.id)
       .maybeSingle();
     // Stop before the rpc: the audit entry needs the version it published.
     if (readErr) throw errorInsteadOf(readErr, "Couldn't publish this legal document.");
     if (!doc) throw new Error(LEGAL_VERSION_GONE);
-    // Another admin published it first: the rpc would change nothing, so there is no second legal.publish entry. The rpc
-    // does not say whether it changed a row, so only a database change could close the window between this read and it.
-    if (doc.published === true) throw new Error(LEGAL_DRAFT_GONE);
-    const { published: _published, ...version } = doc;
+    // Only a draft is published. Another admin published it first: live now, the rpc would change nothing (no second
+    // legal.publish entry); replaced since, the rpc would make this old version live again and archive the current one,
+    // which nobody chose. The rpc does not say whether it changed a row, so only a database change could close the
+    // window between this read and it.
+    if (doc.published === true || doc.published_at != null) throw new Error(LEGAL_DRAFT_GONE);
+    const { published: _published, published_at: _publishedAt, ...version } = doc;
     const { error } = await context.supabase.rpc("publish_legal_document", { _id: data.id });
     if (error) throw new Error(error.message);
     await auditLegal(context.userId, {
