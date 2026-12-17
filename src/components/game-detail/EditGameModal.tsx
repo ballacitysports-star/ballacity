@@ -9,7 +9,7 @@ import { normalizeGamePolicy, validateGamePolicy, type GamePolicy } from "@/lib/
 import { normalizeRefundPolicy } from "@/lib/refund-policy";
 import { toast } from "sonner";
 import { userErrorMessage } from "@/lib/user-error";
-import { IMAGE_FLAGGED_MESSAGE, imageUploadErrorMessage } from "@/lib/image-upload-errors";
+import { imageUploadErrorMessage } from "@/lib/image-upload-errors";
 import { useEffect, useId, useRef, useState } from "react";
 import { LocationAutocomplete } from "@/components/LocationAutocomplete";
 import {
@@ -42,9 +42,8 @@ import { computeLiveStatus } from "@/lib/live-status";
 import { useAuth } from "@/hooks/use-auth";
 import { createNotification } from "@/lib/notifications";
 import { supabase } from "@/integrations/supabase/client";
-import { buildMediaRef } from "@/lib/media-refs";
 import { isAllowedImageMime, MAX_IMAGE_BYTES } from "@/lib/image-validation";
-import { finalizeImageUpload } from "@/lib/image-uploads.functions";
+import { uploadImageFileToBucket } from "@/lib/image-upload";
 import { useBlockedUsersList } from "@/lib/moderation";
 import { Field, formatEndsAt } from "@/components/game-detail/GameDetailBits";
 import { readUntilAnswered } from "@/lib/read-retry";
@@ -771,22 +770,9 @@ export function EditGameModal({
                   }
                   setCoverUploading(true);
                   try {
-                    const path = `${user.id}/${Date.now()}-${Math.random()
-                      .toString(36)
-                      .slice(2, 8)}.${ext}`;
-                    const { error: upErr } = await supabase.storage
-                      .from("game-covers")
-                      .upload(path, file, { cacheControl: "3600", upsert: false });
-                    if (upErr) throw upErr;
-                    // Server re-validates the stored bytes and safety-scans them.
-                    const check = await finalizeImageUpload({
-                      data: { bucket: "game-covers", path },
-                    });
-                    if (check?.quarantined) {
-                      throw new Error(IMAGE_FLAGGED_MESSAGE);
-                    }
-                    // Persist a reference, not a long-lived signed URL.
-                    setImage(buildMediaRef("game-covers", path));
+                    // G3b: staged privately, then validated, stripped and safety-scanned by the server, which
+                    // publishes the clean copy. A reference (storage://game-covers/...) is kept, not a signed URL.
+                    setImage(await uploadImageFileToBucket("game-covers", user.id, file));
                   } catch (err: unknown) {
                     // Our own refusals (the safety hold, the stored-bytes checks) show as they are (WP 4.0).
                     toast.error(
