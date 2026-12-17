@@ -5,8 +5,9 @@ import { act, renderHook } from "@testing-library/react";
 /**
  * The game page's quick host settings (Close joins / Reopen, Start game, the signup and cancellation cutoffs) used to
  * fire the write and say "Joining closed." / "Game started. Have fun!" / the cutoff sentence at once, whatever the
- * database answered. The success words now wait for the write; a failed write says so instead and asks the store to put
- * the change back (undoOnError; hosted-games-store.undo.test.tsx covers the store's side).
+ * database answered. The success words now wait for the write; a failed write, or one that changed no row (requireRow),
+ * says so instead and asks the store to put the change back (undoOnError; hosted-games-store.undo.test.tsx covers the
+ * store's side).
  */
 const h = vi.hoisted(() => ({
   update: vi.fn(),
@@ -30,7 +31,11 @@ describe("saveHostSetting", () => {
     let finish!: (g: unknown) => void;
     h.update.mockReturnValue(new Promise((r) => (finish = r)));
     const saving = saveHostSetting("g1", { joinsClosed: true }, CLOSE);
-    expect(h.update).toHaveBeenCalledWith("g1", { joinsClosed: true }, { undoOnError: true });
+    expect(h.update).toHaveBeenCalledWith(
+      "g1",
+      { joinsClosed: true },
+      { undoOnError: true, requireRow: true },
+    );
     await Promise.resolve();
     expect(h.toast.success).not.toHaveBeenCalled();
     finish({ id: "g1", joinsClosed: true });
@@ -93,7 +98,11 @@ describe("useHostSettingSave", () => {
       ),
     );
     expect(h.update).toHaveBeenCalledTimes(1);
-    expect(h.update).toHaveBeenCalledWith("g1", { joinsClosed: true }, { undoOnError: true });
+    expect(h.update).toHaveBeenCalledWith(
+      "g1",
+      { joinsClosed: true },
+      { undoOnError: true, requireRow: true },
+    );
     await act(async () => finish(undefined));
     expect(result.current.saving).toBe(false);
     expect(h.toast.error).toHaveBeenCalledWith(CLOSE.failed);

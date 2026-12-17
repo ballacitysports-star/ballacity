@@ -120,6 +120,23 @@ describe("useJoinGuardianNeeds", () => {
     await waitFor(() => expect(result.current.byRequest.get("r-kid")?.guardianApproved).toBe(true));
   });
 
+  it("asks nothing while the game has no requests, and asks once the first one comes", async () => {
+    h.read.mockResolvedValue(answer);
+    const { result, rerender } = renderHook(
+      ({ rows }: { rows: Row[] }) => useJoinGuardianNeeds("g1", rows, true),
+      { wrapper, initialProps: { rows: [] as Row[] } },
+    );
+    // Time for a read to go out: none does.
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(h.read).not.toHaveBeenCalled();
+    expect(result.current.fetching).toBe(false);
+    expect(result.current.failed).toBe(false);
+    rerender({ rows: [requests[0]] });
+    await waitFor(() => expect(h.read).toHaveBeenCalledTimes(1));
+  });
+
   it("asks nothing for a viewer who is not the host", () => {
     const { result } = render(false);
     expect(h.read).not.toHaveBeenCalled();

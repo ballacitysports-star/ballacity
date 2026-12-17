@@ -7,9 +7,9 @@ type SaveWords = { saved: string; failed: string };
 
 /**
  * A host's quick setting on the game page (Close joins / Reopen, Start game, the signup and cancellation cutoffs). The
- * change shows at once; `saved` is said only once the database has it. A failed write says `failed` and puts the
- * change back on the page (updateHostedGame's undoOnError), so the page never shows a setting the game does not have.
- * Resolves true when the change was saved.
+ * change shows at once; `saved` is said only once the database has it. A failed write, one that changed no row
+ * included (updateHostedGame's requireRow), says `failed` and puts the change back on the page (updateHostedGame's
+ * undoOnError), so the page never shows a setting the game does not have. Resolves true when the change was saved.
  */
 export async function saveHostSetting(
   gameId: string,
@@ -17,7 +17,7 @@ export async function saveHostSetting(
   words: SaveWords,
 ): Promise<boolean> {
   // Undefined when this browser does not hold the game: nothing was written.
-  const saved = await updateHostedGame(gameId, patch, { undoOnError: true }).then(
+  const saved = await updateHostedGame(gameId, patch, { undoOnError: true, requireRow: true }).then(
     (game) => game !== undefined,
     () => false,
   );

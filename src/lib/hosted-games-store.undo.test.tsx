@@ -15,7 +15,12 @@ import { act, renderHook, waitFor } from "@testing-library/react";
 type Row = Record<string, unknown>;
 type Answer = { data: unknown; error: unknown };
 type Deferred = { resolve: (a: Answer) => void };
-type Write = { patch: Row; resolve: (a: { error: unknown }) => void };
+/** One update: its patch, the columns it asked back (null when it asked none) and its answer. */
+type Write = {
+  patch: Row;
+  columns: string | null;
+  resolve: (a: { data?: unknown; error: unknown }) => void;
+};
 
 const h = vi.hoisted(() => ({
   listReads: [] as Deferred[],
@@ -43,10 +48,19 @@ vi.mock("@/integrations/supabase/client", () => {
     order: () => pending(h.listReads),
     maybeSingle: () => pending(h.byIdReads),
     update: (patch: Row) => ({
-      eq: () =>
-        new Promise<{ error: unknown }>((resolve) => {
-          h.writes.push({ patch, resolve });
-        }),
+      eq: () => {
+        const write: Write = { patch, columns: null, resolve: () => undefined };
+        const answer = new Promise<{ data?: unknown; error: unknown }>((resolve) => {
+          write.resolve = resolve;
+        });
+        h.writes.push(write);
+        return Object.assign(answer, {
+          select: (columns: string) => {
+            write.columns = columns;
+            return answer;
+          },
+        });
+      },
     }),
   };
   const channel = {
@@ -127,7 +141,7 @@ async function started() {
 function patch(
   store: Awaited<ReturnType<typeof started>>["store"],
   p: Record<string, unknown>,
-  opts?: { undoOnError?: boolean },
+  opts?: { undoOnError?: boolean; requireRow?: boolean },
 ) {
   let outcome: "pending" | "saved" | "failed" = "pending";
   const done = store.updateHostedGame("g1", p as never, opts).then(
@@ -137,9 +151,9 @@ function patch(
   return { done, outcome: () => outcome };
 }
 
-async function answerWrite(i: number, error: unknown) {
+async function answerWrite(i: number, error: unknown, data?: unknown) {
   await act(async () => {
-    h.writes[i]!.resolve({ error });
+    h.writes[i]!.resolve({ data, error });
     await Promise.resolve();
   });
 }
@@ -289,6 +303,51 @@ describe("updateHostedGame without undoOnError", () => {
   });
 });
 
+// RLS leaves a row the caller may not change out of an update with no error: the write answers, but changed nothing.
+describe("updateHostedGame with requireRow", () => {
+  const ROW = { undoOnError: true, requireRow: true };
+
+  it("counts a write that changed no row as failed, and puts the patch back", async () => {
+    const { store, game } = await started();
+    const close = patch(store, { joinsClosed: true }, ROW);
+    await waitFor(() => expect(game().joinsClosed).toBe(true));
+    expect(h.writes[0]!.columns).toBe("id");
+    await answerWrite(0, null, []);
+    await close.done;
+    expect(close.outcome()).toBe("failed");
+    expect(game().joinsClosed).toBe(false);
+    expect(localStorage.getItem("openrun.hostedGames.v1")).toContain('"joinsClosed":false');
+  });
+
+  it("keeps the patch when the write changed the row", async () => {
+    const { store, game } = await started();
+    const close = patch(store, { joinsClosed: true }, ROW);
+    await answerWrite(0, null, [{ id: "g1" }]);
+    await close.done;
+    expect(close.outcome()).toBe("saved");
+    expect(game().joinsClosed).toBe(true);
+  });
+
+  it("still fails on a refused write", async () => {
+    const { store, game } = await started();
+    const close = patch(store, { joinsClosed: true }, ROW);
+    await answerWrite(0, REFUSED, null);
+    await close.done;
+    expect(close.outcome()).toBe("failed");
+    expect(game().joinsClosed).toBe(false);
+  });
+
+  it("leaves other callers' writes as they were: no row asked back, and the answer saves", async () => {
+    const { store, game } = await started();
+    const edit = patch(store, { title: "Run" });
+    await answerWrite(0, null);
+    await edit.done;
+    expect(h.writes[0]!.columns).toBeNull();
+    expect(edit.outcome()).toBe("saved");
+    expect(game().title).toBe("Run");
+  });
+});
+
 describe("the game page's quick settings (useHostSettingSave)", () => {
   const FAILED = "Couldn't save that change. Try again.";
 
@@ -319,5 +378,37 @@ describe("the game page's quick settings (useHostSettingSave)", () => {
     expect(h.toast.error).toHaveBeenCalledTimes(1);
     expect(h.toast.error).toHaveBeenCalledWith(FAILED);
     expect(h.toast.success).not.toHaveBeenCalled();
+  });
+
+  it("says the failure words and puts joins back when Close joins changed no row", async () => {
+    const { game } = await started();
+    const { saveHostSetting } = await import("./host-game-controls");
+    const saving = saveHostSetting(
+      "g1",
+      { joinsClosed: true },
+      { saved: "Joining closed.", failed: FAILED },
+    );
+    await waitFor(() => expect(game().joinsClosed).toBe(true));
+    expect(h.writes[0]!.columns).toBe("id");
+    await answerWrite(0, null, []);
+    await expect(saving).resolves.toBe(false);
+    expect(game().joinsClosed).toBe(false);
+    expect(h.toast.error).toHaveBeenCalledWith(FAILED);
+    expect(h.toast.success).not.toHaveBeenCalled();
+  });
+
+  it("says the success words once Close joins changed the row", async () => {
+    const { game } = await started();
+    const { saveHostSetting } = await import("./host-game-controls");
+    const saving = saveHostSetting(
+      "g1",
+      { joinsClosed: true },
+      { saved: "Joining closed.", failed: FAILED },
+    );
+    await answerWrite(0, null, [{ id: "g1" }]);
+    await expect(saving).resolves.toBe(true);
+    expect(game().joinsClosed).toBe(true);
+    expect(h.toast.success).toHaveBeenCalledWith("Joining closed.");
+    expect(h.toast.error).not.toHaveBeenCalled();
   });
 });

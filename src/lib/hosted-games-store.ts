@@ -1011,12 +1011,13 @@ function undoPatch(
  * Patch a hosted game locally, and mirror the change to the DB. With `undoOnError`, a failed write puts the patched
  * fields back here (undoPatch) before it throws; without it they keep the patch. A caller with `undoOnError` sends one
  * patch of a field at a time (useHostSettingSave): a patch sent while another is out takes that one's unsaved value as
- * what to go back to.
+ * what to go back to. With `requireRow`, a write that changed no row (RLS leaves out a row the caller may not change,
+ * with no error) is a failed write too; without it, such a write resolves as before.
  */
 export async function updateHostedGame(
   id: string,
   patch: Partial<Game>,
-  opts: { undoOnError?: boolean } = {},
+  opts: { undoOnError?: boolean; requireRow?: boolean } = {},
 ): Promise<Game | undefined> {
   loadLocal();
   let before: Game | undefined;
@@ -1121,8 +1122,17 @@ export async function updateHostedGame(
   }
   if (Object.keys(dbPatch).length > 0) {
     try {
-      const { error } = await supabase.from("hosted_games").update(dbPatch).eq("id", id);
-      if (error) throw error;
+      const write = supabase.from("hosted_games").update(dbPatch).eq("id", id);
+      if (opts.requireRow) {
+        const { data, error } = await write.select("id");
+        if (error) throw error;
+        if (!Array.isArray(data) || data.length === 0) {
+          throw new Error("Couldn't save that change.");
+        }
+      } else {
+        const { error } = await write;
+        if (error) throw error;
+      }
     } catch (err) {
       if (opts.undoOnError) undoPatch(id, patch, before, updated, sent);
       throw err;
