@@ -115,6 +115,40 @@ describe("ImagesTab remove", () => {
     expect(h.toast.warning).not.toHaveBeenCalled();
   });
 
+  it("says why when the server knows: no uploader recorded (G3b)", async () => {
+    h.review.mockResolvedValue({
+      ok: true,
+      status: "removed",
+      removedRefs: 0,
+      suspendedOwner: false,
+      uploaderNotFound: true,
+    });
+    renderTab();
+    await removeImage({ suspendOwner: true });
+    await waitFor(() => expect(h.toast.warning).toHaveBeenCalledTimes(1));
+    expect(h.toast.warning).toHaveBeenCalledWith(
+      "No uploader is recorded for this image, so nobody was suspended.",
+    );
+    expect(h.toast.error).not.toHaveBeenCalled();
+  });
+
+  it("says why when the server knows: the suspension failed for a known uploader (G3b)", async () => {
+    h.review.mockResolvedValue({
+      ok: true,
+      status: "removed",
+      removedRefs: 0,
+      suspendedOwner: false,
+      suspendFailed: true,
+    });
+    renderTab();
+    await removeImage({ suspendOwner: true });
+    await waitFor(() => expect(h.toast.error).toHaveBeenCalledTimes(1));
+    expect(h.toast.error).toHaveBeenCalledWith(
+      "The image was removed, but suspending the uploader failed. Suspend them from the Users tab.",
+    );
+    expect(h.toast.warning).not.toHaveBeenCalled();
+  });
+
   it("shows the fallback words, not the server's, when the removal fails", async () => {
     h.review.mockRejectedValue(new Error("Couldn't look up the uploader. Nothing was removed."));
     renderTab();

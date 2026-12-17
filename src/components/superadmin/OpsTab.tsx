@@ -31,6 +31,7 @@ import { PushOptInButton } from "./PushOptInButton";
 import { errorCode, errorText, userErrorMessage } from "@/lib/user-error";
 import { notEnforcedNote } from "@/lib/not-enforced-settings";
 import { broadcastFailedPartwayText } from "@/lib/announcement-broadcast";
+import { IMAGE_DIRECT_UPLOADS_KEY } from "@/lib/image-staging";
 
 /** Staff screen: the readable sentence, with the error code (when there is one) for support. */
 function staffErrorMessage(e: unknown, fallback: string): string {
@@ -59,6 +60,9 @@ const STRUCTURED_KEYS = new Set(Object.keys(STRUCTURED_KEY_TABS));
 
 // Keys whose editor is a card on this tab, so no pointer is needed.
 const EDITED_ON_THIS_TAB = new Set(["landing_listings"]);
+
+// Release steps, not settings: no editor here, and the server refuses them (G3b/F06 direct-upload switch).
+const RELEASE_STEP_KEYS = new Set([IMAGE_DIRECT_UPLOADS_KEY]);
 
 const STRUCTURED_KEYS_PRESENT = (rows: { key: string }[]) =>
   rows.map((r) => r.key).filter((k) => STRUCTURED_KEYS.has(k) && !EDITED_ON_THIS_TAB.has(k));
@@ -160,7 +164,10 @@ export function OpsTab() {
           ) : (
             <>
               {(settings.data.settings ?? [])
-                .filter((s: { key: string }) => !STRUCTURED_KEYS.has(s.key))
+                .filter(
+                  (s: { key: string }) =>
+                    !STRUCTURED_KEYS.has(s.key) && !RELEASE_STEP_KEYS.has(s.key),
+                )
                 .map((s: any) => (
                   <SettingRow
                     // Keyed on the value as well as the key so the row re-seeds
@@ -175,6 +182,17 @@ export function OpsTab() {
                     }
                   />
                 ))}
+
+              {(settings.data.settings ?? []).some((s: { key: string }) =>
+                RELEASE_STEP_KEYS.has(s.key),
+              ) ? (
+                <div className="rounded-lg border border-dashed p-3 text-xs text-muted-foreground">
+                  <span className="font-mono">{IMAGE_DIRECT_UPLOADS_KEY}</span> (direct image
+                  uploads) is a release step, not a setting: closing it is a cutover with its own
+                  approval once the app that stages uploads is published, and re-opening it needs a
+                  reviewed migration. See the G3b design doc (docs/privacy/g3b-image-staging.md).
+                </div>
+              ) : null}
 
               {STRUCTURED_KEYS_PRESENT(settings.data.settings ?? []).map((key) => (
                 <div

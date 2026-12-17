@@ -83,7 +83,7 @@ export const RETENTION_RULES: RetentionRule[] = [
     label: "Uploaded media",
     retention: "Kept while the account is active.",
     contains:
-      "Avatars, covers, game covers, highlight videos, message attachments and payment proof images.",
+      "Avatars, covers, game covers, highlight videos, message attachments, payment proof images, and uploaded pictures still being checked or held for review.",
     onAccountDeletion:
       "Files under the member's storage prefix are removed from every media bucket.",
     reason:
@@ -101,6 +101,7 @@ export const RETENTION_RULES: RetentionRule[] = [
       "org-avatars",
       "org-covers",
       "trainer-avatars",
+      "image-staging",
     ],
   },
   {

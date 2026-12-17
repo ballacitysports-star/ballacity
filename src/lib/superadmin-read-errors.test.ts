@@ -68,7 +68,9 @@ vi.mock("@/lib/server-fn-report.server", () => ({
   reportServerFnError: (failure: unknown, route: string | null) => h.report(failure, route),
 }));
 vi.mock("@/lib/reels-pipeline.server", () => ({ MAX_ATTEMPTS: 3, STUCK_AFTER_MS: 600_000 }));
-vi.mock("@/lib/image-moderation.server", () => ({
+vi.mock("@/lib/image-moderation.server", async (importOriginal) => ({
+  // G3b: the listing names a picture's uploader from its moderation row when Storage records no owner (the real one).
+  uploaderIds: (await importOriginal<typeof import("@/lib/image-moderation.server")>()).uploaderIds,
   imageObjectUrl: async (_admin: unknown, bucket: string, path: string) =>
     `https://images.test/${bucket}/${path}`,
   clearImageReferences: async () => 0,
@@ -755,6 +757,21 @@ describe("superadminImageStats", () => {
     await expect(call(superadminImageStats)).resolves.toEqual({
       pending: 0,
       kept: 0,
+      quarantined: 1,
+      removed: 0,
+    });
+  });
+
+  it("counts held uploads in image-staging, which the list shows, alongside the image buckets", async () => {
+    h.tables.image_moderation = [
+      { bucket: "avatars", status: "kept" },
+      { bucket: "image-staging", status: "quarantined" },
+      { bucket: "image-staging", status: "pending" },
+      { bucket: "highlight-videos", status: "quarantined" },
+    ];
+    await expect(call(superadminImageStats)).resolves.toEqual({
+      pending: 1,
+      kept: 1,
       quarantined: 1,
       removed: 0,
     });

@@ -63,6 +63,13 @@ vi.mock("@/integrations/supabase/client", () => ({
 vi.mock("@/lib/current-user-id", () => ({ getCurrentUserId: async () => "user-1" }));
 vi.mock("@/lib/image-uploads.functions", () => ({
   finalizeImageUpload: async () => ({ ok: true, quarantined: false }),
+  // G3b: uploadDataUrlToBucket stages the picture, then the server publishes it under a path it chooses.
+  promoteImageUpload: async ({ data }: { data: { bucket: string } }) => ({
+    ok: true,
+    quarantined: false,
+    bucket: data.bucket,
+    path: "user-1/published.jpg",
+  }),
 }));
 vi.mock("@/lib/image-variants", () => ({ warmImageVariants: () => {} }));
 vi.mock("@/lib/blocked-images", () => ({ refreshBlockedImages: async () => {} }));
@@ -108,7 +115,6 @@ class FakeXhr {
 vi.stubGlobal("XMLHttpRequest", FakeXhr);
 
 const { uploadDataUrlToBucket } = await import("./image-upload");
-const { uploadTeamCover } = await import("./team-covers");
 const { claimMatchesProof, uploadProofScreenshot } = await import("./payments");
 const { stripImageFile, strippedImageDataUrl } = await import("./image-metadata-file");
 const { cleanStaffAvatars, stripImageDataUrl } = await import("./inline-image-metadata");
@@ -164,20 +170,6 @@ describe("gallery and cropper uploads (uploadDataUrlToBucket)", () => {
 });
 
 describe("direct uploads with no server step", () => {
-  it("team cover: the signed PUT carries the clean bytes and their real type", async () => {
-    const file = new File([(await gpsJpeg()) as BlobPart], "cover.jpg", { type: "image/jpeg" });
-    await uploadTeamCover(file);
-    expect(h.sent).toHaveLength(1);
-    expect(latin1(await bytesOf(h.sent[0]!.body))).not.toContain("GPS");
-    expect(h.sent[0]!.headers["Content-Type"]).toBe("image/jpeg");
-  });
-
-  it("team cover: nothing is sent for a file that cannot be cleaned", async () => {
-    const file = new File([(await brokenJpeg()) as BlobPart], "cover.jpg", { type: "image/jpeg" });
-    await expect(uploadTeamCover(file)).rejects.toThrow(METADATA_IMAGE_REFUSAL);
-    expect(h.sent).toEqual([]);
-  });
-
   it("payment proof: the stored screenshot has no GPS block", async () => {
     const file = new File([(await gpsJpeg()) as BlobPart], "proof.jpg", { type: "image/jpeg" });
     await uploadProofScreenshot(file);

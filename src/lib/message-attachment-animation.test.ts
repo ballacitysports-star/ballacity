@@ -166,7 +166,17 @@ vi.mock("@/integrations/supabase/client.server", () => {
         table === "conversation_participants"
           ? member
           : {
+              // finalizeImageUpload first reads the picture's moderation row (G3b): none here.
+              select: () => ({
+                eq: () => ({
+                  eq: () => ({ maybeSingle: async () => ({ data: null, error: null }) }),
+                }),
+              }),
               upsert: async (row: { status?: string; reason?: string | null }) => {
+                (table === "image_moderation" ? h.moderation : h.checks).push(row);
+                return { error: null };
+              },
+              insert: async (row: { status?: string; reason?: string | null }) => {
                 (table === "image_moderation" ? h.moderation : h.checks).push(row);
                 return { error: null };
               },

@@ -32,6 +32,7 @@ import { isMissingFunctionError } from "@/lib/managed-profile-names";
 import { parseScheduledJobs, type ScheduledJobsResult } from "@/lib/scheduled-jobs";
 import { broadcastFailedPartway } from "@/lib/announcement-broadcast";
 import { errorInsteadOf } from "@/lib/error-report";
+import { IMAGE_DIRECT_UPLOADS_KEY } from "@/lib/image-staging";
 
 export const superadminCheck = createServerFn({ method: "GET" })
   .middleware([requireSupabaseAuth])
@@ -1014,6 +1015,13 @@ export const superadminSetSetting = createServerFn({ method: "POST" })
     // (the database refuses a write that turns it on from anywhere else).
     if (data.key === FUNNEL_MINOR_COUNTS_KEY) {
       throw new Error("FUNNEL_MINOR_COUNTS_LOCKED: change it from the Funnel card.");
+    }
+    // G3b/F06: the direct-upload switch is a release step with its own approval, not a setting. The database refuses a
+    // re-open without a reviewed migration; closing it is a release cutover (docs/privacy/g3b-image-staging.md).
+    if (data.key === IMAGE_DIRECT_UPLOADS_KEY) {
+      throw new Error(
+        "IMAGE_DIRECT_UPLOADS_LOCKED: closing direct uploads is a release step, not a setting.",
+      );
     }
     const admin = await getAdmin();
     const { data: before, error: beforeError } = await admin
