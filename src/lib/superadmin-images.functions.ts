@@ -4,13 +4,46 @@ import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import { assertSuperadmin, getAdmin, writeAudit, throwIfFailed } from "@/lib/superadmin.server";
 import { REVIEW_BUCKET_KEYS } from "@/lib/image-moderation";
 import { errorInsteadOf } from "@/lib/error-report";
-import { IMAGE_STAGING_BUCKET, isLiveClaim } from "@/lib/image-staging";
+import { IMAGE_STAGING_BUCKET, isLiveClaim, isMemberStagingPath } from "@/lib/image-staging";
 import { FEATURE_ERROR_MESSAGES } from "@/lib/user-error";
 
 // Vetted sentences, so the Images tool shows them as they are (userErrorMessage passes only vetted text through).
 const STAGING_BUSY = FEATURE_ERROR_MESSAGES.imageReviewBusy;
 const STAGING_CHANGED = FEATURE_ERROR_MESSAGES.imageReviewChanged;
 const STAGING_GONE = FEATURE_ERROR_MESSAGES.imageReviewGone;
+const STAGING_NOT_UPLOAD = FEATURE_ERROR_MESSAGES.imageReviewNotUpload;
+const STAGING_NOT_DELETED = FEATURE_ERROR_MESSAGES.imageReviewNotDeleted;
+
+type StagingDecision = {
+  bucket: string;
+  path: string;
+  owner_id: string | null;
+  status: string;
+  reason: string | null;
+  reviewed_by: string | null;
+  reviewed_at: string | null;
+  quarantined_at: string | null;
+};
+
+/** Delete the decision row this call inserted, and only that one (another writer's row is left alone). */
+async function dropOwnDecision(admin: Awaited<ReturnType<typeof getAdmin>>, row: StagingDecision) {
+  let q = admin
+    .from("image_moderation")
+    .delete()
+    .eq("bucket", row.bucket)
+    .eq("path", row.path)
+    .eq("status", row.status);
+  q = row.reason == null ? q.is("reason", null) : q.eq("reason", row.reason);
+  q = row.reviewed_by == null ? q.is("reviewed_by", null) : q.eq("reviewed_by", row.reviewed_by);
+  q = row.reviewed_at == null ? q.is("reviewed_at", null) : q.eq("reviewed_at", row.reviewed_at);
+  const { error } = await q;
+  if (error) {
+    console.error(
+      "[superadminReviewImage] could not take back a decision on a gone file",
+      error.message,
+    );
+  }
+}
 
 /**
  * A reviewer's decision on a held original in staging (G3b). The row may belong to a promotion in progress, so it is a
@@ -23,16 +56,7 @@ const STAGING_GONE = FEATURE_ERROR_MESSAGES.imageReviewGone;
 async function writeStagingDecision(
   admin: Awaited<ReturnType<typeof getAdmin>>,
   stillStaged: () => Promise<boolean>,
-  row: {
-    bucket: string;
-    path: string;
-    owner_id: string | null;
-    status: string;
-    reason: string | null;
-    reviewed_by: string | null;
-    reviewed_at: string | null;
-    quarantined_at: string | null;
-  },
+  row: StagingDecision,
 ) {
   const { data: cur, error } = await admin
     .from("image_moderation")
@@ -46,6 +70,20 @@ async function writeStagingDecision(
   if (!cur) {
     const { error: insErr } = await admin.from("image_moderation").insert(row);
     if (insErr) throw new Error(insErr.code === "23505" ? STAGING_CHANGED : insErr.message);
+    // A promotion can claim, publish and finish (file, then row) between the file check above and this insert, which
+    // then lands on a file that is gone. Look again now that the row is ours; if the file is gone (or cannot be looked
+    // up), take back the row just written.
+    let stillThere = false;
+    try {
+      stillThere = await stillStaged();
+    } catch (e) {
+      await dropOwnDecision(admin, row);
+      throw e;
+    }
+    if (!stillThere) {
+      await dropOwnDecision(admin, row);
+      throw new Error(STAGING_GONE);
+    }
     return;
   }
   let q = admin
@@ -100,8 +138,15 @@ export const superadminListImages = createServerFn({ method: "POST" })
     });
     if (error) throw new Error(error.message);
 
-    const list = (rows ?? []) as any[];
-    const total = list.length > 0 ? Number(list[0].total ?? list.length) : 0;
+    const raw = (rows ?? []) as any[];
+    // G3b: a `_scan/` scratch copy in staging (a promotion's clean bytes while they are scanned) is not an upload and
+    // cannot be decided, so it is not listed. The total drops the ones on this page; the RPC's total still counts any
+    // on other pages (it has no path filter), a transient over-count while a large picture is scanned.
+    const list = raw.filter(
+      (r) => r.bucket_id !== IMAGE_STAGING_BUCKET || isMemberStagingPath(r.name),
+    );
+    const rawTotal = raw.length > 0 ? Number(raw[0].total ?? raw.length) : 0;
+    const total = Math.max(0, rawTotal - (raw.length - list.length));
 
     // G3b: a picture the server published has no Storage owner; its moderation row names the uploader.
     const uploaders = await uploaderIds(
@@ -168,6 +213,9 @@ export const superadminReviewImage = createServerFn({ method: "POST" })
     }
     const { bucket, path, action } = data;
     const reason = data.reason?.trim() || null;
+    const isStaging = bucket === IMAGE_STAGING_BUCKET;
+    // G3b: in staging only a member's upload is decided; a `_scan/` scratch copy belongs to a promotion's scan.
+    if (isStaging && !isMemberStagingPath(path)) throw new Error(STAGING_NOT_UPLOAD);
 
     let removedRefs = 0;
     let suspendedOwner = false;
@@ -201,7 +249,7 @@ export const superadminReviewImage = createServerFn({ method: "POST" })
         throw errorInsteadOf(first.error, "Couldn't look up the uploader. Nothing was removed.");
       }
       // G3b: a held upload is decided only once it is known to be still in staging.
-      if (bucket === IMAGE_STAGING_BUCKET) throw new Error("Could not look up the image");
+      if (isStaging) throw new Error("Could not look up the image");
     }
     // The uploader, kept on the moderation row whatever the action. A picture the server published (G3b) has no Storage
     // owner, so the row's owner_id is the fallback; writing null over it would lose the only record of who sent it.
@@ -228,21 +276,22 @@ export const superadminReviewImage = createServerFn({ method: "POST" })
       reviewed_at: action === "reopen" ? null : new Date().toISOString(),
       quarantined_at: action === "quarantine" ? new Date().toISOString() : null,
     };
-    // The decision is recorded before the file is touched, so an upload being processed sees it and stops.
-    if (bucket === IMAGE_STAGING_BUCKET) {
+    // Staging (G3b): the decision is recorded before the file is touched, so an upload being processed sees it and
+    // stops (the compare-and-swap in writeStagingDecision).
+    if (isStaging) {
       await writeStagingDecision(admin, async () => !!(await findObject()), decision);
-    } else {
-      const { error: upErr } = await admin
-        .from("image_moderation")
-        .upsert(decision, { onConflict: "bucket,path" });
-      if (upErr) throw new Error(upErr.message);
     }
 
     if (action === "remove") {
       removedRefs = await clearImageReferences(admin, bucket, path);
 
       const { error: delErr } = await admin.storage.from(bucket).remove([path]);
-      if (delErr) throw new Error(delErr.message);
+      if (delErr) {
+        // Staging: the decision stands (the upload is hidden) and the file is still there; the row is no longer a
+        // claim, so Remove again deletes it. Elsewhere nothing has been recorded yet, as on main.
+        if (isStaging) throw errorInsteadOf(delErr, STAGING_NOT_DELETED);
+        throw new Error(delErr.message);
+      }
 
       if (data.suspendOwner && ownerId) {
         // The image is gone by now, so a failed suspension is reported, not thrown. The returned rows tell a
@@ -261,6 +310,15 @@ export const superadminReviewImage = createServerFn({ method: "POST" })
         // Say so rather than report a suspension that did not happen (the picture is removed either way).
         uploaderNotFound = true;
       }
+    }
+
+    // Destination buckets, as on main: the decision is recorded once the file is gone, so a failed delete leaves the
+    // row as it was and the reviewer can simply retry.
+    if (!isStaging) {
+      const { error: upErr } = await admin
+        .from("image_moderation")
+        .upsert(decision, { onConflict: "bucket,path" });
+      if (upErr) throw new Error(upErr.message);
     }
 
     await writeAudit(admin, context.userId, {

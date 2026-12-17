@@ -10,6 +10,7 @@ import {
   ANIMATED_IMAGE_REFUSAL,
   IMAGE_FLAGGED_MESSAGE,
   METADATA_IMAGE_REFUSAL,
+  PROCESSING_REFUSAL,
   UNREADABLE_IMAGE_REFUSAL,
 } from "@/lib/image-upload-errors";
 import {
@@ -87,8 +88,7 @@ export type PromotionResult = {
 const INLINE_SCAN_LIMIT = 4 * 1024 * 1024;
 
 /** The cleaned copy is not the same picture (type, size, readability or stillness changed): nothing is published. */
-export const PROCESSING_REFUSAL =
-  "This image could not be processed. Please try a different photo.";
+export { PROCESSING_REFUSAL };
 
 /**
  * Claims. Before it reads a staged file, promoteStagedImage inserts an `image_moderation` row for it (pending,

@@ -55,6 +55,8 @@ const db = vi.hoisted(() => ({
   /** Reads of an image_moderation row (maybeSingle), in order with the other calls. */
   rowReads: 0,
   audits: [] as Record<string, unknown>[],
+  /** Storage removals from this bucket fail. */
+  failRemoveIn: null as string | null,
 }));
 
 type Row = Record<string, unknown>;
@@ -98,6 +100,20 @@ const fakeAdmin = {
       db.upserts.push(row);
       return { error: null };
     },
+    delete: () => {
+      const c = chain(table, (match) => {
+        const hit = db.moderation.filter(match);
+        for (const m of hit) db.moderation.splice(db.moderation.indexOf(m), 1);
+        if (hit.length) db.ops.push("delete");
+        return { data: null, error: null };
+      });
+      // Awaited at the end of the filter chain, as supabase-js does.
+      (c as Record<string, unknown>).then = (
+        resolve: (v: unknown) => void,
+        reject: (e: unknown) => void,
+      ) => (c.select as () => Promise<unknown>)().then(resolve, reject);
+      return c;
+    },
     insert: async (row: Row) => {
       if (db.moderation.some((m) => m.bucket === row.bucket && m.path === row.path)) {
         return { error: { code: "23505", message: "duplicate key" } };
@@ -128,6 +144,7 @@ const fakeAdmin = {
     from: (bucket: string) => ({
       remove: async (paths: string[]) => {
         db.ops.push("remove");
+        if (db.failRemoveIn === bucket) return { data: null, error: { message: "storage busy" } };
         db.removed.push(...paths.map((p) => `${bucket}/${p}`));
         return { error: null };
       },
@@ -158,7 +175,8 @@ import { superadminSetSetting } from "./superadmin.functions";
 import { uploaderIds } from "./image-moderation.server";
 import { MEDIA_BUCKETS } from "./account-purge.server";
 import { RETENTION_RULES } from "./retention";
-import { IMAGE_DIRECT_UPLOADS_KEY } from "./image-staging";
+import { IMAGE_DIRECT_UPLOADS_KEY, isMemberStagingPath } from "./image-staging";
+import { FEATURE_ERROR_MESSAGES, userErrorMessage } from "./user-error";
 
 type Run = (arg: { data: unknown; context: unknown }) => Promise<unknown>;
 /** The storage listing as the superadmin RPC returns it: a promoted picture has owner null. */
@@ -183,6 +201,7 @@ beforeEach(() => {
   db.beforeUpdate = null;
   db.rowReads = 0;
   db.audits.length = 0;
+  db.failRemoveIn = null;
 });
 
 describe("uploaderIds", () => {
@@ -426,6 +445,158 @@ describe("a reviewer and an upload being processed (G3b staging)", () => {
     });
     expect(db.moderation[0]).toMatchObject({ path: held, status: "quarantined" });
   });
+
+  /** A listing whose answer depends on how many times it was asked (the first ask is the uploader lookup). */
+  const listingByCall = (answer: (call: number) => boolean) => {
+    let calls = 0;
+    return {
+      userId: ADMIN_USER,
+      supabase: {
+        rpc: vi.fn(async () => {
+          calls += 1;
+          const rows = answer(calls)
+            ? [{ bucket_id: "image-staging", name: held, owner: UPLOADER }]
+            : [];
+          return {
+            data: rows.map((r) => ({ ...r, total: rows.length, status: "pending" })),
+            error: null,
+          };
+        }),
+      },
+    };
+  };
+
+  it("a claim inserted between the reviewer's read and insert makes the insert refuse, and the claim stands", async () => {
+    db.moderation = [];
+    const claim = {
+      bucket: "image-staging",
+      path: held,
+      owner_id: UPLOADER,
+      status: "pending",
+      reason: "Processing upload",
+      updated_at: minutesAgo(0),
+    };
+    // The second ask is the file check after the row read (no row): a promotion claims the file just then.
+    const ctx2 = listingByCall((call) => {
+      if (call === 2 && db.rowReads === 1) db.moderation.push({ ...claim });
+      return true;
+    });
+    await expect(
+      (superadminReviewImage as unknown as Run)({
+        data: { bucket: "image-staging", path: held, action: "remove" },
+        context: ctx2,
+      }),
+    ).rejects.toThrow(FEATURE_ERROR_MESSAGES.imageReviewChanged);
+    expect(db.moderation).toEqual([claim]);
+    expect(db.removed).toEqual([]);
+    expect(db.audits).toEqual([]);
+  });
+
+  it("a decision inserted after the upload was published meanwhile is taken back, and the reviewer is told", async () => {
+    db.moderation = [];
+    // A whole promotion (claim, publish, delete the file and its row) lands between the file check and the insert, so
+    // the third ask (after the insert) finds no file.
+    const ctx3 = listingByCall((call) => call < 3);
+    await expect(
+      (superadminReviewImage as unknown as Run)({
+        data: { bucket: "image-staging", path: held, action: "remove", suspendOwner: true },
+        context: ctx3,
+      }),
+    ).rejects.toThrow(FEATURE_ERROR_MESSAGES.imageReviewGone);
+    expect(db.moderation).toEqual([]);
+    expect(db.ops).toEqual(["write", "delete"]);
+    expect(db.removed).toEqual([]);
+    expect(db.profileUpdates).toEqual([]);
+    expect(db.audits).toEqual([]);
+  });
+
+  it("a staging delete that fails after the decision is recorded is reported in a vetted sentence; Remove again deletes it", async () => {
+    db.moderation = [
+      {
+        bucket: "image-staging",
+        path: held,
+        owner_id: UPLOADER,
+        status: "quarantined",
+        reason: "x",
+      },
+    ];
+    db.failRemoveIn = "image-staging";
+    const err = await (superadminReviewImage as unknown as Run)({
+      data: { bucket: "image-staging", path: held, action: "remove" },
+      context: ctx(),
+    }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toBe(FEATURE_ERROR_MESSAGES.imageReviewNotDeleted);
+    expect(userErrorMessage(err, "That action failed.")).toBe(
+      FEATURE_ERROR_MESSAGES.imageReviewNotDeleted,
+    );
+    // The decision stands (the upload is hidden), the file is still there, and nothing is audited as done.
+    expect(db.moderation[0]).toMatchObject({ status: "removed" });
+    expect(db.removed).toEqual([]);
+    expect(db.audits).toEqual([]);
+
+    db.failRemoveIn = null;
+    await expect(
+      (superadminReviewImage as unknown as Run)({
+        data: { bucket: "image-staging", path: held, action: "remove" },
+        context: ctx(),
+      }),
+    ).resolves.toMatchObject({ ok: true, status: "removed" });
+    expect(db.removed).toEqual([`image-staging/${held}`]);
+    expect(db.audits).toHaveLength(1);
+  });
+});
+
+describe("server-only scratch copies in staging (_scan/) are not uploads", () => {
+  const SCRATCH = "_scan/abc.jpg";
+
+  it("the member path shape: a user id folder and one file name, nothing else", () => {
+    expect(isMemberStagingPath(`${UPLOADER}/held.jpg`)).toBe(true);
+    expect(isMemberStagingPath(`${UPLOADER}/odd name.jpg`)).toBe(true);
+    expect(isMemberStagingPath(SCRATCH)).toBe(false);
+    expect(isMemberStagingPath(`${UPLOADER}/x/held.jpg`)).toBe(false);
+    expect(isMemberStagingPath(`${UPLOADER}/`)).toBe(false);
+    expect(isMemberStagingPath("held.jpg")).toBe(false);
+  });
+
+  it("a scratch copy cannot be decided, whatever the action", async () => {
+    db.moderation = [];
+    const ctx = listing([{ bucket_id: "image-staging", name: SCRATCH, owner: null }]);
+    for (const action of ["remove", "quarantine", "keep", "reopen"]) {
+      await expect(
+        (superadminReviewImage as unknown as Run)({
+          data: { bucket: "image-staging", path: SCRATCH, action },
+          context: ctx,
+        }),
+      ).rejects.toThrow(FEATURE_ERROR_MESSAGES.imageReviewNotUpload);
+    }
+    expect(
+      userErrorMessage(
+        new Error(FEATURE_ERROR_MESSAGES.imageReviewNotUpload),
+        "That action failed.",
+      ),
+    ).toBe(FEATURE_ERROR_MESSAGES.imageReviewNotUpload);
+    expect(db.moderation).toEqual([]);
+    expect(db.ops).toEqual([]);
+    expect(db.audits).toEqual([]);
+  });
+
+  it("the list leaves scratch copies out and does not count them", async () => {
+    const held = `${UPLOADER}/held.jpg`;
+    const r = (await (superadminListImages as unknown as Run)({
+      data: {},
+      context: listing([
+        { bucket_id: "image-staging", name: held, owner: UPLOADER },
+        { bucket_id: "image-staging", name: SCRATCH, owner: null },
+        { bucket_id: "avatars", name: PROMOTED, owner: null },
+      ]),
+    })) as { total: number; images: { bucket: string; path: string }[] };
+    expect(r.images.map((i) => `${i.bucket}/${i.path}`)).toEqual([
+      `image-staging/${held}`,
+      `avatars/${PROMOTED}`,
+    ]);
+    expect(r.total).toBe(2);
+  });
 });
 
 describe("the uploader lookup", () => {
@@ -458,6 +629,45 @@ describe("the uploader lookup", () => {
     expect(r).toMatchObject({ uploaderNotFound: true, suspendedOwner: false });
     expect(r.suspendFailed).toBeFalsy();
     expect(db.profileUpdates).toEqual([]);
+  });
+
+  it("a destination delete that fails leaves the row as it was, so the reviewer can retry", async () => {
+    db.failRemoveIn = "avatars";
+    await expect(
+      (superadminReviewImage as unknown as Run)({
+        data: { bucket: "avatars", path: PROMOTED, action: "remove", suspendOwner: true },
+        context: listing([{ bucket_id: "avatars", name: PROMOTED, owner: null }]),
+      }),
+    ).rejects.toThrow("storage busy");
+    // As on main: nothing is recorded, nobody is suspended, nothing is audited.
+    expect(db.ops).toEqual(["remove"]);
+    expect(db.upserts).toEqual([]);
+    expect(db.profileUpdates).toEqual([]);
+    expect(db.audits).toEqual([]);
+
+    db.failRemoveIn = null;
+    await (superadminReviewImage as unknown as Run)({
+      data: { bucket: "avatars", path: PROMOTED, action: "remove", suspendOwner: true },
+      context: listing([{ bucket_id: "avatars", name: PROMOTED, owner: null }]),
+    });
+    expect(db.ops).toEqual(["remove", "remove", "write"]);
+    expect(db.upserts).toEqual([
+      expect.objectContaining({ bucket: "avatars", path: PROMOTED, status: "removed" }),
+    ]);
+  });
+
+  it("a suspension that matches no profile is reported, not audited as done", async () => {
+    db.profileIds = [];
+    const r = (await (superadminReviewImage as unknown as Run)({
+      data: { bucket: "avatars", path: PROMOTED, action: "remove", suspendOwner: true },
+      context: listing([{ bucket_id: "avatars", name: PROMOTED, owner: null }]),
+    })) as { suspendedOwner: boolean; suspendFailed?: boolean };
+    expect(r).toMatchObject({ suspendedOwner: false, suspendFailed: true });
+    expect(db.audits).toHaveLength(1);
+    expect(db.audits[0]).toMatchObject({
+      action: "image_remove",
+      after: { status: "removed", suspendedOwner: false },
+    });
   });
 
   it("a suspension that fails for a known uploader is reported as a failure, not as 'no uploader'", async () => {

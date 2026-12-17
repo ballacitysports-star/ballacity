@@ -31,6 +31,19 @@ export function isOwnStagingPath(userId: string, path: string): boolean {
 }
 
 /**
+ * A path a member can have written to staging: `{their id}/{file}`, exactly one folder named with a user id (the staging
+ * insert policy, migration 20261211100000). Server-only scratch copies (`_scan/...`) are not, and are never decided.
+ */
+export function isMemberStagingPath(path: string): boolean {
+  const parts = path.split("/");
+  return (
+    parts.length === 2 &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(parts[0]!) &&
+    parts[1]!.length > 0
+  );
+}
+
+/**
  * The reasons on an `image_moderation` row that mark a staged file as being processed by promoteStagedImage (see
  * there). Such a row belongs to that call: a reviewer waits until it ends rather than writing over it.
  */
