@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
 /**
@@ -9,6 +9,9 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
  * `nav({ href })`, which keeps the `?compose=quick` the availability page opens the quick sheet from; without
  * `returnTo` both go to the profile as before. Rendered, not read from source: Done after a successful save, Back
  * (with and without the unsaved-changes confirm), and a failed save that stays put.
+ *
+ * Also what the screen's save writes into the feed's copy, with the real store: its sports and distance, set on the copy
+ * as it is when written, for the signed-in account and only while the browser client holds it.
  */
 const env = vi.hoisted(() => ({
   search: {} as { returnTo?: string },
@@ -17,10 +20,24 @@ const env = vi.hoisted(() => ({
   saveStatus: "saved" as string,
   // Stable across renders, as the real hooks' values are (a new object each render would loop the screen's effects).
   user: { id: "me" },
-  profile: { name: "Sam", username: "sam", avatar: "S", city: "", bio: "", sports: [], links: [] },
-  prefs: { preferredSports: [], maxDistanceMi: 25 },
+  profile: {
+    name: "Sam",
+    username: "sam",
+    avatar: "S",
+    city: "",
+    bio: "",
+    searchRadiusMi: 12,
+    sports: [],
+    links: [],
+  },
   orgs: [],
   profiles: { active: { kind: "player" }, loading: false },
+  /** What the screen last passed to useAutosave: the value and its save (the screen's persist). */
+  autosave: null as null | { value: unknown; save: (value: unknown) => Promise<void> },
+  /** The account the browser client holds, which getSession answers with. */
+  clientUserId: "me" as string | null,
+  /** Runs while the profile row's save is out, before the rest of the screen's save. */
+  duringProfileSave: null as null | (() => void),
 }));
 
 vi.mock("@tanstack/react-router", () => ({
@@ -36,13 +53,23 @@ vi.mock("@/hooks/use-auth", () => ({
   useAuth: () => ({ user: env.user, loading: false }),
   getCurrentUser: async () => env.user,
 }));
-vi.mock("@/lib/user-prefs-store", () => ({
-  useMyProfile: () => env.profile,
-  useFeedPrefs: () => env.prefs,
-  setProfileOverrides: vi.fn(),
-  setFeedPrefs: vi.fn(),
-  DEFAULT_PREFS: { preferredSports: [] },
+// The real store, feed copy included, but for the profile itself.
+vi.mock("@/lib/user-prefs-store", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/user-prefs-store")>();
+  return {
+    ...actual,
+    useMyProfile: () => env.profile,
+    setProfileOverrides: vi.fn(),
+    setFeedPrefsWhileClientHolds: vi.fn(actual.setFeedPrefsWhileClientHolds),
+  };
+});
+vi.mock("@/lib/profile-payload", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/profile-payload")>()),
+  saveProfileRow: vi.fn(async () => {
+    env.duringProfileSave?.();
+  }),
 }));
+vi.mock("@/lib/availability-sync", () => ({ syncAvailabilitiesFromProfile: vi.fn(async () => 0) }));
 vi.mock("@/lib/org-store", () => ({ useMyOrgs: () => env.orgs }));
 vi.mock("@/lib/trainer-orgs.functions", () => ({ listTrainerOrgs: async () => [] }));
 vi.mock("@/lib/account-profiles", () => ({
@@ -51,7 +78,10 @@ vi.mock("@/lib/account-profiles", () => ({
 vi.mock("@/lib/birthday-lock", () => ({ useMyBirthdayLock: () => ({ data: null }) }));
 vi.mock("@/lib/auth-return", () => ({ useAuthSearchHere: () => ({}) }));
 vi.mock("@/hooks/use-autosave", () => ({
-  useAutosave: () => ({ status: env.saveStatus, flush: env.flush }),
+  useAutosave: (options: NonNullable<typeof env.autosave>) => {
+    env.autosave = options;
+    return { status: env.saveStatus, flush: env.flush };
+  },
 }));
 vi.mock("@/components/SaveStatus", () => ({ SaveStatus: () => null }));
 vi.mock("@/components/OrgCard", () => ({ OrgCard: () => null }));
@@ -73,10 +103,28 @@ vi.mock("@/components/profile/ProfileFormPrimitives", () => ({
   Toggle: () => null,
   validateBirthday: () => null,
 }));
-vi.mock("@/integrations/supabase/client", () => ({ supabase: {} }));
+vi.mock("@/integrations/supabase/client", () => ({
+  supabase: {
+    auth: {
+      getSession: async () => ({
+        data: { session: env.clientUserId ? { user: { id: env.clientUserId } } : null },
+        error: null,
+      }),
+    },
+  },
+}));
 
 import { Route } from "@/routes/profile.edit";
 import { AVAILABILITY_POST_RETURN } from "@/lib/profile-return";
+import {
+  DEFAULT_PREFS,
+  getFeedPrefsOwner,
+  getFeedPrefsSnapshot,
+  normalizeFeedPrefs,
+  setFeedPrefsFor,
+  setFeedPrefsWhileClientHolds,
+} from "@/lib/user-prefs-store";
+import { syncAvailabilitiesFromProfile } from "@/lib/availability-sync";
 
 const EditProfile = (Route as unknown as { options: { component: () => ReactNode } }).options
   .component;
@@ -96,6 +144,11 @@ beforeEach(() => {
   env.search = {};
   env.flush.mockResolvedValue(true);
   env.saveStatus = "saved";
+  env.autosave = null;
+  env.clientUserId = "me";
+  env.duringProfileSave = null;
+  // A feed copy never synced for any account.
+  setFeedPrefsFor(null, DEFAULT_PREFS);
 });
 afterEach(() => {
   cleanup();
@@ -157,5 +210,70 @@ describe("profile edit: leaving", () => {
     env.navigate.mockClear();
     fireEvent.click(screen.getByRole("button", { name: "Back to profile" }));
     expect(env.navigate).toHaveBeenCalledWith({ to: "/profile" });
+  });
+});
+
+/** A saved view in the feed's copy. */
+const view = (id: string) => ({
+  id,
+  name: id,
+  filters: { ...DEFAULT_PREFS, sortBy: "soonest" as const },
+  createdAt: "2026-11-01T10:00:00.000Z",
+});
+/** Another account's copy (C's): no sports, paid games only, 40 mi, and C's saved view applied. */
+const C_COPY = normalizeFeedPrefs({
+  ...DEFAULT_PREFS,
+  maxDistanceMi: 40,
+  moneyFilter: "paid",
+  savedViews: [view("c-view")],
+  activeViewId: "c-view",
+});
+/** This account's copy, as its first read of its saved row sets it: Soccer, soonest first, 10 mi, its own view. */
+const MY_COPY = normalizeFeedPrefs({
+  ...DEFAULT_PREFS,
+  preferredSports: ["Soccer"],
+  sortBy: "soonest",
+  maxDistanceMi: 10,
+  savedViews: [view("my-view")],
+});
+
+/** Picks Tennis in the screen's feed sports, then runs the screen's save as its autosave does. */
+async function pickTennisAndSave() {
+  fireEvent.click(screen.getByRole("button", { name: /Tennis/ }));
+  const autosave = env.autosave!;
+  await act(async () => {
+    await autosave.save(autosave.value);
+  });
+}
+
+describe("profile edit: what the save writes into the feed's copy", () => {
+  it("sets the sports picked here and this distance on the copy as it is when written, for the signed-in account", async () => {
+    // When the screen opened, the copy was C's. While the profile row's save is out (as when the save runs as the
+    // screen closes), the feed's first read for this account answers with this account's row.
+    setFeedPrefsFor("C", C_COPY);
+    env.duringProfileSave = () => setFeedPrefsFor("me", MY_COPY);
+    show();
+    await pickTennisAndSave();
+    expect(setFeedPrefsWhileClientHolds).toHaveBeenCalledTimes(1);
+    expect(setFeedPrefsWhileClientHolds).toHaveBeenCalledWith("me", expect.any(Function));
+    expect(getFeedPrefsOwner()).toBe("me");
+    // This account's views and filters stay; none of C's copy comes back.
+    expect(normalizeFeedPrefs(getFeedPrefsSnapshot())).toEqual({
+      ...MY_COPY,
+      preferredSports: ["Tennis"],
+      maxDistanceMi: 12,
+    });
+    expect(JSON.stringify(getFeedPrefsSnapshot())).not.toContain("c-view");
+  });
+
+  it("leaves the copy as it is when the browser client no longer holds the account, and the rest of the save goes on", async () => {
+    setFeedPrefsFor("C", C_COPY);
+    env.clientUserId = "other";
+    show();
+    await pickTennisAndSave();
+    expect(setFeedPrefsWhileClientHolds).toHaveBeenCalledWith("me", expect.any(Function));
+    expect(getFeedPrefsOwner()).toBe("C");
+    expect(normalizeFeedPrefs(getFeedPrefsSnapshot())).toEqual(C_COPY);
+    expect(syncAvailabilitiesFromProfile).toHaveBeenCalledTimes(1);
   });
 });

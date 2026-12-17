@@ -240,14 +240,16 @@ function EditProfile() {
       links: cleanedLinks,
     });
     // Keep the feed's distance filter aligned with the profile preference. This screen does not run the feed's sync.
-    // These sports and this distance go into the feed's copy only while the browser client still holds the account
-    // this save was made for: a save that resumes after a sign-out or an account switch leaves the copy and its owner as
-    // they are, and the rest of the save goes on as before. When the client holds it, the copy is first claimed for
-    // this account: a copy never synced becomes this account's, and one last synced for another account becomes one
-    // whose owner cannot be read. So a no-row first read sent after this adopts these sports and this distance only
-    // when it is this account's and the copy was never synced or already this account's.
-    await setFeedPrefsWhileClientHolds(profileUser.id, () => ({
-      ...prefs,
+    // What is written is the feed's copy as it is at the time of the write, with its sports set to the ones picked here
+    // and its distance set to this one; everything else in it (saved views, active view, other filters) stays as it is
+    // then. That happens only while the browser client still holds the account this save was made for: a save that
+    // resumes after a sign-out or an account switch leaves the copy and its owner as they are, and the rest of the save
+    // goes on as before. When the client holds it, the copy is first claimed for this account: a copy never synced
+    // becomes this account's, and one last synced for another account becomes one whose owner cannot be read. So a
+    // no-row first read sent after this adopts these sports and this distance only when it is this account's and the
+    // copy was never synced or already this account's.
+    await setFeedPrefsWhileClientHolds(profileUser.id, (current) => ({
+      ...current,
       preferredSports,
       maxDistanceMi: searchRadiusMi,
     }));

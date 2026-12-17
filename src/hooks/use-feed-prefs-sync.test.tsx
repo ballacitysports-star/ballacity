@@ -1334,6 +1334,28 @@ function expectNoneOfAsScreen(prefs: Prefs) {
   expect(prefs.maxDistanceMi).not.toBe(3);
 }
 
+/** A copy with two saved views, one of them active, and every filter and section away from the defaults. */
+const FULL_COPY = normalizeFeedPrefs({
+  ...DEFAULT_PREFS,
+  preferredSports: ["Soccer"],
+  maxDistanceMi: 10,
+  distanceUnit: "km",
+  sortBy: "soonest",
+  moneyFilter: "paid",
+  mineFilter: "hosting",
+  sections: { showUrgent: false, showForYou: true },
+  savedViews: [WEEKEND_VIEW, { ...WEEKEND_VIEW, id: "v2", name: "Weeknights" }],
+  activeViewId: "v2",
+});
+/** Account C's copy: Golf, paid games only, and C's saved view applied. */
+const C_COPY = normalizeFeedPrefs({
+  ...DEFAULT_PREFS,
+  preferredSports: ["Golf"],
+  moneyFilter: "paid",
+  savedViews: [{ ...WEEKEND_VIEW, id: "c-view", name: "C only" }],
+  activeViewId: "c-view",
+});
+
 describe("onboarding and profile edit: the copy is claimed and written only while the client holds the save's account", () => {
   it("claims and writes the copy when the client still holds the account, and that account's no-row read keeps it", async () => {
     expect(await saveOutsideFeed("A", A_SCREEN_CHANGE)).toBe(true);
@@ -1409,6 +1431,51 @@ describe("onboarding and profile edit: the copy is claimed and written only whil
     for (const u of upserts) expectNoneOfAsScreen(written(u));
     expectNoneOfAsScreen(local());
     expect(local().preferredSports).toEqual(["Tennis"]);
+  });
+
+  it("keeps the copy's saved views, active view and filters, and changes only what the save sets", async () => {
+    for (const owner of [null, "A"]) {
+      window.localStorage.clear();
+      setFeedPrefsFor(owner, FULL_COPY);
+      expect(await saveOutsideFeed("A", A_SCREEN_CHANGE), String(owner)).toBe(true);
+      expect(local(), String(owner)).toEqual({ ...FULL_COPY, ...A_SCREEN_CHANGE });
+      expect(storedCopy(), String(owner)).toEqual({
+        ...FULL_COPY,
+        ...A_SCREEN_CHANGE,
+        syncedFor: "A",
+      });
+    }
+  });
+
+  it("builds on the copy as it is when written: the account's own views stay, and no earlier copy's view is saved", async () => {
+    // The copy was C's, with C's view applied, when the screen opened; A's feed read A's row before the save wrote.
+    setFeedPrefsFor("C", C_COPY);
+    await mount();
+    await answer(reads[0], A_ROW);
+    expect(await saveOutsideFeed("A", A_SCREEN_CHANGE)).toBe(true);
+    await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
+    expect(upserts.map((u) => u.user_id)).toEqual(["A"]);
+    expect(written(upserts[0]!)).toEqual({ ...A_PREFS, ...A_SCREEN_CHANGE });
+    expect(local()).toEqual({ ...A_PREFS, ...A_SCREEN_CHANGE });
+  });
+
+  it("claims and writes nothing, and does not throw, when the change cannot be worked out from the stored copy", async () => {
+    for (const owner of [null, "C"]) {
+      window.localStorage.clear();
+      // A stored copy whose sports are not a list: onboarding's change, which adds to them, throws on it.
+      setFeedPrefsFor(owner, { ...DEFAULT_PREFS, preferredSports: null } as unknown as Prefs);
+      const stored = storedCopy();
+      let wrote: boolean | undefined;
+      await act(async () => {
+        wrote = await setFeedPrefsWhileClientHolds("A", (current) => ({
+          ...current,
+          preferredSports: Array.from(new Set(["Pickleball", ...current.preferredSports])),
+        }));
+      });
+      expect(wrote, String(owner)).toBe(false);
+      expect(getFeedPrefsOwner(), String(owner)).toBe(owner);
+      expect(storedCopy(), String(owner)).toEqual(stored);
+    }
   });
 });
 

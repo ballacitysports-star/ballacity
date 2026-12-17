@@ -547,10 +547,13 @@ export function claimFeedPrefsCopy(userId: string): void {
 /**
  * The step onboarding and profile edit end a save with, since they change the copy without the feed's sync: when the
  * browser client still holds the account the save was made for (`userId`), claims the copy for it
- * (`claimFeedPrefsCopy`) and sets it to `next(the copy)`. When the client holds another account or none, or the check
- * fails, nothing is claimed or set, so a save that resumes after a sign-out or an account switch leaves the copy and
- * its owner as they are. The check is the last thing awaited: the claim and the write follow it with nothing awaited in
- * between. Returns whether the copy was set (stored, or kept in memory for the page when storage refuses it).
+ * (`claimFeedPrefsCopy`) and sets it to `next(the copy)`, given the copy as it is after the check, so what changed in
+ * the copy while the save was out stays. When the client holds another account or none, or the check fails, nothing is
+ * claimed or set, so a save that resumes after a sign-out or an account switch leaves the copy and its owner as they
+ * are. When `next` throws (a stored copy in a shape it cannot read), nothing is claimed or set either: a failed check
+ * and a throwing `next` both return false rather than throw. The check is the last thing awaited: the new copy is
+ * worked out, then the claim and the write follow with nothing in between. Returns whether the copy was set (stored,
+ * or kept in memory for the page when storage refuses it).
  */
 export async function setFeedPrefsWhileClientHolds(
   userId: string,
@@ -562,8 +565,14 @@ export async function setFeedPrefsWhileClientHolds(
   } catch {
     return false;
   }
+  let value: FeedPrefs;
+  try {
+    value = next(getFeedPrefsSnapshot());
+  } catch {
+    return false;
+  }
   claimFeedPrefsCopy(userId);
-  setFeedPrefs(next(getFeedPrefsSnapshot()));
+  setFeedPrefs(value);
   return true;
 }
 
@@ -579,9 +588,12 @@ export function getFeedPrefsSnapshot(): FeedPrefs {
  * The account this page's feed preferences were last synced for, or null when they never were. It is kept with the copy
  * itself, so it always names the account of the copy this page holds, whatever this browser's storage refused and
  * whatever other tabs stored. A copy stored without the owner field has none unless the earlier key names one, which
- * counts as never synced. A build that does not record the owner (after a rollback) can still keep the field of the
- * copy it changes, so such a copy can still name an earlier account while it holds what another account set under that
- * build. A copy whose recorded owner cannot be read counts as another account's. When an account claims the copy
+ * counts as never synced. After a rollback, a write by the older build keeps the owner field when it spreads the stored
+ * copy, and drops it when it stores normalized preferences (its sync's answer, most feed controls). So a copy can still
+ * name an earlier account while it holds settings another account set under the older build, or have no owner (counted
+ * as never synced) while it holds a synced account's settings and saved views. In either case, an account with no row
+ * that the copy then counts as its own, or as never synced, adopts them. A copy whose recorded owner cannot be read
+ * counts as another account's. When an account claims the copy
  * (`claimFeedPrefsCopy`), a copy never synced becomes that account's, and another account's copy becomes one whose
  * owner cannot be read.
  */
