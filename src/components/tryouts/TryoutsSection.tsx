@@ -19,6 +19,10 @@ import {
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Checkbox } from "@/components/ui/checkbox";
+import { ErrorState } from "@/components/ui/error-state";
+import { userErrorMessage } from "@/lib/user-error";
+import { isAuthRefusal } from "@/lib/error-report";
+import { cancelThrown } from "@/lib/tryout-cancel-outcome";
 import {
   listUpcomingTryouts,
   getTryoutRsvpContext,
@@ -68,10 +72,11 @@ export function TryoutsSection({ compact = false }: { compact?: boolean } = {}) 
   const { user } = useAuth();
   const navigate = useNavigate();
   const list = useServerFn(listUpcomingTryouts);
-  const { data = [], isLoading } = useQuery({
+  const upcoming = useQuery({
     queryKey: ["tryouts", "upcoming"],
     queryFn: () => list(),
   });
+  const data = upcoming.data ?? [];
   const [active, setActive] = useState<TryoutListing | null>(null);
   const [posting, setPosting] = useState(false);
   // The landing's compact list shows a few events; "See all" opens the rest in place (there is no tryouts index page).
@@ -129,8 +134,27 @@ export function TryoutsSection({ compact = false }: { compact?: boolean } = {}) 
         </Button>
       </div>
 
-      {isLoading ? (
-        <p className="text-sm text-muted-foreground">Loading events…</p>
+      {mine.failed && data.length > 0 && (
+        // Without an answer the RSVP buttons below cannot say who is already registered.
+        <ErrorState
+          className="mb-4 rounded-2xl px-4 py-4"
+          title="Couldn't load your tryout registrations."
+          description="It's usually temporary — try again in a moment."
+          onRetry={mine.retry}
+        />
+      )}
+      {!upcoming.data ? (
+        // A failed read is not "No upcoming tryouts yet."; a failed refresh keeps the list on screen.
+        upcoming.isError ? (
+          <ErrorState
+            className="rounded-2xl px-4 py-5"
+            title="Couldn't load tryouts and camps."
+            description="It's usually temporary — try again in a moment."
+            onRetry={() => void upcoming.refetch()}
+          />
+        ) : (
+          <p className="text-sm text-muted-foreground">Loading events…</p>
+        )
       ) : data.length === 0 ? (
         <div
           className={
@@ -191,7 +215,7 @@ export function TryoutsSection({ compact = false }: { compact?: boolean } = {}) 
                     </p>
                   )}
                 </div>
-                {mine.has(t.id) ? (
+                {mine.ids.has(t.id) ? (
                   <Button
                     className="mt-4 rounded-full"
                     variant="outline"
@@ -203,7 +227,8 @@ export function TryoutsSection({ compact = false }: { compact?: boolean } = {}) 
                   <Button
                     className="mt-4 rounded-full"
                     variant="secondary"
-                    disabled={left === 0}
+                    // Until the registrations answer, a full event still opens the dialog, where a member can manage theirs.
+                    disabled={left === 0 && !mine.unknown}
                     onClick={() => requireAuth(() => setActive(t))}
                   >
                     {left === 0 ? "Full" : "RSVP"}
@@ -230,16 +255,24 @@ export function TryoutsSection({ compact = false }: { compact?: boolean } = {}) 
   );
 }
 
-/** Ids of the events the signed-in user (or a linked child) is registered for. */
-export function useMyTryoutRegistrations(): Set<string> {
+/**
+ * The events the signed-in user (or a linked child) is registered for: their ids (none until answered), whether a
+ * signed-in user's registrations are still unknown (no answer yet), and whether the read failed with no answer.
+ */
+export function useMyTryoutRegistrations() {
   const { user } = useAuth();
   const fn = useServerFn(listMyTryoutRegistrations);
-  const { data } = useQuery({
+  const q = useQuery({
     queryKey: ["tryouts", "mine", user?.id ?? null],
     queryFn: () => fn(),
     enabled: !!user,
   });
-  return new Set(data ?? []);
+  return {
+    ids: new Set(q.data ?? []),
+    unknown: !!user && !q.data,
+    failed: !!user && !q.data && q.isError,
+    retry: () => void q.refetch(),
+  };
 }
 
 export function RsvpDialog({ tryout, onClose }: { tryout: TryoutListing; onClose: () => void }) {
@@ -249,10 +282,11 @@ export function RsvpDialog({ tryout, onClose }: { tryout: TryoutListing; onClose
   const rsvp = useServerFn(rsvpTryout);
   const cancel = useServerFn(cancelTryoutRsvp);
   const ctxKey = ["tryouts", "ctx", tryout.id];
-  const { data: ctx } = useQuery({
+  const ctxQuery = useQuery({
     queryKey: ctxKey,
     queryFn: () => ctxFn({ data: { postId: tryout.id } }),
   });
+  const ctx = ctxQuery.data;
   const [who, setWho] = useState<string>("me");
   const [agree, setAgree] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -271,29 +305,51 @@ export function RsvpDialog({ tryout, onClose }: { tryout: TryoutListing; onClose
     qc.invalidateQueries({ queryKey: ["tryouts", "mine"] });
   };
 
+  // A call that fails outright says so and frees the buttons; the dialog then reads the registration again. An auth
+  // refusal (signed out, a bad token) comes before anything is written; any other throw may come after the
+  // registration was saved, so it never says "not saved", and the re-read shows what is stored.
   const submit = async () => {
     setBusy(true);
-    const r = await rsvp({
-      data: {
-        postId: tryout.id,
-        onBehalfOf: onBehalf,
-        waiverId: ctx?.waiver?.id ?? null,
-        attested: agree,
-      },
-    });
-    setBusy(false);
-    if (!r.ok) return toast.error(r.error);
-    toast.success("You're registered!");
-    refresh();
+    try {
+      const r = await rsvp({
+        data: {
+          postId: tryout.id,
+          onBehalfOf: onBehalf,
+          waiverId: ctx?.waiver?.id ?? null,
+          attested: agree,
+        },
+      });
+      if (!r.ok) return toast.error(r.error);
+      toast.success("You're registered!");
+      refresh();
+    } catch (e) {
+      toast.error(
+        isAuthRefusal(e)
+          ? userErrorMessage(e, "Couldn't save your registration. Please try again.")
+          : "Couldn't confirm your registration. Please check and try again.",
+      );
+      refresh();
+    } finally {
+      setBusy(false);
+    }
   };
   const doCancel = async () => {
     setBusy(true);
-    const r = await cancel({ data: { postId: tryout.id, onBehalfOf: onBehalf } });
-    setBusy(false);
-    if (!r.ok) return toast.error(r.error);
-    toast.success("Registration cancelled");
-    setConfirmingCancel(false);
-    refresh();
+    try {
+      const r = await cancel({ data: { postId: tryout.id, onBehalfOf: onBehalf } });
+      if (!r.ok) return toast.error(r.error);
+      toast.success("Registration cancelled");
+      setConfirmingCancel(false);
+      refresh();
+    } catch (e) {
+      // As with submit: any throw but an auth refusal may come after the cancellation was saved.
+      toast.error(cancelThrown(e, "Couldn't cancel your signup. Please try again.").words);
+      // The re-read decides what shows. A confirm left open would come back with the next registration.
+      setConfirmingCancel(false);
+      refresh();
+    } finally {
+      setBusy(false);
+    }
   };
 
   return (
@@ -309,7 +365,17 @@ export function RsvpDialog({ tryout, onClose }: { tryout: TryoutListing; onClose
           <p className="whitespace-pre-wrap text-sm text-muted-foreground">{tryout.body}</p>
         )}
         {!ctx ? (
-          <p className="text-sm text-muted-foreground">Loading…</p>
+          // Not "not registered", no waiver or no children: the form comes only from an answer.
+          ctxQuery.isError ? (
+            <ErrorState
+              className="rounded-lg px-4 py-5"
+              title="Couldn't load your registration details."
+              description="It's usually temporary — try again in a moment."
+              onRetry={() => void ctxQuery.refetch()}
+            />
+          ) : (
+            <p className="text-sm text-muted-foreground">Loading…</p>
+          )
         ) : (
           <div className="space-y-4">
             {ctx.children.length > 0 && (

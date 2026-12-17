@@ -7,6 +7,7 @@ import {
   REEL_WORK_COLUMNS,
   STUCK_AFTER_MS,
   processReel,
+  rejectIfOverClipLimits,
   type Reel,
 } from "@/lib/reels-pipeline.server";
 
@@ -52,6 +53,8 @@ export const Route = createFileRoute("/api/public/reels/process")({
 
         const results = [];
         let skipped = 0;
+        // Codes for a check or write that failed this run: the run then answers 500, so it is filed.
+        const failures = new Set<string>();
         for (const r of (reels ?? []) as unknown as Reel[]) {
           // Guardian control + own privacy preference are authoritative for AI
           // analysis. The worker runs with the service role, so it must ask the
@@ -59,9 +62,43 @@ export const Route = createFileRoute("/api/public/reels/process")({
           const { data: allowed, error: gateErr } = await supabaseAdmin.rpc("ai_analysis_allowed", {
             _user: r.user_id,
           });
-          if (gateErr || allowed !== true) {
+          if (gateErr) {
+            // A failed check is not a "no": no AI this run, and the reel waits for a later one.
+            // Each wait uses an attempt, so a check that keeps failing ends at MAX_ATTEMPTS.
+            console.error("[reels/process] the AI permission check failed", gateErr.code);
+            failures.add("ai_gate_check_failed");
             skipped += 1;
-            await supabaseAdmin
+            // The clip-length backstop only checks a reel with 0 attempts, so it runs before waiting uses one.
+            if (await rejectIfOverClipLimits(supabaseAdmin, r)) continue;
+            const lastAttempt = r.attempts + 1 >= MAX_ATTEMPTS;
+            const { error: waitErr } = await supabaseAdmin
+              .from("highlight_reels")
+              .update(
+                lastAttempt
+                  ? {
+                      attempts: r.attempts + 1,
+                      status: "failed",
+                      error_message: "Couldn't load this account's AI settings. Please try again.",
+                      failed_at: new Date().toISOString(),
+                      processing_started_at: null,
+                    }
+                  : {
+                      attempts: r.attempts + 1,
+                      // The next run picks it up once STUCK_AFTER_MS has passed.
+                      processing_started_at: new Date().toISOString(),
+                    },
+              )
+              .eq("id", r.id)
+              .eq("attempts", r.attempts);
+            if (waitErr) {
+              console.error("[reels/process] saving a reel for a later run failed", waitErr.code);
+              failures.add("reel_update_failed");
+            }
+            continue;
+          }
+          if (allowed !== true) {
+            skipped += 1;
+            const { error: offErr } = await supabaseAdmin
               .from("highlight_reels")
               .update({
                 status: "failed",
@@ -69,12 +106,26 @@ export const Route = createFileRoute("/api/public/reels/process")({
                   "AI analysis is turned off for this account (check Settings → AI & Video Privacy, or ask your parent/guardian).",
               })
               .eq("id", r.id);
+            if (offErr) {
+              console.error(
+                "[reels/process] failing a reel with AI turned off failed",
+                offErr.code,
+              );
+              failures.add("reel_update_failed");
+            }
             continue;
           }
           results.push(await processReel(r, supabaseAdmin, apiKey));
         }
 
-        return new Response(JSON.stringify({ processed: results.length, skipped, results }), {
+        const body = { processed: results.length, skipped, results };
+        if (failures.size > 0) {
+          return new Response(JSON.stringify({ error: [...failures].join("; "), ...body }), {
+            status: 500,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify(body), {
           headers: { "Content-Type": "application/json" },
         });
       }),

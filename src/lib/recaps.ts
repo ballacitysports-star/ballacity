@@ -167,6 +167,19 @@ export function isRecapReady(recap: Pick<RecapSummary, "status">) {
   return recap.status === "completed";
 }
 
+/**
+ * Whether a reel's card offers its owner the Hide / Show on profile toggle. A draft and a
+ * family post have none. A reel held by the safety check (status 'blocked') stays off the
+ * profile, so once hidden it is not offered "Show"; hiding is always offered.
+ */
+export function profileToggleOffered(
+  reel: { status: string; hidden_at?: string | null; subject_child_id?: string | null },
+  opts: { draft?: boolean } = {},
+): boolean {
+  if (opts.draft || reel.subject_child_id) return false;
+  return !(reel.status === "blocked" && !!reel.hidden_at);
+}
+
 /** Newest-first, with ready recaps preferred so the Archive always opens the latest playable one. */
 export function pickLatestRecap(recaps: RecapSummary[]): RecapSummary | null {
   if (recaps.length === 0) return null;

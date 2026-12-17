@@ -31,9 +31,8 @@ export const getPublicReel = createServerFn({ method: "GET" })
     if (!data.id) return { found: false };
     try {
       const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-      const { optionalSupabaseUserId, quarantinedMediaPaths, signablePath } =
+      const { optionalSupabaseUserId, quarantinedMediaPaths, signableReelMedia } =
         await import("@/lib/reel-visibility.server");
-      const { ownedMediaPathOrNull } = await import("@/lib/media-path-guard");
       const { loadReelGameAccess, publicReelText } = await import("@/lib/reel-game-privacy");
 
       const { data: audience, error: audErr } = await supabaseAdmin.rpc(
@@ -72,20 +71,12 @@ export const getPublicReel = createServerFn({ method: "GET" })
         },
       });
 
-      const owner = row.user_id as string;
       const quarantined = await quarantinedMediaPaths(supabaseAdmin, [
         row.playback_path,
         row.video_path,
         row.thumbnail_path,
       ]);
-      const primary = signablePath(
-        ownedMediaPathOrNull(owner, row.playback_path ?? row.video_path),
-        quarantined,
-      );
-      const original = row.playback_path
-        ? signablePath(ownedMediaPathOrNull(owner, row.video_path), quarantined)
-        : null;
-      const thumb = signablePath(ownedMediaPathOrNull(owner, row.thumbnail_path), quarantined);
+      const { primary, original, thumb } = signableReelMedia(row, quarantined);
       if (!primary) return { found: false };
 
       const sign = async (p: string | null) =>
