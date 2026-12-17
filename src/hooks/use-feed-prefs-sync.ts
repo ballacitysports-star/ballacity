@@ -190,8 +190,8 @@ async function saveWhileClientHolds(userId: string, prefsJson: string) {
  * one never synced becomes this account's, and one last synced for another account becomes one whose owner cannot be
  * read. So what is set while the read is out, or after a read that never answers, is never adopted by another account
  * with no saved row on this device, neither the next account nor the one whose copy it was. Screens that change the
- * copy without this sync (onboarding, profile edit) claim it for the signed-in account the same way before they write
- * it.
+ * copy without this sync (onboarding, profile edit) claim it the same way before they write it, and do both only while
+ * the browser client still holds the account their save was made for (`setFeedPrefsWhileClientHolds`).
  * The answer is recorded, and a first row is saved, even when this browser's storage refuses the local write: the
  * store keeps the copy, as this account's, in memory for the page, and the stored copy keeps the owner it had.
  * A field changed during the read keeps the value it was given here; the change is not replayed on top of the saved

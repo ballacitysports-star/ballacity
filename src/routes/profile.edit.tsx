@@ -12,8 +12,7 @@ import {
   useMyProfile,
   setProfileOverrides,
   useFeedPrefs,
-  claimFeedPrefsCopy,
-  setFeedPrefs,
+  setFeedPrefsWhileClientHolds,
   DEFAULT_PREFS,
   type ProfileLink,
 } from "@/lib/user-prefs-store";
@@ -240,13 +239,18 @@ function EditProfile() {
       sports,
       links: cleanedLinks,
     });
-    // Keep the feed's distance filter aligned with the profile preference. This screen does not run the feed's sync, so
-    // it claims the copy for this account first: a copy never synced becomes this account's, and one last synced for
-    // another account becomes one whose owner cannot be read. The copy is then this account's, or one whose owner
-    // cannot be read, so no other account with no saved row on this device adopts these sports and this distance. This
-    // account's own no-row first read keeps them only when the copy was never synced or already this account's.
-    claimFeedPrefsCopy(profileUser.id);
-    setFeedPrefs({ ...prefs, preferredSports, maxDistanceMi: searchRadiusMi });
+    // Keep the feed's distance filter aligned with the profile preference. This screen does not run the feed's sync.
+    // These sports and this distance go into the feed's copy only while the browser client still holds the account
+    // this save was made for: a save that resumes after a sign-out or an account switch leaves the copy and its owner as
+    // they are, and the rest of the save goes on as before. When the client holds it, the copy is first claimed for
+    // this account: a copy never synced becomes this account's, and one last synced for another account becomes one
+    // whose owner cannot be read. So a no-row first read sent after this adopts these sports and this distance only
+    // when it is this account's and the copy was never synced or already this account's.
+    await setFeedPrefsWhileClientHolds(profileUser.id, () => ({
+      ...prefs,
+      preferredSports,
+      maxDistanceMi: searchRadiusMi,
+    }));
 
     // Mirror sports / skill level / location onto my open availability posts.
     const { syncAvailabilitiesFromProfile } = await import("@/lib/availability-sync");

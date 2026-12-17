@@ -528,18 +528,43 @@ export function setFeedPrefsFor(userId: string | null, next: FeedPrefs): boolean
 }
 
 /**
- * Claims the copy for the signed-in account before it reads or changes the copy (the feed's sync when the account's
- * first read is sent; onboarding and profile edit before they write it). A copy never synced becomes the account's. A
- * copy last synced for another account is never relabelled as this account's: it becomes a copy whose owner cannot be
- * read, so neither account adopts it on a no-row first read. The account's own copy, and a copy whose owner cannot be
- * read, are left as they are. So what the account sets from then on is never adopted by another account with no saved
- * row on this device, even when the account's first read never answers, and nothing it sets reaches another account's
- * copy.
+ * Claims the copy for an account before it changes the copy. The feed's sync claims it for the signed-in account when
+ * that account's first read is sent; onboarding and profile edit claim it only through `setFeedPrefsWhileClientHolds`,
+ * so only for the account the browser client holds. A copy never synced becomes the account's. A copy last synced for
+ * another account is never relabelled as this account's: it becomes a copy whose owner cannot be read, so neither
+ * account adopts it on a no-row first read sent after the claim. The account's own copy, and a copy whose owner cannot
+ * be read, are left as they are. So what the account sets from then on is adopted by a no-row first read sent later
+ * only when that read is the account's own and the copy was never synced or already the account's, even when the
+ * account's first read never answers. A first read already out when the claim is made keeps the owner taken when it
+ * was sent; the sync drops its answer when the browser client no longer holds that read's account.
  */
 export function claimFeedPrefsCopy(userId: string): void {
   const owner = prefsStore.getOwner();
   if (owner === userId || owner === UNKNOWN_OWNER) return;
   prefsStore.set(prefsStore.get(), owner === null ? userId : UNKNOWN_OWNER);
+}
+
+/**
+ * The step onboarding and profile edit end a save with, since they change the copy without the feed's sync: when the
+ * browser client still holds the account the save was made for (`userId`), claims the copy for it
+ * (`claimFeedPrefsCopy`) and sets it to `next(the copy)`. When the client holds another account or none, or the check
+ * fails, nothing is claimed or set, so a save that resumes after a sign-out or an account switch leaves the copy and
+ * its owner as they are. The check is the last thing awaited: the claim and the write follow it with nothing awaited in
+ * between. Returns whether the copy was set (stored, or kept in memory for the page when storage refuses it).
+ */
+export async function setFeedPrefsWhileClientHolds(
+  userId: string,
+  next: (current: FeedPrefs) => FeedPrefs,
+): Promise<boolean> {
+  try {
+    const { data } = await supabase.auth.getSession();
+    if (data.session?.user?.id !== userId) return false;
+  } catch {
+    return false;
+  }
+  claimFeedPrefsCopy(userId);
+  setFeedPrefs(next(getFeedPrefsSnapshot()));
+  return true;
 }
 
 export function getFeedPrefsSnapshot(): FeedPrefs {
@@ -553,8 +578,10 @@ export function getFeedPrefsSnapshot(): FeedPrefs {
 /**
  * The account this page's feed preferences were last synced for, or null when they never were. It is kept with the copy
  * itself, so it always names the account of the copy this page holds, whatever this browser's storage refused and
- * whatever other tabs stored. A copy stored before the owner was recorded has none, which counts as never synced; a
- * copy whose recorded owner cannot be read counts as another account's. When an account claims the copy
+ * whatever other tabs stored. A copy stored without the owner field has none unless the earlier key names one, which
+ * counts as never synced. A build that does not record the owner (after a rollback) can still keep the field of the
+ * copy it changes, so such a copy can still name an earlier account while it holds what another account set under that
+ * build. A copy whose recorded owner cannot be read counts as another account's. When an account claims the copy
  * (`claimFeedPrefsCopy`), a copy never synced becomes that account's, and another account's copy becomes one whose
  * owner cannot be read.
  */
