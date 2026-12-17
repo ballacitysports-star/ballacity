@@ -13,9 +13,9 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
  * only this spec shows, on the hosted project, that:
  *  - a member can write `image-staging/{own id}/{uuid}.jpg` but cannot read it back;
  *  - the published copy is a new path in the member's folder, served as a JPEG, without the metadata the original had;
- *  - a second promotion of the same staged path is refused ("could not be read") and publishes nothing new. The spec
- *    has no service key, so it cannot see staging: it does not show whether the original was deleted or kept with its
- *    row (the unit tests cover those cases), only that the second call is refused.
+ *  - a second promotion of the same staged path is refused ("could not be read"). The spec has no service key, so it
+ *    cannot see staging: it does not show whether the original was deleted or kept with its row (the unit tests cover
+ *    those cases), only that the second call is refused.
  *
  * Residue: members cannot delete from staging (by design), and the spec has no service key. If a run fails between
  * the staging upload and a successful promotion, the original stays in e2e-player's staging folder, unreadable to
@@ -124,7 +124,7 @@ test.describe("G3b private image staging on real Storage", () => {
       expect(new TextDecoder("latin1").decode(stored)).not.toContain(MARKER);
 
       // A second promotion of the same staged path is refused. Without a service key the spec cannot tell whether the
-      // original was deleted or kept with its row; either way nothing is published a second time.
+      // original was deleted or kept with its row.
       const again = await promote(stagingPath);
       expect(again, JSON.stringify(again)).toMatchObject({
         ok: false,

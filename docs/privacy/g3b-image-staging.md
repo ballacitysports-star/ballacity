@@ -95,7 +95,8 @@ bucket is unused. The exposure window closes only when all three later steps are
    says so instead of recording a decision; a decision inserted for a file that has no row is checked again after the
    insert, and taken back if the file has gone meanwhile. So exactly one side decides each file. If deleting a staged
    file fails after the decision was recorded, the tool says so and Remove can be pressed again. In the destination
-   buckets the decision is recorded after the file is deleted, as on `main`, so a failed delete changes nothing.
+   buckets the decision is recorded after the file is deleted, as on `main`, so a failed delete leaves the moderation
+   row as it was and the reviewer can retry.
    Only a member's own upload (`{user id}/{file}`) is listed or decided in staging: a `_scan/` scratch copy is not.
    A flagged file keeps its row as `quarantined`. A refused or published file has its staged copy deleted and then its
    row deleted too, so uploads do not grow the blocklist every member's app loads (`blocked_image_paths`). Only when

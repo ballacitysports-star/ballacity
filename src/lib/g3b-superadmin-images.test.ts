@@ -568,6 +568,43 @@ describe("a reviewer and an upload being processed (G3b staging)", () => {
     expect(db.audits).toEqual([]);
   });
 
+  it("a decision inserted whose file then cannot be looked up is taken back, and the lookup failure is reported", async () => {
+    db.moderation = [];
+    let calls = 0;
+    const ctx4 = {
+      userId: ADMIN_USER,
+      supabase: {
+        rpc: vi.fn(async () => {
+          calls += 1;
+          // The third ask (after the insert) fails.
+          if (calls >= 3) return { data: null, error: { message: "timeout" } };
+          return {
+            data: [
+              {
+                bucket_id: "image-staging",
+                name: held,
+                owner: UPLOADER,
+                total: 1,
+                status: "pending",
+              },
+            ],
+            error: null,
+          };
+        }),
+      },
+    };
+    await expect(
+      (superadminReviewImage as unknown as Run)({
+        data: { bucket: "image-staging", path: held, action: "remove" },
+        context: ctx4,
+      }),
+    ).rejects.toThrow("Could not look up the image");
+    expect(db.moderation).toEqual([]);
+    expect(db.ops).toEqual(["write", "delete"]);
+    expect(db.removed).toEqual([]);
+    expect(db.audits).toEqual([]);
+  });
+
   it("a staging delete that fails after the decision is recorded is reported in a vetted sentence; Remove again deletes it", async () => {
     db.moderation = [
       {
