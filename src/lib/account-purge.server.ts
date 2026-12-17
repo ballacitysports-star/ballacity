@@ -1,8 +1,9 @@
 import { supabaseAdmin } from "@/integrations/supabase/client.server";
 import { isMissingRelationError, managedChildErrorMessage } from "@/lib/managed-children";
 
-// Every bucket that stores user-uploaded media under a `<user id>/` prefix.
-const MEDIA_BUCKETS = [
+// Every bucket that stores user-uploaded media under a `<user id>/` prefix. image-staging (G3b) holds a member's
+// unprocessed originals: refused and published ones are deleted at once, held and flagged ones stay there for review.
+export const MEDIA_BUCKETS = [
   "avatars",
   "covers",
   "game-covers",
@@ -14,6 +15,7 @@ const MEDIA_BUCKETS = [
   "org-covers",
   "org-avatars",
   "trainer-avatars",
+  "image-staging",
 ];
 
 /**
