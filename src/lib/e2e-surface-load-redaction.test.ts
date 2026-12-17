@@ -180,6 +180,14 @@ describe("requestLabel", () => {
     expect(label("https://a_b.example.com/x")).toBe(REDACTED);
   });
 
+  it("checks that the last label starts with a letter, not the one before it", () => {
+    // The rule that keeps an IP address out: only the last label must start with a letter.
+    expect(label("https://lhr25s34-in-f14.1e100.net/x")).toBe("1e100.net");
+    expect(label("https://cdn.example.1com/x")).toBe(REDACTED);
+    // 1password passes the letter rule but holds the word "password", so safeSegment refuses it.
+    expect(label("https://cdn.1password.com/x")).toBe(REDACTED);
+  });
+
   it("never prints a random token in a third-party host, as a subdomain or as either label", () => {
     const bytes = seededBytes(20261218);
     const tokens = () => [
@@ -356,7 +364,8 @@ describe("token shapes", () => {
     expect(readsLikeName(`get${REF[1]!.toUpperCase()}${REF.slice(2)}`)).toBe(true);
   });
 
-  it("redacts random base64url and hex tokens of 18 bytes or more, broken up by - and _ or not", () => {
+  it("redacts a seeded sample of tokens of 18 bytes or more, broken up by - and _ or not", () => {
+    // A fixed sample: random tokens of these sizes still print at the rates readsLikeName gives.
     const bytes = seededBytes(20261217);
     for (let i = 0; i < 2_000; i++) {
       for (const token of [
@@ -520,6 +529,57 @@ describe("backend hosts", () => {
     expect(requestLabel("http://127.0.0.1/x", "fetch", local)).toBe(`backend ${REDACTED}`);
   });
 
+  it("a backend configured with a trailing dot is matched without it", () => {
+    vi.stubEnv("VITE_SUPABASE_URL", "");
+    vi.stubEnv("SUPABASE_URL", "https://api.backend-host.example.:8443");
+    // Its host, with or without the dot and in any case, in text, in a segment or in a path.
+    for (const host of [
+      "api.backend-host.example",
+      "api.backend-host.example.",
+      "API.Backend-Host.Example.",
+    ]) {
+      expect(cleanText(`down: ${host}:8443/rest`), host).toBe(`down: ${REDACTED}`);
+      expect(cleanText(`could not reach ${host}`), host).toBe(`could not reach ${REDACTED}`);
+      expect(safeSegment(host), host).toBe(REDACTED);
+      expect(safePath(`/x/${host}/y`), host).toBe(`/x/${REDACTED}/y`);
+    }
+    // A request to its host, with or without the dot, on any port: a backend request when the
+    // origins name the backend, and (…) when only the environment does. A third-party host whose
+    // last two labels are a domain above it is not printed either.
+    const urls: [string, string][] = [
+      ["https://api.backend-host.example:8443/rest/v1/games", "fetch"],
+      ["https://api.backend-host.example.:8443/x", "fetch"],
+      ["https://api.backend-host.example/x", "fetch"],
+      ["https://API.BACKEND-HOST.EXAMPLE.:9000/x", "fetch"],
+      ["http://api.backend-host.example:80/x", "fetch"],
+      ["wss://api.backend-host.example.:9443/socket", "websocket"],
+    ];
+    const above = [
+      "https://cdn.backend-host.example/x",
+      "https://www.backend-host.example.:8443/x",
+    ];
+    for (const backend of [
+      "https://api.backend-host.example.:8443",
+      "https://api.backend-host.example:8443",
+      null,
+    ]) {
+      const origins = { app: APP, backend };
+      for (const [url, type] of urls) {
+        const info = describeRequest(url, type, origins);
+        expect(info.label, `${url} ${backend}`).not.toMatch(/backend-host|api\.|example/i);
+        if (backend === null) expect(info.label, url).toBe(REDACTED);
+        else expect(info.where, `${url} ${backend}`).toBe("backend");
+      }
+      for (const url of above) expect(requestLabel(url, "fetch", origins), url).toBe(REDACTED);
+    }
+    expect(
+      requestLabel("https://api.backend-host.example.:9000/rest/v1/games", "fetch", {
+        app: APP,
+        backend: "https://api.backend-host.example.:8443",
+      }),
+    ).toBe("rest games");
+  });
+
   it("with no backend configured, a plain text is kept", () => {
     vi.stubEnv("VITE_SUPABASE_URL", "");
     vi.stubEnv("SUPABASE_URL", "");
@@ -598,6 +658,14 @@ describe("feedFilterFacts", () => {
         "sports Soccer+123456 other+1 other",
     );
     expect(counted).not.toMatch(/Jordan|Friday|1234567/);
+    // Nothing may follow the count either.
+    const followed = formatSurfaceState({
+      facts: { "mine filter": `12 other ${title}`, sports: ["Soccer", `12 other ${title}`] },
+    });
+    expect(followed).toBe(
+      "showing no loader; headings []; facts: mine filter other, sports Soccer+1 other",
+    );
+    expect(followed).not.toMatch(/Jordan|Friday|12 other/);
   });
 
   it("its lists are the app's own", () => {

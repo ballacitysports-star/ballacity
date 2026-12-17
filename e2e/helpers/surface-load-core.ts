@@ -103,17 +103,18 @@ const HUMP = /(?<=[a-z])(?=[A-Z])/;
  * between the humps is under 20 letters, so `getMyOrganizationMembership` reads like a name and a
  * 20-letter lowercase run with a capitalized word before or after it does not.
  *
- * Not every token is caught. In two runs of 200,000 random tokens of each size, these read like a
- * name and print: as base64url, 167 and 206 of 12 bytes (16 characters), 8 and 13 of 18 bytes,
- * and none of 24 bytes (the size of the app's family invites) or 32 bytes; as hex, 0 and 2 of
- * 8 bytes and none of 16 or 32 bytes; as lowercase letters only, almost all runs of 16 to 19 and
- * none of 20 or more. A run under 16 characters is not checked at all.
+ * Not every token is caught. In two runs of 1,000,000 random tokens of each size, these read like
+ * a name and print: as base64url, 895 and 890 of 12 bytes (16 characters, about 1 in 1,100),
+ * 68 and 71 of 16 bytes, 46 and 36 of 18 bytes, and 1 and 1 of 24 bytes (the size of the app's
+ * family invites), with 9 more in 5,000,000 (about 1 in 640,000 in all); none of 32 bytes did in
+ * those samples. As hex, 4 and 4 of 8 bytes printed, and none of 16 or 32 bytes in those samples.
+ * As lowercase letters only, every run of 16 to 19 reads like a name, and none of 20 or more does
+ * (the 20-letter rule). A run under 16 characters is not checked at all.
  *
  * A host name is not checked this way: URL parsing lowercases it, so the capitals check has
  * nothing to work with. A third-party host prints only as its last two labels, each of at most
- * 15 characters (describeRequest). In two runs of 20,000 tokens of each of these kinds and sizes,
- * none printed as a subdomain, and none of 16 characters or more printed as either of the last two
- * labels. A shorter label is not checked, as above.
+ * 15 characters (describeRequest), so a token as a subdomain, or of 16 characters or more as
+ * either of the last two labels, is never printed. A shorter label is not checked, as above.
  */
 export function readsLikeName(run: string): boolean {
   return (
@@ -140,14 +141,19 @@ export function configuredBackend(): string | null {
   return env?.VITE_SUPABASE_URL || env?.SUPABASE_URL || null;
 }
 
-/** The configured backend's host name, lowercase, or null. */
-function backendHostname(): string | null {
+/** A URL's host name without its port, lowercase and without a trailing dot, or null. */
+function hostnameOf(origin: string | null | undefined): string | null {
+  if (!origin) return null;
   try {
-    const url = configuredBackend();
-    return url ? new URL(url).hostname.toLowerCase() || null : null;
+    return new URL(origin).hostname.toLowerCase().replace(/\.$/, "") || null;
   } catch {
     return null;
   }
+}
+
+/** The configured backend's host name, lowercase and without a trailing dot, or null. */
+function backendHostname(): string | null {
+  return hostnameOf(configuredBackend());
 }
 
 /** `text` with the configured backend's host, and whatever is attached to it, replaced. */
@@ -231,16 +237,6 @@ function hostOf(origin: string | null | undefined): string | null {
   if (!origin) return null;
   try {
     return new URL(origin).host.toLowerCase();
-  } catch {
-    return null;
-  }
-}
-
-/** A URL's host name without its port, lowercase and without a trailing dot, or null. */
-function hostnameOf(origin: string | null | undefined): string | null {
-  if (!origin) return null;
-  try {
-    return new URL(origin).hostname.toLowerCase().replace(/\.$/, "") || null;
   } catch {
     return null;
   }

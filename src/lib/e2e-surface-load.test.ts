@@ -828,12 +828,25 @@ describe("the specs that use it", () => {
     // openSurface: the navigation's catch (a timeout is a miss) and the one that logs the failure.
     const open = catches(fn(load, "export async function openSurface("));
     expect(open).toHaveLength(2);
-    expect(open[0]).toContain('return "timed-out";');
     expect(open[1]).toContain("failed: true,");
+    // Only a navigation timeout returns early; any other error is thrown.
+    const lines = (block: string) => block.split("\n").map((line) => line.trim());
+    expect(lines(open[0]!)).toContain('if (e instanceof errors.TimeoutError) return "timed-out";');
+    expect(open[0]!.match(/\breturn\b/g), open[0]).toHaveLength(1);
+    for (const block of [cta[0]!, open[1]!]) expect(block, block).not.toMatch(/\breturn\b/);
     for (const block of [...cta, ...open]) {
       expect(block.slice(0, -1).trimEnd().split("\n").pop()!.trim(), block).toBe("throw e;");
       expect(throws(block), block).toEqual(["throw e;"]);
+      // `e` is still the error caught: never assigned, plainly or compound (`e = …`, `e ??= …`).
+      expect(block, block).not.toMatch(/\be\s*=(?!=)/);
+      expect(block, block).not.toMatch(/\be\s*(?:\*\*|<<|>>>?|&&|\|\||\?\?|[-+*/%&|^])=/);
+      // Playwright's own text stays in the error: added to (`e.message +=`), never replaced.
+      expect(block, block).not.toMatch(/\be\.(?:message|stack|name)\s*=(?!=)/);
+      expect(block, block).not.toMatch(/Object\.(?:assign|setPrototypeOf|defineProperty)\(\s*e\b/);
     }
+    // No `.catch(` inside these helpers swallows an error before their own catch sees it.
+    expect(fn(join, "export async function expectCtaVisible(")).not.toMatch(/\.catch\(/);
+    expect(fn(load, "export async function openSurface(")).not.toMatch(/\.catch\(/);
     // boundedReady: a ready check's error that does not mean "not ready yet" is thrown as it is.
     expect(throws(fn(load, "async function boundedReady("))).toEqual(["throw out.error;"]);
   });
