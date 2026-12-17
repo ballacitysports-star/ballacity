@@ -1793,6 +1793,8 @@ function formatWindow(w: FrameWindow): string {
   const participants = Array.isArray(w.participants) ? w.participants : [];
   const ofType = (type: ParticipantType) => participants.filter((p) => p.type === type).length;
   const noGameId = participants.filter((p) => p.game === "unknown").length;
+  // A change of any other type is kept too, so the line shows it rather than leave it uncounted.
+  const otherType = participants.length - ofType("INSERT") - ofType("DELETE") - ofType("UPDATE");
   // Dropped events, each list apart: "N of the events for the game or with no game id not kept" (its
   // UPDATEs and the participant changes that are or may be for it), "N channel events not kept",
   // each with " since the tab opened" when the tab can no longer tell which came in this window.
@@ -1812,6 +1814,7 @@ function formatWindow(w: FrameWindow): string {
     `own participants channel changes for the game or with no game id INSERT ` +
       `${count(ofType("INSERT"))}, DELETE ${count(ofType("DELETE"))}, UPDATE ` +
       `${count(ofType("UPDATE"))}` +
+      (otherType ? `, other ${count(otherType)}` : "") +
       (noGameId ? `, ${count(noGameId)} with no game id` : "") +
       (participants.length ? ` (first at ${offset(participants[0]!.atMs)})` : ""),
     `phx_close ${count(w.closes.all)} (hosted_games ${count(w.closes.hosted)})`,

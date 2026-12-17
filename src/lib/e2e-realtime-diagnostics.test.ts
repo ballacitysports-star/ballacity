@@ -878,6 +878,14 @@ describe("frames", () => {
       otherGameParticipants: 0,
       otherParticipants: MAX_FRAME_EVENTS * 2,
     });
+    // A change on a channel that is not watched is counted there first, whatever game it names.
+    const elsewhere = new FrameLog(GAME, () => t);
+    elsewhere.received(
+      frame(roster, "postgres_changes", {
+        data: { table: "game_participants", type: "INSERT", record: { game_id: "g2" } },
+      }),
+    );
+    expect(elsewhere.totalsNow()).toMatchObject({ otherParticipants: 1, otherGameParticipants: 0 });
   });
 
   it("keeps an own-channel participant change for the game or with no game id; one for another game is counted only, never the change reaching A", () => {
@@ -1000,6 +1008,11 @@ describe("frames", () => {
       "own participants channel changes for the game or with no game id INSERT 0, DELETE 1, UPDATE 0, 1 with no game id (first at +2600 ms);",
     );
     expectClean(keyText);
+    // A change of another type is kept and shown on its own, never hidden behind the three types.
+    const oddType = failed("leave", log([2_600, own("TRUNCATE", { old_record: { id: UUID } })]));
+    expect(formatStepReport(oddType)).toContain(
+      "own participants channel changes for the game or with no game id INSERT 0, DELETE 0, UPDATE 0, other 1, 1 with no game id (first at +2600 ms);",
+    );
     // Only for a leave: in a join, a DELETE (of some row of A's) is not the change.
     const joinKeyOnly = failed("join", log([2_600, own("DELETE", { old_record: { id: UUID } })]));
     expect(classify(joinKeyOnly).verdict).toBe("no-frame");
