@@ -84,6 +84,45 @@ SELECT t.eq(t.count($q$SELECT 1 FROM storage.objects WHERE bucket_id = 'highligh
   'a quarantined clip drops out of its owner''s view, leaving the rest');
 SELECT t.reset();
 
+-- Every media file of a held reel is covered by its quarantine. The policy
+-- matches each path exactly, so the app writes a row per file (reelMediaFiles).
+INSERT INTO storage.objects (bucket_id, name, owner)
+VALUES ('highlight-videos', t.id('alice') || '/held.mp4.h264.mp4', t.id('alice')),
+       ('highlight-videos', t.id('alice') || '/held.mp4.frame1.jpg', t.id('alice')),
+       ('highlight-videos', t.id('alice') || '/held.mp4.audio.wav', t.id('alice'));
+SELECT t.as_user(t.id('alice'));
+SELECT t.eq(t.count(format($q$SELECT 1 FROM storage.objects WHERE bucket_id = 'highlight-videos' AND name LIKE %L$q$,
+  t.id('alice') || '/held.mp4.%')), 3,
+  'control (current policy): a file with no quarantine row of its own is not covered by the video''s row');
+SAVEPOINT derived_delete;
+SELECT t.eq(t.changed(format($q$DELETE FROM storage.objects WHERE bucket_id = 'highlight-videos' AND name = %L$q$,
+  t.id('alice') || '/held.mp4.frame1.jpg')), 1,
+  'control (current policy): nor kept from its owner''s delete');
+ROLLBACK TO SAVEPOINT derived_delete;
+SELECT t.reset();
+
+INSERT INTO public.image_moderation (bucket, path, owner_id, status)
+VALUES ('highlight-videos', t.id('alice') || '/held.mp4.h264.mp4', t.id('alice'), 'quarantined'),
+       ('highlight-videos', t.id('alice') || '/held.mp4.frame1.jpg', t.id('alice'), 'quarantined'),
+       ('highlight-videos', t.id('alice') || '/held.mp4.audio.wav', t.id('alice'), 'quarantined');
+SELECT t.as_user(t.id('alice'));
+SELECT t.eq(t.count($q$SELECT 1 FROM storage.objects WHERE bucket_id = 'highlight-videos'$q$), 1,
+  'with a row for every file of the held reel, its owner sees only the clean clip');
+SELECT t.eq(t.count(format($q$SELECT 1 FROM storage.objects WHERE bucket_id = 'highlight-videos' AND name = %L$q$,
+  t.id('alice') || '/clip.mp4')), 1, 'which is the clean clip');
+SELECT t.eq(t.changed(format($q$DELETE FROM storage.objects WHERE bucket_id = 'highlight-videos' AND name = %L$q$,
+  t.id('alice') || '/held.mp4.frame1.jpg')), 0,
+  'and cannot delete a covered file');
+SELECT t.as_user(t.id('bob'));
+SELECT t.eq(t.count($q$SELECT 1 FROM storage.objects WHERE bucket_id = 'highlight-videos'$q$), 0,
+  'another member sees none of the held reel''s files');
+SELECT t.as_anon();
+SELECT t.eq(t.count($q$SELECT 1 FROM storage.objects WHERE bucket_id = 'highlight-videos'$q$), 0,
+  'nor does a visitor');
+SELECT t.reset();
+SELECT t.eq(t.count(format($q$SELECT 1 FROM storage.objects WHERE bucket_id = 'highlight-videos' AND name LIKE %L$q$,
+  t.id('alice') || '/held.mp4%')), 4, 'every file of the held reel is kept');
+
 -- ---- profile pictures and entity images ---------------------------------------------
 SELECT t.team('squad', 'alice');
 SELECT t.as_user(t.id('alice'));

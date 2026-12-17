@@ -24,6 +24,9 @@ import {
 } from "@/lib/ai/upload-limits";
 import { AiError } from "@/lib/ai/errors";
 import { loadClipLimits } from "@/lib/ai/upload-limits.server";
+import type { ChildSafetyFlag } from "@/lib/ai/moderation.server";
+import { errorInsteadOf } from "@/lib/error-report";
+import { REEL_MEDIA_COLUMNS, type ReelMedia } from "@/lib/reel-media-paths";
 
 export const MAX_ATTEMPTS = 3;
 export const STUCK_AFTER_MS = 10 * 60 * 1000;
@@ -496,7 +499,9 @@ const STEP_RUNNERS: Record<
           : "",
         // Measured body-tracking numbers, only for adults and 16-17, never for a family
         // post. Absent for everyone until a client records them, which changes nothing.
-        poseAllowedForCohort(cohort) ? poseGrounding(normalizePoseMetrics(reel.media_meta?.pose)) : "",
+        poseAllowedForCohort(cohort)
+          ? poseGrounding(normalizePoseMetrics(reel.media_meta?.pose))
+          : "",
         `Frames in order: ${stamps}.`,
         "Grade this athlete's performance on the clip.",
       ]
@@ -718,19 +723,24 @@ function snapshot(
  * Screens the reel's AI copy and sampled frames before it may become visible.
  * Blocked copy is dropped, borderline copy and any unsafe or unverifiable
  * footage keep the reel owner-only (`hidden_at`), and suspected child sexual
- * abuse material quarantines the reel outright. Fails closed throughout; the
- * original upload is never deleted.
+ * abuse material quarantines the reel outright (`flagged`, what the screen found;
+ * `blocked` says whether the reel row was saved as blocked). Fails closed
+ * throughout; the original upload is never deleted.
  */
 async function screenReelOutput(
   reel: Reel,
   progress: Record<string, any>,
   ctx: StepCtx,
-): Promise<{ quarantined: boolean; hiddenAt: string | null; note: string | null }> {
+): Promise<{
+  flagged: ChildSafetyFlag | null;
+  blocked: boolean;
+  hiddenAt: string | null;
+  note: string | null;
+}> {
   const { supabaseAdmin, session } = ctx;
   const jobId = session?.jobId ?? null;
-  const { moderateAiFields, checkReelFrameSafety, quarantineForChildSafety } = await import(
-    "@/lib/ai/moderation.server"
-  );
+  const { moderateAiFields, checkReelFrameSafety, quarantineForChildSafety } =
+    await import("@/lib/ai/moderation.server");
 
   const hashtags: string[] = Array.isArray(progress.ai_hashtags) ? progress.ai_hashtags : [];
   const coaching = progress.coaching ?? null;
@@ -745,9 +755,11 @@ async function screenReelOutput(
       ai_caption: String(progress.ai_caption ?? ""),
       ai_hashtags: hashtags.join(" "),
       ai_coaching: coaching
-        ? [...(coaching.strengths ?? []), ...(coaching.notes ?? []), ...(coaching.drills ?? [])].join(
-            " ",
-          )
+        ? [
+            ...(coaching.strengths ?? []),
+            ...(coaching.notes ?? []),
+            ...(coaching.drills ?? []),
+          ].join(" ")
         : "",
       ai_advanced_analytics: analyticsText(progress.advanced_analytics),
     },
@@ -774,14 +786,25 @@ async function screenReelOutput(
   });
 
   if (safety.csam) {
-    await quarantineForChildSafety(supabaseAdmin, {
+    const flagged = { categories: safety.categories, source: "reel_pipeline_frame_scan" };
+    const held = await quarantineForChildSafety(supabaseAdmin, {
       userId: reel.user_id,
       reelId: reel.id,
       path: reel.video_path,
-      categories: safety.categories,
-      source: "reel_pipeline_frame_scan",
+      // Every media file of the reel is covered; the block write's row adds the rest.
+      media: {
+        video_path: reel.video_path,
+        audio_path: reel.audio_path,
+        frame_paths: reel.frame_paths,
+      },
+      ...flagged,
     });
-    return { quarantined: true, hiddenAt: new Date().toISOString(), note: null };
+    return {
+      flagged,
+      blocked: held.blocked,
+      hiddenAt: new Date().toISOString(),
+      note: null,
+    };
   }
 
   const holdBack =
@@ -792,12 +815,61 @@ async function screenReelOutput(
     moderated.unavailable;
 
   return {
-    quarantined: false,
+    flagged: null,
+    blocked: false,
     hiddenAt: holdBack ? new Date().toISOString() : null,
     note: holdBack
       ? "Your reel is saved and visible to you only while our safety check finishes reviewing it."
       : null,
   };
+}
+
+/** Raised in a run for a reel held for child safety: it ends blocked, never retried or completed. */
+class ChildSafetyHold extends Error {
+  /** What this run's screen found, when this run flagged the reel. */
+  readonly flagged: ChildSafetyFlag | null;
+  constructor(flagged: ChildSafetyFlag | null = null) {
+    super();
+    this.flagged = flagged;
+  }
+}
+
+/**
+ * Saves a held reel as blocked and hidden, the write quarantineForChildSafety makes.
+ * Throws when that doesn't save, so the run fails instead of queueing the reel again.
+ * Every media file of the reel also gets its missing quarantine row
+ * (quarantineHeldReelMedia), whether or not the block saved; one that doesn't save
+ * is logged, never reported as saved.
+ */
+async function keepBlocked(
+  supabaseAdmin: StepCtx["supabaseAdmin"],
+  reel: Reel,
+  flagged: ChildSafetyFlag | null,
+) {
+  const { data, error } = await supabaseAdmin
+    .from("highlight_reels")
+    .update({ hidden_at: new Date().toISOString(), status: "blocked" })
+    .eq("id", reel.id)
+    .select(REEL_MEDIA_COLUMNS);
+  const blocked = !error && Array.isArray(data) && data.length > 0;
+
+  const { quarantineHeldReelMedia } = await import("@/lib/ai/moderation.server");
+  const quarantined = await quarantineHeldReelMedia(supabaseAdmin, reel, {
+    media: blocked ? (data[0] as ReelMedia) : null,
+    flagged,
+  });
+  if (!quarantined) {
+    console.error("[child-safety] quarantine writes failed", {
+      reelId: reel.id,
+      blocked,
+      quarantined,
+    });
+  }
+
+  if (!blocked) {
+    throw errorInsteadOf(error ?? "no reel row matched", "Couldn't save the reel's safety hold.");
+  }
+  return { id: reel.id, status: "blocked" };
 }
 
 /**
@@ -879,12 +951,15 @@ export async function processReel(
     if (!(await claimReel(supabaseAdmin, reel))) return { id: reel.id, status: "skipped" };
   }
 
-
   // The plan's processing-time limit, per run. A run that passes it fails like
   // any other error, so the next attempt resumes from the step it reached.
   const deadline = Date.now() + (await runBudgetSeconds(supabaseAdmin, reel, session)) * 1000;
 
   try {
+    // A reel the child-safety screen flagged is never run through AI again.
+    const { hasChildSafetyHold } = await import("@/lib/ai/moderation.server");
+    if (await hasChildSafetyHold(supabaseAdmin, reel)) throw new ChildSafetyHold();
+
     for (let i = startIdx; i < STEPS.length; i++) {
       const step = STEPS[i];
       if (Date.now() >= deadline) throw processingTimeout();
@@ -919,7 +994,7 @@ export async function processReel(
     // Safety screening runs before the reel can become visible to anyone else.
     // It gets no deadline: the processing-time limit never cuts a safety check short.
     const screening = await screenReelOutput(reel, progress, { supabaseAdmin, apiKey, session });
-    if (screening.quarantined) {
+    if (screening.flagged) {
       await supabaseAdmin.from("notifications").insert({
         user_id: reel.user_id,
         type: "reel_blocked",
@@ -927,10 +1002,13 @@ export async function processReel(
         body: "Your reel didn't pass our safety check and is being reviewed.",
         link: "/reels",
       });
+      if (!screening.blocked) throw new ChildSafetyHold(screening.flagged);
       return { id: reel.id, status: "blocked" };
     }
+    // Checked again before completing: an overlapping run may have flagged the reel since.
+    if (await hasChildSafetyHold(supabaseAdmin, reel)) throw new ChildSafetyHold();
 
-    await supabaseAdmin
+    const { data: saved, error: saveErr } = await supabaseAdmin
       .from("highlight_reels")
       .update({
         status: "completed",
@@ -955,7 +1033,23 @@ export async function processReel(
         error_message: null,
         failed_at: null,
       })
-      .eq("id", reel.id);
+      .eq("id", reel.id)
+      .neq("status", "blocked")
+      .select("id");
+    if (saveErr) throw errorInsteadOf(saveErr, "Couldn't save the finished reel.");
+    if (!Array.isArray(saved) || saved.length === 0) {
+      // No row matched: an overlapping run blocked the reel since the check above, or it was deleted.
+      const { data: still, error: readErr } = await supabaseAdmin
+        .from("highlight_reels")
+        .select("id")
+        .eq("id", reel.id)
+        .limit(1);
+      if (readErr || !Array.isArray(still)) {
+        throw errorInsteadOf(readErr ?? "no rows read", "Couldn't save the finished reel.");
+      }
+      if (still.length > 0) throw new ChildSafetyHold();
+      return { id: reel.id, status: "skipped" };
+    }
 
     // Notify the owner that their highlight video is ready (in-app + push fanout).
     await supabaseAdmin.from("notifications").insert({
@@ -968,6 +1062,8 @@ export async function processReel(
 
     return { id: reel.id, status: "completed", resumedFrom: resumed ? startStep : null };
   } catch (e: any) {
+    // A held reel is never queued for a retry: it is saved as blocked, or the run throws.
+    if (e instanceof ChildSafetyHold) return await keepBlocked(supabaseAdmin, reel, e.flagged);
     const msg = e?.message ?? String(e);
     const finalFail = reel.attempts + 1 >= MAX_ATTEMPTS;
     const failedStep = (progress._pipeline?.active ?? null) as Step | null;
@@ -983,7 +1079,9 @@ export async function processReel(
         failed_at: finalFail ? new Date().toISOString() : null,
         processing_started_at: null,
       })
-      .eq("id", reel.id);
+      .eq("id", reel.id)
+      // Never un-blocks a reel an overlapping run held for child safety.
+      .neq("status", "blocked");
     if (finalFail) {
       await supabaseAdmin.from("notifications").insert({
         user_id: reel.user_id,
@@ -1037,7 +1135,11 @@ export async function runStyleDraft(
   const styledReel: Reel = { ...reel, style_prefs: style };
 
   for (const step of STYLE_DRAFT_STEPS) {
-    const patch = await STEP_RUNNERS[step](styledReel, progress, { supabaseAdmin, apiKey, session });
+    const patch = await STEP_RUNNERS[step](styledReel, progress, {
+      supabaseAdmin,
+      apiKey,
+      session,
+    });
     Object.assign(progress, patch);
   }
 
