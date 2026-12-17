@@ -4,8 +4,9 @@
  * guardian check, whose reads now have a deadline: a check that failed or hung used to read as "not Parent Mode" once
  * the deadline passed, which showed a guardian the athlete's page and opened posting. A check with no answer now
  * shows an error with Try again: neither the page, nor the redirect, nor posting, whether or not the visit came to
- * post. So does a yes while the active profile is not known (the profile list did not load). A team, trainer or gym
- * profile, or a managed child's session, is never Parent Mode, so there the page shows as it does after a yes.
+ * post. So does a yes while the active profile is not known (the profile list did not load); while the list is still
+ * loading after a yes, the page waits. A team, trainer or gym profile, or a managed child's session, is never Parent
+ * Mode, so there the page shows as it does after a yes.
  * Rendered from the route with the real useParentMode and useIsGuardianAccount; Supabase, the user, the profile list,
  * the posting check, navigation and the page's own sheets and lists are stubbed.
  */
@@ -28,6 +29,7 @@ const env = vi.hoisted(() => ({
   linksCalls: 0,
   managed: false,
   active: { id: "player", kind: "player" } as { id: string; kind: string } | null,
+  profilesLoading: false,
   askProfilesAgain: vi.fn(),
 }));
 
@@ -51,7 +53,11 @@ vi.mock("@/components/RequireAuth", () => ({
   withRequireAuth: (C: () => ReactNode) => C,
 }));
 vi.mock("@/lib/account-profiles", () => ({
-  useMyProfiles: () => ({ active: env.active, loading: false, refetch: env.askProfilesAgain }),
+  useMyProfiles: () => ({
+    active: env.active,
+    loading: env.profilesLoading,
+    refetch: env.askProfilesAgain,
+  }),
 }));
 vi.mock("@/lib/availability-gate", () => ({
   useAvailabilityGate: () => ({ canPost: true, reason: null, loading: false }),
@@ -177,6 +183,7 @@ beforeEach(() => {
   env.linksCalls = 0;
   env.managed = false;
   env.active = { id: "player", kind: "player" };
+  env.profilesLoading = false;
   env.askProfilesAgain.mockReset();
 });
 afterEach(() => {
@@ -283,6 +290,28 @@ describe("/availability guardian check", () => {
       expect(env.navigate).not.toHaveBeenCalled();
     },
   );
+
+  it("waits, with neither the page nor posting, after a yes while the profile list is still loading", async () => {
+    env.active = null;
+    env.profilesLoading = true;
+    env.links = [YES];
+    show();
+    await advance(0);
+    expect(qc.getQueryState(KEY)?.data).toBe(true);
+    expectWaiting();
+    await advance(60_000);
+    expectWaiting();
+    // The list answers with the player profile: Parent Mode, so back to Home, still without posting.
+    env.profilesLoading = false;
+    env.active = { id: "player", kind: "player" };
+    view.rerender(tree());
+    await advance(0);
+    expect(redirected()).toBe(true);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(pageShown()).toBe(false);
+    expect(sheetOpen()).toBe(false);
+    expect(env.navigate).not.toHaveBeenCalled();
+  });
 
   it.each(["team", "trainer", "gym"])(
     "with a %s profile active, Parent Mode never applies: the page shows after a failed check, as after a yes",
