@@ -6,9 +6,11 @@ import type { Json } from "@/integrations/supabase/types";
 import { readUntilAnswered } from "@/lib/read-retry";
 import {
   DEFAULT_PREFS,
+  getFeedPrefsOwner,
   getFeedPrefsSnapshot,
   normalizeFeedPrefs,
   setFeedPrefs,
+  setFeedPrefsOwner,
   useFeedPrefs,
   type FeedPrefs,
   type FeedView,
@@ -130,6 +132,20 @@ async function writeRemotePrefs(userId: string, prefsJson: string) {
 }
 
 /**
+ * Saves a change that was still in its wait when the feed closed, only while the browser client still holds the
+ * account it was made for.
+ */
+async function saveOnClose(userId: string, prefsJson: string) {
+  try {
+    const { data } = await supabase.auth.getSession();
+    if (data.session?.user?.id !== userId) return;
+    await writeRemotePrefs(userId, prefsJson);
+  } catch {
+    // Offline or transient failure: the next local change saves the whole copy again.
+  }
+}
+
+/**
  * Keeps feed preferences in sync with the signed-in user's account row.
  * localStorage stays the source of truth for rendering (and the only store for
  * signed-out visitors); on sign-in we pull the remote copy, then mirror any
@@ -139,7 +155,10 @@ async function writeRemotePrefs(userId: string, prefsJson: string) {
  * local copy meanwhile: the profile's sports applied by useProfileSportDefault, a `?sport=` link, a tapped chip, a
  * saved view, a token refresh. Until it answers nothing is saved for that account, so a failed or slow read never
  * writes this device's copy over the saved row. When it answers:
- * - no row (first device for this account): the local copy, as it is then, is adopted and saved;
+ * - no row (first device for this account): the local copy, as it is then, is adopted and saved, when it was never
+ *   synced or was last synced for this account. A copy last synced for another account on this device (a shared
+ *   device) is not adopted: this account starts from the defaults, with what was set here while its read was out
+ *   (`mergeFirstRead` over the defaults), and the other account's saved views are not saved for it;
  * - a row: the saved preferences replace the local copy, except what was set on this device while the read was out,
  *   which keeps the value set here (`mergeFirstRead`): a field changed here keeps its local value, and a view saved,
  *   edited or deleted here is merged into the account's saved views by id. The result is saved when it differs from
@@ -148,8 +167,9 @@ async function writeRemotePrefs(userId: string, prefsJson: string) {
  * value. A write that sets a value (the profile's sports, a `?sport=` link, a sort) ends the same as if it had come
  * just after the answer; a chip tapped during the read keeps the list it made from the local copy, without the saved
  * row's sports.
- * Every later local change is saved. An answer for an account that is no longer the signed-in one is dropped: the next
- * account's own read decides.
+ * Every later local change is saved, after the wait, or at once when the feed closes during the wait while the browser
+ * client still holds the same account. An answer for an account that is no longer the signed-in one is dropped: the
+ * next account's own read decides. A change still in its wait at a sign-out or an account switch is dropped too.
  */
 export function useFeedPrefsSync() {
   const { user, session, loading } = useAuth();
@@ -161,6 +181,8 @@ export function useFeedPrefsSync() {
   const [answeredFor, setAnsweredFor] = useState<string | null>(null);
   /** What the account's row holds as far as this page knows: after its first read, then after each save. */
   const lastSynced = useRef<string>("");
+  /** A change still in its wait, for the signed-in account after its first read answered. */
+  const pending = useRef<{ userId: string; json: string } | null>(null);
 
   // Looked up through a ref, so a token refresh (a new `session`) never restarts or cancels a read that is out.
   const sessionRef = useRef(session);
@@ -212,28 +234,54 @@ export function useFeedPrefsSync() {
       (row) => {
         const now = getFeedPrefsSnapshot();
         if (!row) {
-          // First device for this account: adopt whatever is stored locally.
-          const nowJson = JSON.stringify(normalizeFeedPrefs(now));
-          lastSynced.current = nowJson;
+          // First device for this account. The local copy is adopted when it was never synced or was last synced for
+          // this account. One last synced for another account on this device is not: this account starts from the
+          // defaults, keeping only what was set here while its read was out.
+          const owner = getFeedPrefsOwner();
+          const adopted =
+            owner === null || owner === userId
+              ? normalizeFeedPrefs(now)
+              : mergeFirstRead(DEFAULT_PREFS, sent, now);
+          // Stored as adopted, so a view stored without a creation time keeps the one stamped here and the next render
+          // is not taken for a change.
+          setFeedPrefs(adopted);
+          const adoptedJson = JSON.stringify(adopted);
+          lastSynced.current = adoptedJson;
+          setFeedPrefsOwner(userId);
           setAnsweredFor(userId);
-          void save(userId, nowJson);
+          void save(userId, adoptedJson);
           return;
         }
         const saved = normalizeFeedPrefs(row);
         lastSynced.current = JSON.stringify(saved);
         setFeedPrefs(mergeFirstRead(saved, sent, now));
+        setFeedPrefsOwner(userId);
         setAnsweredFor(userId);
       },
     );
   }, [getLiveAccessToken, loading, save, userId]);
 
   useEffect(() => {
+    // Any change still waiting belongs to the state this effect last ran for: a sign-out or an account switch drops it.
+    pending.current = null;
     if (loading || !userId || answeredFor !== userId) return;
     if (json === lastSynced.current) return;
+    pending.current = { userId, json };
     const t = setTimeout(() => {
+      pending.current = null;
       lastSynced.current = json;
       void save(userId, json);
     }, FEED_PREFS_SAVE_DEBOUNCE_MS);
     return () => clearTimeout(t);
   }, [answeredFor, json, loading, save, userId]);
+
+  // When the feed closes: a change still in its wait is saved now rather than lost (`saveOnClose`).
+  useEffect(
+    () => () => {
+      const left = pending.current;
+      pending.current = null;
+      if (left) void saveOnClose(left.userId, left.json);
+    },
+    [],
+  );
 }

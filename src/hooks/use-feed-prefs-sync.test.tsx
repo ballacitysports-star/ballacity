@@ -216,6 +216,26 @@ describe("useFeedPrefsSync: the first read with nothing changing meanwhile (unch
     expect(upserts).toHaveLength(1);
   });
 
+  it("adopts a stored saved view with no creation time once: later renders do not save it again", async () => {
+    // Stored by an older version; normalizing stamps the current time on it.
+    setFeedPrefs({
+      ...DEFAULT_PREFS,
+      savedViews: [{ id: "old", name: "Old", filters: {} }],
+    } as unknown as Prefs);
+    const { rerender } = await mount();
+    await answer(reads[0], null);
+    expect(upserts).toHaveLength(1);
+    for (let i = 0; i < 3; i++) {
+      await advance(1_000);
+      rerender();
+      await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
+    }
+    expect(upserts).toHaveLength(1);
+    // The time stamped when it was adopted is the one kept here and the one saved.
+    expect(local().savedViews).toEqual(written(upserts[0]!).savedViews);
+    expect(local().savedViews.map((v) => v.id)).toEqual(["old"]);
+  });
+
   it("saves a change back to the value the read gave, after an earlier change was saved", async () => {
     await mount();
     await answer(reads[0], A_ROW);
@@ -524,6 +544,207 @@ describe("useFeedPrefsSync: the account changes while the first read is out", ()
     expect(local()).toEqual(normalizeFeedPrefs(DEFAULT_PREFS));
     await advance(60_000);
     expect(reads).toHaveLength(1);
+    expect(upserts).toEqual([]);
+  });
+});
+
+describe("useFeedPrefsSync: an account with no saved row on a device another account used", () => {
+  const A_PREFS = normalizeFeedPrefs({ ...A_ROW!.prefs, savedViews: [WEEKEND_VIEW] });
+
+  /** A signs in and its first read answers with A's row; then A signs out, and this device keeps A's copy. */
+  async function aSyncsThenSignsOut() {
+    const hook = await mount();
+    await answer(reads[0], A_ROW);
+    authState = { user: null, session: null, loading: false };
+    clientUserId = null;
+    hook.rerender();
+    await advance(0);
+    expect(local()).toEqual(A_PREFS);
+    return hook;
+  }
+
+  it("starts the next account from the defaults, without the previous account's saved views", async () => {
+    const { rerender } = await aSyncsThenSignsOut();
+    signIn("B");
+    rerender();
+    await advance(0);
+    expect(reads.map((r) => r.userId)).toEqual(["A", "B"]);
+    await answer(reads[1], null);
+
+    expect(upserts.map((u) => u.user_id)).toEqual(["B"]);
+    expect(upserts[0]!.saved_views).toEqual([]);
+    expect(written(upserts[0]!)).toEqual(normalizeFeedPrefs(DEFAULT_PREFS));
+    expect(local()).toEqual(normalizeFeedPrefs(DEFAULT_PREFS));
+    await advance(5_000);
+    expect(upserts).toHaveLength(1);
+
+    // Later changes are B's own and are saved for B.
+    change({ sortBy: "soonest" });
+    await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
+    expect(upserts.map((u) => u.user_id)).toEqual(["B", "B"]);
+    expect(upserts[1]!.saved_views).toEqual([]);
+  });
+
+  it("keeps what was set during the next account's read, and only that", async () => {
+    const { rerender } = await aSyncsThenSignsOut();
+    signIn("B");
+    rerender();
+    await advance(0);
+    // While B's read is out: B's profile sports are applied and B saves a view, appended to the list on screen.
+    const mine = {
+      id: "mine",
+      name: "Mine",
+      filters: { ...DEFAULT_FILTERS, preferredSports: ["Volleyball"] as Prefs["preferredSports"] },
+      createdAt: "2026-12-17T00:00:00.000Z",
+    };
+    change({
+      preferredSports: ["Basketball"] as Prefs["preferredSports"],
+      savedViews: [...local().savedViews, mine],
+      activeViewId: "mine",
+    });
+    await answer(reads[1], null);
+
+    expect(upserts.map((u) => u.user_id)).toEqual(["B"]);
+    expect(upserts[0]!.saved_views).toEqual([mine]);
+    expect(written(upserts[0]!)).toEqual({
+      ...normalizeFeedPrefs(DEFAULT_PREFS),
+      preferredSports: ["Basketball"],
+      savedViews: [mine],
+      activeViewId: "mine",
+    });
+    expect(local()).toEqual(written(upserts[0]!));
+  });
+
+  it("still adopts a local copy that was never synced, saved views included, on the first sign-in", async () => {
+    setFeedPrefs({
+      ...DEFAULT_PREFS,
+      preferredSports: ["Basketball"],
+      savedViews: [WEEKEND_VIEW],
+    } as Prefs);
+    await mount();
+    await answer(reads[0], null);
+    expect(upserts).toHaveLength(1);
+    expect(upserts[0]!.user_id).toBe("A");
+    expect(upserts[0]!.saved_views).toEqual([WEEKEND_VIEW]);
+    expect(written(upserts[0]!).preferredSports).toEqual(["Basketball"]);
+    expect(local()).toEqual(written(upserts[0]!));
+  });
+
+  it("counts a copy adopted as an account's first row as that account's", async () => {
+    setFeedPrefs({ ...DEFAULT_PREFS, savedViews: [WEEKEND_VIEW] } as Prefs);
+    const { rerender } = await mount();
+    await answer(reads[0], null);
+    expect(upserts[0]!.saved_views).toEqual([WEEKEND_VIEW]);
+    authState = { user: null, session: null, loading: false };
+    clientUserId = null;
+    rerender();
+    await advance(0);
+    signIn("B");
+    rerender();
+    await advance(0);
+    await answer(reads[1], null);
+    expect(upserts.map((u) => u.user_id)).toEqual(["A", "B"]);
+    expect(upserts[1]!.saved_views).toEqual([]);
+  });
+
+  it("adopts the local copy for the account it was last synced for", async () => {
+    const first = await mount();
+    await answer(reads[0], A_ROW);
+    first.unmount();
+    // A later page load for the same account, whose read now finds no row.
+    await mount();
+    await answer(reads[1], null);
+    expect(upserts).toHaveLength(1);
+    expect(upserts[0]!.user_id).toBe("A");
+    expect(written(upserts[0]!)).toEqual(A_PREFS);
+  });
+});
+
+describe("useFeedPrefsSync: a change still in its wait when the feed closes", () => {
+  it("is saved at once for the account it was made for", async () => {
+    const hook = await mount();
+    await answer(reads[0], A_ROW);
+    change({ sortBy: "nearest" });
+    await advance(FEED_PREFS_SAVE_DEBOUNCE_MS - 100);
+    expect(upserts).toEqual([]);
+    hook.unmount();
+    await advance(0);
+    expect(upserts).toHaveLength(1);
+    expect(upserts[0]!.user_id).toBe("A");
+    expect(written(upserts[0]!).sortBy).toBe("nearest");
+    expect(written(upserts[0]!).savedViews).toEqual([WEEKEND_VIEW]);
+    await advance(5_000);
+    expect(upserts).toHaveLength(1);
+  });
+
+  it("saves nothing more when the change was already saved", async () => {
+    const hook = await mount();
+    await answer(reads[0], A_ROW);
+    change({ sortBy: "nearest" });
+    await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
+    expect(upserts).toHaveLength(1);
+    hook.unmount();
+    await advance(5_000);
+    expect(upserts).toHaveLength(1);
+  });
+
+  it("saves nothing when the change was undone within the wait", async () => {
+    const hook = await mount();
+    await answer(reads[0], A_ROW);
+    change({ sortBy: "nearest" });
+    change({ sortBy: "soonest" });
+    hook.unmount();
+    await advance(5_000);
+    expect(upserts).toEqual([]);
+  });
+
+  it("saves nothing when the account's first read has not answered", async () => {
+    const hook = await mount();
+    change({ sortBy: "soonest" });
+    hook.unmount();
+    await advance(5_000);
+    expect(upserts).toEqual([]);
+  });
+
+  it("saves nothing when the browser client already holds another account", async () => {
+    const hook = await mount();
+    await answer(reads[0], A_ROW);
+    change({ sortBy: "nearest" });
+    // useAuth has not published the move yet.
+    clientUserId = "B";
+    hook.unmount();
+    await advance(5_000);
+    expect(upserts).toEqual([]);
+  });
+
+  it("saves nothing for the previous account after an account switch", async () => {
+    const hook = await mount();
+    await answer(reads[0], A_ROW);
+    change({ sortBy: "nearest" });
+    await advance(300);
+    signIn("B");
+    hook.rerender();
+    await advance(0);
+    hook.unmount();
+    await advance(5_000);
+    expect(upserts).toEqual([]);
+  });
+
+  it("saves nothing from before a sign-out when the same account signs in again and its read is out", async () => {
+    const hook = await mount();
+    await answer(reads[0], A_ROW);
+    change({ sortBy: "nearest" });
+    await advance(300);
+    authState = { user: null, session: null, loading: false };
+    clientUserId = null;
+    hook.rerender();
+    await advance(0);
+    signIn("A");
+    hook.rerender();
+    await advance(0);
+    expect(reads).toHaveLength(2);
+    hook.unmount();
+    await advance(5_000);
     expect(upserts).toEqual([]);
   });
 });

@@ -470,3 +470,29 @@ export function getFeedPrefsSnapshot(): FeedPrefs {
     return DEFAULT_PREFS;
   }
 }
+
+/**
+ * The account this device's feed preferences were last synced for, kept beside them under its own key so the stored
+ * preferences keep their shape. A copy stored before this key existed has none, which counts as never synced.
+ */
+const PREFS_OWNER_KEY = "openrun.feedPrefs.owner.v1";
+
+/** The account the local feed preferences were last synced for, or null when they never were. */
+export function getFeedPrefsOwner(): string | null {
+  if (typeof window === "undefined") return null;
+  try {
+    return window.localStorage.getItem(PREFS_OWNER_KEY) || null;
+  } catch {
+    return null;
+  }
+}
+
+/** Records that the local feed preferences are now the given account's. */
+export function setFeedPrefsOwner(userId: string) {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(PREFS_OWNER_KEY, userId);
+  } catch {
+    /* storage unavailable */
+  }
+}
