@@ -1,5 +1,7 @@
 import { createServerFn } from "@tanstack/react-start";
+import type { SupabaseClient } from "@supabase/supabase-js";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
+import type { Database } from "@/integrations/supabase/types";
 import { teenReelErrorMessage, teenReelState, type TeenReelState } from "@/lib/teen-reel-privacy";
 import { errorInsteadOf } from "@/lib/error-report";
 
@@ -143,29 +145,23 @@ export const getTeenReelPlayback = createServerFn({ method: "GET" })
       } as never);
       if (access !== "guardian") return { found: false };
 
-      const { quarantinedMediaPaths, signablePath } = await import("@/lib/reel-visibility.server");
-      const { ownedMediaPathOrNull } = await import("@/lib/media-path-guard");
-      const { data: r } = await a
+      const { quarantinedMediaPaths, signableReelMedia } =
+        await import("@/lib/reel-visibility.server");
+      // Typed, so the status the check below reads can't drop out of the select.
+      const reels: SupabaseClient<Database> = a;
+      const { data: row } = await reels
         .from("highlight_reels")
-        .select("user_id,video_path,playback_path,thumbnail_path")
+        .select("user_id,status,video_path,playback_path,thumbnail_path")
         .eq("id", data.reelId)
         .maybeSingle();
-      if (!r) return { found: false };
-      const row = r as any;
-      const owner = row.user_id as string;
+      // A reel held by the safety check is never played, whatever its hidden flag says.
+      if (!row || row.status === "blocked") return { found: false };
       const quarantined = await quarantinedMediaPaths(a, [
         row.playback_path,
         row.video_path,
         row.thumbnail_path,
       ]);
-      const primary = signablePath(
-        ownedMediaPathOrNull(owner, row.playback_path ?? row.video_path),
-        quarantined,
-      );
-      const original = row.playback_path
-        ? signablePath(ownedMediaPathOrNull(owner, row.video_path), quarantined)
-        : null;
-      const thumb = signablePath(ownedMediaPathOrNull(owner, row.thumbnail_path), quarantined);
+      const { primary, original, thumb } = signableReelMedia(row, quarantined);
       if (!primary) return { found: false };
       const sign = async (p: string | null) =>
         p
