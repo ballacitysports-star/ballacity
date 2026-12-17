@@ -288,7 +288,12 @@ export const superadminImageStats = createServerFn({ method: "GET" })
   .handler(async ({ context }) => {
     await assertSuperadmin(context);
     const admin = await getAdmin();
-    const { data, error } = await admin.from("image_moderation").select("status");
+    // The buckets the list shows, held uploads in image-staging included. Rows for held reel media live in the same
+    // table but are not listed here.
+    const { data, error } = await admin
+      .from("image_moderation")
+      .select("status")
+      .in("bucket", REVIEW_BUCKET_KEYS);
     throwIfFailed(error, "Couldn't load the image counts.");
     const counts: Record<string, number> = { pending: 0, kept: 0, quarantined: 0, removed: 0 };
     (data ?? []).forEach((r: any) => {

@@ -53,7 +53,10 @@ vi.mock("@/integrations/supabase/client.server", () => ({
   },
 }));
 
-vi.mock("@/lib/reel-visibility.server", () => ({
+vi.mock("@/lib/reel-visibility.server", async (importOriginal) => ({
+  // The real per-reel signing rule; only the database reads are stubbed.
+  signableReelMedia: (await importOriginal<typeof import("@/lib/reel-visibility.server")>())
+    .signableReelMedia,
   optionalSupabaseUserId: async () => null,
   eligibleFeedReelIds: async () => db.reels.map((r) => String(r.id)),
   quarantinedMediaPaths: async () => new Set<string>(),

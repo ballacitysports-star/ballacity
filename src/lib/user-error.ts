@@ -525,6 +525,16 @@ export const FEATURE_ERROR_MESSAGES = {
   // the host's invitation meanwhile (WP 5.5).
   declineAlreadyApproved:
     "This player already has a place in this game, so there's nothing to decline. To take it back, use Remove on the roster.",
+  // setReelsHidden (reels.functions.ts): a selection to show again includes a reel the safety check keeps off the
+  // profile. Retrying won't change that, so it must not read as "Please try again".
+  reelsCantBeShown: "Some of the selected reels can't be shown on your profile right now.",
+  // setReelHidden (reels.functions.ts, REEL_HELD_MESSAGE): the one reel asked to be shown again is kept off the
+  // profile by the safety check. Retrying won't change that either.
+  reelCantBeShown: "This video can't be shown right now.",
+  // adminRetryReel (admin.functions.ts, REEL_RETRY_HELD_MESSAGE): staff asked to re-run a reel held for review.
+  reelRetryHeld: "This reel is on hold and can't be retried.",
+  // adminMarkReelFailed (admin.functions.ts, REEL_CHANGE_HELD_MESSAGE): staff asked to change a reel held for review.
+  reelChangeHeld: "This reel is on hold for review and can't be changed.",
   // superadminReviewImage on a held upload in image-staging (G3b): the upload is being processed, the row changed
   // between reading and writing, or the upload was already processed and is no longer there.
   imageReviewBusy: "This upload is still being processed. Try again in a moment.",
