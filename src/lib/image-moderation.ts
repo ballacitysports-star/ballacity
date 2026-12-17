@@ -1,3 +1,7 @@
+import { IMAGE_STAGING_BUCKET } from "@/lib/image-staging";
+
+export { IMAGE_STAGING_BUCKET };
+
 /** Buckets that hold user-uploaded imagery, and whether they are publicly readable. */
 export const IMAGE_BUCKETS = {
   avatars: { public: true, label: "Player avatars" },
@@ -14,6 +18,15 @@ export type ImageBucketKey = keyof typeof IMAGE_BUCKETS;
 
 export const IMAGE_BUCKET_KEYS = Object.keys(IMAGE_BUCKETS) as ImageBucketKey[];
 
+/**
+ * What the superadmin Images tool lists and reviews: the image buckets, and the private staging bucket where held and
+ * flagged originals stay (G3b). Staging is never a destination, so it is not in IMAGE_BUCKETS.
+ */
+export const REVIEW_BUCKET_KEYS: (ImageBucketKey | typeof IMAGE_STAGING_BUCKET)[] = [
+  ...IMAGE_BUCKET_KEYS,
+  IMAGE_STAGING_BUCKET,
+];
+
 export const MODERATION_STATUSES = ["pending", "kept", "quarantined", "removed", "all"] as const;
 export type ModerationStatus = (typeof MODERATION_STATUSES)[number];
 
@@ -22,6 +35,7 @@ export function isPublicImageBucket(bucket: string): boolean {
 }
 
 export function imageBucketLabel(bucket: string): string {
+  if (bucket === IMAGE_STAGING_BUCKET) return "Held uploads";
   return (IMAGE_BUCKETS as Record<string, { label: string }>)[bucket]?.label ?? bucket;
 }
 

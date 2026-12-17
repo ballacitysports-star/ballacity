@@ -8,12 +8,7 @@ import {
   superadminListImages,
   superadminReviewImage,
 } from "@/lib/superadmin-images.functions";
-import {
-  IMAGE_BUCKETS,
-  IMAGE_BUCKET_KEYS,
-  formatBytes,
-  imageBucketLabel,
-} from "@/lib/image-moderation";
+import { REVIEW_BUCKET_KEYS, formatBytes, imageBucketLabel } from "@/lib/image-moderation";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
@@ -109,9 +104,17 @@ export function ImagesTab() {
               ? "Image approved"
               : "Image reopened for review",
       );
-      // The image is removed either way; say so when the uploader was not suspended as asked.
+      // The image is removed either way; say so when the uploader was not suspended as asked, and why when known.
       if (input.action === "remove" && input.suspendOwner && res?.suspendedOwner !== true) {
-        toast.warning(UPLOADER_NOT_SUSPENDED);
+        if (res?.uploaderNotFound) {
+          toast.warning("No uploader is recorded for this image, so nobody was suspended.");
+        } else if (res?.suspendFailed) {
+          toast.error(
+            "The image was removed, but suspending the uploader failed. Suspend them from the Users tab.",
+          );
+        } else {
+          toast.warning(UPLOADER_NOT_SUSPENDED);
+        }
       }
       setTarget(null);
       setReason("");
@@ -165,7 +168,7 @@ export function ImagesTab() {
       </div>
 
       <div className="flex flex-wrap gap-2">
-        {IMAGE_BUCKET_KEYS.map((key) => (
+        {REVIEW_BUCKET_KEYS.map((key) => (
           <button
             key={key}
             type="button"
@@ -176,7 +179,7 @@ export function ImagesTab() {
                 : "border-border bg-card text-muted-foreground hover:text-foreground"
             }`}
           >
-            {IMAGE_BUCKETS[key].label}
+            {imageBucketLabel(key)}
           </button>
         ))}
       </div>
