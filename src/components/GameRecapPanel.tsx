@@ -3,7 +3,13 @@ import { RecapShareButton } from "@/components/RecapShareButton";
 import { Link } from "@tanstack/react-router";
 import { toast } from "sonner";
 import { Clapperboard, Download, Eye, EyeOff, Loader2, Share2, Trash2 } from "lucide-react";
-import { pickLatestRecap, recapAttempt, recapStepLabel, type RecapSummary } from "@/lib/recaps";
+import {
+  pickLatestRecap,
+  profileToggleOffered,
+  recapAttempt,
+  recapStepLabel,
+  type RecapSummary,
+} from "@/lib/recaps";
 import { deleteReel, setReelHidden } from "@/lib/reels.functions";
 import { InlineVideoPlayer } from "@/components/InlineVideoPlayer";
 import { useParentMode } from "@/hooks/use-parent-mode";
@@ -28,6 +34,8 @@ export function ReelManageRow({ reel, onChanged }: { reel: RecapSummary; onChang
   const [busy, setBusy] = useState<"hide" | "delete" | null>(null);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const hidden = !!reel.hidden_at;
+  // A reel held by the safety check stays off the profile: once hidden, no "Show".
+  const offersToggle = profileToggleOffered(reel);
 
   async function toggleHidden() {
     setBusy("hide");
@@ -60,21 +68,23 @@ export function ReelManageRow({ reel, onChanged }: { reel: RecapSummary; onChang
 
   return (
     <div className="flex items-center gap-2">
-      <button
-        onClick={toggleHidden}
-        disabled={busy !== null}
-        className="inline-flex items-center gap-1 rounded-full border border-border px-2.5 py-1 text-[10px] font-semibold text-muted-foreground hover:text-foreground disabled:opacity-50"
-        aria-label={hidden ? `Show ${reel.title} on profile` : `Hide ${reel.title} from profile`}
-      >
-        {busy === "hide" ? (
-          <Loader2 className="h-3 w-3 animate-spin" />
-        ) : hidden ? (
-          <Eye className="h-3 w-3" />
-        ) : (
-          <EyeOff className="h-3 w-3" />
-        )}
-        {hidden ? "Show" : "Hide"}
-      </button>
+      {offersToggle && (
+        <button
+          onClick={toggleHidden}
+          disabled={busy !== null}
+          className="inline-flex items-center gap-1 rounded-full border border-border px-2.5 py-1 text-[10px] font-semibold text-muted-foreground hover:text-foreground disabled:opacity-50"
+          aria-label={hidden ? `Show ${reel.title} on profile` : `Hide ${reel.title} from profile`}
+        >
+          {busy === "hide" ? (
+            <Loader2 className="h-3 w-3 animate-spin" />
+          ) : hidden ? (
+            <Eye className="h-3 w-3" />
+          ) : (
+            <EyeOff className="h-3 w-3" />
+          )}
+          {hidden ? "Show" : "Hide"}
+        </button>
+      )}
       {confirmingDelete ? (
         <>
           <button

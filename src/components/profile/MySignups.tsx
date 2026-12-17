@@ -16,6 +16,7 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { supabase } from "@/integrations/supabase/client";
+import { ErrorState } from "@/components/ui/error-state";
 import { useAuth } from "@/hooks/use-auth";
 import {
   cancelTryoutRsvp,
@@ -23,6 +24,7 @@ import {
   type MyTryoutSignup,
 } from "@/lib/tryouts.functions";
 import { isLateCancel, lateCancelWarning, sessionStart } from "@/lib/cancel-window";
+import { cancelThrown } from "@/lib/tryout-cancel-outcome";
 import {
   cancelTrainerSessionRequest,
   listMyTrainerRequests,
@@ -31,6 +33,8 @@ import {
 
 /** cancelTrainerSessionRequest's own sentence (trainer-requests.ts); shown as it is. */
 const SESSION_NOT_CANCELLABLE = "This session can't be cancelled anymore.";
+/** What a definite cancel failure falls back to. */
+const CANCEL_FAILED = "Couldn't cancel your signup. Please try again.";
 
 type Item = {
   key: string;
@@ -45,7 +49,10 @@ type Item = {
   confirmText: string;
   /** Set when cancelling now would be late; the warning to show. */
   lateWarning: string | null;
-  cancel: () => Promise<void>;
+  /** Cancels it. A refusal the server answered comes back as its own words; anything else throws. */
+  cancel: () => Promise<string | null>;
+  /** The words for a cancel call that threw, and whether the cancellation may have been saved before it did. */
+  thrown: (e: unknown) => { words: string; maybeSaved: boolean };
 };
 
 const fmt = (d: string | null) =>
@@ -141,8 +148,10 @@ export function MySignups() {
         const r = await cancelTryout({
           data: { postId: t.postId, onBehalfOf: t.isChild ? t.attendeeId : null },
         });
-        if (!r.ok) throw new Error(r.error);
+        // Nothing was cancelled; r.error is already the catalog's words (tryouts.functions.ts).
+        return r.ok ? null : r.error;
       },
+      thrown: (e) => cancelThrown(e, CANCEL_FAILED),
     })),
     ...(sessions.data ?? []).map(({ row, trainerName, start, cutoff }): Item => ({
       key: `session-${row.id}`,
@@ -160,27 +169,42 @@ export function MySignups() {
         row.status === "accepted"
           ? `${trainerName} will be told you cancelled and the time opens up for other players. If you already paid them, sort out any refund with them directly.`
           : `Your request to ${trainerName} will be withdrawn.`,
-      cancel: () => cancelTrainerSessionRequest(row.id),
+      cancel: async () => {
+        await cancelTrainerSessionRequest(row.id);
+        return null;
+      },
+      thrown: (e) => {
+        const text = errorText(e);
+        return {
+          words: text === SESSION_NOT_CANCELLABLE ? text : userErrorMessage(e, CANCEL_FAILED),
+          maybeSaved: false,
+        };
+      },
     })),
   ];
 
-  if (!user || items.length === 0) return null;
+  // A failed read is not "no tryout sign-ups"; a failed refresh keeps them on screen.
+  const tryoutsFailed = !tryouts.data && tryouts.isError;
+  if (!user || (items.length === 0 && !tryoutsFailed)) return null;
 
   const run = async () => {
     if (!target) return;
     setBusy(true);
     try {
-      await target.cancel();
+      const refused = await target.cancel();
+      if (refused !== null) return void toast.error(refused);
       toast.success("Cancelled.");
       setTarget(null);
       refresh();
     } catch (e) {
-      const text = errorText(e);
-      toast.error(
-        text === SESSION_NOT_CANCELLABLE
-          ? text
-          : userErrorMessage(e, "Couldn't cancel your signup. Please try again."),
-      );
+      const { words, maybeSaved } = target.thrown(e);
+      toast.error(words);
+      // It may have been cancelled before the answer was lost: close the confirm and read the list again, so it
+      // shows what is stored.
+      if (maybeSaved) {
+        setTarget(null);
+        refresh();
+      }
     } finally {
       setBusy(false);
     }
@@ -197,6 +221,14 @@ export function MySignups() {
           <p className="text-[10px] text-muted-foreground">Things you've signed up for</p>
         </div>
       </div>
+      {tryoutsFailed && (
+        <ErrorState
+          className="mb-2 rounded-lg px-4 py-5"
+          title="Couldn't load your tryout sign-ups."
+          description="It's usually temporary — try again in a moment."
+          onRetry={() => void tryouts.refetch()}
+        />
+      )}
       <ul className="space-y-2">
         {items.map((it) => (
           <li

@@ -1,4 +1,4 @@
-import { useEffect, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useSyncExternalStore } from "react";
 import { supabase } from "@/integrations/supabase/client";
 import {
   DEFAULT_NOTIF_PREFS,
@@ -90,7 +90,27 @@ function readLocal(): NotifPrefs {
 
 const listeners = new Set<() => void>();
 let snap = JSON.stringify(readLocal());
-let hydratedFor: string | null = null;
+
+/** Whether the member's saved settings have been read: the switches wait for "answered". */
+export type NotifPrefsLoad = "loading" | "failed" | "answered";
+
+/** What a change refused before the saved settings were read is thrown as: words, never a database's text. */
+const NOTIF_PREFS_NOT_LOADED = "Couldn't load your notification settings. Please try again.";
+
+/** Whose saved settings were read (or are being read), and how that read went. */
+let loadFor: string | null = null;
+let loadStatus: NotifPrefsLoad = "loading";
+/** Bumped on every new read and on reset, so an older read or save never lands on a newer one. */
+let loadGen = 0;
+/**
+ * What the server has for loadFor once it answered. Changes are built on this, never on the local
+ * copy or the defaults.
+ */
+let stored: NotifPrefs | null = null;
+/** Changes not yet saved, oldest first. The switches show them over `stored` until each save settles. */
+let pending: Array<(prefs: NotifPrefs) => NotifPrefs> = [];
+/** Saves run one at a time, in the order they were asked for. */
+let saves: Promise<unknown> = Promise.resolve();
 
 function subscribe(cb: () => void) {
   listeners.add(cb);
@@ -100,6 +120,17 @@ function subscribe(cb: () => void) {
 }
 function getSnapshot() {
   return snap;
+}
+function getLoadStatus() {
+  return loadStatus;
+}
+function getLoadFor() {
+  return loadFor;
+}
+function setLoad(userId: string | null, status: NotifPrefsLoad) {
+  loadFor = userId;
+  loadStatus = status;
+  listeners.forEach((l) => l());
 }
 
 function commit(next: NotifPrefs) {
@@ -118,54 +149,101 @@ export function getNotifPrefs(): NotifPrefs {
   return JSON.parse(snap) as NotifPrefs;
 }
 
-export function setNotifPref(category: NotifCategory, channel: NotifChannel, value: boolean) {
-  if (isLockedChannel(category, channel) && !value) return;
-  const current = getNotifPrefs();
-  const next: NotifPrefs = { ...current, [category]: { ...current[category], [channel]: value } };
-  commit(next);
-  void persistToBackend(getNotifPrefs());
+/** The saved settings with the changes still being saved on top: what the switches show. */
+function showStoredAndPending() {
+  if (stored) commit(pending.reduce((prefs, change) => change(prefs), stored));
 }
 
-async function persistToBackend(prefs: NotifPrefs) {
-  try {
-    const { data } = await supabase.auth.getUser();
-    const uid = data.user?.id;
-    if (!uid) return;
-    await supabase
-      .from("notification_preferences" as never)
-      .upsert({ user_id: uid, prefs } as never, { onConflict: "user_id" });
-  } catch (e) {
-    console.warn("notif prefs persist failed", e);
+/**
+ * Turns one switch on or off and saves it. Resolves once the server has it. Rejects, with the
+ * switch back on the saved value, when the save fails or the saved settings have not been read.
+ */
+export function setNotifPref(
+  category: NotifCategory,
+  channel: NotifChannel,
+  value: boolean,
+): Promise<void> {
+  if (isLockedChannel(category, channel) && !value) return Promise.resolve();
+  return changeNotifPrefs((prefs) => ({
+    ...prefs,
+    [category]: { ...prefs[category], [channel]: value },
+  }));
+}
+
+/** Changes several switches at once (all on, all off, the defaults) in one save, as setNotifPref does. */
+export function setNotifPrefs(change: (prefs: NotifPrefs) => NotifPrefs): Promise<void> {
+  return changeNotifPrefs(change);
+}
+
+function changeNotifPrefs(change: (prefs: NotifPrefs) => NotifPrefs): Promise<void> {
+  const userId = loadFor;
+  const gen = loadGen;
+  // Only onto the member's saved settings: before they are read, or when the read failed, nothing is changed or saved.
+  // (`stored` is set only by an answered read, so the status check is a backstop.)
+  if (loadStatus !== "answered" || !userId || !stored) {
+    return Promise.reject(new Error(NOTIF_PREFS_NOT_LOADED));
   }
+  // Its own entry, so the same change asked for twice settles twice.
+  const step = (prefs: NotifPrefs) => change(prefs);
+  pending.push(step);
+  showStoredAndPending();
+  const save = saves.then(async () => {
+    if (gen !== loadGen || !stored) throw new Error(NOTIF_PREFS_NOT_LOADED);
+    const next = applyLocks(step(stored));
+    await saveToBackend(userId, next);
+    if (gen === loadGen) stored = next;
+  });
+  saves = save.catch(() => {});
+  return save.finally(() => {
+    if (gen !== loadGen) return;
+    pending = pending.filter((c) => c !== step);
+    showStoredAndPending();
+  });
+}
+
+async function saveToBackend(userId: string, prefs: NotifPrefs) {
+  const { error } = await supabase
+    .from("notification_preferences" as never)
+    .upsert({ user_id: userId, prefs } as never, { onConflict: "user_id" });
+  if (error) throw error;
 }
 
 export async function hydrateNotifPrefsFromBackend(userId: string) {
-  if (hydratedFor === userId) return;
-  hydratedFor = userId;
+  if (loadFor === userId && loadStatus !== "failed") return;
+  const gen = ++loadGen;
+  stored = null;
+  pending = [];
+  setLoad(userId, "loading");
   try {
     const { data, error } = await supabase
       .from("notification_preferences" as never)
       .select("prefs")
       .eq("user_id", userId)
       .maybeSingle();
-    if (error) {
-      hydratedFor = null;
-      return;
-    }
+    if (error) throw error;
     const prefs = (data as { prefs?: Record<string, unknown> } | null)?.prefs;
+    let saved: NotifPrefs;
     if (prefs) {
-      commit(mergeNotifPrefs(prefs));
+      saved = mergeNotifPrefs(prefs);
     } else {
       // No row yet — seed with current local prefs so devices stay in sync going forward.
-      await persistToBackend(getNotifPrefs());
+      saved = getNotifPrefs();
+      await saveToBackend(userId, saved);
     }
+    if (gen !== loadGen) return;
+    stored = saved;
+    commit(saved);
+    setLoad(userId, "answered");
   } catch {
-    hydratedFor = null;
+    if (gen === loadGen) setLoad(userId, "failed");
   }
 }
 
 export function resetNotifPrefsHydration() {
-  hydratedFor = null;
+  loadGen += 1;
+  stored = null;
+  pending = [];
+  setLoad(null, "loading");
 }
 
 export function useNotifPrefs(): NotifPrefs {
@@ -173,8 +251,14 @@ export function useNotifPrefs(): NotifPrefs {
   return JSON.parse(s) as NotifPrefs;
 }
 
-/** Hook to hydrate prefs from the DB when a user is signed in. Mount on the Alerts tab. */
-export function useHydrateNotifPrefs(userId: string | undefined | null) {
+/**
+ * Hook to hydrate prefs from the DB when a user is signed in. Mount on the Alerts tab.
+ * `status` is "answered" only once this user's saved settings were read; `retry` reads them again.
+ */
+export function useHydrateNotifPrefs(userId: string | undefined | null): {
+  status: NotifPrefsLoad;
+  retry: () => void;
+} {
   useEffect(() => {
     if (!userId) {
       resetNotifPrefsHydration();
@@ -182,6 +266,12 @@ export function useHydrateNotifPrefs(userId: string | undefined | null) {
     }
     void hydrateNotifPrefsFromBackend(userId);
   }, [userId]);
+  const status = useSyncExternalStore(subscribe, getLoadStatus, () => "loading" as const);
+  const forUser = useSyncExternalStore(subscribe, getLoadFor, () => null);
+  const retry = useCallback(() => {
+    if (userId) void hydrateNotifPrefsFromBackend(userId);
+  }, [userId]);
+  return { status: userId && forUser === userId ? status : "loading", retry };
 }
 
 export function isAllowed(type: string, channel: NotifChannel): boolean {
