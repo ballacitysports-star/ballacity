@@ -4,8 +4,10 @@
  * errors rather than "not a guardian". While the check is still asking (offline included) it is `loading`; once it
  * failed (an error, or no answer within its deadline) it is `isError`, Parent Mode not known, with `refetch` to ask
  * again; a page that must not guess (/availability) shows an error then rather than the athlete's page. isParentMode
- * is false until the answer is yes. A Parent Mode already known stays while a later refresh fails. Real
- * useIsGuardianAccount; Supabase, the user and the profile list are stubbed.
+ * is false until the answer is yes. A Parent Mode already known stays while a later refresh fails. A team, trainer or
+ * gym profile, or a managed child's session, is never Parent Mode, so there a failed check is not an error; with the
+ * player profile, or no active profile known, it is. Real useIsGuardianAccount; Supabase, the user and the profile
+ * list are stubbed.
  */
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -19,13 +21,20 @@ import {
 } from "@tanstack/react-query";
 
 type Links = "hang" | { count: number | null; error: { message: string } | null };
-const env = vi.hoisted(() => ({ links: [] as Links[] }));
+const env = vi.hoisted(() => ({
+  links: [] as Links[],
+  managed: false,
+  active: null as { id: string; kind: string } | null,
+}));
 
 vi.mock("@/hooks/use-auth", () => ({
-  useAuth: () => ({ user: { id: "u1", user_metadata: {}, app_metadata: {} }, loading: false }),
+  useAuth: () => ({
+    user: { id: "u1", user_metadata: {}, app_metadata: env.managed ? { managed: true } : {} },
+    loading: false,
+  }),
 }));
 vi.mock("@/lib/account-profiles", () => ({
-  useMyProfiles: () => ({ active: { id: "player", kind: "player" }, loading: false }),
+  useMyProfiles: () => ({ active: env.active, loading: false }),
 }));
 vi.mock("@/integrations/supabase/client", () => {
   const answer = (table: string, signal: AbortSignal | undefined): Promise<unknown> => {
@@ -85,6 +94,8 @@ beforeEach(() => {
   vi.useFakeTimers();
   notifyManager.setScheduler((cb) => queueMicrotask(cb));
   env.links = [];
+  env.managed = false;
+  env.active = { id: "player", kind: "player" };
 });
 afterEach(() => {
   cleanup();
@@ -123,6 +134,48 @@ describe("useParentMode", () => {
       await vi.advanceTimersByTimeAsync(0);
     });
     expect(result.current).toEqual({ isParentMode: true, loading: false, isError: false });
+  });
+
+  it("still says the check failed when the active profile is not known", async () => {
+    env.active = null;
+    env.links = [FAILED];
+    const result = mount();
+    await advance(1000);
+    expect(qc.getQueryState(KEY)?.status).toBe("error");
+    expect(result.current).toEqual({ isParentMode: false, loading: false, isError: true });
+  });
+
+  it.each(["team", "trainer", "gym"])(
+    "with a %s profile active, Parent Mode never applies: a failed check reads the same as a yes",
+    async (kind) => {
+      env.active = { id: kind, kind };
+      env.links = [FAILED, FAILED, YES];
+      const result = mount();
+      await advance(1000);
+      expect(qc.getQueryState(KEY)?.status).toBe("error");
+      expect(result.current).toEqual({ isParentMode: false, loading: false, isError: false });
+      await act(async () => {
+        result.refetch();
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(qc.getQueryState(KEY)?.data).toBe(true);
+      expect(result.current).toEqual({ isParentMode: false, loading: false, isError: false });
+    },
+  );
+
+  it("in a managed child's session, Parent Mode never applies: a failed check reads the same as a yes", async () => {
+    env.managed = true;
+    env.links = [FAILED, FAILED, YES];
+    const result = mount();
+    await advance(1000);
+    expect(qc.getQueryState(KEY)?.status).toBe("error");
+    expect(result.current).toEqual({ isParentMode: false, loading: false, isError: false });
+    await act(async () => {
+      result.refetch();
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(qc.getQueryState(KEY)?.data).toBe(true);
+    expect(result.current).toEqual({ isParentMode: false, loading: false, isError: false });
   });
 
   it("says the check failed (not known, not Parent Mode) when it hangs past its deadline", async () => {

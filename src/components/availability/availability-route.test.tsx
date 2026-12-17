@@ -2,7 +2,7 @@
 import type { ReactNode } from "react";
 import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
 /**
@@ -218,7 +218,9 @@ describe("/availability", () => {
     show();
     const alert = screen.getByRole("alert");
     expect(alert.textContent).toContain("Couldn't load this page.");
-    expect(alert.textContent).toContain("It's usually temporary — try again in a moment.");
+    // The usual sentence itself, not ErrorState's default (which contains it).
+    expect(within(alert).getByText("It's usually temporary — try again in a moment.")).toBeTruthy();
+    expect(alert.textContent).not.toContain("This didn't load.");
     // The page's own header stays, with its way back.
     expect(screen.getByRole("banner").textContent).toBe("My availability & invitations");
     expect(screen.queryByText("Redirect to /feed")).toBeNull();

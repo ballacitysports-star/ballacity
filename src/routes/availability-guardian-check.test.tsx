@@ -3,13 +3,14 @@
  * /availability is the athlete's page; in Parent Mode it sends a guardian back to Home. Parent Mode rests on the
  * guardian check, whose reads now have a deadline: a check that failed or hung used to read as "not Parent Mode" once
  * the deadline passed, which showed a guardian the athlete's page and opened posting. A check with no answer now
- * shows an error with Try again: neither the page, nor the redirect, nor posting. Rendered from the route with the
- * real useParentMode and useIsGuardianAccount; Supabase, the user, the profile list, the posting check, navigation
- * and the page's own sheets and lists are stubbed.
+ * shows an error with Try again: neither the page, nor the redirect, nor posting. A team, trainer or gym profile, or a
+ * managed child's session, is never Parent Mode, so there the page shows as it does after a yes. Rendered from the
+ * route with the real useParentMode and useIsGuardianAccount; Supabase, the user, the profile list, the posting check,
+ * navigation and the page's own sheets and lists are stubbed.
  */
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import {
   QueryClient,
   QueryClientProvider,
@@ -24,6 +25,8 @@ const env = vi.hoisted(() => ({
   search: { compose: "" } as { compose: string },
   links: [] as Links[],
   linksCalls: 0,
+  managed: false,
+  active: { id: "player", kind: "player" },
 }));
 
 vi.mock("@tanstack/react-router", () => ({
@@ -37,13 +40,16 @@ vi.mock("@tanstack/react-router", () => ({
 }));
 vi.mock("sonner", () => ({ toast: { error: vi.fn(), success: vi.fn() } }));
 vi.mock("@/hooks/use-auth", () => ({
-  useAuth: () => ({ user: { id: "u1", user_metadata: {}, app_metadata: {} }, loading: false }),
+  useAuth: () => ({
+    user: { id: "u1", user_metadata: {}, app_metadata: env.managed ? { managed: true } : {} },
+    loading: false,
+  }),
 }));
 vi.mock("@/components/RequireAuth", () => ({
   withRequireAuth: (C: () => ReactNode) => C,
 }));
 vi.mock("@/lib/account-profiles", () => ({
-  useMyProfiles: () => ({ active: { id: "player", kind: "player" }, loading: false }),
+  useMyProfiles: () => ({ active: env.active, loading: false }),
 }));
 vi.mock("@/lib/availability-gate", () => ({
   useAvailabilityGate: () => ({ canPost: true, reason: null, loading: false }),
@@ -97,6 +103,8 @@ import { GUARDIAN_ACCOUNT_READ_DEADLINE_MS } from "@/components/child/GuardianPr
 const Page = (Route as unknown as { options: { component: () => ReactNode } }).options.component;
 
 const TITLE = "Couldn't load this page.";
+const DESCRIPTION = "It's usually temporary — try again in a moment.";
+const KEY = ["is-guardian-account", "u1"];
 const NO = { count: 0, error: null };
 const YES = { count: 1, error: null };
 const FAILED = { count: null, error: { message: "permission denied for table guardian_links" } };
@@ -134,6 +142,9 @@ function expectWaiting() {
 function expectUnknown() {
   const alert = screen.getByRole("alert");
   expect(alert.textContent).toContain(TITLE);
+  // The usual sentence itself, not ErrorState's default (which contains it).
+  expect(within(alert).getByText(DESCRIPTION)).toBeTruthy();
+  expect(alert.textContent).not.toContain("This didn't load.");
   expect(screen.getByRole("button", { name: "Try again" })).toBeTruthy();
   expect(document.body.textContent).not.toContain("permission denied");
   expect(document.body.textContent).not.toContain("AbortError");
@@ -143,6 +154,16 @@ function expectUnknown() {
   expect(env.navigate).not.toHaveBeenCalled();
 }
 
+/** Parent Mode does not apply: the athlete's page and posting, with no error and no redirect. */
+function expectPageNotError() {
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.queryByText(TITLE)).toBeNull();
+  expect(pageShown()).toBe(true);
+  expect(sheetOpen()).toBe(true);
+  expect(redirected()).toBe(false);
+  expect(env.navigate).toHaveBeenCalledWith({ search: { compose: "" }, replace: true });
+}
+
 beforeEach(() => {
   vi.useFakeTimers();
   notifyManager.setScheduler((cb) => queueMicrotask(cb));
@@ -150,6 +171,8 @@ beforeEach(() => {
   env.search = { compose: "quick" };
   env.links = [];
   env.linksCalls = 0;
+  env.managed = false;
+  env.active = { id: "player", kind: "player" };
 });
 afterEach(() => {
   cleanup();
@@ -203,6 +226,41 @@ describe("/availability guardian check", () => {
     expect(env.linksCalls).toBe(3);
     expect(pageShown()).toBe(true);
     expect(sheetOpen()).toBe(true);
+  });
+
+  it.each(["team", "trainer", "gym"])(
+    "with a %s profile active, Parent Mode never applies: the page shows after a failed check, as after a yes",
+    async (kind) => {
+      env.active = { id: kind, kind };
+      env.links = [FAILED, FAILED, YES];
+      show();
+      await advance(1000);
+      expect(env.linksCalls).toBe(2);
+      expect(qc.getQueryState(KEY)?.status).toBe("error");
+      expectPageNotError();
+      await act(async () => {
+        await qc.refetchQueries({ queryKey: KEY });
+      });
+      expect(env.linksCalls).toBe(3);
+      expect(qc.getQueryState(KEY)?.data).toBe(true);
+      expectPageNotError();
+    },
+  );
+
+  it("in a managed child's session, Parent Mode never applies: the page shows after a failed check, as after a yes", async () => {
+    env.managed = true;
+    env.links = [FAILED, FAILED, YES];
+    show();
+    await advance(1000);
+    expect(env.linksCalls).toBe(2);
+    expect(qc.getQueryState(KEY)?.status).toBe("error");
+    expectPageNotError();
+    await act(async () => {
+      await qc.refetchQueries({ queryKey: KEY });
+    });
+    expect(env.linksCalls).toBe(3);
+    expect(qc.getQueryState(KEY)?.data).toBe(true);
+    expectPageNotError();
   });
 
   it("waits, with neither the page nor the error, while the check is held offline", async () => {

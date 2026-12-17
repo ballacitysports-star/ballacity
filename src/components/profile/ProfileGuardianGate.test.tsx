@@ -193,6 +193,48 @@ describe("ProfileGuardianGate", () => {
     }
   });
 
+  it.each([
+    ["answers no", {}, 0, 1],
+    ["fails", { guardian_links: [failed] }, 1000, 2],
+  ] as Array<[string, Partial<Record<Table, Behaviour[]>>, number, number]>)(
+    "leaves no abort listener behind, on React Query's signal or the check's own, once the check %s",
+    async (_, overrides, wait, attempts) => {
+      const add = vi.spyOn(AbortSignal.prototype, "addEventListener");
+      const remove = vi.spyOn(AbortSignal.prototype, "removeEventListener");
+      try {
+        reads(overrides);
+        show();
+        await advance(wait);
+        if (attempts === 1) expect(profileShown()).toBe(true);
+        else expectFailed();
+        expect(env.calls.guardian_links).toBe(attempts);
+        // Listeners for "abort" on any signal but the reads' own (which the stubbed client never listens to here).
+        const perRead = new Set<unknown>(TABLES.flatMap((t) => env.signals[t] ?? []));
+        const abortListeners = (spy: typeof add) =>
+          spy.mock.calls.flatMap((call, i) => {
+            const target = spy.mock.contexts[i];
+            return call[0] === "abort" && !perRead.has(target) ? [{ target, fn: call[1] }] : [];
+          });
+        const added = abortListeners(add);
+        const removed = abortListeners(remove);
+        // Each attempt adds one on React Query's signal (cancelling the check cancels its reads), and one per read on
+        // the attempt's own signal.
+        const perTarget = new Map<unknown, number>();
+        for (const { target } of added) perTarget.set(target, (perTarget.get(target) ?? 0) + 1);
+        const counts = [...perTarget.values()];
+        expect(counts.filter((n) => n === TABLES.length)).toHaveLength(attempts);
+        expect(counts.reduce((a, b) => a + b, 0)).toBe(attempts * (TABLES.length + 1));
+        const leftOver = added.filter(
+          ({ target, fn }) => !removed.some((r) => r.target === target && r.fn === fn),
+        );
+        expect(leftOver).toHaveLength(0);
+      } finally {
+        add.mockRestore();
+        remove.mockRestore();
+      }
+    },
+  );
+
   it.each(TABLES)("sends a guardian to /parent, never the profile, when %s says yes", async (t) => {
     reads({ [t]: [ok(t, true)] });
     show();
