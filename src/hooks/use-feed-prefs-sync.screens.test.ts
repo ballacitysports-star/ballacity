@@ -6,8 +6,9 @@ import { describe, expect, it } from "vitest";
  * Who writes the feed preferences copy, pinned from source, since rendering onboarding and profile edit pulls in the
  * router, Supabase and the profile forms. The copy's owner decides whether an account with no saved row adopts it
  * (src/hooks/use-feed-prefs-sync.ts): the feed's sync claims a copy never synced for the signed-in account when that
- * account's first read is sent. A screen that writes the copy without the sync must claim it for the signed-in account
- * before it writes, or the next account with no saved row on this device adopts what was set there.
+ * account's first read is sent, and marks another account's copy as one whose owner cannot be read. A screen that
+ * writes the copy without the sync must claim it for the signed-in account before it writes, as a statement that runs
+ * whenever the write does, or another account with no saved row on this device adopts what was set there.
  * src/hooks/use-feed-prefs-sync.test.tsx tests what a claimed copy does.
  */
 
@@ -31,6 +32,14 @@ const FEED = ["src/routes/_tabs.feed.tsx", "src/components/feed/FeedPreferencesS
 /** The screens that write the copy without the sync. */
 const OUTSIDE_FEED = ["src/routes/onboarding.welcome.tsx", "src/routes/profile.edit.tsx"];
 
+/** The claim as onboarding and profile edit make it: a statement on its own line, for the signed-in account. */
+const CLAIM = /^(\s*)claimFeedPrefsCopy\((user|profileUser)\.id\);$/m;
+/** The variable each screen outside the feed holds its signed-in account in. */
+const SIGNED_IN: Record<string, string> = {
+  "src/routes/onboarding.welcome.tsx": "user",
+  "src/routes/profile.edit.tsx": "profileUser",
+};
+
 const files = sources("src");
 const writers = files.filter(
   (file) => !STORE_AND_SYNC.includes(file) && /\bsetFeedPrefs(For)?\b/.test(read(file)),
@@ -51,17 +60,26 @@ describe("the screens that write the feed preferences copy", () => {
 
   it("claim the copy for the signed-in account just before each write outside the feed", () => {
     for (const file of OUTSIDE_FEED) {
-      const src = read(file);
-      const writes = [...src.matchAll(/\bsetFeedPrefs(For)?\(/g)];
+      const lines = read(file).split("\n");
+      const writes = lines.flatMap((line, at) => (/\bsetFeedPrefs(For)?\(/.test(line) ? [at] : []));
       expect(writes.length, file).toBeGreaterThan(0);
       for (const write of writes) {
-        const before = src.slice(0, write.index);
-        const claim = before.lastIndexOf("claimFeedPrefsCopy(");
-        expect(claim, file).toBeGreaterThanOrEqual(0);
-        const between = before.slice(claim);
-        // The signed-in account's id, with nothing awaited between the claim and the write.
-        expect(between, file).toMatch(/^claimFeedPrefsCopy\(\w+\.id\);/);
-        expect(between, file).not.toMatch(/\bawait\b/);
+        const indent = /^\s*/.exec(lines[write]!)![0];
+        // Back from the write, over statements at its own indentation and nothing awaited, to the claim: a statement of
+        // its own for the screen's signed-in account, at the write's indentation, so it runs whenever the write does.
+        let at = write - 1;
+        while (at >= 0 && !CLAIM.test(lines[at]!)) {
+          const line = lines[at]!;
+          if (line.trim()) {
+            expect(/^\s*/.exec(line)![0], `${file}:${at + 1} ${line}`).toBe(indent);
+            expect(line, `${file}:${at + 1}`).not.toMatch(/\bawait\b/);
+          }
+          at--;
+        }
+        expect(at, file).toBeGreaterThanOrEqual(0);
+        const [, claimIndent, account] = CLAIM.exec(lines[at]!)!;
+        expect(claimIndent, `${file}:${at + 1}`).toBe(indent);
+        expect(account, `${file}:${at + 1}`).toBe(SIGNED_IN[file]);
       }
     }
   });

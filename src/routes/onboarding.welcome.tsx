@@ -457,8 +457,11 @@ function OnboardingWizard({ type }: { type: AccountType }) {
         /* ignore */
       }
 
-      // This screen does not run the feed's sync: the copy is claimed for this account first, so another account with
-      // no saved row on this device never adopts these sports and this radius.
+      // This screen does not run the feed's sync, so it claims the copy for this account first: a copy never synced
+      // becomes this account's, and one last synced for another account becomes one whose owner cannot be read. The
+      // copy is then this account's, or one whose owner cannot be read, so no other account with no saved row on this
+      // device adopts these sports and this radius. This account's own no-row first read keeps them only when the copy
+      // was never synced or already this account's.
       claimFeedPrefsCopy(user.id);
       const current = getFeedPrefsSnapshot();
       setFeedPrefs({

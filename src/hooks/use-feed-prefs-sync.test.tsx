@@ -81,7 +81,7 @@ vi.mock("@/integrations/supabase/client", () => ({
   },
 }));
 
-const { useFeedPrefsSync, mergeFirstRead, FEED_PREFS_SAVE_DEBOUNCE_MS } =
+const { useFeedPrefsSync, FEED_PREFS_SAVE_DEBOUNCE_MS } =
   await import("@/hooks/use-feed-prefs-sync");
 const {
   claimFeedPrefsCopy,
@@ -643,7 +643,7 @@ describe("useFeedPrefsSync: this browser's storage refuses the local write", () 
     expect(written(upserts[0]!).sortBy).toBe("nearest");
   });
 
-  it("leaves the stored copy's owner as it was when the next account's copy is not stored", async () => {
+  it("never stores the previous account's copy as the next account's when the next account's copy is not stored", async () => {
     const { rerender } = await aSyncsThenSignsOut();
     signIn("B");
     rerender();
@@ -653,8 +653,9 @@ describe("useFeedPrefsSync: this browser's storage refuses the local write", () 
     expect(upserts.map((u) => u.user_id)).toEqual(["B"]);
     expect(local()).toEqual(normalizeFeedPrefs(DEFAULT_PREFS));
     expect(getFeedPrefsOwner()).toBe("B");
-    // The stored copy is still the previous account's, so it is still marked as that account's.
-    expect(storedCopy()).toEqual({ ...A_PREFS, syncedFor: "A" });
+    // The stored copy is still the previous account's, which B's claim marked, when B's read was sent, as a copy whose
+    // owner cannot be read: neither account adopts it.
+    expect(storedCopy()).toEqual({ ...A_PREFS, syncedFor: "unknown" });
   });
 
   it("keeps the change in memory for this page and shows it to every reader", async () => {
@@ -1172,26 +1173,29 @@ describe("useFeedPrefsSync: a copy never synced that an account changed before a
     }
   });
 
-  it("keeps another account's copy that account's when a screen without the sync writes it", async () => {
+  it("marks another account's copy as one whose owner cannot be read when a screen without the sync writes it", async () => {
     const hook = await aSyncsThenSignsOut();
     hook.unmount();
-    // B, signed in on onboarding, sets B's sports and radius in the copy, which is still A's.
+    // B, signed in on onboarding, sets B's sports and radius in the copy, which is A's: B's claim never makes it B's,
+    // and it is no longer A's either.
     signIn("B");
     changeOutsideFeed("B", { preferredSports: ["Tennis"], maxDistanceMi: 5 });
-    expect(getFeedPrefsOwner()).toBe("A");
-    expect(storedCopy().syncedFor).toBe("A");
+    expect(getFeedPrefsOwner()).toBe("unknown");
+    expect(storedCopy().syncedFor).toBe("unknown");
     await mount();
     await answer(reads[1], null);
     expect(upserts.map((u) => u.user_id)).toEqual(["B"]);
     expectDefaultsOnly(upserts[0]);
   });
 
-  it("keeps another account's copy that account's while the next account's first read never answers", async () => {
+  it("marks another account's copy as one whose owner cannot be read when the next account's read is sent", async () => {
     const hook = await aSyncsThenSignsOut();
     signIn("B");
     hook.rerender();
     await advance(0);
-    expect(getFeedPrefsOwner()).toBe("A");
+    // B's claim never makes A's copy B's, and the copy is no longer A's either; its content is unchanged.
+    expect(getFeedPrefsOwner()).toBe("unknown");
+    expect(storedCopy()).toEqual({ ...A_PREFS, syncedFor: "unknown" });
     // B's read never answers on this page; B's read on the next page finds no row.
     await loadPageAgain();
     await answer(reads[2], null);
@@ -1215,6 +1219,94 @@ describe("useFeedPrefsSync: a copy never synced that an account changed before a
     expect(written(upserts[0]!)).toEqual(local());
     expect(written(upserts[0]!).savedViews).toEqual([A_UNSYNCED_VIEW]);
     expect(written(upserts[0]!).preferredSports).toEqual(["Soccer"]);
+  });
+});
+
+/** A saved view of B's, made while B's read was out. */
+const B_SECRET_VIEW = {
+  ...WEEKEND_VIEW,
+  id: "b-secret",
+  name: "B secret",
+} as Prefs["savedViews"][number];
+/** What B sets in A's copy: sports, a distance, a saved view made active. */
+const B_CHANGE = {
+  preferredSports: ["Tennis"],
+  maxDistanceMi: 3,
+  savedViews: [B_SECRET_VIEW],
+  activeViewId: B_SECRET_VIEW.id,
+} as Partial<Prefs>;
+
+/** A's first row with none of what B set (no Tennis, no "b-secret" view): the defaults only. */
+function expectNoneOfB(row: Record<string, unknown> | undefined) {
+  expect(written(row!).preferredSports).not.toContain("Tennis");
+  expect((row!.saved_views as { id: string }[]).map((v) => v.id)).not.toContain(B_SECRET_VIEW.id);
+  expectDefaultsOnly(row);
+}
+
+describe("useFeedPrefsSync: a copy that is neither the account's own nor never synced when it claims it", () => {
+  it("gives an account with no row none of what the next account set in its copy while its read never answered", async () => {
+    const hook = await mount();
+    // A's read never answers: the copy is claimed for A, and A has no row.
+    expect(getFeedPrefsOwner()).toBe("A");
+    await switchAccount(hook, "B");
+    // B's read never answers either. B sets sports, a distance and a saved view in the copy.
+    change(B_CHANGE);
+    await switchAccount(hook, "A");
+    expect(reads.map((r) => r.userId)).toEqual(["A", "B", "A"]);
+    await answer(reads[2], null);
+    expect(upserts.map((u) => u.user_id)).toEqual(["A"]);
+    expectNoneOfB(upserts[0]);
+  });
+
+  it("gives an account with no row none of what the next account set in its copy, over page loads", async () => {
+    await mount();
+    // A's read never answers on this page, where A sets sports, a distance and a view of its own.
+    change(A_UNSYNCED_CHANGE);
+    signIn("B");
+    const storeB = await loadPageAgain();
+    // B's read never answers on the next page either, where B sets its own.
+    act(() => {
+      storeB.setFeedPrefs({ ...storeB.getFeedPrefsSnapshot(), ...B_CHANGE } as Prefs);
+    });
+    signIn("A");
+    await loadPageAgain();
+    expect(reads.map((r) => r.userId)).toEqual(["A", "B", "A"]);
+    await answer(reads[2], null);
+    // Fail closed: A's own settings, made in the copy B later read for, go with B's.
+    expect(upserts.map((u) => u.user_id)).toEqual(["A"]);
+    expectNoneOfB(upserts[0]);
+  });
+
+  it("gives an account with no row none of the sports and radius the next account set on onboarding or profile edit", async () => {
+    // A's first read finds no row and saving A's first row fails: A still has no row, and the copy is A's.
+    throwOnNextUpsert = true;
+    const hook = await mount();
+    await answer(reads[0], null);
+    expect(upserts).toEqual([]);
+    expect(getFeedPrefsOwner()).toBe("A");
+    hook.unmount();
+    // B, signed in on onboarding or profile edit, sets B's sports and radius in the copy.
+    signIn("B");
+    changeOutsideFeed("B", { preferredSports: ["Tennis"], maxDistanceMi: 3 } as Partial<Prefs>);
+    signIn("A");
+    await mount();
+    await answer(reads[1], null);
+    expect(upserts.map((u) => u.user_id)).toEqual(["A"]);
+    expectNoneOfB(upserts[0]);
+  });
+
+  it("leaves a copy whose owner cannot be read as it is when the account's read is sent, and never adopts it", async () => {
+    window.localStorage.setItem(PREFS_KEY, JSON.stringify({ ...A_PREFS, syncedFor: 42 }));
+    const store = await loadPageAgain();
+    // A's read never answers on this page. The claim does not make the copy A's.
+    expect(reads.map((r) => r.userId)).toEqual(["A"]);
+    expect(store.getFeedPrefsOwner()).toBe("unknown");
+    expect(storedCopy().syncedFor).toBe(42);
+    // A's read on the next page finds no row.
+    await loadPageAgain();
+    await answer(reads[1], null);
+    expect(upserts.map((u) => u.user_id)).toEqual(["A"]);
+    expectDefaultsOnly(upserts[0]);
   });
 });
 
@@ -1304,106 +1396,5 @@ describe("useFeedPrefsSync: a change still in its wait when the feed closes", ()
     hook.unmount();
     await advance(5_000);
     expect(upserts).toEqual([]);
-  });
-});
-
-describe("mergeFirstRead", () => {
-  const saved = normalizeFeedPrefs({ ...A_ROW!.prefs, savedViews: [WEEKEND_VIEW] });
-
-  it("is the saved row exactly when nothing changed during the read", () => {
-    const sent = { ...DEFAULT_PREFS, preferredSports: ["Golf"] };
-    expect(mergeFirstRead(saved, sent, { ...sent })).toEqual(saved);
-  });
-
-  it("keeps each field changed during the read and takes every other one from the saved row", () => {
-    const sent = { ...DEFAULT_PREFS };
-    const now = { ...DEFAULT_PREFS, preferredSports: ["Golf"], distanceUnit: "km" };
-    expect(mergeFirstRead(saved, sent, now)).toEqual({
-      ...saved,
-      preferredSports: ["Golf"],
-      distanceUnit: "km",
-    });
-  });
-
-  const view = (id: string, sport: string) => ({
-    id,
-    name: `View ${id}`,
-    filters: { ...DEFAULT_FILTERS, preferredSports: [sport] },
-    createdAt: "2026-11-01T10:00:00.000Z",
-  });
-  const viewSports = (prefs: Prefs) =>
-    prefs.savedViews.map((v) => `${v.id}:${v.filters.preferredSports.join("+")}`);
-
-  it("merges saved views by id: adds one saved here, drops one deleted here, takes one edited here", () => {
-    const account = normalizeFeedPrefs({
-      ...A_ROW!.prefs,
-      savedViews: [view("a", "Soccer"), view("b", "Tennis"), view("c", "Golf")],
-    });
-    // Before the read this device had b, c and its own older view d, which the account does not have.
-    const sent = {
-      ...DEFAULT_PREFS,
-      savedViews: [view("b", "Tennis"), view("c", "Golf"), view("d", "Running")],
-    };
-    // During the read: b edited, c deleted, e saved; d left alone.
-    const now = {
-      ...DEFAULT_PREFS,
-      savedViews: [view("b", "Baseball"), view("d", "Running"), view("e", "Softball")],
-    };
-    const merged = mergeFirstRead(account, sent, now);
-    // d was not touched here, so the account's list decides and it is not added, as before.
-    expect(viewSports(merged)).toEqual(["a:Soccer", "b:Baseball", "e:Softball"]);
-    expect({ ...merged, savedViews: [] }).toEqual({ ...account, savedViews: [] });
-  });
-
-  it("caps the merged views at 12, dropping the oldest, as the sheet does when a view is saved", () => {
-    const twelve = Array.from({ length: 12 }, (_, i) => view(`a${i}`, "Soccer"));
-    const account = normalizeFeedPrefs({ ...A_ROW!.prefs, savedViews: twelve });
-    const merged = mergeFirstRead(account, DEFAULT_PREFS, {
-      ...DEFAULT_PREFS,
-      savedViews: [view("new", "Tennis")],
-    });
-    expect(merged.savedViews.map((v) => v.id)).toEqual([
-      ...twelve.slice(1).map((v) => v.id),
-      "new",
-    ]);
-    // With no view saved, edited or deleted here, the account's list is kept exactly, however long it is.
-    const thirteen = normalizeFeedPrefs({
-      ...A_ROW!.prefs,
-      savedViews: [...twelve, view("x", "Golf")],
-    });
-    expect(mergeFirstRead(thirteen, DEFAULT_PREFS, { ...DEFAULT_PREFS }).savedViews).toHaveLength(
-      13,
-    );
-  });
-
-  it("does not count the same preferences written back in normalized form as a change", () => {
-    // A copy stored by an older version: a legacy section key, a saved view with no creation time and partial filters.
-    const legacyView = { id: "old", name: "Old view", filters: { preferredSports: ["Golf"] } };
-    const stored = {
-      ...DEFAULT_PREFS,
-      sections: { showUrgent: true, showForYou: true, freeOnly: false },
-      savedViews: [legacyView],
-    };
-    // The feed's URL hydration writes { ...useFeedPrefs(), ...patch }: the normalized copy, one field changed.
-    const rewritten = { ...normalizeFeedPrefs(stored), preferredSports: ["Basketball"] };
-    expect(mergeFirstRead(saved, stored, rewritten)).toEqual({
-      ...saved,
-      preferredSports: ["Basketball"],
-    });
-  });
-
-  it("does not count a stored saved view with no creation time as changed", () => {
-    // Normalizing such a view stamps the current time, which differs from call to call.
-    let tick = 0;
-    const iso = vi
-      .spyOn(Date.prototype, "toISOString")
-      .mockImplementation(() => `2026-12-14T00:00:0${tick++ % 10}.000Z`);
-    try {
-      const legacyView = { id: "old", name: "Old view", filters: {} };
-      const stored = { ...DEFAULT_PREFS, savedViews: [legacyView] };
-      expect(mergeFirstRead(saved, stored, JSON.parse(JSON.stringify(stored)))).toEqual(saved);
-    } finally {
-      iso.mockRestore();
-    }
   });
 });

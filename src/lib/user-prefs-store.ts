@@ -528,15 +528,18 @@ export function setFeedPrefsFor(userId: string | null, next: FeedPrefs): boolean
 }
 
 /**
- * Makes a copy never synced the given account's: call it for the signed-in account before it reads or changes the
- * copy (the feed's sync when the account's first read is sent; onboarding and profile edit before they write it). What
- * that account sets from then on is never adopted by another account with no saved row on this device, even when the
- * account's first read never answers. A copy already synced for an account, or whose owner cannot be read, keeps that
- * owner: another account's copy stays that account's.
+ * Claims the copy for the signed-in account before it reads or changes the copy (the feed's sync when the account's
+ * first read is sent; onboarding and profile edit before they write it). A copy never synced becomes the account's. A
+ * copy last synced for another account is never relabelled as this account's: it becomes a copy whose owner cannot be
+ * read, so neither account adopts it on a no-row first read. The account's own copy, and a copy whose owner cannot be
+ * read, are left as they are. So what the account sets from then on is never adopted by another account with no saved
+ * row on this device, even when the account's first read never answers, and nothing it sets reaches another account's
+ * copy.
  */
 export function claimFeedPrefsCopy(userId: string): void {
-  if (prefsStore.getOwner() !== null) return;
-  prefsStore.set(prefsStore.get(), userId);
+  const owner = prefsStore.getOwner();
+  if (owner === userId || owner === UNKNOWN_OWNER) return;
+  prefsStore.set(prefsStore.get(), owner === null ? userId : UNKNOWN_OWNER);
 }
 
 export function getFeedPrefsSnapshot(): FeedPrefs {
@@ -551,8 +554,9 @@ export function getFeedPrefsSnapshot(): FeedPrefs {
  * The account this page's feed preferences were last synced for, or null when they never were. It is kept with the copy
  * itself, so it always names the account of the copy this page holds, whatever this browser's storage refused and
  * whatever other tabs stored. A copy stored before the owner was recorded has none, which counts as never synced; a
- * copy whose recorded owner cannot be read counts as another account's. A copy never synced becomes an account's when
- * that account claims it (`claimFeedPrefsCopy`).
+ * copy whose recorded owner cannot be read counts as another account's. When an account claims the copy
+ * (`claimFeedPrefsCopy`), a copy never synced becomes that account's, and another account's copy becomes one whose
+ * owner cannot be read.
  */
 export function getFeedPrefsOwner(): string | null {
   return prefsStore.getOwner();

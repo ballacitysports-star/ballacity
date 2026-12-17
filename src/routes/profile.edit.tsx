@@ -240,8 +240,11 @@ function EditProfile() {
       sports,
       links: cleanedLinks,
     });
-    // Keep the feed's distance filter aligned with the profile preference. This screen does not run the feed's sync:
-    // the copy is claimed for this account first, so another account with no saved row on this device never adopts it.
+    // Keep the feed's distance filter aligned with the profile preference. This screen does not run the feed's sync, so
+    // it claims the copy for this account first: a copy never synced becomes this account's, and one last synced for
+    // another account becomes one whose owner cannot be read. The copy is then this account's, or one whose owner
+    // cannot be read, so no other account with no saved row on this device adopts these sports and this distance. This
+    // account's own no-row first read keeps them only when the copy was never synced or already this account's.
     claimFeedPrefsCopy(profileUser.id);
     setFeedPrefs({ ...prefs, preferredSports, maxDistanceMi: searchRadiusMi });
 

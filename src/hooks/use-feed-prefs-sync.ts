@@ -174,8 +174,9 @@ async function saveWhileClientHolds(userId: string, prefsJson: string) {
  * writes this device's copy over the saved row. When it answers:
  * - no row (first device for this account): the local copy, as it is then, is adopted and saved, when it was never
  *   synced or was last synced for this account. A copy last synced for another account on this device (a shared
- *   device) is not adopted: this account starts from the defaults, with what was set here while its read was out
- *   (`mergeFirstRead` over the defaults), and the other account's saved views are not saved for it;
+ *   device), or whose owner cannot be read, is not adopted: this account starts from the defaults, with what was set
+ *   here while its read was out (`mergeFirstRead` over the defaults), and the other account's saved views are not
+ *   saved for it;
  * - a row: the saved preferences replace the local copy, except what was set on this device while the read was out,
  *   which keeps the value set here (`mergeFirstRead`): a field changed here keeps its local value, and a view saved,
  *   edited or deleted here is merged into the account's saved views by id. The result is saved when it differs from
@@ -185,10 +186,12 @@ async function saveWhileClientHolds(userId: string, prefsJson: string) {
  * (`withoutOtherAccountsViews`).
  * Whose copy the local one is (`getFeedPrefsOwner`) is taken with it when the read is sent: the store keeps the owner
  * with the copy, in memory and in the same stored value, so a refused write or another tab never makes this page's copy
- * look like this account's or like one never synced. A copy never synced then becomes this account's
- * (`claimFeedPrefsCopy`), so what is set while the read is out, or after a read that never answers, is never adopted by
- * the next account with no saved row on this device. Screens that change the copy without this sync (onboarding,
- * profile edit) claim it for the signed-in account the same way before they write it.
+ * look like this account's or like one never synced. The copy is then claimed for this account (`claimFeedPrefsCopy`):
+ * one never synced becomes this account's, and one last synced for another account becomes one whose owner cannot be
+ * read. So what is set while the read is out, or after a read that never answers, is never adopted by another account
+ * with no saved row on this device, neither the next account nor the one whose copy it was. Screens that change the
+ * copy without this sync (onboarding, profile edit) claim it for the signed-in account the same way before they write
+ * it.
  * The answer is recorded, and a first row is saved, even when this browser's storage refuses the local write: the
  * store keeps the copy, as this account's, in memory for the page, and the stored copy keeps the owner it had.
  * A field changed during the read keeps the value it was given here; the change is not replayed on top of the saved
@@ -253,7 +256,8 @@ export function useFeedPrefsSync() {
     const owner = getFeedPrefsOwner();
     const otherAccountsCopy = owner !== null && owner !== userId;
     // A copy never synced is this account's from now on, so what it sets is never adopted by another account, even
-    // when this read never answers. Another account's copy stays that account's.
+    // when this read never answers. Another account's copy becomes one whose owner cannot be read, so what this account
+    // sets in it is not adopted by that account either. The owner taken above still decides this read's answer.
     claimFeedPrefsCopy(userId);
     return readUntilAnswered(
       async (signal) => {
