@@ -247,7 +247,7 @@ describe("formatSurfaceState", () => {
     expect(text).toBe(
       "path /feed; booted yes at 1.4 s; 31.3 s since navigation; showing no loader; spinners 2; " +
         `headings []; facts: saved games 3, saved copy holds the game yes, sports Soccer, ` +
-        `max distance none, user id ${REDACTED}`,
+        `max distance none, user id other`,
     );
   });
 
@@ -376,10 +376,11 @@ describe("budgets", () => {
   });
 
   it("let a check that fails after the leave end with its own message, not the test's timeout", () => {
-    // Every step at its limit: setup 10 s, ensureNotJoined 75 s, the spec's baseline checks, the
-    // first loads' budget and 10 s past it, the join 35 s, the checks after the join passing in
-    // 5 s, the leave 35 s, one failing check after the leave, 5 s to describe the surfaces and
-    // the finally's 5 s cleanup request.
+    // What CROSS_DEVICE_FIXED_STEPS_MS counts: setup 10 s, ensureNotJoined 75 s, the spec's
+    // baseline checks, the first loads' budget and 10 s past it, the join 35 s, the checks between
+    // the join and the leave passing in 5 s in all, the leave 35 s, one check after the leave
+    // failing at its full timeout, 5 s to describe the surfaces and the finally's 5 s cleanup
+    // request. Waits with no timeout of their own are not counted.
     for (const { spec, timeout, surfaces, baseline, failingCheck } of SPEC_MODEL) {
       const source = readFileSync(spec, "utf8");
       expect(source, spec).toContain(`test.setTimeout(${timeout});`);
@@ -400,6 +401,17 @@ describe("budgets", () => {
         ([, n]) => Number(n) * 1_000,
       );
       expect(Math.max(...checks), spec).toBe(failingCheck);
+      // A check between the join and the leave that fails costs no more than that one: none of
+      // them waits longer, and the leave then does not run.
+      const betweenJoinAndLeave = source.slice(
+        source.indexOf("afterJoin.arm();"),
+        source.indexOf("await leaveFreeRun("),
+      );
+      const pending = [...betweenJoinAndLeave.matchAll(/timeout: (\d+)_000/g)].map(
+        ([, n]) => Number(n) * 1_000,
+      );
+      expect(pending.length, spec).toBeGreaterThan(0);
+      expect(Math.max(...pending), spec).toBeLessThanOrEqual(failingCheck);
       const worstCase =
         10_000 +
         75_000 +

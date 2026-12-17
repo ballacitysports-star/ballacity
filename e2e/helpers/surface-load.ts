@@ -14,6 +14,7 @@ import {
   SurfaceNotReadyError,
   configuredBackend,
   describeRequest,
+  feedFilterFacts,
   formatFirstLoads,
   formatSurfaceState,
   readyErrorMeansNotReady,
@@ -21,6 +22,7 @@ import {
   safePath,
   seconds,
   type FirstLoadEntry,
+  type GamePageState,
   type Origins,
   type SurfaceFacts,
   type SurfaceLoadResult,
@@ -199,13 +201,48 @@ async function readSurface(page: Page, facts?: FactsReader): Promise<SurfaceStat
 }
 
 /**
- * The feed's and the map's facts: what the saved copy of the games list holds (the feed draws from
- * it as soon as the app boots), the saved feed filters that can hide the game, and how many game
- * links the page has.
+ * The game page's state for describeGamePage (./realtime-join.ts): describeSurface, plus the
+ * buttons and links whose text `ctaSource` matches and the open dialogs' titles (a dialog's first
+ * h1, h2 or h3, else its whole text). formatGamePage decides what of it is printed. Never throws.
  */
-export function feedFacts(page: Page, gameId: string): Promise<SurfaceFacts> {
+export async function describeGamePageState(page: Page, ctaSource: string): Promise<GamePageState> {
+  if (page.isClosed()) return { closed: true };
+  const controls = page
+    .evaluate(
+      ({ source, max }) => {
+        const cta = new RegExp(source, "i");
+        const text = (el: Element) => (el.textContent ?? "").replace(/\s+/g, " ").trim();
+        return {
+          ctas: Array.from(document.querySelectorAll("button, a[href]"))
+            .map((b) => ({
+              label: text(b).slice(0, max),
+              hidden: !!b.closest('[aria-hidden="true"]'),
+            }))
+            .filter((b) => cta.test(b.label))
+            .slice(0, 20),
+          dialogs: Array.from(document.querySelectorAll('[role="dialog"], [role="alertdialog"]'))
+            .map((d) => text(d.querySelector("h1, h2, h3") ?? d).slice(0, max))
+            .slice(0, 8),
+        };
+      },
+      { source: ctaSource, max: PAGE_TEXT_MAX },
+    )
+    .then(
+      (read): Pick<GamePageState, "ctas" | "dialogs"> => read,
+      () => ({}),
+    );
+  const [state, read] = await Promise.all([describeSurface(page), within(controls, READ_MS, {})]);
+  return { ...state, ...read };
+}
+
+/**
+ * The feed's and the map's facts: what the saved copy of the games list holds (the feed draws from
+ * it as soon as the app boots), the saved feed filters that can hide the game (printed only from
+ * the app's own values, feedFilterFacts), and how many game links the page has.
+ */
+export async function feedFacts(page: Page, gameId: string): Promise<SurfaceFacts> {
   const args = { id: gameId, max: PAGE_TEXT_MAX };
-  return page.evaluate(({ id, max }) => {
+  const shown = await page.evaluate(({ id, max }) => {
     const read = (key: string): unknown => {
       try {
         return JSON.parse(window.localStorage.getItem(key) ?? "null");
@@ -216,22 +253,33 @@ export function feedFacts(page: Page, gameId: string): Promise<SurfaceFacts> {
     const games = read("openrun.hostedGames.v1");
     const saved = Array.isArray(games) ? (games as Array<{ id?: unknown }>) : [];
     const prefs = (read("openrun.feedPrefs.v1") ?? {}) as Record<string, unknown>;
-    const sports = Array.isArray(prefs.preferredSports)
-      ? prefs.preferredSports.filter((s): s is string => typeof s === "string").slice(0, 8)
-      : [];
-    const filter = (v: unknown) => (typeof v === "string" ? v.slice(0, max) : "all");
+    // Only a string's first `max` characters, and no object, leave the page.
+    const clip = (v: unknown) =>
+      typeof v === "string" ? v.slice(0, max) : typeof v === "object" && v !== null ? {} : v;
     return {
-      "saved games": saved.length,
-      "saved copy holds the game": saved.some((g) => g && g.id === id),
-      sports: sports.length ? sports : "any",
-      "mine filter": filter(prefs.mineFilter),
-      "money filter": filter(prefs.moneyFilter),
-      "max distance": typeof prefs.maxDistanceMi === "number" ? prefs.maxDistanceMi : null,
-      "sport chosen on feed": window.localStorage.getItem("openrun:sport-choice.feed") === "1",
-      "game links": document.querySelectorAll('a[href^="/games/"]').length,
-      "links to the game": document.querySelectorAll(`a[href="/games/${id}"]`).length,
+      filters: {
+        preferredSports: Array.isArray(prefs.preferredSports)
+          ? prefs.preferredSports.slice(0, 20).map(clip)
+          : clip(prefs.preferredSports),
+        mineFilter: clip(prefs.mineFilter),
+        moneyFilter: clip(prefs.moneyFilter),
+        maxDistanceMi: clip(prefs.maxDistanceMi),
+      },
+      savedGames: saved.length,
+      savedHoldsGame: saved.some((g) => g && g.id === id),
+      sportChosen: window.localStorage.getItem("openrun:sport-choice.feed") === "1",
+      gameLinks: document.querySelectorAll('a[href^="/games/"]').length,
+      linksToGame: document.querySelectorAll(`a[href="/games/${id}"]`).length,
     };
   }, args);
+  return {
+    "saved games": shown.savedGames,
+    "saved copy holds the game": shown.savedHoldsGame,
+    ...feedFilterFacts(shown.filters),
+    "sport chosen on feed": shown.sportChosen,
+    "game links": shown.gameLinks,
+    "links to the game": shown.linksToGame,
+  };
 }
 
 /**

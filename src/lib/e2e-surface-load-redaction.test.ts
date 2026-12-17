@@ -1,25 +1,34 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  CTA_TEXTS,
+  DIALOG_TEXTS,
+  FEED_MINE_FILTERS,
+  FEED_MONEY_FILTERS,
+  FEED_SPORTS,
   PAGE_TEXT_MAX,
   REDACTED,
   TOKEN_ROUTES,
   cleanText,
   describeRequest,
+  feedFilterFacts,
+  formatGamePage,
   formatSurfaceState,
   readsLikeName,
   readyErrorMeansNotReady,
   requestLabel,
   safePath,
   safeSegment,
+  type GamePageState,
 } from "../../e2e/helpers/surface-load-core";
 
 /**
  * Tests of what the first-load helper of the cross-device realtime specs
  * (e2e/helpers/surface-load-core.ts) may print: request labels and paths that never carry a query,
  * fragment, token, UUID, user info or the backend's host; the rule that tells a token from a name;
- * and which failures of a ready check only mean "not ready yet". e2e-surface-load.test.ts tests the
- * rest. No browser, no network, no Supabase project.
+ * the saved feed filters and the game page's texts, printed only from fixed lists; and which
+ * failures of a ready check only mean "not ready yet". e2e-surface-load.test.ts tests the rest. No
+ * browser, no network, no Supabase project.
  */
 
 const APP = "http://localhost:8080";
@@ -286,6 +295,20 @@ describe("token shapes", () => {
     expect(cleanText(`code ${REF}.`)).toBe(`code ${REDACTED}.`);
   });
 
+  it("a camelCase hump elsewhere in the run does not let 20 letters in a row through", () => {
+    // Each word between the humps is checked: `<20 letters>User`, `get<20 letters>`.
+    const capitalized = `${REF[0]!.toUpperCase()}${REF.slice(1)}`;
+    for (const run of [`${REF}User`, `get${capitalized}`, `user${capitalized}Id`]) {
+      expect(readsLikeName(run), run).toBe(false);
+      expect(safeSegment(run), run).toBe(REDACTED);
+      expect(safePath(`/x/${run}`), run).toBe(`/x/${REDACTED}`);
+      expect(cleanText(`code ${run}.`), run).toBe(`code ${REDACTED}.`);
+    }
+    // A word of 19 letters between humps still reads like a name.
+    expect(readsLikeName(`${REF.slice(1)}User`)).toBe(true);
+    expect(readsLikeName(`get${REF[1]!.toUpperCase()}${REF.slice(2)}`)).toBe(true);
+  });
+
   it("redacts random base64url and hex tokens of 18 bytes or more, broken up by - and _ or not", () => {
     const bytes = seededBytes(20261217);
     for (let i = 0; i < 2_000; i++) {
@@ -364,12 +387,14 @@ describe("token shapes", () => {
     // A link and a share-token shape: cut in the page at PAGE_TEXT_MAX, cleaned and cut after that.
     const read = `https://openrun.app/${"a".repeat(44)} ${SHARE}`.slice(0, PAGE_TEXT_MAX);
     expect(cleanText(read)).toBe(`${REDACTED} ${REDACTED}`);
+    // A fact prints only from its fixed list, so the same text as a fact is only "other".
     const fact = formatSurfaceState({ facts: { "mine filter": read } });
-    expect(fact).toBe(`showing no loader; headings []; facts: mine filter ${REDACTED} ${REDACTED}`);
-    // readSurface and feedFacts take their texts with PAGE_TEXT_MAX, not a cap of their own.
+    expect(fact).toBe("showing no loader; headings []; facts: mine filter other");
+    // readSurface, feedFacts and describeGamePageState take their texts with PAGE_TEXT_MAX, not a
+    // cap of their own.
     const adapter = readFileSync("e2e/helpers/surface-load.ts", "utf8");
-    expect(adapter.match(/\.slice\(0, max\)/g)).toHaveLength(3);
-    expect(adapter.match(/max: PAGE_TEXT_MAX/g)).toHaveLength(2);
+    expect(adapter.match(/\.slice\(0, max\)/g)).toHaveLength(5);
+    expect(adapter.match(/max: PAGE_TEXT_MAX/g)).toHaveLength(3);
   });
 
   it("cleanText replaces a token, and keeps long words", () => {
@@ -401,6 +426,14 @@ describe("backend hosts", () => {
     vi.stubEnv("SUPABASE_URL", "https://api.backend-host.example:8443");
     expect(cleanText("down: api.backend-host.example:8443/rest")).toBe(`down: ${REDACTED}`);
     expect(safeSegment("api.backend-host.example")).toBe(REDACTED);
+    // Host names are matched whatever their case.
+    expect(cleanText("down: API.BACKEND-HOST.EXAMPLE:8443/rest")).toBe(`down: ${REDACTED}`);
+    expect(cleanText("down: Api.Backend-Host.Example")).toBe(`down: ${REDACTED}`);
+    expect(safeSegment("API.backend-host.example")).toBe(REDACTED);
+    expect(safeSegment("api.BACKEND-HOST.example")).toBe(REDACTED);
+    vi.stubEnv("SUPABASE_URL", "https://API.Backend-Host.example:8443");
+    expect(cleanText("down: api.backend-host.example:8443/rest")).toBe(`down: ${REDACTED}`);
+    expect(safeSegment("api.backend-host.example")).toBe(REDACTED);
     vi.stubEnv("VITE_SUPABASE_URL", "http://127.0.0.1:54321");
     expect(cleanText("could not reach 127.0.0.1:54321")).toBe(`could not reach ${REDACTED}`);
     expect(safeSegment("127.0.0.1")).toBe(REDACTED);
@@ -411,6 +444,165 @@ describe("backend hosts", () => {
     vi.stubEnv("SUPABASE_URL", "");
     expect(cleanText("could not reach the server")).toBe("could not reach the server");
     expect(safeSegment("api.example.com")).toBe("api.example.com");
+  });
+});
+
+describe("feedFilterFacts", () => {
+  const title = "Jordan's Friday Night Run";
+
+  it("prints the saved feed filters the app writes", () => {
+    expect(
+      feedFilterFacts({
+        preferredSports: ["Soccer", "Tennis"],
+        mineFilter: "hosting",
+        moneyFilter: "free",
+        maxDistanceMi: 10,
+      }),
+    ).toEqual({
+      sports: ["Soccer", "Tennis"],
+      "mine filter": "hosting",
+      "money filter": "free",
+      "max distance": 10,
+    });
+    expect(feedFilterFacts({})).toEqual({
+      sports: "any",
+      "mine filter": "all",
+      "money filter": "all",
+      "max distance": null,
+    });
+  });
+
+  it("prints any other saved value only as other, and only counts other sports", () => {
+    const facts = feedFilterFacts({
+      preferredSports: ["Soccer", title, 3, "Soccer"],
+      mineFilter: title,
+      moneyFilter: "hosting",
+      maxDistanceMi: title,
+    });
+    expect(facts).toEqual({
+      sports: ["Soccer", "2 other"],
+      "mine filter": "other",
+      "money filter": "other",
+      "max distance": null,
+    });
+    const text = formatSurfaceState({ facts });
+    expect(text).toBe(
+      "showing no loader; headings []; facts: sports Soccer+2 other, mine filter other, " +
+        "money filter other, max distance none",
+    );
+    expect(text).not.toMatch(/Jordan|Friday/);
+  });
+
+  it("a text fact prints only from the fixed list, whatever gives it", () => {
+    const text = formatSurfaceState({
+      facts: {
+        "mine filter": title,
+        sports: ["Soccer", title, "jordan%40example.com"],
+        "saved games": 2,
+      },
+    });
+    expect(text).toBe(
+      "showing no loader; headings []; facts: mine filter other, sports Soccer+2 other, saved games 2",
+    );
+  });
+
+  it("its lists are the app's own", () => {
+    const values = (file: string, type: string) => {
+      const m = new RegExp(`export type ${type} =([^;]+);`).exec(readFileSync(file, "utf8"));
+      expect(m, `${file} ${type}`).not.toBeNull();
+      return [...m![1]!.matchAll(/"([^"]+)"/g)].map(([, v]) => v!).sort();
+    };
+    expect([...FEED_MINE_FILTERS].sort()).toEqual(
+      values("src/lib/user-prefs-store.ts", "FeedMineFilter"),
+    );
+    expect([...FEED_MONEY_FILTERS].sort()).toEqual(
+      values("src/lib/user-prefs-store.ts", "FeedMoneyFilter"),
+    );
+    expect([...FEED_SPORTS].sort()).toEqual(values("src/lib/sample-data.ts", "Sport"));
+  });
+
+  it("feedFacts prints the saved filters only through it", () => {
+    const adapter = readFileSync("e2e/helpers/surface-load.ts", "utf8");
+    const start = adapter.indexOf("export async function feedFacts(");
+    const body = adapter.slice(start, adapter.indexOf("\n}\n", start));
+    expect(body).toContain("...feedFilterFacts(shown.filters),");
+    expect(body).not.toMatch(/"(mine filter|money filter|sports)"/);
+  });
+});
+
+describe("formatGamePage", () => {
+  const title = "Jordan's Friday Night Run";
+
+  it("prints the CTA, dialogs, headings and statuses only from the app's fixed texts", () => {
+    const text = formatGamePage({
+      path: "/games/g1",
+      booted: true,
+      loaders: ["Loading game…"],
+      statuses: ["7 spots left", `${title} starts soon`],
+      headings: [title, "Roster (3/10)"],
+      ctas: [
+        { label: "Join Game · 7spots left", hidden: false },
+        { label: "Join Game · 1 spot left", hidden: true },
+        { label: `Ask ${title}`, hidden: false },
+        { label: "Pay Host · $12.00", hidden: false },
+      ],
+      dialogs: ["Join this game?", `Cancel ${title}?`, "Before you join"],
+    });
+    expect(text).toBe(
+      'path /games/g1; booted yes; showing "Loading game…"; status ["7 spots left","+1 other"]; ' +
+        'headings ["Roster (3/10)","+1 other"]; ' +
+        'CTA ["Join Game · 7 spots left","Join Game · 1 spot left (aria-hidden)","Pay Host","+1 other"]; ' +
+        'dialogs ["Join this game?","Before you join","+1 other"]',
+    );
+    expect(text).not.toMatch(/Jordan|Friday|12\.00/);
+  });
+
+  it("drops fields it does not know, such as the page's text", () => {
+    const state = {
+      path: "/games/g1",
+      heading: title,
+      body: `${title} at the park, hosted by Jordan`,
+    } as unknown as GamePageState;
+    expect(formatGamePage(state)).toBe(
+      "path /games/g1; showing no loader; headings []; CTA []; dialogs []",
+    );
+  });
+
+  it("says a page that is closed or could not be read so, and nothing else", () => {
+    const ctas = [{ label: `Ask ${title}`, hidden: false }];
+    expect(formatGamePage({ closed: true, ctas })).toBe("the page is closed");
+    expect(formatGamePage({ unreadable: `boom ${title}`, ctas, dialogs: [title] })).toBe(
+      "could not read the page (the read failed)",
+    );
+  });
+
+  it("its texts are the app's own", () => {
+    const read = (...files: string[]) => files.map((f) => readFileSync(f, "utf8")).join("\n");
+    const ctaSource = read(
+      "src/routes/games.$gameId.index.tsx",
+      "src/lib/guarded-open-join.ts",
+      "src/lib/host-removal.ts",
+    );
+    for (const [, label] of CTA_TEXTS)
+      expect(ctaSource, label).toContain(label.replace(/ · (1 spot|\$1 spots) left$/, ""));
+    const dialogSource = read(
+      "src/lib/join-dialog.ts",
+      "src/lib/safety.ts",
+      "src/routes/games.$gameId.index.tsx",
+      "src/components/LeaveFlowButton.tsx",
+      "src/components/ShareSheet.tsx",
+    );
+    for (const [, label] of DIALOG_TEXTS) expect(dialogSource, label).toContain(label);
+  });
+
+  it("describeGamePage prints only through it and reads no text of its own", () => {
+    const source = readFileSync("e2e/helpers/realtime-join.ts", "utf8");
+    const start = source.indexOf("export async function describeGamePage(");
+    const body = source.slice(start, source.indexOf("\n}\n", start));
+    expect(body).toContain(
+      "return formatGamePage(await describeGamePageState(page, CTA_LABEL.source));",
+    );
+    expect(body).not.toMatch(/evaluate|innerText|textContent|message/);
   });
 });
 

@@ -15,11 +15,13 @@
  * What a failure says. The path only (never a query or fragment), whether the app had booted and
  * when, the loading and empty states it showed, its status labels and headings (each only from a
  * fixed list of the surfaces' own texts, counts keeping their digits; any other text is only
- * counted), a few facts about the surface, and the requests still open, by a label
- * (`module /src/routes/_tabs.feed.tsx`, `server fn getMyAgeStatus`, `rest guardian_links`) and age.
- * No query, fragment, header, body or backend host. A token-shaped run of 16 or more characters is
- * replaced, at the rates readsLikeName gives; a shorter one is not checked, so outside the link-token
- * routes (TOKEN_ROUTES) it prints as it is.
+ * counted), a few facts about the surface (flags, counts and words from a fixed list), for the
+ * game page of ./realtime-join.ts its CTA labels and dialog titles (fixed lists too), and the
+ * requests still open, by a label (`module /src/routes/_tabs.feed.tsx`,
+ * `server fn getMyAgeStatus`, `rest guardian_links`) and age. No query, fragment, header, body or
+ * backend host. A token-shaped run of 16 or more characters is replaced, at the rates readsLikeName
+ * gives; a shorter one is not checked, so outside the link-token routes (TOKEN_ROUTES) it prints as
+ * it is.
  *
  * No Playwright import, so src/lib/e2e-surface-load.test.ts can test it in Node. The Playwright side
  * is ./surface-load.ts.
@@ -42,16 +44,20 @@ export const SURFACE_POLL_MS = 250;
 export const STALLED_REQUEST_MS = 2_000;
 
 /**
- * Everything in a cross-device spec but the observer's first loads, for its last check to fail with
- * its own message rather than the test's timeout when every step before it ran to its limit. From
- * the specs' and ./realtime-join.ts's timeouts: about 10 s of setup; 75 s for ensureNotJoined (a
- * 30 s CTA wait, a 35 s leave, a 10 s roster poll); up to 20 s of baseline checks around the first
- * loads (join-realtime-cross-views: a 15 s CTA check and a 5 s badge check); 10 s past the shared
- * first-load deadline (a 5 s ready check, then a 5 s description or boot read); 35 s for the join
- * (15 + 5 + 5 + 10 s); about 5 s for the checks after the join when they pass; 35 s for the leave
- * (10 + 5 + 5 + 5 + 10 s); one failing 20 s check after the leave (the longest any spec uses);
- * 5 s to describe the surfaces and 5 s for the finally's cleanup request. That is 220 s; 10 s more
- * is slack.
+ * Everything in a cross-device spec but the observer's first loads, so that a check after the leave
+ * that fails at its full timeout ends with its own message rather than the test's timeout. What it
+ * counts, from the specs' and ./realtime-join.ts's timeouts: about 10 s of setup; 75 s for
+ * ensureNotJoined (a 30 s CTA wait, a 35 s leave, a 10 s roster poll); up to 20 s of baseline
+ * checks around the first loads (join-realtime-cross-views: a 15 s CTA check and a 5 s badge
+ * check); 10 s past the shared first-load deadline (a 5 s ready check, then a 5 s description or
+ * boot read); 35 s for the join (15 + 5 + 5 + 10 s); about 5 s in all for the checks between the
+ * join and the leave, which pass promptly, not at their timeouts; 35 s for the leave
+ * (10 + 5 + 5 + 5 + 10 s); one check after the leave that fails at its full timeout (at most 20 s,
+ * the longest any spec uses), any check before it passing at once (join-realtime-cross-views' first
+ * revert check, when its second one fails); 5 s to describe the surfaces and 5 s for the finally's
+ * cleanup request. That is 220 s; 10 s more is slack. Waits with no timeout of their own are not
+ * counted: page.goto, clicks and ensureNotJoined's first roster read (playwright.config.ts sets no
+ * actionTimeout or navigationTimeout).
  */
 export const CROSS_DEVICE_FIXED_STEPS_MS = 230_000;
 
@@ -86,24 +92,31 @@ const NAME_WORD = /^(?:[A-Za-z][a-z]+(?:[A-Z][a-z]+)*\d{0,2}|[a-z]+\d[a-z]+|[a-z
 /** 20 or more letters in a row: in a name, only words joined by camelCase humps (`getMyAgeStatus`). */
 const LONG_LETTERS = /[A-Za-z]{20,}/g;
 
+/** Where a run of letters splits into camelCase words: between a lowercase letter and a capital. */
+const HUMP = /(?<=[a-z])(?=[A-Z])/;
+
 /**
  * Whether a run of 16 or more letters, digits, `-` and `_` reads like a name
  * (`game_participants`, `getOnboardingStatus`, `use-feed-prefs-sync`) rather than a token: words
  * joined by `-`, `_` or camelCase, at most two digits, at most one capital in four characters, and
- * no 20 letters in a row without a camelCase hump (a lowercase letter, then a capital).
+ * no 20 letters in a row without a camelCase hump (a lowercase letter, then a capital): each word
+ * between the humps is under 20 letters, so `getMyOrganizationMembership` reads like a name and a
+ * 20-letter lowercase run with a capitalized word before or after it does not.
  *
  * Not every token is caught. In two runs of 200,000 random tokens of each size, these read like a
- * name and print: as base64url, 181 and 189 of 12 bytes (16 characters), 10 and 8 of 18 bytes,
- * 1 and 0 of 24 bytes (the size of the app's family invites) and none of 32 bytes; as hex, 2 and 1
- * of 8 bytes and none of 16 or 32 bytes; as lowercase letters only, almost all runs of 16 to 19
- * and none of 20 or more. A run under 16 characters is not checked at all.
+ * name and print: as base64url, 167 and 206 of 12 bytes (16 characters), 8 and 13 of 18 bytes,
+ * and none of 24 bytes (the size of the app's family invites) or 32 bytes; as hex, 0 and 2 of
+ * 8 bytes and none of 16 or 32 bytes; as lowercase letters only, almost all runs of 16 to 19 and
+ * none of 20 or more. A run under 16 characters is not checked at all.
  */
 export function readsLikeName(run: string): boolean {
   return (
     run.split(/[-_]/).every((word) => NAME_WORD.test(word)) &&
     (run.match(/\d/g) ?? []).length <= 2 &&
     (run.match(/[A-Z]/g) ?? []).length * 4 <= run.length &&
-    [...run.matchAll(LONG_LETTERS)].every(([letters]) => /[a-z][A-Z]/.test(letters))
+    [...run.matchAll(LONG_LETTERS)].every(([letters]) =>
+      letters.split(HUMP).every((word) => word.length < 20),
+    )
   );
 }
 
@@ -557,6 +570,57 @@ export const STATUS_TEXTS: readonly FixedText[] = [
   [/^Your status/, "Your status"],
 ];
 
+/** A sticky CTA label followed by the spots left, as the CTA draws them ("Join Game · 5spots left"). */
+function withSpotsLeft(label: string): FixedText[] {
+  return [
+    [new RegExp(`^${label} · 1 ?spot left$`), `${label} · 1 spot left`],
+    [new RegExp(`^${label} · (\\d+) ?spots left$`), `${label} · $1 spots left`],
+  ];
+}
+
+/**
+ * The game page's sticky CTA labels (src/routes/games.$gameId.index.tsx), as HEADING_TEXTS: the
+ * spots left keep their digits, the fee is not printed. Any other button or link is only counted.
+ */
+export const CTA_TEXTS: readonly FixedText[] = [
+  ...withSpotsLeft("Join Game"),
+  ...withSpotsLeft("Request Spot"),
+  ...withSpotsLeft("Ask your parent"),
+  ...withSpotsLeft("Ask your parent again"),
+  [/^You're in · Tap to leave$/, "You're in · Tap to leave"],
+  [/^Confirmed · Tap to leave$/, "Confirmed · Tap to leave"],
+  [/^Request pending · Tap to cancel$/, "Request pending · Tap to cancel"],
+  [/^Payment pending · Tap to withdraw$/, "Payment pending · Tap to withdraw"],
+  [/^Payment pending · View status$/, "Payment pending · View status"],
+  [/^Payment rejected · Pay again$/, "Payment rejected · Pay again"],
+  [/^Pay Host · \$[\d.,]+$/, "Pay Host"],
+  [/^Parent approval needed$/, "Parent approval needed"],
+  [/^Waiting for your parent$/, "Waiting for your parent"],
+  [/^Ask the host to let you back in$/, "Ask the host to let you back in"],
+  [/^In progress$/, "In progress"],
+  [/^Game ended$/, "Game ended"],
+  [/^Cancelled$/, "Cancelled"],
+  [/^Signup closed$/, "Signup closed"],
+  [/^Join Waitlist$/, "Join Waitlist"],
+  [/^Checking…$/, "Checking…"],
+];
+
+/**
+ * The titles of the game page's dialogs that have a fixed one, as HEADING_TEXTS: joining
+ * (src/lib/join-dialog.ts), the risk acknowledgment (src/lib/safety.ts), leaving
+ * (src/routes/games.$gameId.index.tsx, src/components/LeaveFlowButton.tsx), the roster by position
+ * and sharing. A title that carries a game's or a person's name is only counted.
+ */
+export const DIALOG_TEXTS: readonly FixedText[] = [
+  [/^Join this game\?$/, "Join this game?"],
+  [/^Before you join$/, "Before you join"],
+  [/^Leave this game\?$/, "Leave this game?"],
+  [/^Cancel your request\?$/, "Cancel your request?"],
+  [/^Withdraw from this game\?$/, "Withdraw from this game?"],
+  [/^Roster by position$/, "Roster by position"],
+  [/^Share$/, "Share"],
+];
+
 /**
  * What `list` prints for `text`, or null when it is none of them. Only the list's own words are
  * printed: `$1`, `$2` take the text's digits, and anything but digits stays out.
@@ -609,7 +673,10 @@ export function cleanText(text: string, max = 60): string {
   return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
 }
 
-/** A fact about one surface (feedFacts, profileFacts): a flag, a count, a short text or a list. */
+/**
+ * A fact about one surface (feedFacts, profileFacts): a flag, a count, or a word from a fixed list
+ * (feedFilterFacts), alone or in a list.
+ */
 export type FactValue = boolean | number | string | string[] | null;
 export type SurfaceFacts = Record<string, FactValue>;
 
@@ -636,16 +703,86 @@ export type SurfaceState = {
 
 const FACT_KEY = /^[a-z][a-z0-9 ]{0,39}$/i;
 
+/**
+ * The feed filters the app saves in `openrun.feedPrefs.v1` (src/lib/user-prefs-store.ts,
+ * FeedMineFilter and FeedMoneyFilter) and the sports a player can pick (src/lib/sample-data.ts,
+ * Sport). src/lib/e2e-surface-load-redaction.test.ts fails when the app's lists change without
+ * these.
+ */
+export const FEED_MINE_FILTERS: readonly string[] = ["all", "hosting", "joined"];
+export const FEED_MONEY_FILTERS: readonly string[] = ["all", "free", "paid"];
+export const FEED_SPORTS: readonly string[] = [
+  "Baseball",
+  "Basketball",
+  "Football",
+  "Pickleball",
+  "Running",
+  "Soccer",
+  "Softball",
+  "Tennis",
+  "Volleyball",
+];
+
+/** What feedFacts reads of the saved feed filters (a string cut to PAGE_TEXT_MAX in the page). */
+export type SavedFeedFilters = {
+  preferredSports?: unknown;
+  mineFilter?: unknown;
+  moneyFilter?: unknown;
+  maxDistanceMi?: unknown;
+};
+
+/**
+ * The saved feed filters as facts, each only from its fixed list. A filter that is not saved is
+ * "all" (the app's default) and any other value "other"; the sports are those of FEED_SPORTS, then
+ * how many saved entries are none of them ("1 other"), or "any" when none is saved.
+ */
+export function feedFilterFacts(saved: SavedFeedFilters): SurfaceFacts {
+  const filter = (value: unknown, list: readonly string[]) =>
+    value === undefined || value === null
+      ? "all"
+      : typeof value === "string" && list.includes(value)
+        ? value
+        : "other";
+  const picked: unknown[] = Array.isArray(saved.preferredSports) ? saved.preferredSports : [];
+  const isSport = (s: unknown): s is string => typeof s === "string" && FEED_SPORTS.includes(s);
+  const sports = [...new Set(picked.filter(isSport))];
+  const other = picked.filter((s) => !isSport(s)).length;
+  if (other > 0) sports.push(`${other} other`);
+  return {
+    sports: sports.length ? sports : "any",
+    "mine filter": filter(saved.mineFilter, FEED_MINE_FILTERS),
+    "money filter": filter(saved.moneyFilter, FEED_MONEY_FILTERS),
+    "max distance": typeof saved.maxDistanceMi === "number" ? saved.maxDistanceMi : null,
+  };
+}
+
+/** The words a text fact may print (feedFilterFacts gives no others), and counts ("2 other"). */
+const FACT_TEXTS: ReadonlySet<string> = new Set([
+  "all",
+  "any",
+  "other",
+  ...FEED_MINE_FILTERS,
+  ...FEED_MONEY_FILTERS,
+  ...FEED_SPORTS,
+]);
+
+function factText(value: unknown): string | null {
+  return typeof value === "string" && (FACT_TEXTS.has(value) || /^\d{1,6} other$/.test(value))
+    ? value
+    : null;
+}
+
+/** A fact's value: a flag, a count, or a text from FACT_TEXTS; any other text prints as "other". */
 function factValue(value: unknown): string | null {
   if (value === null) return "none";
   if (typeof value === "boolean") return value ? "yes" : "no";
   if (typeof value === "number") return Number.isFinite(value) ? String(value) : null;
-  if (typeof value === "string") return cleanText(value, 40);
+  if (typeof value === "string") return factText(value) ?? "other";
   if (Array.isArray(value)) {
-    const items = value
-      .filter((v): v is string => typeof v === "string")
-      .map((v) => cleanText(v, 24));
-    return items.length ? items.slice(0, 8).join("+") : "none";
+    const known = value.map(factText).filter((v): v is string => v !== null);
+    const other = value.length - known.length;
+    const items = [...known.slice(0, 8), ...(other > 0 ? [`${other} other`] : [])];
+    return items.length ? items.join("+") : "none";
   }
   return null;
 }
@@ -715,6 +852,39 @@ export function formatSurfaceState(state: SurfaceState): string {
     .map(([k, v]) => `${k} ${v}`);
   if (facts.length) parts.push(`facts: ${facts.join(", ")}`);
   return parts.join("; ");
+}
+
+/** A CTA-like button or link of the game page, and whether it sits inside aria-hidden content. */
+export type GamePageControl = { label: string; hidden: boolean };
+
+/** What describeGamePage reads: a surface's state, its CTA-like controls and its dialogs' titles. */
+export type GamePageState = SurfaceState & { ctas?: GamePageControl[]; dialogs?: string[] };
+
+/**
+ * The game page's state on one line, for a CTA wait that failed (./realtime-join.ts): what
+ * formatSurfaceState prints, the CTA labels from CTA_TEXTS (marked "(aria-hidden)" inside
+ * aria-hidden content, which role locators skip, as when a modal dialog is open) and the open
+ * dialogs' titles from DIALOG_TEXTS. Any other label or title is only counted.
+ */
+export function formatGamePage(state: GamePageState): string {
+  const surface = formatSurfaceState(state);
+  if (state.closed || typeof state.unreadable === "string") return surface;
+  const ctas: string[] = [];
+  const other = new Set<string>();
+  for (const control of Array.isArray(state.ctas) ? state.ctas : []) {
+    if (!control || typeof control.label !== "string") continue;
+    const flat = control.label.replace(/\s+/g, " ").trim();
+    if (!flat) continue;
+    const label = fixedText(flat, CTA_TEXTS);
+    if (label === null) other.add(flat);
+    else {
+      const shown = control.hidden === true ? `${label} (aria-hidden)` : label;
+      if (!ctas.includes(shown)) ctas.push(shown);
+    }
+  }
+  if (other.size > 0) ctas.push(`+${other.size} other`);
+  const dialogs = fixedTexts(state.dialogs, DIALOG_TEXTS, 4);
+  return `${surface}; CTA ${JSON.stringify(ctas)}; dialogs ${JSON.stringify(dialogs)}`;
 }
 
 export type MissKind = "not-booted" | "waiting-on-requests" | "idle";
