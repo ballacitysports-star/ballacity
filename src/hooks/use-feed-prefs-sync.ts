@@ -91,6 +91,22 @@ export function mergeFirstRead(saved: FeedPrefs, sent: unknown, now: unknown): F
   };
 }
 
+/**
+ * A first read's result for an account whose local copy was last synced for another account on this device, without
+ * that account's views: each view the copy had when the read was sent is left out, even one edited here during the
+ * read, unless the account's own list (`saved`) has it, and an active view that is not in the list that is left is
+ * cleared. The account's own views and a view saved here during the read are kept.
+ */
+function withoutOtherAccountsViews(merged: FeedPrefs, saved: FeedPrefs, sent: unknown): FeedPrefs {
+  const theirs = new Set(normalizeFeedPrefs(sent).savedViews.map((view) => view.id));
+  const own = new Set(saved.savedViews.map((view) => view.id));
+  const savedViews = merged.savedViews.filter((view) => own.has(view.id) || !theirs.has(view.id));
+  const activeViewId = savedViews.some((view) => view.id === merged.activeViewId)
+    ? merged.activeViewId
+    : null;
+  return { ...merged, savedViews, activeViewId };
+}
+
 /** The account's saved row (prefs with its saved views), or null when it has none. Throws when the read fails. */
 async function readRemotePrefs(
   userId: string,
@@ -132,10 +148,11 @@ async function writeRemotePrefs(userId: string, prefsJson: string) {
 }
 
 /**
- * Saves a change that was still in its wait when the feed closed, only while the browser client still holds the
- * account it was made for.
+ * Saves the copy for the account it was made for, only while the browser client still holds that account: the client
+ * can move to another account before the page's session catches up. Used for every save, including a change that was
+ * still in its wait when the feed closed.
  */
-async function saveOnClose(userId: string, prefsJson: string) {
+async function saveWhileClientHolds(userId: string, prefsJson: string) {
   try {
     const { data } = await supabase.auth.getSession();
     if (data.session?.user?.id !== userId) return;
@@ -163,13 +180,19 @@ async function saveOnClose(userId: string, prefsJson: string) {
  *   which keeps the value set here (`mergeFirstRead`): a field changed here keeps its local value, and a view saved,
  *   edited or deleted here is merged into the account's saved views by id. The result is saved when it differs from
  *   the row. With nothing set during the read this is the saved row exactly, as before.
+ * In both, when the local copy was last synced for another account, a view of that account's that was edited or
+ * applied here during the read is not taken, and neither is an active view that is not in the account's list
+ * (`withoutOtherAccountsViews`).
+ * The answer is recorded, and a first row is saved, even when this browser's storage refuses the local write: the
+ * store keeps the copy in memory for the page, and the stored copy keeps the owner it had.
  * A field changed during the read keeps the value it was given here; the change is not replayed on top of the saved
  * value. A write that sets a value (the profile's sports, a `?sport=` link, a sort) ends the same as if it had come
  * just after the answer; a chip tapped during the read keeps the list it made from the local copy, without the saved
  * row's sports.
- * Every later local change is saved, after the wait, or at once when the feed closes during the wait while the browser
- * client still holds the same account. An answer for an account that is no longer the signed-in one is dropped: the
- * next account's own read decides. A change still in its wait at a sign-out or an account switch is dropped too.
+ * Every later local change is saved, after the wait, or at once when the feed closes during the wait; either way only
+ * while the browser client still holds the same account. An answer for an account that is no longer the signed-in one
+ * is dropped: the next account's own read decides. A change still in its wait at a sign-out or an account switch is
+ * dropped too.
  */
 export function useFeedPrefsSync() {
   const { user, session, loading } = useAuth();
@@ -206,10 +229,11 @@ export function useFeedPrefsSync() {
     async (forUserId: string, prefsJson: string) => {
       try {
         if (!(await getLiveAccessToken(forUserId))) return;
-        await writeRemotePrefs(forUserId, prefsJson);
       } catch {
         // Offline or transient failure: the next local change saves the whole copy again.
+        return;
       }
+      await saveWhileClientHolds(forUserId, prefsJson);
     },
     [getLiveAccessToken],
   );
@@ -233,29 +257,36 @@ export function useFeedPrefsSync() {
       },
       (row) => {
         const now = getFeedPrefsSnapshot();
+        const owner = getFeedPrefsOwner();
+        const otherAccountsCopy = owner !== null && owner !== userId;
         if (!row) {
           // First device for this account. The local copy is adopted when it was never synced or was last synced for
           // this account. One last synced for another account on this device is not: this account starts from the
-          // defaults, keeping only what was set here while its read was out.
-          const owner = getFeedPrefsOwner();
-          const adopted =
-            owner === null || owner === userId
-              ? normalizeFeedPrefs(now)
-              : mergeFirstRead(DEFAULT_PREFS, sent, now);
+          // defaults, keeping only what was set here while its read was out, less that account's views.
+          const adopted = otherAccountsCopy
+            ? withoutOtherAccountsViews(
+                mergeFirstRead(DEFAULT_PREFS, sent, now),
+                DEFAULT_PREFS,
+                sent,
+              )
+            : normalizeFeedPrefs(now);
           // Stored as adopted, so a view stored without a creation time keeps the one stamped here and the next render
           // is not taken for a change.
-          setFeedPrefs(adopted);
+          const stored = setFeedPrefs(adopted);
           const adoptedJson = JSON.stringify(adopted);
           lastSynced.current = adoptedJson;
-          setFeedPrefsOwner(userId);
+          // The owner names the account the stored copy is for: when this browser refused the copy, the stored one is
+          // still the one from before.
+          if (stored) setFeedPrefsOwner(userId);
           setAnsweredFor(userId);
           void save(userId, adoptedJson);
           return;
         }
         const saved = normalizeFeedPrefs(row);
         lastSynced.current = JSON.stringify(saved);
-        setFeedPrefs(mergeFirstRead(saved, sent, now));
-        setFeedPrefsOwner(userId);
+        const merged = mergeFirstRead(saved, sent, now);
+        const next = otherAccountsCopy ? withoutOtherAccountsViews(merged, saved, sent) : merged;
+        if (setFeedPrefs(next)) setFeedPrefsOwner(userId);
         setAnsweredFor(userId);
       },
     );
@@ -275,12 +306,12 @@ export function useFeedPrefsSync() {
     return () => clearTimeout(t);
   }, [answeredFor, json, loading, save, userId]);
 
-  // When the feed closes: a change still in its wait is saved now rather than lost (`saveOnClose`).
+  // When the feed closes: a change still in its wait is saved now rather than lost (`saveWhileClientHolds`).
   useEffect(
     () => () => {
       const left = pending.current;
       pending.current = null;
-      if (left) void saveOnClose(left.userId, left.json);
+      if (left) void saveWhileClientHolds(left.userId, left.json);
     },
     [],
   );

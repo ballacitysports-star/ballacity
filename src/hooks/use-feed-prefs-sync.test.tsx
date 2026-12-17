@@ -77,8 +77,15 @@ vi.mock("@/integrations/supabase/client", () => ({
 
 const { useFeedPrefsSync, mergeFirstRead, FEED_PREFS_SAVE_DEBOUNCE_MS } =
   await import("@/hooks/use-feed-prefs-sync");
-const { DEFAULT_FILTERS, DEFAULT_PREFS, getFeedPrefsSnapshot, normalizeFeedPrefs, setFeedPrefs } =
-  await import("@/lib/user-prefs-store");
+const {
+  DEFAULT_FILTERS,
+  DEFAULT_PREFS,
+  getFeedPrefsOwner,
+  getFeedPrefsSnapshot,
+  normalizeFeedPrefs,
+  setFeedPrefs,
+  useFeedPrefs,
+} = await import("@/lib/user-prefs-store");
 const { READ_RETRY_FIRST_MS, READ_TRY_FIRST_DEADLINE_MS } = await import("@/lib/read-retry");
 
 type Prefs = typeof DEFAULT_PREFS;
@@ -121,6 +128,19 @@ async function answer(read: OutRead | undefined, row: SavedRow) {
     read!.answer(row);
     await vi.advanceTimersByTimeAsync(0);
   });
+}
+
+/** Makes this browser's storage refuse its next write, as a full or unavailable storage does, while `run` runs. */
+async function withStorageRefusingOnce(run: () => unknown) {
+  const refuse = vi.spyOn(Storage.prototype, "setItem").mockImplementationOnce(() => {
+    throw new DOMException("Storage is full", "QuotaExceededError");
+  });
+  try {
+    await run();
+    expect(refuse).toHaveBeenCalled();
+  } finally {
+    refuse.mockRestore();
+  }
 }
 
 async function fail(read: OutRead | undefined) {
@@ -548,21 +568,102 @@ describe("useFeedPrefsSync: the account changes while the first read is out", ()
   });
 });
 
-describe("useFeedPrefsSync: an account with no saved row on a device another account used", () => {
-  const A_PREFS = normalizeFeedPrefs({ ...A_ROW!.prefs, savedViews: [WEEKEND_VIEW] });
-
-  /** A signs in and its first read answers with A's row; then A signs out, and this device keeps A's copy. */
-  async function aSyncsThenSignsOut() {
-    const hook = await mount();
+describe("useFeedPrefsSync: a later change while the browser client holds another account", () => {
+  it("is not saved until the client holds the account it was made for again", async () => {
+    await mount();
     await answer(reads[0], A_ROW);
-    authState = { user: null, session: null, loading: false };
-    clientUserId = null;
-    hook.rerender();
-    await advance(0);
-    expect(local()).toEqual(A_PREFS);
-    return hook;
-  }
+    // The browser client already holds B; useAuth has not published it yet.
+    clientUserId = "B";
+    change({ sortBy: "nearest" });
+    await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
+    expect(upserts).toEqual([]);
 
+    clientUserId = "A";
+    change({ maxDistanceMi: 5 });
+    await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
+    expect(upserts.map((u) => u.user_id)).toEqual(["A"]);
+    expect(written(upserts[0]!).maxDistanceMi).toBe(5);
+    expect(written(upserts[0]!).sortBy).toBe("nearest");
+  });
+});
+
+describe("useFeedPrefsSync: this browser's storage refuses the local write", () => {
+  it("still records a no-row answer, saves the account's first row once, and saves later changes", async () => {
+    setFeedPrefs({ ...DEFAULT_PREFS, preferredSports: ["Basketball"] } as Prefs);
+    await mount();
+    await withStorageRefusingOnce(() => answer(reads[0], null));
+
+    expect(upserts).toHaveLength(1);
+    expect(upserts[0]!.user_id).toBe("A");
+    expect(written(upserts[0]!).preferredSports).toEqual(["Basketball"]);
+    expect(local()).toEqual(written(upserts[0]!));
+    await advance(5_000);
+    expect(upserts).toHaveLength(1);
+
+    change({ sortBy: "soonest" });
+    await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
+    expect(upserts).toHaveLength(2);
+    expect(upserts[1]!.user_id).toBe("A");
+    expect(written(upserts[1]!).sortBy).toBe("soonest");
+  });
+
+  it("still applies a saved row and saves later changes", async () => {
+    await mount();
+    await withStorageRefusingOnce(() => answer(reads[0], A_ROW));
+
+    expect(local()).toEqual(A_PREFS);
+    // Nothing was stored for A, so the stored copy is not marked as A's.
+    expect(getFeedPrefsOwner()).toBeNull();
+    await advance(5_000);
+    expect(upserts).toEqual([]);
+
+    change({ sortBy: "nearest" });
+    await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
+    expect(upserts).toHaveLength(1);
+    expect(upserts[0]!.user_id).toBe("A");
+    expect(written(upserts[0]!).sortBy).toBe("nearest");
+  });
+
+  it("leaves the stored copy's owner as it was when the next account's copy is not stored", async () => {
+    const { rerender } = await aSyncsThenSignsOut();
+    signIn("B");
+    rerender();
+    await advance(0);
+    await withStorageRefusingOnce(() => answer(reads[1], null));
+
+    expect(upserts.map((u) => u.user_id)).toEqual(["B"]);
+    expect(local()).toEqual(normalizeFeedPrefs(DEFAULT_PREFS));
+    // The stored copy is still the previous account's, so it is still marked as that account's.
+    expect(getFeedPrefsOwner()).toBe("A");
+  });
+
+  it("keeps the change in memory for this page and shows it to every reader", async () => {
+    const reader = renderHook(() => useFeedPrefs());
+    await withStorageRefusingOnce(() => change({ sortBy: "soonest" }));
+    expect(reader.result.current.sortBy).toBe("soonest");
+    expect(local().sortBy).toBe("soonest");
+  });
+});
+
+/** A's preferences as its row gives them. */
+const A_PREFS = normalizeFeedPrefs({ ...A_ROW!.prefs, savedViews: [WEEKEND_VIEW] });
+
+/** A's saved view as the next account renames it on this device. */
+const RENAMED_WEEKEND_VIEW = { ...WEEKEND_VIEW, name: "Renamed" } as Prefs["savedViews"][number];
+
+/** A signs in and its first read answers with A's row; then A signs out, and this device keeps A's copy. */
+async function aSyncsThenSignsOut() {
+  const hook = await mount();
+  await answer(reads[0], A_ROW);
+  authState = { user: null, session: null, loading: false };
+  clientUserId = null;
+  hook.rerender();
+  await advance(0);
+  expect(local()).toEqual(A_PREFS);
+  return hook;
+}
+
+describe("useFeedPrefsSync: an account with no saved row on a device another account used", () => {
   it("starts the next account from the defaults, without the previous account's saved views", async () => {
     const { rerender } = await aSyncsThenSignsOut();
     signIn("B");
@@ -657,6 +758,98 @@ describe("useFeedPrefsSync: an account with no saved row on a device another acc
     expect(upserts).toHaveLength(1);
     expect(upserts[0]!.user_id).toBe("A");
     expect(written(upserts[0]!)).toEqual(A_PREFS);
+  });
+
+  it("counts a copy with an empty owner as never synced, and adopts it", async () => {
+    setFeedPrefs({ ...DEFAULT_PREFS, savedViews: [WEEKEND_VIEW] } as Prefs);
+    window.localStorage.setItem("openrun.feedPrefs.owner.v1", "");
+    expect(getFeedPrefsOwner()).toBeNull();
+    await mount();
+    await answer(reads[0], null);
+    expect(upserts.map((u) => u.user_id)).toEqual(["A"]);
+    expect(upserts[0]!.saved_views).toEqual([WEEKEND_VIEW]);
+  });
+
+  it("does not save a view of the previous account's that the next account edited during its read", async () => {
+    const { rerender } = await aSyncsThenSignsOut();
+    signIn("B");
+    rerender();
+    await advance(0);
+    change({ savedViews: [RENAMED_WEEKEND_VIEW] });
+    await answer(reads[1], null);
+
+    expect(upserts.map((u) => u.user_id)).toEqual(["B"]);
+    expect(upserts[0]!.saved_views).toEqual([]);
+    expect(written(upserts[0]!)).toEqual(normalizeFeedPrefs(DEFAULT_PREFS));
+    expect(local()).toEqual(written(upserts[0]!));
+  });
+
+  it("does not save a previous account's view applied during the read as the active view", async () => {
+    const { rerender } = await aSyncsThenSignsOut();
+    signIn("B");
+    rerender();
+    await advance(0);
+    // Applying the view sets its filters and marks it active.
+    change({
+      ...DEFAULT_FILTERS,
+      preferredSports: ["Soccer"] as Prefs["preferredSports"],
+      sortBy: "soonest",
+      activeViewId: WEEKEND_VIEW.id,
+    });
+    // B also picks a filter of its own.
+    change({ mineFilter: "joined" });
+    await answer(reads[1], null);
+
+    expect(upserts.map((u) => u.user_id)).toEqual(["B"]);
+    expect(written(upserts[0]!)).toEqual({
+      ...normalizeFeedPrefs(DEFAULT_PREFS),
+      mineFilter: "joined",
+    });
+    expect(upserts[0]!.saved_views).toEqual([]);
+    expect(local()).toEqual(written(upserts[0]!));
+  });
+});
+
+describe("useFeedPrefsSync: an account with a saved row on a device another account used", () => {
+  const MINE_VIEW = {
+    id: "b1",
+    name: "Mine",
+    filters: { ...DEFAULT_FILTERS, preferredSports: ["Tennis"] as Prefs["preferredSports"] },
+    createdAt: "2026-12-02T10:00:00.000Z",
+  };
+  const B_ROW_WITH_VIEW: SavedRow = { ...B_ROW!, saved_views: [MINE_VIEW] };
+
+  it("takes none of the previous account's views edited or applied during its read, and keeps its own", async () => {
+    const { rerender } = await aSyncsThenSignsOut();
+    signIn("B");
+    rerender();
+    await advance(0);
+    // While B's read is out: B renames the previous account's view, applies it, and picks a filter of its own.
+    change({ savedViews: [RENAMED_WEEKEND_VIEW] });
+    change({ maxDistanceMi: null, activeViewId: WEEKEND_VIEW.id });
+    change({ mineFilter: "joined" });
+    await answer(reads[1], B_ROW_WITH_VIEW);
+
+    const expected = {
+      ...normalizeFeedPrefs({ ...B_ROW_WITH_VIEW!.prefs, savedViews: [MINE_VIEW] }),
+      mineFilter: "joined",
+    };
+    expect(local()).toEqual(expected);
+    await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
+    expect(upserts.map((u) => u.user_id)).toEqual(["B"]);
+    expect(upserts[0]!.saved_views).toEqual([MINE_VIEW]);
+    expect(written(upserts[0]!)).toEqual(expected);
+  });
+
+  it("keeps the account's own views when the local copy is marked as another account's", async () => {
+    // The mark can be behind the stored copy, after this browser refused a write.
+    setFeedPrefs(A_PREFS);
+    window.localStorage.setItem("openrun.feedPrefs.owner.v1", "B");
+    await mount();
+    await answer(reads[0], A_ROW);
+    expect(local()).toEqual(A_PREFS);
+    await advance(5_000);
+    expect(upserts).toEqual([]);
   });
 });
 

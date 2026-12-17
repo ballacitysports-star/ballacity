@@ -213,11 +213,21 @@ function makeStore<T>(key: string, fallback: T) {
     listeners.add(cb);
     return () => listeners.delete(cb);
   }
-  function set(next: T) {
+  /** Returns whether the copy was stored: storage can be full or unavailable, and then this page keeps it in memory. */
+  function set(next: T): boolean {
     cache = next;
     snap = JSON.stringify(next);
-    if (typeof window !== "undefined") window.localStorage.setItem(key, snap);
+    let stored = false;
+    if (typeof window !== "undefined") {
+      try {
+        window.localStorage.setItem(key, snap);
+        stored = true;
+      } catch {
+        // The change still reaches every reader on this page.
+      }
+    }
     listeners.forEach((l) => l());
+    return stored;
   }
   function get(): T {
     load();
@@ -459,8 +469,9 @@ export function useDistanceUnit(): DistanceUnit {
   return detected;
 }
 
-export function setFeedPrefs(next: FeedPrefs) {
-  prefsStore.set(next);
+/** Sets the feed preferences; returns whether this browser stored them, or only this page holds them. */
+export function setFeedPrefs(next: FeedPrefs): boolean {
+  return prefsStore.set(next);
 }
 
 export function getFeedPrefsSnapshot(): FeedPrefs {
