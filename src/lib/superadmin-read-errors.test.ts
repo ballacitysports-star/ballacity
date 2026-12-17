@@ -683,11 +683,30 @@ describe("superadminImageStats", () => {
   });
 
   it("counts each status", async () => {
-    h.tables.image_moderation = [{ status: "pending" }, { status: "pending" }, { status: "kept" }];
+    h.tables.image_moderation = [
+      { bucket: "avatars", status: "pending" },
+      { bucket: "game-covers", status: "pending" },
+      { bucket: "covers", status: "kept" },
+    ];
     await expect(call(superadminImageStats)).resolves.toEqual({
       pending: 2,
       kept: 1,
       quarantined: 0,
+      removed: 0,
+    });
+  });
+
+  it("counts image buckets only, so held reel media never raises the Quarantined count", async () => {
+    h.tables.image_moderation = [
+      { bucket: "avatars", status: "quarantined" },
+      { bucket: "highlight-videos", status: "quarantined" },
+      { bucket: "highlight-videos", status: "quarantined" },
+      { bucket: "highlight-videos", status: "kept" },
+    ];
+    await expect(call(superadminImageStats)).resolves.toEqual({
+      pending: 0,
+      kept: 0,
+      quarantined: 1,
       removed: 0,
     });
   });

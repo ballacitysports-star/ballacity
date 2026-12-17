@@ -8,9 +8,12 @@ import type { ChildActivity, ChildTryout } from "@/lib/guardian-activity.functio
 import { cancelTryoutRsvp } from "@/lib/tryouts.functions";
 import { CancelForChildDialog } from "@/components/child/CancelForChildDialog";
 import { isLateCancel, lateCancelWarning } from "@/lib/cancel-window";
-import { userErrorMessage } from "@/lib/user-error";
+import { cancelThrown } from "@/lib/tryout-cancel-outcome";
 
 type Row = { t: ChildTryout; child: string; childUserId: string };
+
+/** What a definite cancel failure falls back to. */
+const CANCEL_FAILED = "Couldn't cancel this tryout signup. Please try again.";
 
 /** Upcoming and past tryouts for linked children, with score (coach notes are never shown). */
 export function ChildTryoutsSection({ kids, multi }: { kids: ChildActivity[]; multi: boolean }) {
@@ -38,6 +41,11 @@ export function ChildTryoutsSection({ kids, multi }: { kids: ChildActivity[]; mu
         })
       : "Date TBA";
 
+  const reread = () => {
+    void qc.invalidateQueries({ queryKey: ["guardian-activity"] });
+    void qc.invalidateQueries({ queryKey: ["tryouts"] });
+  };
+
   const run = async () => {
     if (!target) return;
     setBusy(true);
@@ -45,14 +53,20 @@ export function ChildTryoutsSection({ kids, multi }: { kids: ChildActivity[]; mu
       const r = await cancelFn({
         data: { postId: target.t.postId, onBehalfOf: target.childUserId },
       });
-      if (!r.ok) throw new Error(r.error);
+      // Nothing was cancelled; r.error is already the catalog's words (tryouts.functions.ts).
+      if (!r.ok) return void toast.error(r.error);
       toast.success("Registration cancelled.");
       setTarget(null);
-      void qc.invalidateQueries({ queryKey: ["guardian-activity"] });
-      void qc.invalidateQueries({ queryKey: ["tryouts"] });
+      reread();
     } catch (e) {
-      // r.error is already the catalog's words (tryouts.functions.ts); a thrown server error never shows raw (WP 4.0).
-      toast.error(userErrorMessage(e, "Couldn't cancel this tryout signup. Please try again."));
+      // A thrown server error never shows raw (WP 4.0). Any throw but an auth refusal may come after the
+      // cancellation was saved: close the confirm and read the list again, so it shows what is stored.
+      const { words, maybeSaved } = cancelThrown(e, CANCEL_FAILED);
+      toast.error(words);
+      if (maybeSaved) {
+        setTarget(null);
+        reread();
+      }
     } finally {
       setBusy(false);
     }

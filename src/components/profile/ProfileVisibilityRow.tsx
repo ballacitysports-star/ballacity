@@ -1,6 +1,7 @@
 import { Link } from "@tanstack/react-router";
 import { Eye, EyeOff } from "lucide-react";
 import { toast } from "sonner";
+import { ErrorState } from "@/components/ui/error-state";
 import { useAuth } from "@/hooks/use-auth";
 import { useMyChildStatus } from "@/lib/child-safety";
 import { useMyPrivacy } from "@/lib/privacy";
@@ -23,9 +24,29 @@ import {
 export function ProfileVisibilityRow() {
   const { user } = useAuth();
   const { status } = useMyChildStatus();
-  const { prefs, isLoading, saving, update } = useMyPrivacy();
+  const { prefs, isError, refetch, saving, update } = useMyPrivacy();
 
-  if (!user || isLoading || status?.cohort !== "adult") return null;
+  if (!user || status?.cohort !== "adult") return null;
+
+  // No answer yet, or a failed read: no button, so the defaults are never shown or saved.
+  if (!prefs) {
+    return (
+      <div className="px-4 pt-3">
+        {isError ? (
+          <ErrorState
+            className="rounded-2xl px-4 py-5"
+            title="Couldn't load your profile visibility."
+            description="It's usually temporary — try again in a moment."
+            onRetry={() => void refetch()}
+          />
+        ) : (
+          <p className="rounded-2xl border border-border bg-surface p-3 text-sm text-muted-foreground">
+            Loading…
+          </p>
+        )}
+      </div>
+    );
+  }
 
   const hidden = isProfileHidden(prefs.profile_visibility);
   const visibleTo = prefs.profile_visibility === "members" ? "Signed-in members" : "Everyone";

@@ -77,6 +77,7 @@ import { createPortalSession } from "@/utils/payments.functions";
 import { freeTierFor } from "@/lib/catalog";
 import type { AdvancedAnalytics } from "@/lib/reel-analytics";
 import {
+  profileToggleOffered,
   recapAttempt,
   recapProgress,
   recapStepLabel,
@@ -489,7 +490,8 @@ function ReelCard({
               </button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="start">
-              {!isDraft && !reel.subject_child_id && (
+              {/* A hidden reel held by the safety check stays off the profile: no Show for it. */}
+              {profileToggleOffered(reel, { draft: isDraft }) && (
                 <DropdownMenuItem onSelect={() => void toggleHidden()}>
                   {reel.hidden_at ? <Eye className="h-4 w-4" /> : <EyeOff className="h-4 w-4" />}
                   {reel.hidden_at ? "Show on profile" : "Hide from profile"}
@@ -940,7 +942,8 @@ function ReelsPage() {
       toast.error(uploadDecision.reason || "A parent or guardian must approve this account first.");
       return;
     }
-    if (!privacyPrefs.ai_disclosure_ack_at) {
+    // Until the privacy read answers (or when it failed) the acknowledgement is unknown: show the disclosure.
+    if (!privacyPrefs?.ai_disclosure_ack_at) {
       setDisclosureOpen(true);
       return;
     }
@@ -948,6 +951,8 @@ function ReelsPage() {
   }
 
   async function ackDisclosure() {
+    // Recorded only onto the member's stored privacy settings; with no answer from the read, nothing is written.
+    if (!privacyPrefs) return;
     try {
       await updatePrivacy({ ai_disclosure_ack_at: new Date().toISOString() });
     } catch {
@@ -961,7 +966,7 @@ function ReelsPage() {
     autoOpened.current = true;
     startUpload();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [autoUpload, user, canGenerate, privacyPrefs.ai_disclosure_ack_at]);
+  }, [autoUpload, user, canGenerate, privacyPrefs?.ai_disclosure_ack_at]);
 
   // Sweep anything abandoned mid-flight (tab closed, cold error) once per visit.
   useEffect(() => {

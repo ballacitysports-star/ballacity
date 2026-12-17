@@ -5,6 +5,7 @@ import { queryOptions, useSuspenseQuery } from "@tanstack/react-query";
 import { CalendarClock, MapPin, Users, ShieldCheck, Mail } from "lucide-react";
 import { useAuth } from "@/hooks/use-auth";
 import { Button } from "@/components/ui/button";
+import { ErrorState } from "@/components/ui/error-state";
 import { RsvpDialog, useMyTryoutRegistrations } from "@/components/tryouts/TryoutsSection";
 import { useQuery } from "@tanstack/react-query";
 import { useServerFn } from "@tanstack/react-start";
@@ -52,7 +53,7 @@ function TryoutPage() {
   const navigate = useNavigate();
   const [open, setOpen] = useState(false);
   const [isManager, setIsManager] = useState(false);
-  const myRegistrations = useMyTryoutRegistrations();
+  const mine = useMyTryoutRegistrations();
   useEffect(() => {
     if (!user || !t) return setIsManager(false);
     supabase
@@ -145,14 +146,24 @@ function TryoutPage() {
           Parents can sign up a linked child and sign the team waiver on their behalf. The team sees
           your application on their dashboard.
         </p>
-        {t && myRegistrations.has(t.id) && !passed ? (
+        {mine.failed && !passed && (
+          // Without an answer the button below cannot say whether you are already registered.
+          <ErrorState
+            className="mt-4 rounded-lg px-4 py-5"
+            title="Couldn't load your tryout registrations."
+            description="It's usually temporary — try again in a moment."
+            onRetry={mine.retry}
+          />
+        )}
+        {t && mine.ids.has(t.id) && !passed ? (
           <Button className="mt-4 w-full rounded-full" variant="outline" onClick={apply}>
             Registered ✓ · Manage or cancel
           </Button>
         ) : (
           <Button
             className="mt-4 w-full rounded-full"
-            disabled={left === 0 || passed}
+            // Until the registrations answer, a full event still opens the dialog, where a member can manage theirs.
+            disabled={(left === 0 && !mine.unknown) || passed}
             onClick={apply}
           >
             {passed
