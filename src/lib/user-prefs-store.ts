@@ -536,7 +536,9 @@ export function setFeedPrefsFor(userId: string | null, next: FeedPrefs): boolean
  * be read, are left as they are. So what the account sets from then on is adopted by a no-row first read sent later
  * only when that read is the account's own and the copy was never synced or already the account's, even when the
  * account's first read never answers. A first read already out when the claim is made keeps the owner taken when it
- * was sent; the sync drops its answer when the browser client no longer holds that read's account.
+ * was sent; the sync drops its answer when the browser client no longer holds that read's account. A first read sent
+ * on another account's copy, or on one whose owner cannot be read, keeps nothing set on this device while it is out,
+ * a screen's write included: the account gets its row exactly, or the defaults when it has none.
  */
 export function claimFeedPrefsCopy(userId: string): void {
   const owner = prefsStore.getOwner();
@@ -597,7 +599,9 @@ export function getFeedPrefsSnapshot(): FeedPrefs {
  * as never synced) while it holds a synced account's settings and saved views. In either case, an account with no row
  * that the copy then counts as its own, or as never synced, adopts them. A copy whose recorded owner cannot be read
  * counts as another account's. When an account claims the copy (`claimFeedPrefsCopy`), a copy never synced becomes
- * that account's, and another account's copy becomes one whose owner cannot be read.
+ * that account's, and another account's copy becomes one whose owner cannot be read. The feed's sync takes the owner
+ * when an account's first read is sent: when it is another account or cannot be read, nothing set on this device while
+ * that read is out is kept, and the account gets its row exactly, or the defaults when it has none.
  */
 export function getFeedPrefsOwner(): string | null {
   return prefsStore.getOwner();

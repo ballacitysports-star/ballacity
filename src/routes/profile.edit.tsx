@@ -247,7 +247,9 @@ function EditProfile() {
     // and the rest of the save goes on as before. When the client holds it, the copy is first claimed for this account:
     // a copy never synced becomes this account's, and one last synced for another account becomes one whose owner
     // cannot be read. So a no-row first read sent after this adopts these sports and this distance only when it is this
-    // account's and the copy was never synced or already this account's.
+    // account's and the copy was never synced or already this account's. A first read of this account's that is out
+    // when this lands, and was sent on another account's copy or on one whose owner cannot be read, keeps none of
+    // them: the account gets its row exactly, or the defaults when it has none (src/hooks/use-feed-prefs-sync.ts).
     await setFeedPrefsWhileClientHolds(profileUser.id, (current) => ({
       ...current,
       preferredSports,

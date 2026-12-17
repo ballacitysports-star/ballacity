@@ -13,7 +13,6 @@ import {
   setFeedPrefsFor,
   useFeedPrefs,
   type FeedPrefs,
-  type FeedSectionToggles,
   type FeedView,
 } from "@/lib/user-prefs-store";
 
@@ -70,8 +69,10 @@ function mergeSavedViews(saved: FeedView[], sent: FeedView[], now: FeedView[]): 
 }
 
 /**
- * The preferences the feed takes when the account's first read answers with its saved row: the saved ones, except what
- * was set on this device while the read was out, which keeps the value set here.
+ * The preferences the feed takes when the account's first read answers with its saved row, on a local copy that was
+ * never synced or was last synced for this account when the read was sent: the saved ones, except what was set on this
+ * device while the read was out, which keeps the value set here. On any other copy the feed takes the saved ones
+ * exactly, and this is not used.
  *
  * `sent` is the local copy as stored when the read was sent, `now` as stored when it answered. Each top-level field
  * (the sports list, the distance, the unit, the sort, the price and ownership filters, the section toggles, the active
@@ -89,66 +90,6 @@ export function mergeFirstRead(saved: FeedPrefs, sent: unknown, now: unknown): F
     ...saved,
     ...Object.fromEntries(changed.map((field) => [field, local[field]])),
     savedViews: mergeSavedViews(saved.savedViews, sentPrefs.savedViews, local.savedViews),
-  };
-}
-
-/**
- * The account's own list (`saved`) with what was done to the local list during the first read (`sent`, then `now`):
- * each item added here is added at the end, and each item removed here is removed. With nothing added or removed here,
- * the account's list exactly.
- */
-function editedList<T>(saved: T[], sent: T[], now: T[]): T[] {
-  const added = now.filter((item) => !sent.includes(item));
-  const removed = sent.filter((item) => !now.includes(item));
-  if (added.length === 0 && removed.length === 0) return saved;
-  return Array.from(new Set([...saved.filter((item) => !removed.includes(item)), ...added]));
-}
-
-/**
- * A first read's result for an account whose local copy was last synced for another account on this device, or whose
- * owner cannot be read, without what that copy brought with it. `merged` takes a field changed here during the read
- * whole, which keeps the other account's part of a value made from that copy:
- * - the sports: a list set here was made from the copy's list (onboarding adds its sports to the copy's, profile edit
- *   fills its sports from the copy when it opens, a chip adds or removes one sport in the list on screen). It is taken
- *   as an edit of the account's own list (`saved`) instead: each sport added here is added, and each one removed here
- *   is removed (`editedList`);
- * - the section toggles: each one changed here takes its new value, and the other keeps the account's;
- * - the views: each view the copy had when the read was sent is left out, even one edited here during the read, unless
- *   the account's own list has it, and an active view that is not in the list that is left is cleared. The account's
- *   own views and a view saved here during the read are kept.
- * Every other field is a single value, which `merged` takes from the copy only when it was set here during the read.
- */
-function withoutOtherAccountsCopy(
-  merged: FeedPrefs,
-  saved: FeedPrefs,
-  sent: unknown,
-  now: unknown,
-): FeedPrefs {
-  const before = normalizeFeedPrefs(sent);
-  const after = normalizeFeedPrefs(now);
-  const sections = { ...saved.sections };
-  for (const toggle of Object.keys(sections) as (keyof FeedSectionToggles)[]) {
-    if (after.sections[toggle] !== before.sections[toggle]) {
-      sections[toggle] = after.sections[toggle];
-    }
-  }
-  const theirs = new Set(before.savedViews.map((view) => view.id));
-  const own = new Set(saved.savedViews.map((view) => view.id));
-  const savedViews = merged.savedViews.filter((view) => own.has(view.id) || !theirs.has(view.id));
-  const activeViewId = savedViews.some((view) => view.id === merged.activeViewId)
-    ? merged.activeViewId
-    : null;
-  return {
-    ...merged,
-    preferredSports: editedList(
-      saved.preferredSports,
-      before.preferredSports,
-      after.preferredSports,
-    ),
-    // At least one section stays shown, as everywhere else.
-    sections: normalizeFeedPrefs({ sections }).sections,
-    savedViews,
-    activeViewId,
   };
 }
 
@@ -216,19 +157,21 @@ async function saveWhileClientHolds(userId: string, prefsJson: string) {
  * The account's first read on this page is tried until it answers (src/lib/read-retry.ts), whatever happens to the
  * local copy meanwhile: the profile's sports applied by useProfileSportDefault, a `?sport=` link, a tapped chip, a
  * saved view, a token refresh. Until it answers nothing is saved for that account, so a failed or slow read never
- * writes this device's copy over the saved row. When it answers:
- * - no row (first device for this account): the local copy, as it is then, is adopted and saved, when it was never
- *   synced or was last synced for this account. A copy last synced for another account on this device (a shared
- *   device), or whose owner cannot be read, is not adopted: this account starts from the defaults, with what was set
- *   here while its read was out (`mergeFirstRead` over the defaults), less what the other account's copy brought;
- * - a row: the saved preferences replace the local copy, except what was set on this device while the read was out,
- *   which keeps the value set here (`mergeFirstRead`): a field changed here keeps its local value, and a view saved,
- *   edited or deleted here is merged into the account's saved views by id. The result is saved when it differs from
- *   the row. With nothing set during the read this is the saved row exactly, as before.
- * In both, when the local copy was last synced for another account, or its owner cannot be read, what that copy
- * brought is not taken (`withoutOtherAccountsCopy`): sports set here during the read count as sports added to or
- * removed from the account's own, a section toggle set here changes only that toggle, and a view of that account's
- * that was edited or applied here is not taken, nor is an active view that is not in the account's list.
+ * writes this device's copy over the saved row. What the answer does depends on whose copy the local one was when the
+ * read was sent:
+ * - a copy never synced, or last synced for this account. No row (first device for this account): the local copy, as
+ *   it is when the read answers, is adopted and saved. A row: the saved preferences replace the local copy, except
+ *   what was set on this device while the read was out, which keeps the value set here (`mergeFirstRead`): a field
+ *   changed here keeps its local value, and a view saved, edited or deleted here is merged into the account's saved
+ *   views by id. The result is saved when it differs from the row. With nothing set during the read this is the saved
+ *   row exactly, as before. A field changed during the read keeps the value it was given here; the change is not
+ *   replayed on top of the saved value. A write that sets a value (the profile's sports, a `?sport=` link, a sort) ends
+ *   the same as if it had come just after the answer; a chip tapped during the read keeps the list it made from the
+ *   local copy, without the saved row's sports.
+ * - a copy last synced for another account on this device (a shared device), or whose owner cannot be read. Nothing
+ *   set on this device while the read was out is kept, as it was set in that copy: a row gives the account its row
+ *   exactly, and the answer alone saves nothing; with no row, the account starts from the defaults exactly, saved as
+ *   its first row. The feed then shows that.
  * Whose copy the local one is (`getFeedPrefsOwner`) is taken with it when the read is sent: the store keeps the owner
  * with the copy, in memory and in the same stored value, so a refused write or another tab never makes this page's copy
  * look like this account's or like one never synced. The copy is then claimed for this account (`claimFeedPrefsCopy`):
@@ -236,13 +179,10 @@ async function saveWhileClientHolds(userId: string, prefsJson: string) {
  * read. So what is set while the read is out, or after a read that never answers, is never adopted by another account
  * with no saved row on this device, neither the next account nor the one whose copy it was. Screens that change the
  * copy without this sync (onboarding, profile edit) claim it the same way before they write it, and do both only while
- * the browser client still holds the account their save was made for (`setFeedPrefsWhileClientHolds`).
+ * the browser client still holds the account their save was made for (`setFeedPrefsWhileClientHolds`). A write of
+ * theirs that lands while the read is out counts as set during the read.
  * The answer is recorded, and a first row is saved, even when this browser's storage refuses the local write: the
  * store keeps the copy, as this account's, in memory for the page, and the stored copy keeps the owner it had.
- * A field changed during the read keeps the value it was given here; the change is not replayed on top of the saved
- * value. A write that sets a value (the profile's sports, a `?sport=` link, a sort) ends the same as if it had come
- * just after the answer; a chip tapped during the read keeps the list it made from the local copy, without the saved
- * row's sports. On a copy that was another account's, the sports are the exception above.
  * Every later local change is saved, after the wait, or at once when the feed closes during the wait; either way only
  * while the browser client still holds the same account. An answer for an account that is no longer the signed-in one
  * is dropped: the next account's own read decides. A change still in its wait at a sign-out or an account switch is
@@ -318,16 +258,11 @@ export function useFeedPrefsSync() {
       (row) => {
         const now = getFeedPrefsSnapshot();
         if (!row) {
-          // First device for this account. The local copy is adopted when it was never synced or was last synced for
-          // this account. One last synced for another account on this device is not: this account starts from the
-          // defaults, keeping only what was set here while its read was out, less what that account's copy brought.
+          // First device for this account. The local copy, as it is now, is adopted when it was never synced or was
+          // last synced for this account. One last synced for another account on this device, or whose owner cannot
+          // be read, is not, nor is anything set in it while this read was out: this account starts from the defaults.
           const adopted = otherAccountsCopy
-            ? withoutOtherAccountsCopy(
-                mergeFirstRead(DEFAULT_PREFS, sent, now),
-                DEFAULT_PREFS,
-                sent,
-                now,
-              )
+            ? normalizeFeedPrefs(DEFAULT_PREFS)
             : normalizeFeedPrefs(now);
           // Stored as adopted, so a view stored without a creation time keeps the one stamped here and the next render
           // is not taken for a change.
@@ -340,10 +275,10 @@ export function useFeedPrefsSync() {
         }
         const saved = normalizeFeedPrefs(row);
         lastSynced.current = JSON.stringify(saved);
-        const merged = mergeFirstRead(saved, sent, now);
-        const next = otherAccountsCopy
-          ? withoutOtherAccountsCopy(merged, saved, sent, now)
-          : merged;
+        // On another account's copy, or one whose owner cannot be read, the row exactly: nothing set here while this
+        // read was out is kept, and the answer alone saves nothing. Otherwise the row, with what was set here
+        // meanwhile (`mergeFirstRead`).
+        const next = otherAccountsCopy ? saved : mergeFirstRead(saved, sent, now);
         setFeedPrefsFor(userId, next);
         setAnsweredFor(userId);
       },

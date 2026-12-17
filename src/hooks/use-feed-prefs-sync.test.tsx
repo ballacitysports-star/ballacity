@@ -498,7 +498,8 @@ describe("useFeedPrefsSync: the account changes while the first read is out", ()
     rerender();
     await advance(0);
     await answer(reads[0], A_ROW);
-    // B has no saved row yet: B adopts this device's copy, which A's answer never reached.
+    // B has no saved row yet. The copy was claimed for A when A's read was sent, so B starts from the defaults; A's
+    // answer never reached the copy.
     await answer(reads[1], null);
     expect(upserts.map((u) => u.user_id)).toEqual(["B"]);
     expect(written(upserts[0]!)).toEqual(normalizeFeedPrefs(DEFAULT_PREFS));
@@ -798,9 +799,6 @@ describe("useFeedPrefsSync: this browser's storage refuses the local write", () 
 /** A's preferences as its row gives them. */
 const A_PREFS = normalizeFeedPrefs({ ...A_ROW!.prefs, savedViews: [WEEKEND_VIEW] });
 
-/** A's saved view as the next account renames it on this device. */
-const RENAMED_WEEKEND_VIEW = { ...WEEKEND_VIEW, name: "Renamed" } as Prefs["savedViews"][number];
-
 /** A signs in and its first read answers with A's row; then A signs out, and this device keeps A's copy. */
 async function aSyncsThenSignsOut() {
   const hook = await mount();
@@ -864,36 +862,6 @@ describe("useFeedPrefsSync: an account with no saved row on a device another acc
     await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
     expect(upserts.map((u) => u.user_id)).toEqual(["B", "B"]);
     expect(upserts[1]!.saved_views).toEqual([]);
-  });
-
-  it("keeps what was set during the next account's read, and only that", async () => {
-    const { rerender } = await aSyncsThenSignsOut();
-    signIn("B");
-    rerender();
-    await advance(0);
-    // While B's read is out: B's profile sports are applied and B saves a view, appended to the list on screen.
-    const mine = {
-      id: "mine",
-      name: "Mine",
-      filters: { ...DEFAULT_FILTERS, preferredSports: ["Volleyball"] as Prefs["preferredSports"] },
-      createdAt: "2026-12-17T00:00:00.000Z",
-    };
-    change({
-      preferredSports: ["Basketball"] as Prefs["preferredSports"],
-      savedViews: [...local().savedViews, mine],
-      activeViewId: "mine",
-    });
-    await answer(reads[1], null);
-
-    expect(upserts.map((u) => u.user_id)).toEqual(["B"]);
-    expect(upserts[0]!.saved_views).toEqual([mine]);
-    expect(written(upserts[0]!)).toEqual({
-      ...normalizeFeedPrefs(DEFAULT_PREFS),
-      preferredSports: ["Basketball"],
-      savedViews: [mine],
-      activeViewId: "mine",
-    });
-    expect(local()).toEqual(written(upserts[0]!));
   });
 
   it("still adopts a local copy that was never synced, saved views included, on the first sign-in", async () => {
@@ -1001,45 +969,6 @@ describe("useFeedPrefsSync: an account with no saved row on a device another acc
     expect(local()).toEqual(written(upserts[0]!));
     expect(storedCopy()).toEqual({ ...written(upserts[0]!), syncedFor: "B" });
   });
-
-  it("does not save a view of the previous account's that the next account edited during its read", async () => {
-    const { rerender } = await aSyncsThenSignsOut();
-    signIn("B");
-    rerender();
-    await advance(0);
-    change({ savedViews: [RENAMED_WEEKEND_VIEW] });
-    await answer(reads[1], null);
-
-    expect(upserts.map((u) => u.user_id)).toEqual(["B"]);
-    expect(upserts[0]!.saved_views).toEqual([]);
-    expect(written(upserts[0]!)).toEqual(normalizeFeedPrefs(DEFAULT_PREFS));
-    expect(local()).toEqual(written(upserts[0]!));
-  });
-
-  it("does not save a previous account's view applied during the read as the active view", async () => {
-    const { rerender } = await aSyncsThenSignsOut();
-    signIn("B");
-    rerender();
-    await advance(0);
-    // Applying the view sets its filters and marks it active.
-    change({
-      ...DEFAULT_FILTERS,
-      preferredSports: ["Soccer"] as Prefs["preferredSports"],
-      sortBy: "soonest",
-      activeViewId: WEEKEND_VIEW.id,
-    });
-    // B also picks a filter of its own.
-    change({ mineFilter: "joined" });
-    await answer(reads[1], null);
-
-    expect(upserts.map((u) => u.user_id)).toEqual(["B"]);
-    expect(written(upserts[0]!)).toEqual({
-      ...normalizeFeedPrefs(DEFAULT_PREFS),
-      mineFilter: "joined",
-    });
-    expect(upserts[0]!.saved_views).toEqual([]);
-    expect(local()).toEqual(written(upserts[0]!));
-  });
 });
 
 describe("useFeedPrefsSync: an account with a saved row on a device another account used", () => {
@@ -1050,28 +979,6 @@ describe("useFeedPrefsSync: an account with a saved row on a device another acco
     createdAt: "2026-12-02T10:00:00.000Z",
   };
   const B_ROW_WITH_VIEW: SavedRow = { ...B_ROW!, saved_views: [MINE_VIEW] };
-
-  it("takes none of the previous account's views edited or applied during its read, and keeps its own", async () => {
-    const { rerender } = await aSyncsThenSignsOut();
-    signIn("B");
-    rerender();
-    await advance(0);
-    // While B's read is out: B renames the previous account's view, applies it, and picks a filter of its own.
-    change({ savedViews: [RENAMED_WEEKEND_VIEW] });
-    change({ maxDistanceMi: null, activeViewId: WEEKEND_VIEW.id });
-    change({ mineFilter: "joined" });
-    await answer(reads[1], B_ROW_WITH_VIEW);
-
-    const expected = {
-      ...normalizeFeedPrefs({ ...B_ROW_WITH_VIEW!.prefs, savedViews: [MINE_VIEW] }),
-      mineFilter: "joined",
-    };
-    expect(local()).toEqual(expected);
-    await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
-    expect(upserts.map((u) => u.user_id)).toEqual(["B"]);
-    expect(upserts[0]!.saved_views).toEqual([MINE_VIEW]);
-    expect(written(upserts[0]!)).toEqual(expected);
-  });
 
   it("keeps the account's own views when the local copy is marked as another account's", async () => {
     // The copy holds views the account's own list has too.
@@ -1510,110 +1417,6 @@ describe("onboarding and profile edit: the copy is claimed and written only whil
         expect(getFeedPrefsSnapshot(), `${owner} ${name}`).toEqual(copy);
       }
     }
-  });
-});
-
-describe("useFeedPrefsSync: sports and sections set during the account's own read, on another account's copy", () => {
-  /** Onboarding's change for a save of Soccer within 5 mi: Soccer added to the copy's sports. */
-  const onboarding = (current: Prefs) =>
-    ({
-      ...current,
-      preferredSports: Array.from(new Set(["Soccer", ...current.preferredSports])),
-      maxDistanceMi: 5,
-    }) as Prefs;
-  /** Profile edit's change: the sports on the screen, filled from C's copy (Golf) when it opened, plus Tennis. */
-  const profileEdit = (current: Prefs) =>
-    ({ ...current, preferredSports: ["Golf", "Tennis"], maxDistanceMi: 12 }) as Prefs;
-  /** A screen's save for A, written while A's read is out. */
-  const onScreen = (next: (current: Prefs) => Prefs) => async () => {
-    let wrote = false;
-    await act(async () => {
-      wrote = await setFeedPrefsWhileClientHolds("A", next);
-    });
-    expect(wrote).toBe(true);
-  };
-  /** The feed's chip for a sport, tapped on the list on screen. */
-  const chip = (sport: Prefs["preferredSports"][number]) => () => {
-    const shown = local().preferredSports;
-    change({
-      preferredSports: shown.includes(sport) ? shown.filter((s) => s !== sport) : [...shown, sport],
-    });
-  };
-  /** The copy is `copy`, as `owner`'s, when A's read is sent; `during` runs while it is out; then it answers `row`. */
-  async function aReadsWith(
-    owner: string | null,
-    copy: Prefs,
-    row: SavedRow,
-    during: () => unknown,
-  ) {
-    cleanup();
-    reads.length = 0;
-    upserts.length = 0;
-    window.localStorage.clear();
-    setFeedPrefsFor(owner, copy);
-    await mount();
-    await during();
-    await answer(reads[0], row);
-    await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
-    expect(upserts.map((u) => u.user_id)).toEqual(["A"]);
-    expect(written(upserts[0]!)).toEqual(local());
-    // Stored as it is read and saved.
-    expect(storedCopy()).toEqual({ ...local(), syncedFor: "A" });
-    return local();
-  }
-  const DEFAULTS = normalizeFeedPrefs(DEFAULT_PREFS);
-
-  it("gives an account with no row the sports onboarding added, and none of the copy's", async () => {
-    const first = await aReadsWith("C", C_COPY, null, onScreen(onboarding));
-    expect(first).toEqual({ ...DEFAULTS, preferredSports: ["Soccer"], maxDistanceMi: 5 });
-  });
-
-  it("saves into the account's row the sports onboarding added, and none of the copy's", async () => {
-    const saved = await aReadsWith("C", C_COPY, A_ROW, onScreen(onboarding));
-    expect(saved).toEqual({ ...A_PREFS, preferredSports: ["Soccer"], maxDistanceMi: 5 });
-  });
-
-  it("gives an account with no row the sport picked on profile edit, and none of the copy's it was filled with", async () => {
-    const first = await aReadsWith("C", C_COPY, null, onScreen(profileEdit));
-    expect(first).toEqual({ ...DEFAULTS, preferredSports: ["Tennis"], maxDistanceMi: 12 });
-  });
-
-  it("adds a sport tapped on the feed to the account's own, and removes one untapped there", async () => {
-    const added = await aReadsWith("C", C_COPY, A_ROW, chip("Tennis"));
-    expect(added).toEqual({ ...A_PREFS, preferredSports: ["Soccer", "Tennis"] });
-    const both = { ...C_COPY, preferredSports: ["Golf", "Soccer"] } as Prefs;
-    const removed = await aReadsWith("C", both, A_ROW, chip("Soccer"));
-    expect(removed).toEqual({ ...A_PREFS, preferredSports: [] });
-  });
-
-  it("takes a filter or a section toggle set during the read, and none of the copy's others", async () => {
-    const aRow = (showUrgent: boolean, showForYou: boolean): SavedRow => ({
-      ...A_ROW!,
-      prefs: { ...A_ROW!.prefs, sections: { showUrgent, showForYou } },
-    });
-    // C's copy hides the urgent section, A's row the "for you" one. A shows the urgent one and picks games it joined.
-    const shown = await aReadsWith("C", C_COPY, aRow(true, false), () =>
-      change({ sections: { showUrgent: true, showForYou: true }, mineFilter: "joined" }),
-    );
-    const own = {
-      ...A_PREFS,
-      mineFilter: "joined",
-      sections: { showUrgent: true, showForYou: false },
-    };
-    expect(shown).toEqual(own);
-    // A hides the urgent section in a copy that shows both: one section stays shown.
-    const copy = { ...C_COPY, sections: { showUrgent: true, showForYou: true } };
-    const hidden = await aReadsWith("C", copy, aRow(true, false), () =>
-      change({ sections: { showUrgent: false, showForYou: true } }),
-    );
-    expect(hidden).toEqual({ ...A_PREFS, sections: { showUrgent: false, showForYou: true } });
-  });
-
-  it("still takes the sports whole on a copy never synced or the account's own", async () => {
-    const adopted = await aReadsWith(null, C_COPY, null, onScreen(onboarding));
-    expect(adopted).toEqual({ ...C_COPY, preferredSports: ["Soccer", "Golf"], maxDistanceMi: 5 });
-    const own = await aReadsWith("A", C_COPY, A_ROW, chip("Tennis"));
-    expect(own).toEqual({ ...A_PREFS, preferredSports: ["Golf", "Tennis"] });
   });
 });
 
