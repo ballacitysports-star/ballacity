@@ -12,6 +12,7 @@ import {
   useMyProfile,
   setProfileOverrides,
   useFeedPrefs,
+  claimFeedPrefsCopy,
   setFeedPrefs,
   DEFAULT_PREFS,
   type ProfileLink,
@@ -239,7 +240,9 @@ function EditProfile() {
       sports,
       links: cleanedLinks,
     });
-    // Keep the feed's distance filter aligned with the profile preference.
+    // Keep the feed's distance filter aligned with the profile preference. This screen does not run the feed's sync:
+    // the copy is claimed for this account first, so another account with no saved row on this device never adopts it.
+    claimFeedPrefsCopy(profileUser.id);
     setFeedPrefs({ ...prefs, preferredSports, maxDistanceMi: searchRadiusMi });
 
     // Mirror sports / skill level / location onto my open availability posts.

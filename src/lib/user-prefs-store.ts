@@ -527,6 +527,18 @@ export function setFeedPrefsFor(userId: string | null, next: FeedPrefs): boolean
   return prefsStore.set(next, userId);
 }
 
+/**
+ * Makes a copy never synced the given account's: call it for the signed-in account before it reads or changes the
+ * copy (the feed's sync when the account's first read is sent; onboarding and profile edit before they write it). What
+ * that account sets from then on is never adopted by another account with no saved row on this device, even when the
+ * account's first read never answers. A copy already synced for an account, or whose owner cannot be read, keeps that
+ * owner: another account's copy stays that account's.
+ */
+export function claimFeedPrefsCopy(userId: string): void {
+  if (prefsStore.getOwner() !== null) return;
+  prefsStore.set(prefsStore.get(), userId);
+}
+
 export function getFeedPrefsSnapshot(): FeedPrefs {
   try {
     return JSON.parse(prefsStore.getSnapshot()) as FeedPrefs;
@@ -539,7 +551,8 @@ export function getFeedPrefsSnapshot(): FeedPrefs {
  * The account this page's feed preferences were last synced for, or null when they never were. It is kept with the copy
  * itself, so it always names the account of the copy this page holds, whatever this browser's storage refused and
  * whatever other tabs stored. A copy stored before the owner was recorded has none, which counts as never synced; a
- * copy whose recorded owner cannot be read counts as another account's.
+ * copy whose recorded owner cannot be read counts as another account's. A copy never synced becomes an account's when
+ * that account claims it (`claimFeedPrefsCopy`).
  */
 export function getFeedPrefsOwner(): string | null {
   return prefsStore.getOwner();

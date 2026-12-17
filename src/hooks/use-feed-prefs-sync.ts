@@ -5,6 +5,7 @@ import { supabase } from "@/integrations/supabase/client";
 import type { Json } from "@/integrations/supabase/types";
 import { readUntilAnswered } from "@/lib/read-retry";
 import {
+  claimFeedPrefsCopy,
   DEFAULT_PREFS,
   getFeedPrefsOwner,
   getFeedPrefsSnapshot,
@@ -184,7 +185,10 @@ async function saveWhileClientHolds(userId: string, prefsJson: string) {
  * (`withoutOtherAccountsViews`).
  * Whose copy the local one is (`getFeedPrefsOwner`) is taken with it when the read is sent: the store keeps the owner
  * with the copy, in memory and in the same stored value, so a refused write or another tab never makes this page's copy
- * look like this account's or like one never synced.
+ * look like this account's or like one never synced. A copy never synced then becomes this account's
+ * (`claimFeedPrefsCopy`), so what is set while the read is out, or after a read that never answers, is never adopted by
+ * the next account with no saved row on this device. Screens that change the copy without this sync (onboarding,
+ * profile edit) claim it for the signed-in account the same way before they write it.
  * The answer is recorded, and a first row is saved, even when this browser's storage refuses the local write: the
  * store keeps the copy, as this account's, in memory for the page, and the stored copy keeps the owner it had.
  * A field changed during the read keeps the value it was given here; the change is not replayed on top of the saved
@@ -248,6 +252,9 @@ export function useFeedPrefsSync() {
     const sent = getFeedPrefsSnapshot();
     const owner = getFeedPrefsOwner();
     const otherAccountsCopy = owner !== null && owner !== userId;
+    // A copy never synced is this account's from now on, so what it sets is never adopted by another account, even
+    // when this read never answers. Another account's copy stays that account's.
+    claimFeedPrefsCopy(userId);
     return readUntilAnswered(
       async (signal) => {
         if (!(await getLiveAccessToken(userId))) throw new Error("No session for this account yet");

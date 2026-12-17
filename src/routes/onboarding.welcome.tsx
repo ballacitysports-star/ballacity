@@ -10,6 +10,7 @@ import { useMyBirthdayLock } from "@/lib/birthday-lock";
 import { useIsGuardianAccount } from "@/components/child/GuardianProfileCard";
 import { useAccountType, type AccountType } from "@/lib/account-type";
 import {
+  claimFeedPrefsCopy,
   getFeedPrefsSnapshot,
   setFeedPrefs,
   setProfileOverrides,
@@ -456,6 +457,9 @@ function OnboardingWizard({ type }: { type: AccountType }) {
         /* ignore */
       }
 
+      // This screen does not run the feed's sync: the copy is claimed for this account first, so another account with
+      // no saved row on this device never adopts these sports and this radius.
+      claimFeedPrefsCopy(user.id);
       const current = getFeedPrefsSnapshot();
       setFeedPrefs({
         ...current,

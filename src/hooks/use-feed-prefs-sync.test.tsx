@@ -84,6 +84,7 @@ vi.mock("@/integrations/supabase/client", () => ({
 const { useFeedPrefsSync, mergeFirstRead, FEED_PREFS_SAVE_DEBOUNCE_MS } =
   await import("@/hooks/use-feed-prefs-sync");
 const {
+  claimFeedPrefsCopy,
   DEFAULT_FILTERS,
   DEFAULT_PREFS,
   getFeedPrefsOwner,
@@ -628,9 +629,10 @@ describe("useFeedPrefsSync: this browser's storage refuses the local write", () 
     await withStorageRefusingOnce(() => answer(reads[0], A_ROW));
 
     expect(local()).toEqual(A_PREFS);
-    // This page's copy is A's; the stored copy, which nothing replaced, is still one never synced.
+    // This page's copy is A's; the stored copy, which the refused write did not replace, is still the copy A's read was
+    // sent with, claimed for A then.
     expect(getFeedPrefsOwner()).toBe("A");
-    expect(storedCopy()).toEqual({ ...DEFAULT_PREFS, syncedFor: null });
+    expect(storedCopy()).toEqual({ ...DEFAULT_PREFS, syncedFor: "A" });
     await advance(5_000);
     expect(upserts).toEqual([]);
 
@@ -747,9 +749,9 @@ describe("useFeedPrefsSync: this browser's storage refuses the local write", () 
       refuse.mockRestore();
     }
     expect(upserts.map((u) => [u.user_id, written(u).sortBy])).toEqual([["A", "nearest"]]);
-    // This page holds A's copy as A's; the stored copy is still the one never synced.
+    // This page holds A's copy as A's; the stored copy is still the one A's read was sent with, claimed for A then.
     expect(getFeedPrefsOwner()).toBe("A");
-    expect(storedCopy()).toEqual({ ...DEFAULT_PREFS, syncedFor: null });
+    expect(storedCopy()).toEqual({ ...DEFAULT_PREFS, syncedFor: "A" });
   });
 
   it("counts a stored copy whose owner cannot be read as another account's, shows it, and saves one row", async () => {
@@ -950,6 +952,9 @@ describe("useFeedPrefsSync: an account with no saved row on a device another acc
       { earlierKey: "A", adopted: true },
       { earlierKey: "", adopted: true },
       { adopted: true },
+      // Stored with both: the owner field decides, whatever the earlier key says.
+      { owner: "B", earlierKey: "A", adopted: false },
+      { owner: "A", earlierKey: "B", adopted: true },
     ];
     const results: boolean[] = [];
     for (const { owner, earlierKey } of cases) {
@@ -1074,6 +1079,142 @@ describe("useFeedPrefsSync: an account with a saved row on a device another acco
     expect(local()).toEqual(A_PREFS);
     await advance(5_000);
     expect(upserts).toEqual([]);
+  });
+
+  it("makes the copy the account's own: an account with no row on this device later takes none of it", async () => {
+    // A's first read found no row and saving A's first row failed, so A still has none.
+    throwOnNextUpsert = true;
+    const hook = await mount();
+    await answer(reads[0], null);
+    expect(upserts).toEqual([]);
+    await switchAccount(hook, "B");
+    await answer(reads[1], B_ROW_WITH_VIEW);
+    expect(getFeedPrefsOwner()).toBe("B");
+    await switchAccount(hook, "A");
+    await answer(reads[2], null);
+    expect(upserts.map((u) => u.user_id)).toEqual(["A"]);
+    expectDefaultsOnly(upserts[0]);
+  });
+});
+
+/** A's saved view, made on this device before any read of A's answered. */
+const A_UNSYNCED_VIEW = { ...WEEKEND_VIEW, id: "a-unsynced", name: "A only" };
+/** What A sets in a copy never synced: sports, a distance, a saved view made active. */
+const A_UNSYNCED_CHANGE = {
+  preferredSports: ["Soccer"],
+  maxDistanceMi: 7,
+  savedViews: [A_UNSYNCED_VIEW],
+  activeViewId: A_UNSYNCED_VIEW.id,
+} as Partial<Prefs>;
+
+/** A change made as onboarding and profile edit make one: for the signed-in account, without the feed's sync. */
+const changeOutsideFeed = (userId: string, patch: Partial<Prefs>) =>
+  act(() => {
+    claimFeedPrefsCopy(userId);
+    setFeedPrefs({ ...getFeedPrefsSnapshot(), ...patch } as Prefs);
+  });
+
+describe("useFeedPrefsSync: a copy never synced that an account changed before any of its reads answered", () => {
+  it("gives the next account on this page none of it when the account's first read never answered", async () => {
+    const hook = await mount();
+    // A's read never answers. Meanwhile A's profile sports are applied, and A picks a distance and saves a view.
+    change(A_UNSYNCED_CHANGE);
+    await switchAccount(hook, "B");
+    await answer(
+      reads.find((r) => r.userId === "B"),
+      null,
+    );
+    expect(upserts.map((u) => u.user_id)).toEqual(["B"]);
+    expectDefaultsOnly(upserts[0]);
+  });
+
+  it("gives the next account none of it over a page load, and the same account still adopts it", async () => {
+    for (const [next, adopted] of [
+      ["B", false],
+      ["A", true],
+    ] as const) {
+      window.localStorage.clear();
+      upserts.length = 0;
+      reads.length = 0;
+      signIn("A");
+      const store = await loadPageAgain();
+      // A's read never answers on this page.
+      act(() => {
+        store.setFeedPrefs({ ...store.getFeedPrefsSnapshot(), ...A_UNSYNCED_CHANGE } as Prefs);
+      });
+      signIn(next);
+      await loadPageAgain();
+      await answer(reads[1], null);
+      expect(upserts.map((u) => u.user_id)).toEqual([next]);
+      if (adopted) expect(written(upserts[0]!).savedViews).toEqual([A_UNSYNCED_VIEW]);
+      else expectDefaultsOnly(upserts[0]);
+    }
+  });
+
+  it("gives the next account none of what a screen without the sync set, on this page or after a page load", async () => {
+    for (const pageLoad of [false, true]) {
+      cleanup();
+      window.localStorage.clear();
+      upserts.length = 0;
+      reads.length = 0;
+      setFeedPrefsFor(null, DEFAULT_PREFS);
+      signIn("A");
+      // A, signed in on onboarding or profile edit, sets A's sports and radius, and the copy has A's view.
+      changeOutsideFeed("A", A_UNSYNCED_CHANGE);
+      expect(storedCopy().syncedFor).toBe("A");
+      // A signs out without opening the feed; B signs in and opens it.
+      signIn("B");
+      if (pageLoad) await loadPageAgain();
+      else await mount();
+      await answer(reads[0], null);
+      expect(upserts.map((u) => u.user_id)).toEqual(["B"]);
+      expectDefaultsOnly(upserts[0]);
+    }
+  });
+
+  it("keeps another account's copy that account's when a screen without the sync writes it", async () => {
+    const hook = await aSyncsThenSignsOut();
+    hook.unmount();
+    // B, signed in on onboarding, sets B's sports and radius in the copy, which is still A's.
+    signIn("B");
+    changeOutsideFeed("B", { preferredSports: ["Tennis"], maxDistanceMi: 5 });
+    expect(getFeedPrefsOwner()).toBe("A");
+    expect(storedCopy().syncedFor).toBe("A");
+    await mount();
+    await answer(reads[1], null);
+    expect(upserts.map((u) => u.user_id)).toEqual(["B"]);
+    expectDefaultsOnly(upserts[0]);
+  });
+
+  it("keeps another account's copy that account's while the next account's first read never answers", async () => {
+    const hook = await aSyncsThenSignsOut();
+    signIn("B");
+    hook.rerender();
+    await advance(0);
+    expect(getFeedPrefsOwner()).toBe("A");
+    // B's read never answers on this page; B's read on the next page finds no row.
+    await loadPageAgain();
+    await answer(reads[2], null);
+    expect(upserts.map((u) => u.user_id)).toEqual(["B"]);
+    expectDefaultsOnly(upserts[0]);
+  });
+
+  it("still adopts a copy made while signed out for the first account that reads for it", async () => {
+    authState = { user: null, session: null, loading: false };
+    clientUserId = null;
+    const hook = await mount();
+    change(A_UNSYNCED_CHANGE);
+    expect(getFeedPrefsOwner()).toBeNull();
+    signIn("A");
+    hook.rerender();
+    await advance(0);
+    // A's read claims the copy when it is sent, and A's no-row answer adopts it.
+    expect(getFeedPrefsOwner()).toBe("A");
+    await answer(reads[0], null);
+    expect(upserts.map((u) => u.user_id)).toEqual(["A"]);
+    expect(written(upserts[0]!)).toEqual(local());
+    expect(written(upserts[0]!).savedViews).toEqual([A_UNSYNCED_VIEW]);
+    expect(written(upserts[0]!).preferredSports).toEqual(["Soccer"]);
   });
 });
 
