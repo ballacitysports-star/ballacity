@@ -4,6 +4,7 @@ import { SignWaiverDialog } from "@/components/team/SignWaiverDialog";
 import { toast } from "sonner";
 import { CalendarDays, Check, Inbox, Users, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { ErrorState } from "@/components/ui/error-state";
 import {
   guardianApprovalError,
   useGuardianApprovals,
@@ -51,7 +52,17 @@ function ItemCard({
 }
 
 export function GuardianApprovalsDashboard() {
-  const { invites, requests, isLoading, hasChildren } = useGuardianApprovals();
+  const {
+    data,
+    invites,
+    requests,
+    hasChildren,
+    childrenAnswered,
+    childrenError,
+    refetchChildren,
+    isError,
+    refetch,
+  } = useGuardianApprovals();
   const { invite, request } = useGuardianDecision();
   const [busyId, setBusyId] = useState<string | null>(null);
   const [waiverFor, setWaiverFor] = useState<{
@@ -59,7 +70,11 @@ export function GuardianApprovalsDashboard() {
     waiver: TeamWaiver;
   } | null>(null);
 
-  if (!hasChildren) return null;
+  // Hidden only for a children read that answered with none. Before that answer (offline included) the card says
+  // Loading…, and a failed children read offers Try again, which reads the children again.
+  if (childrenAnswered && !hasChildren) return null;
+  const failed = childrenAnswered ? isError : childrenError;
+  const retry = childrenAnswered ? refetch : refetchChildren;
   const total = invites.length + requests.length;
 
   const decide = (
@@ -98,8 +113,19 @@ export function GuardianApprovalsDashboard() {
         ) : null}
       </div>
 
-      {isLoading ? (
-        <p className="mt-3 text-xs text-muted-foreground">Loading…</p>
+      {!childrenAnswered || !data ? (
+        // "Nothing waiting" is for a read that answered with none. Before an answer (offline included) it says
+        // Loading…, and after a failed read it offers Try again; a failed refresh keeps the list on screen.
+        failed ? (
+          <ErrorState
+            className="mt-3 rounded-lg px-4 py-5"
+            title="Couldn't load approvals."
+            description="It's usually temporary — try again in a moment."
+            onRetry={() => void retry()}
+          />
+        ) : (
+          <p className="mt-3 text-xs text-muted-foreground">Loading…</p>
+        )
       ) : total === 0 ? (
         <div className="mt-3 flex items-center gap-2 text-xs text-muted-foreground">
           <Inbox className="h-4 w-4" aria-hidden /> Nothing waiting — team invites and game requests
