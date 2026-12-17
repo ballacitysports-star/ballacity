@@ -550,10 +550,10 @@ export function claimFeedPrefsCopy(userId: string): void {
  * (`claimFeedPrefsCopy`) and sets it to `next(the copy)`, given the copy as it is after the check, so what changed in
  * the copy while the save was out stays. When the client holds another account or none, or the check fails, nothing is
  * claimed or set, so a save that resumes after a sign-out or an account switch leaves the copy and its owner as they
- * are. When `next` throws (a stored copy in a shape it cannot read), nothing is claimed or set either: a failed check
- * and a throwing `next` both return false rather than throw. The check is the last thing awaited: the new copy is
- * worked out, then the claim and the write follow with nothing in between. Returns whether the copy was set (stored,
- * or kept in memory for the page when storage refuses it).
+ * are. When `next` throws (a stored copy in a shape it cannot read), or returns a value that cannot be stored (one
+ * JSON cannot write), nothing is claimed or set either. The step does not throw: each of these returns false. The
+ * check is the last thing awaited: the new copy is worked out, then the claim and the write follow with nothing in
+ * between. Returns whether the copy was set (stored, or kept in memory for the page when storage refuses it).
  */
 export async function setFeedPrefsWhileClientHolds(
   userId: string,
@@ -568,6 +568,9 @@ export async function setFeedPrefsWhileClientHolds(
   let value: FeedPrefs;
   try {
     value = next(getFeedPrefsSnapshot());
+    // Serialized as the store serializes it, so a value that cannot be stored (a BigInt, a cycle) returns false here,
+    // before the claim, and never leaves the copy claimed but not set.
+    JSON.stringify(value);
   } catch {
     return false;
   }
@@ -593,9 +596,8 @@ export function getFeedPrefsSnapshot(): FeedPrefs {
  * name an earlier account while it holds settings another account set under the older build, or have no owner (counted
  * as never synced) while it holds a synced account's settings and saved views. In either case, an account with no row
  * that the copy then counts as its own, or as never synced, adopts them. A copy whose recorded owner cannot be read
- * counts as another account's. When an account claims the copy
- * (`claimFeedPrefsCopy`), a copy never synced becomes that account's, and another account's copy becomes one whose
- * owner cannot be read.
+ * counts as another account's. When an account claims the copy (`claimFeedPrefsCopy`), a copy never synced becomes
+ * that account's, and another account's copy becomes one whose owner cannot be read.
  */
 export function getFeedPrefsOwner(): string | null {
   return prefsStore.getOwner();

@@ -102,6 +102,7 @@ vi.mock("@/integrations/supabase/client", () => ({
 }));
 
 import { Route } from "@/routes/onboarding.welcome";
+import { saveProfileRow } from "@/lib/profile-payload";
 import {
   DEFAULT_PREFS,
   getFeedPrefsOwner,
@@ -117,14 +118,8 @@ const OnboardingWelcome = (Route as unknown as { options: { component: () => Rea
 
 const PREFS_KEY = "openrun.feedPrefs.v1";
 
-/** Renders onboarding, then runs its save as its autosave does, and returns whether the save went through. */
-async function renderAndSave(): Promise<boolean> {
-  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  render(
-    <QueryClientProvider client={qc}>
-      <OnboardingWelcome />
-    </QueryClientProvider>,
-  );
+/** Runs the screen's save as its autosave does, and returns whether the save went through. */
+async function save(): Promise<boolean> {
   const autosave = env.autosave!;
   let saved = false;
   await act(async () => {
@@ -136,23 +131,50 @@ async function renderAndSave(): Promise<boolean> {
   return saved;
 }
 
-/** This account's copy, as its first read of its saved row sets it: Basketball, 40 mi, paid games, its view applied. */
+/** Renders onboarding, then runs its save. */
+async function renderAndSave(): Promise<boolean> {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(
+    <QueryClientProvider client={qc}>
+      <OnboardingWelcome />
+    </QueryClientProvider>,
+  );
+  return save();
+}
+
+/** The copy this browser stores, with the account it was last synced for. */
+const storedCopy = () => JSON.parse(window.localStorage.getItem(PREFS_KEY) ?? "null") as unknown;
+
+/** A saved view in the feed's copy. */
+const view = (id: string) => ({
+  id,
+  name: id,
+  filters: { ...DEFAULT_PREFS, sortBy: "soonest" as const },
+  createdAt: "2026-11-01T10:00:00.000Z",
+});
+/**
+ * This account's copy, as its first read of its saved row sets it, with every field away from the defaults:
+ * Basketball, 40 mi, km, soonest first, free games only, games it hosts, the urgent section hidden, and the second of
+ * its two views applied.
+ */
 const MY_COPY = normalizeFeedPrefs({
   ...DEFAULT_PREFS,
   preferredSports: ["Basketball"],
   maxDistanceMi: 40,
+  distanceUnit: "km",
   sortBy: "soonest",
-  moneyFilter: "paid",
-  savedViews: [
-    {
-      id: "my-view",
-      name: "Mine",
-      filters: { ...DEFAULT_PREFS, sortBy: "soonest" },
-      createdAt: "2026-11-01T10:00:00.000Z",
-    },
-  ],
-  activeViewId: "my-view",
+  moneyFilter: "free",
+  mineFilter: "hosting",
+  sections: { showUrgent: false, showForYou: true },
+  savedViews: [view("my-view"), view("my-view-2")],
+  activeViewId: "my-view-2",
 });
+/** MY_COPY after the save: the save's sports added to the copy's, and the radius (10 mi) as the distance. */
+const MY_COPY_SAVED = {
+  ...MY_COPY,
+  preferredSports: ["Soccer", "Tennis", "Basketball"],
+  maxDistanceMi: 10,
+};
 
 beforeEach(() => {
   env.autosave = null;
@@ -174,22 +196,37 @@ describe("onboarding: what the save writes into the feed's copy", () => {
     expect(setFeedPrefsWhileClientHolds).toHaveBeenCalledTimes(1);
     expect(setFeedPrefsWhileClientHolds).toHaveBeenCalledWith("me", expect.any(Function));
     expect(getFeedPrefsOwner()).toBe("me");
-    // The copy as it is when written, with only its sports and distance changed: the radius is 10 mi.
-    expect(normalizeFeedPrefs(getFeedPrefsSnapshot())).toEqual({
-      ...MY_COPY,
-      preferredSports: ["Soccer", "Tennis", "Basketball"],
-      maxDistanceMi: 10,
-    });
+    // The whole copy as it is when written, as stored: only its sports and distance change.
+    expect(storedCopy()).toEqual({ ...MY_COPY_SAVED, syncedFor: "me" });
+    expect(normalizeFeedPrefs(getFeedPrefsSnapshot())).toEqual(MY_COPY_SAVED);
     expect(env.toastError).not.toHaveBeenCalled();
   });
 
-  it("still finishes the save, and leaves the copy and its owner as they are, when the stored copy's sports are not a list", async () => {
-    setFeedPrefsFor(null, { ...DEFAULT_PREFS, preferredSports: null } as unknown as FeedPrefs);
-    const stored = window.localStorage.getItem(PREFS_KEY);
+  it("still writes the copy for the account when the same save runs again and the profile row is already saved", async () => {
+    env.duringProfileSave = () => setFeedPrefsFor("me", MY_COPY);
     expect(await renderAndSave()).toBe(true);
-    expect(setFeedPrefsWhileClientHolds).toHaveBeenCalledTimes(1);
-    expect(env.toastError).not.toHaveBeenCalled();
-    expect(getFeedPrefsOwner()).toBeNull();
-    expect(window.localStorage.getItem(PREFS_KEY)).toBe(stored);
+    // The feed's read sets the copy back to this account's row; the same save runs again (a retry or a remount).
+    setFeedPrefsFor("me", MY_COPY);
+    expect(await save()).toBe(true);
+    expect(saveProfileRow).toHaveBeenCalledTimes(1);
+    expect(setFeedPrefsWhileClientHolds).toHaveBeenCalledTimes(2);
+    expect(setFeedPrefsWhileClientHolds).toHaveBeenLastCalledWith("me", expect.any(Function));
+    expect(storedCopy()).toEqual({ ...MY_COPY_SAVED, syncedFor: "me" });
+  });
+
+  it("writes only the save's sports, never a stored string split into letters, when the copy's sports are not a list", async () => {
+    for (const sports of ["Golf", null, {}]) {
+      cleanup();
+      window.localStorage.clear();
+      setFeedPrefsFor(null, { ...MY_COPY, preferredSports: sports } as unknown as FeedPrefs);
+      expect(await renderAndSave(), JSON.stringify(sports)).toBe(true);
+      expect(env.toastError).not.toHaveBeenCalled();
+      expect(storedCopy(), JSON.stringify(sports)).toEqual({
+        ...MY_COPY,
+        preferredSports: ["Soccer", "Tennis"],
+        maxDistanceMi: 10,
+        syncedFor: "me",
+      });
+    }
   });
 });

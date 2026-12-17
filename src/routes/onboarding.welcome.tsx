@@ -464,8 +464,12 @@ function OnboardingWizard({ type }: { type: AccountType }) {
       // already this account's.
       await setFeedPrefsWhileClientHolds(user.id, (current) => ({
         ...current,
+        // A stored sports value that is not a list counts as none, so it is never spread into letters.
         preferredSports: Array.from(
-          new Set([...sports.map((s) => s.name), ...current.preferredSports]),
+          new Set([
+            ...sports.map((s) => s.name),
+            ...(Array.isArray(current.preferredSports) ? current.preferredSports : []),
+          ]),
         ),
         // `maxDistanceMi` is always stored in miles; `radius` is kilometers.
         maxDistanceMi: radiusMi,

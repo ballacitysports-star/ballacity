@@ -140,6 +140,8 @@ function show() {
 
 const doneButton = () => screen.getAllByRole("button", { name: /Done/ })[0];
 
+const PREFS_KEY = "openrun.feedPrefs.v1";
+
 beforeEach(() => {
   env.search = {};
   env.flush.mockResolvedValue(true);
@@ -228,13 +230,22 @@ const C_COPY = normalizeFeedPrefs({
   savedViews: [view("c-view")],
   activeViewId: "c-view",
 });
-/** This account's copy, as its first read of its saved row sets it: Soccer, soonest first, 10 mi, its own view. */
+/**
+ * This account's copy, as its first read of its saved row sets it, with every field away from the defaults: Soccer,
+ * 10 mi, km, soonest first, free games only, games it hosts, the urgent section hidden, and the second of its two
+ * views applied.
+ */
 const MY_COPY = normalizeFeedPrefs({
   ...DEFAULT_PREFS,
   preferredSports: ["Soccer"],
-  sortBy: "soonest",
   maxDistanceMi: 10,
-  savedViews: [view("my-view")],
+  distanceUnit: "km",
+  sortBy: "soonest",
+  moneyFilter: "free",
+  mineFilter: "hosting",
+  sections: { showUrgent: false, showForYou: true },
+  savedViews: [view("my-view"), view("my-view-2")],
+  activeViewId: "my-view-2",
 });
 
 /** Picks Tennis in the screen's feed sports, then runs the screen's save as its autosave does. */
@@ -257,7 +268,14 @@ describe("profile edit: what the save writes into the feed's copy", () => {
     expect(setFeedPrefsWhileClientHolds).toHaveBeenCalledTimes(1);
     expect(setFeedPrefsWhileClientHolds).toHaveBeenCalledWith("me", expect.any(Function));
     expect(getFeedPrefsOwner()).toBe("me");
-    // This account's views and filters stay; none of C's copy comes back.
+    // The whole copy, as stored: this account's views, active view, filters and sections stay, only the sports and
+    // the distance change, and none of C's copy comes back.
+    expect(JSON.parse(window.localStorage.getItem(PREFS_KEY) ?? "null")).toEqual({
+      ...MY_COPY,
+      preferredSports: ["Tennis"],
+      maxDistanceMi: 12,
+      syncedFor: "me",
+    });
     expect(normalizeFeedPrefs(getFeedPrefsSnapshot())).toEqual({
       ...MY_COPY,
       preferredSports: ["Tennis"],

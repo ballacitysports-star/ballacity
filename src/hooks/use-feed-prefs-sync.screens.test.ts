@@ -122,16 +122,16 @@ describe("the screens that write the feed preferences copy", () => {
       true,
     );
     // The write is the line right after the claim, at its indentation, and sets a value worked out from `next` after
-    // the check and before the claim: nothing runs or is awaited between the claim and the write, and a `next` that
-    // throws leaves the copy unclaimed.
+    // the check and before the claim, given the copy as it is then (not one read before the check): nothing runs or is
+    // awaited between the claim and the write, and a `next` that throws leaves the copy unclaimed.
     const write = body.findIndex((line, i) => i > claim && /\bsetFeedPrefs\(/.test(line));
     expect(write, "the write right after the claim").toBe(claim + 1);
     const value = new RegExp(`^${indent}setFeedPrefs\\((\\w+)\\);$`).exec(body[write]!)?.[1];
     expect(value, body[write]).toBeDefined();
-    const workedOut = new RegExp(`^\\s*${value} = next\\(`);
+    const workedOut = new RegExp(`^\\s*${value} = next\\(getFeedPrefsSnapshot\\(\\)\\);$`);
     expect(
       body.slice(at + 1, claim).some((line) => workedOut.test(line)),
-      `${value} = next(...) between the check and the claim`,
+      `${value} = next(getFeedPrefsSnapshot()); between the check and the claim`,
     ).toBe(true);
   });
 });

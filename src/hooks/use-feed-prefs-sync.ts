@@ -13,6 +13,7 @@ import {
   setFeedPrefsFor,
   useFeedPrefs,
   type FeedPrefs,
+  type FeedSectionToggles,
   type FeedView,
 } from "@/lib/user-prefs-store";
 
@@ -92,19 +93,63 @@ export function mergeFirstRead(saved: FeedPrefs, sent: unknown, now: unknown): F
 }
 
 /**
- * A first read's result for an account whose local copy was last synced for another account on this device, without
- * that account's views: each view the copy had when the read was sent is left out, even one edited here during the
- * read, unless the account's own list (`saved`) has it, and an active view that is not in the list that is left is
- * cleared. The account's own views and a view saved here during the read are kept.
+ * The account's own list (`saved`) with what was done to the local list during the first read (`sent`, then `now`):
+ * each item added here is added at the end, and each item removed here is removed. With nothing added or removed here,
+ * the account's list exactly.
  */
-function withoutOtherAccountsViews(merged: FeedPrefs, saved: FeedPrefs, sent: unknown): FeedPrefs {
-  const theirs = new Set(normalizeFeedPrefs(sent).savedViews.map((view) => view.id));
+function editedList<T>(saved: T[], sent: T[], now: T[]): T[] {
+  const added = now.filter((item) => !sent.includes(item));
+  const removed = sent.filter((item) => !now.includes(item));
+  if (added.length === 0 && removed.length === 0) return saved;
+  return Array.from(new Set([...saved.filter((item) => !removed.includes(item)), ...added]));
+}
+
+/**
+ * A first read's result for an account whose local copy was last synced for another account on this device, or whose
+ * owner cannot be read, without what that copy brought with it. `merged` takes a field changed here during the read
+ * whole, which keeps the other account's part of a value made from that copy:
+ * - the sports: a list set here was made from the copy's list (onboarding adds its sports to the copy's, profile edit
+ *   fills its sports from the copy when it opens, a chip adds or removes one sport in the list on screen). It is taken
+ *   as an edit of the account's own list (`saved`) instead: each sport added here is added, and each one removed here
+ *   is removed (`editedList`);
+ * - the section toggles: each one changed here takes its new value, and the other keeps the account's;
+ * - the views: each view the copy had when the read was sent is left out, even one edited here during the read, unless
+ *   the account's own list has it, and an active view that is not in the list that is left is cleared. The account's
+ *   own views and a view saved here during the read are kept.
+ * Every other field is a single value, which `merged` takes from the copy only when it was set here during the read.
+ */
+function withoutOtherAccountsCopy(
+  merged: FeedPrefs,
+  saved: FeedPrefs,
+  sent: unknown,
+  now: unknown,
+): FeedPrefs {
+  const before = normalizeFeedPrefs(sent);
+  const after = normalizeFeedPrefs(now);
+  const sections = { ...saved.sections };
+  for (const toggle of Object.keys(sections) as (keyof FeedSectionToggles)[]) {
+    if (after.sections[toggle] !== before.sections[toggle]) {
+      sections[toggle] = after.sections[toggle];
+    }
+  }
+  const theirs = new Set(before.savedViews.map((view) => view.id));
   const own = new Set(saved.savedViews.map((view) => view.id));
   const savedViews = merged.savedViews.filter((view) => own.has(view.id) || !theirs.has(view.id));
   const activeViewId = savedViews.some((view) => view.id === merged.activeViewId)
     ? merged.activeViewId
     : null;
-  return { ...merged, savedViews, activeViewId };
+  return {
+    ...merged,
+    preferredSports: editedList(
+      saved.preferredSports,
+      before.preferredSports,
+      after.preferredSports,
+    ),
+    // At least one section stays shown, as everywhere else.
+    sections: normalizeFeedPrefs({ sections }).sections,
+    savedViews,
+    activeViewId,
+  };
 }
 
 /** The account's saved row (prefs with its saved views), or null when it has none. Throws when the read fails. */
@@ -175,15 +220,15 @@ async function saveWhileClientHolds(userId: string, prefsJson: string) {
  * - no row (first device for this account): the local copy, as it is then, is adopted and saved, when it was never
  *   synced or was last synced for this account. A copy last synced for another account on this device (a shared
  *   device), or whose owner cannot be read, is not adopted: this account starts from the defaults, with what was set
- *   here while its read was out (`mergeFirstRead` over the defaults), and the other account's saved views are not
- *   saved for it;
+ *   here while its read was out (`mergeFirstRead` over the defaults), less what the other account's copy brought;
  * - a row: the saved preferences replace the local copy, except what was set on this device while the read was out,
  *   which keeps the value set here (`mergeFirstRead`): a field changed here keeps its local value, and a view saved,
  *   edited or deleted here is merged into the account's saved views by id. The result is saved when it differs from
  *   the row. With nothing set during the read this is the saved row exactly, as before.
- * In both, when the local copy was last synced for another account, a view of that account's that was edited or
- * applied here during the read is not taken, and neither is an active view that is not in the account's list
- * (`withoutOtherAccountsViews`).
+ * In both, when the local copy was last synced for another account, or its owner cannot be read, what that copy
+ * brought is not taken (`withoutOtherAccountsCopy`): sports set here during the read count as sports added to or
+ * removed from the account's own, a section toggle set here changes only that toggle, and a view of that account's
+ * that was edited or applied here is not taken, nor is an active view that is not in the account's list.
  * Whose copy the local one is (`getFeedPrefsOwner`) is taken with it when the read is sent: the store keeps the owner
  * with the copy, in memory and in the same stored value, so a refused write or another tab never makes this page's copy
  * look like this account's or like one never synced. The copy is then claimed for this account (`claimFeedPrefsCopy`):
@@ -197,7 +242,7 @@ async function saveWhileClientHolds(userId: string, prefsJson: string) {
  * A field changed during the read keeps the value it was given here; the change is not replayed on top of the saved
  * value. A write that sets a value (the profile's sports, a `?sport=` link, a sort) ends the same as if it had come
  * just after the answer; a chip tapped during the read keeps the list it made from the local copy, without the saved
- * row's sports.
+ * row's sports. On a copy that was another account's, the sports are the exception above.
  * Every later local change is saved, after the wait, or at once when the feed closes during the wait; either way only
  * while the browser client still holds the same account. An answer for an account that is no longer the signed-in one
  * is dropped: the next account's own read decides. A change still in its wait at a sign-out or an account switch is
@@ -275,12 +320,13 @@ export function useFeedPrefsSync() {
         if (!row) {
           // First device for this account. The local copy is adopted when it was never synced or was last synced for
           // this account. One last synced for another account on this device is not: this account starts from the
-          // defaults, keeping only what was set here while its read was out, less that account's views.
+          // defaults, keeping only what was set here while its read was out, less what that account's copy brought.
           const adopted = otherAccountsCopy
-            ? withoutOtherAccountsViews(
+            ? withoutOtherAccountsCopy(
                 mergeFirstRead(DEFAULT_PREFS, sent, now),
                 DEFAULT_PREFS,
                 sent,
+                now,
               )
             : normalizeFeedPrefs(now);
           // Stored as adopted, so a view stored without a creation time keeps the one stamped here and the next render
@@ -295,7 +341,9 @@ export function useFeedPrefsSync() {
         const saved = normalizeFeedPrefs(row);
         lastSynced.current = JSON.stringify(saved);
         const merged = mergeFirstRead(saved, sent, now);
-        const next = otherAccountsCopy ? withoutOtherAccountsViews(merged, saved, sent) : merged;
+        const next = otherAccountsCopy
+          ? withoutOtherAccountsCopy(merged, saved, sent, now)
+          : merged;
         setFeedPrefsFor(userId, next);
         setAnsweredFor(userId);
       },
