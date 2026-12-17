@@ -55,6 +55,7 @@ import {
 } from "@/lib/notification-prefs";
 
 import { Switch } from "@/components/ui/switch";
+import { ErrorState } from "@/components/ui/error-state";
 
 import { resolveNotificationTarget } from "@/lib/deep-links";
 import { useNotificationActorId, usePrefetchNotificationActors } from "@/lib/notification-actors";
@@ -541,7 +542,7 @@ function NotificationAvatar({
 function NotificationPreferences() {
   const prefs = useNotifPrefs();
   const { user } = useAuth();
-  useHydrateNotifPrefs(user?.id);
+  const load = useHydrateNotifPrefs(user?.id);
   const categories: NotifCategory[] = ["gameReminders", "gameUpdates", "messages", "payments"];
 
   return (
@@ -557,14 +558,28 @@ function NotificationPreferences() {
         <span className="text-xs text-muted-foreground hidden group-open:inline">Close</span>
       </summary>
       <div className="border-t border-border px-3 py-3 space-y-4">
-        <div className="grid grid-cols-[1fr_auto_auto] gap-x-4 gap-y-1 items-center">
-          <div />
-          <div className="micro-label text-muted-foreground text-center">In-app</div>
-          <div className="micro-label text-muted-foreground text-center">Push</div>
-          {categories.map((cat) => (
-            <PrefRow key={cat} category={cat} prefs={prefs} />
-          ))}
-        </div>
+        {load.status !== "answered" ? (
+          // No answer yet, or a failed read: the switches wait, so nothing is saved over the saved settings.
+          load.status === "failed" ? (
+            <ErrorState
+              className="rounded-lg px-4 py-5"
+              title="Couldn't load your notification settings."
+              description="It's usually temporary — try again in a moment."
+              onRetry={load.retry}
+            />
+          ) : (
+            <p className="text-xs text-muted-foreground">Loading…</p>
+          )
+        ) : (
+          <div className="grid grid-cols-[1fr_auto_auto] gap-x-4 gap-y-1 items-center">
+            <div />
+            <div className="micro-label text-muted-foreground text-center">In-app</div>
+            <div className="micro-label text-muted-foreground text-center">Push</div>
+            {categories.map((cat) => (
+              <PrefRow key={cat} category={cat} prefs={prefs} />
+            ))}
+          </div>
+        )}
       </div>
     </details>
   );
@@ -578,7 +593,11 @@ function PrefRow({
   prefs: ReturnType<typeof useNotifPrefs>;
 }) {
   const meta = CATEGORY_META[category];
-  const toggle = (channel: NotifChannel, value: boolean) => setNotifPref(category, channel, value);
+  // A failed save puts the switch back on the saved value and says so.
+  const toggle = (channel: NotifChannel, value: boolean) =>
+    void setNotifPref(category, channel, value).catch(() =>
+      toast.error("Couldn't save your notification settings. Please try again."),
+    );
   return (
     <>
       <div className="py-2">

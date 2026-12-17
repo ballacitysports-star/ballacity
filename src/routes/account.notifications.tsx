@@ -3,16 +3,18 @@ import { createFileRoute, Link } from "@tanstack/react-router";
 import { BackHeader } from "@/components/layout/BackHeader";
 import { pageHead } from "@/lib/seo";
 import { Bell, BellOff, Check, Lock } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { toast } from "sonner";
 import { Switch } from "@/components/ui/switch";
-import { supabase } from "@/integrations/supabase/client";
+import { ErrorState } from "@/components/ui/error-state";
+import { useAuth } from "@/hooks/use-auth";
 import {
   CATEGORY_META,
   DEFAULT_NOTIF_PREFS,
   NOTIF_CATEGORIES,
   isLockedChannel,
   setNotifPref,
+  setNotifPrefs,
   useHydrateNotifPrefs,
   useNotifPrefs,
   type NotifCategory,
@@ -60,12 +62,12 @@ const SECTIONS: Array<{ title: string; note?: string; categories: NotifCategory[
   },
 ];
 
+/** What a failed save says: words, never the database's text. The switch goes back to the saved value. */
+const SAVE_FAILED = "Couldn't save your notification settings. Please try again.";
+
 function NotificationSettingsPage() {
-  const [userId, setUserId] = useState<string | null>(null);
-  useEffect(() => {
-    void supabase.auth.getUser().then(({ data }) => setUserId(data.user?.id ?? null));
-  }, []);
-  useHydrateNotifPrefs(userId);
+  const { user } = useAuth();
+  const load = useHydrateNotifPrefs(user?.id ?? null);
   const prefs = useNotifPrefs();
   const [saved, setSaved] = useState(false);
 
@@ -89,35 +91,44 @@ function NotificationSettingsPage() {
         /* ignore */
       }
     }
-    setNotifPref(cat, ch, val);
-    flash();
+    // "Saved" only once the server has it.
+    try {
+      await setNotifPref(cat, ch, val);
+      flash();
+    } catch {
+      toast.error(SAVE_FAILED);
+    }
   };
 
-  const setAll = (value: boolean, skipMarketing: boolean) => {
+  /** One save for every switch; the success toast only once the server has it. */
+  const saveAll = async (change: (current: NotifPrefs) => NotifPrefs, success: string) => {
+    try {
+      await setNotifPrefs(change);
+      flash();
+      toast.success(success);
+    } catch {
+      toast.error(SAVE_FAILED);
+    }
+  };
+
+  const setAll = (value: boolean, skipMarketing: boolean) => (current: NotifPrefs) => {
+    const next = { ...current };
     NOTIF_CATEGORIES.forEach((c) => {
       if (skipMarketing && c === "marketing") return;
-      setNotifPref(c, "inApp", value);
-      setNotifPref(c, "push", value);
+      next[c] = { inApp: value, push: value };
     });
-    flash();
+    return next;
   };
 
   const enableAll = () => {
     // Marketing is never switched on for you — that would be a dark pattern.
-    setAll(true, true);
-    toast.success("All product notifications enabled");
+    void saveAll(setAll(true, true), "All product notifications enabled");
   };
   const muteAll = () => {
-    setAll(false, false);
-    toast.success("Notifications muted, except in-app safety alerts");
+    void saveAll(setAll(false, false), "Notifications muted, except in-app safety alerts");
   };
   const reset = () => {
-    NOTIF_CATEGORIES.forEach((c) => {
-      setNotifPref(c, "inApp", DEFAULT_NOTIF_PREFS[c].inApp);
-      setNotifPref(c, "push", DEFAULT_NOTIF_PREFS[c].push);
-    });
-    flash();
-    toast.success("Defaults restored");
+    void saveAll(() => DEFAULT_NOTIF_PREFS, "Defaults restored");
   };
 
   return (
@@ -141,41 +152,55 @@ function NotificationSettingsPage() {
           closed. Changes save as soon as you flip a switch.
         </p>
 
-        <div className="mt-4 flex flex-wrap gap-2">
-          <button
-            onClick={enableAll}
-            className="inline-flex items-center gap-1.5 rounded-full bg-lime px-3 py-1.5 text-xs font-bold text-primary-foreground"
-          >
-            <Bell className="h-3.5 w-3.5" /> Turn on product alerts
-          </button>
-          <button
-            onClick={muteAll}
-            className="inline-flex items-center gap-1.5 rounded-full border border-border bg-surface px-3 py-1.5 text-xs font-bold"
-          >
-            <BellOff className="h-3.5 w-3.5" /> Mute everything else
-          </button>
-          <button onClick={reset} className="ml-auto text-xs font-bold text-coral">
-            Reset defaults
-          </button>
-        </div>
+        {load.status !== "answered" ? (
+          // No answer yet, or a failed read: the switches wait, so nothing is saved over the saved settings.
+          load.status === "failed" ? (
+            <ErrorState
+              className="mt-4 rounded-lg px-4 py-5"
+              title="Couldn't load your notification settings."
+              description="It's usually temporary — try again in a moment."
+              onRetry={load.retry}
+            />
+          ) : (
+            <p className="mt-6 page-subtitle">Loading…</p>
+          )
+        ) : (
+          <>
+            <div className="mt-4 flex flex-wrap gap-2">
+              <button
+                onClick={enableAll}
+                className="inline-flex items-center gap-1.5 rounded-full bg-lime px-3 py-1.5 text-xs font-bold text-primary-foreground"
+              >
+                <Bell className="h-3.5 w-3.5" /> Turn on product alerts
+              </button>
+              <button
+                onClick={muteAll}
+                className="inline-flex items-center gap-1.5 rounded-full border border-border bg-surface px-3 py-1.5 text-xs font-bold"
+              >
+                <BellOff className="h-3.5 w-3.5" /> Mute everything else
+              </button>
+              <button onClick={reset} className="ml-auto text-xs font-bold text-coral">
+                Reset defaults
+              </button>
+            </div>
 
-        <div className="mt-4 space-y-5">
-          {SECTIONS.map((section) => (
-            <section key={section.title}>
-              <h2 className="px-1 pb-2 micro-label text-muted-foreground">
-                {section.title}
-              </h2>
-              <div className="space-y-3">
-                {section.categories.map((cat) => (
-                  <CategoryCard key={cat} cat={cat} prefs={prefs} onToggle={onToggle} />
-                ))}
-              </div>
-              {section.note && (
-                <p className="px-1 pt-2 text-[11px] text-muted-foreground">{section.note}</p>
-              )}
-            </section>
-          ))}
-        </div>
+            <div className="mt-4 space-y-5">
+              {SECTIONS.map((section) => (
+                <section key={section.title}>
+                  <h2 className="px-1 pb-2 micro-label text-muted-foreground">{section.title}</h2>
+                  <div className="space-y-3">
+                    {section.categories.map((cat) => (
+                      <CategoryCard key={cat} cat={cat} prefs={prefs} onToggle={onToggle} />
+                    ))}
+                  </div>
+                  {section.note && (
+                    <p className="px-1 pt-2 text-[11px] text-muted-foreground">{section.note}</p>
+                  )}
+                </section>
+              ))}
+            </div>
+          </>
+        )}
       </main>
     </div>
   );

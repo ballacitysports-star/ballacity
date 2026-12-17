@@ -67,12 +67,8 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import {
-  attachReelToGame,
-  deleteReels,
-  listAttachableGames,
-  setReelsHidden,
-} from "@/lib/reels.functions";
+import { attachReelToGame, deleteReels, listAttachableGames } from "@/lib/reels.functions";
+import { setSelectedReelsHidden } from "@/lib/reels-bulk-hidden";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { BadgeList } from "@/components/BadgeList";
 import { earnedBadgeIds, makeBadgeStats } from "@/lib/badges";
@@ -1364,7 +1360,8 @@ function ProfileReelsSection({
         await deleteReels({ data: { reelIds } });
         toast.success(`Deleted ${reelIds.length} reel(s)`);
       } else {
-        await setReelsHidden({ data: { reelIds, hidden: action === "hide" } });
+        // Reloads the list after a failure too: a bulk show can show some reels before it is refused.
+        await setSelectedReelsHidden(reelIds, action === "hide", onChanged);
         toast.success(action === "hide" ? "Reels hidden" : "Reels visible again");
       }
       setSelected([]);
