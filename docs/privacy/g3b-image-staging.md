@@ -1,8 +1,10 @@
 # G3b: private staging for image uploads, and the F06 direct-upload switch
 
-Status: **migration `20261211100000_private_image_staging.sql` built on `main` (2026-12-11). Not merged, not applied to
-staging or production, not verified anywhere but the local SQL suite.** The app that uses it is a separate, later
-change (below). Owner decision: open-items "Image staging (G3b, F06)", 2026-11-29, "yes, migration first".
+Status: **migration `20261211100000_private_image_staging.sql` merged as #532; applied on staging and production
+2026-12-12, switch open** (`docs/release/records/2026-12-12-g3b-staging.md`,
+`docs/release/records/2026-12-12-g3b-production.md`). **The app that uses it (step 1 below) is built on the branch
+`claude/lucid-franklin-bxb02r`, not merged and not published.** Closing the switch comes after the app ships, with its
+own approval. Owner decision: open-items "Image staging (G3b, F06)", 2026-11-29, "yes, migration first".
 
 Rebuilt from the reviewed designs on two unmerged branches, adapted to `main`: #268 (`claude/g3b-private-image-staging`,
 migration `20261106120000`, test 440) and the F06 switch in #292 (`20261108180000`, test 547). Not taken from them:
@@ -110,6 +112,9 @@ bucket is unused. The exposure window closes only when all three later steps are
    `finalizeImageUpload` (kept for old clients) no longer re-scans a picture that already has a quarantined, removed
    or reviewed row, and its passing write only replaces a row that is still unreviewed and pending (or inserts a new
    one), so a fresh "safe" verdict cannot undo a quarantine that lands while it runs.
+   Account deletion removes the member's staging folder with their other media (`MEDIA_BUCKETS`). A promotion still
+   running while the account is deleted can publish its copy after the purge has listed the folders (a known residual,
+   low: the copy is recorded as pending and listed for review).
 2. **Closing the switch (a release cutover, its own approval).** After the staging client has been published and has had
    time to replace cached copies. Then every direct upload is refused, and the G3b window and F06 are closed.
 3. **Removing the legacy write policies** (`Users write own avatar`, the entity-image policies, the game cover policies,
@@ -123,10 +128,19 @@ bucket is unused. The exposure window closes only when all three later steps are
   `main`'s behaviour unless the owner decides otherwise.
 - **Abandoned staged files.** A file uploaded to staging whose promotion never runs stays in the private bucket. No
   member can read it, so it costs storage but exposes nothing. A scheduled sweep, and its retention window, are not
-  built yet.
+  built yet. The same goes for a `_scan/` scratch copy (a large picture's clean bytes, scanned through a signed URL)
+  left behind by a crash.
 - **Flagged originals at account deletion.** Account deletion removes a user's files in the destination buckets today,
   flagged ones included; the app change extends that to their staging folder, the same rule. Keeping flagged originals
-  for review after deletion would be a separate decision.
+  for review after deletion would be a separate decision. A child-safety escalation records the original as
+  `preserved: true`, yet account deletion and the superadmin "Remove" delete it: whether such evidence must be kept is
+  a legal question for the owner.
+- **Staging rows in `blocked_image_paths`.** Quarantined staging rows, and `removed` ones whose staged copy could not be
+  deleted, are returned to every signed-in client with the rest of the blocklist. They name private files nobody can
+  load, so they only cost bandwidth; leaving staging out needs a small migration.
+- **Large pictures are scanned through a signed URL.** Above 4 MB the clean bytes are scanned from a short signed URL
+  of a server-only copy in staging. Whether the AI gateway can fetch that URL has not been checked on staging; if it
+  cannot, those pictures are published as unscanned (`pending`, listed for review), as with any scan failure.
 
 ## Staging rehearsal (before production)
 
