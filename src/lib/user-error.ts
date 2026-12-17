@@ -535,6 +535,26 @@ export const FEATURE_ERROR_MESSAGES = {
   reelRetryHeld: "This reel is on hold and can't be retried.",
   // adminMarkReelFailed (admin.functions.ts, REEL_CHANGE_HELD_MESSAGE): staff asked to change a reel held for review.
   reelChangeHeld: "This reel is on hold for review and can't be changed.",
+  // superadminReviewImage on a held upload in image-staging (G3b): the upload is being processed, the row changed
+  // between reading and writing, or the upload was already processed and is no longer there.
+  imageReviewBusy: "This upload is still being processed. Try again in a moment.",
+  imageReviewChanged: "This upload changed while you were looking at it. Reload and try again.",
+  imageReviewGone:
+    "This upload has already been processed and is no longer in staging. Reload to see where it is now.",
+  // superadminReviewImage on a staging path that is not a member's upload (a `_scan/` scratch copy a promotion is
+  // scanning); a staging Remove whose file could not be deleted, with the decision taken back (the upload is listed as
+  // it was, so the reviewer can retry); the same when taking the decision back failed too, so the upload is listed
+  // under Removed, where the tool offers only Reopen (Reopen, then Remove, deletes the file); and a failed delete whose
+  // file could not be looked up again, so nobody can tell whether it is gone (the decision is kept, and nothing is
+  // suspended or audited).
+  imageReviewNotUpload:
+    "This file is a temporary copy made while an upload is checked, not an upload, so it can't be reviewed.",
+  imageReviewNotDeleted:
+    "The upload's file could not be deleted, so nothing was changed. Try again.",
+  imageReviewRemovedNotDeleted:
+    "The upload is marked as removed and hidden, but its file could not be deleted. To delete it, find it under Removed, Reopen it, then Remove it.",
+  imageReviewDeleteUnconfirmed:
+    "The upload is marked as removed and hidden, but it couldn't be confirmed that its file was deleted, and nobody was suspended. Reload: if it is still under Removed, Reopen it, then Remove it. Suspend the uploader from the Users tab if needed.",
 } as const;
 
 /**
