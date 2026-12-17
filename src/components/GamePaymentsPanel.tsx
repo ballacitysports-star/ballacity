@@ -109,11 +109,18 @@ function freshPaymentsTopic(base: string): string {
  * change or action) and they can answer in either order; each replaces the list wholesale, so an answer from a load
  * sent earlier is older and must not replace a later one's.
  */
-function useLoadOrder(): { send: () => number; isNewest: (loadNo: number) => boolean } {
+function useLoadOrder(): {
+  send: () => number;
+  isNewest: (loadNo: number) => boolean;
+  isLatestSent: (loadNo: number) => boolean;
+} {
   const order = useRef({ sent: 0, newestApplied: 0 });
   return useMemo(
     () => ({
       send: () => ++order.current.sent,
+      // True when no load was sent after this one. Only that load's failure is the panel's: a later one is still out
+      // or has answered.
+      isLatestSent: (loadNo: number) => loadNo === order.current.sent,
       // True when no later load has been applied yet, and records this one as applied.
       isNewest: (loadNo: number) => {
         if (loadNo < order.current.newestApplied) return false;
@@ -452,6 +459,8 @@ export function HostPaymentsPanel({
       );
       setFailed(false);
     } catch (e: any) {
+      // A load that a later one superseded says nothing: the later one answers or fails for the panel.
+      if (!loadOrder.isLatestSent(loadNo)) return;
       // A failed refresh keeps the list on screen; with none yet, the panel offers Try again.
       setFailed(true);
       toast.error(userErrorMessage(e, "Couldn't load payments. Please try again."));
@@ -913,6 +922,8 @@ export function PlayerPaymentsPanel({
       setSubs(list);
       setFailed(false);
     } catch (e: any) {
+      // A load that a later one superseded says nothing: the later one answers or fails for the card.
+      if (!loadOrder.isLatestSent(loadNo)) return;
       // A failed refresh keeps the list on screen; with none yet, the card offers Try again.
       setFailed(true);
       toast.error(userErrorMessage(e, "Couldn't load your payments. Please try again."));

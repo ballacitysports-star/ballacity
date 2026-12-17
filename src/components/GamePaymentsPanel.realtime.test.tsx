@@ -396,6 +396,28 @@ describe("payments panels: a failed read is never an empty answer", () => {
     expect(screen.queryByText("$20")).toBeNull();
   });
 
+  it("shows the status the server holds when it answers 'no change' with another status", async () => {
+    rt.tableAnswer = (table) =>
+      table === "payment_submissions"
+        ? { data: [claim("s1", 10)], error: null }
+        : { data: [], error: null };
+    vi.mocked(reviewPaymentAction).mockResolvedValue({
+      ok: true,
+      changed: false,
+      submission: { ...claim("s1", 10), status: "disputed", host_id: "h1" },
+    } as never);
+    host();
+    await flush();
+    fireEvent.click(screen.getByText("Confirm received"));
+    await flush();
+    expect(toast.info).toHaveBeenCalledWith("Already up to date.");
+    expect(screen.getByRole("button", { name: /^disputed/ }).textContent).toContain("· 1");
+    expect(screen.getByRole("button", { name: /^verified/ }).textContent).toContain("· 0");
+    fireEvent.click(screen.getByRole("button", { name: "All" }));
+    expect(screen.getByText("Disputed")).toBeTruthy();
+    expect(screen.queryByText("Confirmed by host")).toBeNull();
+  });
+
   it("puts the row back and reads the list again when the review is refused", async () => {
     rt.tableAnswer = (table) =>
       table === "payment_submissions"
@@ -460,6 +482,66 @@ describe("payments panels: a failed read is never an empty answer", () => {
     expect(screen.queryByText("Not submitted yet")).toBeNull();
     expect(screen.queryByRole("alert")).toBeNull();
   });
+
+  it("in the host panel a load that fails once a newer one is out is not the panel's failure", async () => {
+    let failFirst: () => void = () => {};
+    let answerSecond: () => void = () => {};
+    let sent = 0;
+    rt.tableAnswer = (table) => {
+      if (table !== "payment_submissions") return { data: [], error: null };
+      sent += 1;
+      return sent === 1
+        ? new Promise((r) => {
+            failFirst = () => r(FAILED);
+          })
+        : new Promise((r) => {
+            answerSecond = () => r({ data: [claim("s1", 10)], error: null });
+          });
+    };
+    host();
+    await flush();
+    await act(async () => live()[0]!.status!("SUBSCRIBED"));
+    expect(submissionReads()).toBe(2);
+
+    // The load on mount fails while the catch-up load is still out.
+    await act(async () => failFirst());
+    await flush();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(toast.error).not.toHaveBeenCalled();
+    expect(screen.getByText("Loading payments…")).toBeTruthy();
+
+    await act(async () => answerSecond());
+    await flush();
+    expect(screen.getByText("Confirm received")).toBeTruthy();
+    expect(pendingTab()).toContain("· 1");
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("in the player panel a load that fails once a newer one is out is not the card's failure", async () => {
+    let failFirst: () => void = () => {};
+    let answerSecond: () => void = () => {};
+    rt.mySubsAnswer = (n) =>
+      new Promise((resolve, reject) => {
+        if (n === 1) failFirst = () => reject(new Error("boom"));
+        else answerSecond = () => resolve([{ ...claim("s1", 10, "verified"), player_id: "me" }]);
+      });
+    render(<PlayerPaymentsPanel gameId="g9" settings={null} />);
+    await flush();
+    await act(async () => live()[0]!.status!("SUBSCRIBED"));
+    expect(rt.mySubsReads).toBe(2);
+
+    // The load on mount fails while the catch-up load is still out.
+    await act(async () => failFirst());
+    await flush();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(toast.error).not.toHaveBeenCalled();
+    expect(screen.getByText("Loading…")).toBeTruthy();
+
+    await act(async () => answerSecond());
+    await flush();
+    expect(screen.getByText(/Payment confirmed/)).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
 });
 
 /**
@@ -480,18 +562,20 @@ describe("payments panels: what the player is told when the host verifies", () =
     notes: null,
     screenshot_path: null,
   };
-  /** The host verifies the pending claim and the server answers with this `placed`. */
-  async function verifyWith(placed: boolean | null) {
+  /** The host verifies the pending claim and the server answers with this `placed`, or with no `placed` key. */
+  async function verifyWith(placed: boolean | null | "missing") {
     rt.tableAnswer = (table) =>
       table === "payment_submissions"
         ? { data: [pending], error: null }
         : { data: [], error: null };
-    vi.mocked(reviewPaymentAction).mockResolvedValue({
+    const answer: Record<string, unknown> = {
       ok: true,
       changed: true,
       placed,
       submission: { ...pending, status: "verified", host_id: "h1" },
-    } as never);
+    };
+    if (placed === "missing") delete answer.placed;
+    vi.mocked(reviewPaymentAction).mockResolvedValue(answer as never);
     render(<HostPaymentsPanel gameId="g9" gameTitle="Sunday Run" settings={null} />);
     await flush();
     fireEvent.click(screen.getByText("Confirm received"));
@@ -521,6 +605,19 @@ describe("payments panels: what the player is told when the host verifies", () =
 
   it("a place the server could not confirm is never 'all set'", async () => {
     await verifyWith(null);
+    expect(toast.success).toHaveBeenCalledWith("Payment verified.");
+    expect(createNotification).toHaveBeenCalledTimes(1);
+    expect(createNotification).toHaveBeenCalledWith(
+      notice("The host confirmed your payment. Check the game page for your spot on the roster."),
+    );
+    expect(JSON.stringify(vi.mocked(createNotification).mock.calls)).not.toContain("all set");
+  });
+
+  it("an answer that does not say whether the player was placed is never 'all set'", async () => {
+    await verifyWith("missing");
+    await expect(vi.mocked(reviewPaymentAction).mock.results[0]!.value).resolves.not.toHaveProperty(
+      "placed",
+    );
     expect(toast.success).toHaveBeenCalledWith("Payment verified.");
     expect(createNotification).toHaveBeenCalledTimes(1);
     expect(createNotification).toHaveBeenCalledWith(

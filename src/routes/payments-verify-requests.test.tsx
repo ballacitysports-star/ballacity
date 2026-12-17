@@ -449,6 +449,21 @@ describe("payments: approving or rejecting a payment from the Verify tab", () =>
     expect(body).not.toContain("You're on the roster");
   });
 
+  it("never says 'all set' or 'on the roster' when the answer does not say whether they were placed", async () => {
+    const res = answer({});
+    expect(res).not.toHaveProperty("placed");
+    env.review.mockResolvedValue(res);
+    await approve();
+    expect(toast.success).toHaveBeenCalledWith("Payment approved");
+    expect(env.notify).toHaveBeenCalledTimes(1);
+    const body = String(env.notify.mock.calls[0]![0].body);
+    expect(body).toBe(
+      "The host confirmed your payment. Check the game page for your spot on the roster.",
+    );
+    expect(body).not.toContain("all set");
+    expect(body).not.toContain("You're on the roster");
+  });
+
   it("warns the host, and sends no notice of its own, when the player could not be placed", async () => {
     env.review.mockResolvedValue(answer({ placed: false }));
     await approve();
