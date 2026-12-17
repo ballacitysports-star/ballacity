@@ -1,0 +1,630 @@
+// @vitest-environment jsdom
+import { useEffect } from "react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act, cleanup, renderHook } from "@testing-library/react";
+
+type SavedRow = {
+  prefs: Record<string, unknown>;
+  saved_views: unknown[];
+  updated_at: string;
+} | null;
+type ReadAnswer = { data: SavedRow; error: { message: string } | null };
+type OutRead = {
+  userId: string;
+  signal: AbortSignal | undefined;
+  answer: (row: SavedRow) => void;
+  fail: (message: string) => void;
+};
+
+/** Each read of the feed_preferences row, in the order sent, answered by the test. */
+const reads: OutRead[] = [];
+/** Each row written with upsert, in order. */
+const upserts: Record<string, unknown>[] = [];
+
+/** What useAuth publishes (the page's view of the account). */
+let authState: {
+  user: { id: string } | null;
+  session: { access_token: string; user: { id: string } } | null;
+  loading: boolean;
+};
+/** The account the browser client itself holds, which can move before the page re-renders. */
+let clientUserId: string | null;
+
+const sessionFor = (id: string, token = `token-${id}`) => ({ access_token: token, user: { id } });
+
+vi.mock("@/hooks/use-auth", () => ({ useAuth: () => authState }));
+vi.mock("@/lib/feed-prefs.functions", () => ({}));
+vi.mock("@/integrations/supabase/client", () => ({
+  supabase: {
+    auth: {
+      getSession: async () => ({
+        data: { session: clientUserId ? sessionFor(clientUserId) : null },
+        error: null,
+      }),
+    },
+    from: (table: string) => {
+      if (table !== "feed_preferences") throw new Error(`unexpected table ${table}`);
+      return {
+        select: () => ({
+          eq: (_column: string, userId: string) => {
+            const query = {
+              signal: undefined as AbortSignal | undefined,
+              abortSignal(signal: AbortSignal) {
+                query.signal = signal;
+                return query;
+              },
+              maybeSingle: () =>
+                new Promise<ReadAnswer>((resolve) => {
+                  reads.push({
+                    userId,
+                    signal: query.signal,
+                    answer: (row) => resolve({ data: row, error: null }),
+                    fail: (message) => resolve({ data: null, error: { message } }),
+                  });
+                }),
+            };
+            return query;
+          },
+        }),
+        upsert: async (row: Record<string, unknown>) => {
+          upserts.push(row);
+          return { error: null };
+        },
+      };
+    },
+  },
+}));
+
+const { useFeedPrefsSync, mergeFirstRead, FEED_PREFS_SAVE_DEBOUNCE_MS } =
+  await import("@/hooks/use-feed-prefs-sync");
+const { DEFAULT_FILTERS, DEFAULT_PREFS, getFeedPrefsSnapshot, normalizeFeedPrefs, setFeedPrefs } =
+  await import("@/lib/user-prefs-store");
+const { READ_RETRY_FIRST_MS, READ_TRY_FIRST_DEADLINE_MS } = await import("@/lib/read-retry");
+
+type Prefs = typeof DEFAULT_PREFS;
+
+const WEEKEND_VIEW = {
+  id: "v1",
+  name: "Weekend",
+  filters: { ...DEFAULT_PREFS, preferredSports: ["Soccer"], sortBy: "soonest" },
+  createdAt: "2026-11-01T10:00:00.000Z",
+};
+/** Account A's saved row: Soccer, soonest first, within 10 mi, one saved view. */
+const A_ROW: SavedRow = {
+  prefs: { ...DEFAULT_PREFS, preferredSports: ["Soccer"], sortBy: "soonest", maxDistanceMi: 10 },
+  saved_views: [WEEKEND_VIEW],
+  updated_at: "2026-12-01T10:00:00.000Z",
+};
+/** Account B's saved row: Tennis, free games only. */
+const B_ROW: SavedRow = {
+  prefs: { ...DEFAULT_PREFS, preferredSports: ["Tennis"], moneyFilter: "free" },
+  saved_views: [],
+  updated_at: "2026-12-02T10:00:00.000Z",
+};
+
+const local = (): Prefs => normalizeFeedPrefs(getFeedPrefsSnapshot());
+/** The preferences an upsert wrote, in the shape the feed reads them back. */
+const written = (row: Record<string, unknown>): Prefs =>
+  normalizeFeedPrefs({ ...(row.prefs as object), savedViews: row.saved_views });
+/** A local change, the way the feed makes one (useProfileSportDefault, a chip, the filter sheet). */
+const change = (patch: Partial<Prefs>) =>
+  act(() => setFeedPrefs({ ...getFeedPrefsSnapshot(), ...patch } as Prefs));
+
+async function advance(ms: number) {
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(ms);
+  });
+}
+
+async function answer(read: OutRead | undefined, row: SavedRow) {
+  await act(async () => {
+    read!.answer(row);
+    await vi.advanceTimersByTimeAsync(0);
+  });
+}
+
+async function fail(read: OutRead | undefined) {
+  await act(async () => {
+    read!.fail("upstream request timeout");
+    await vi.advanceTimersByTimeAsync(0);
+  });
+}
+
+function signIn(id: string) {
+  authState = { user: { id }, session: sessionFor(id), loading: false };
+  clientUserId = id;
+}
+
+async function mount() {
+  const hook = renderHook(() => useFeedPrefsSync());
+  await advance(0);
+  return hook;
+}
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  reads.length = 0;
+  upserts.length = 0;
+  window.localStorage.clear();
+  setFeedPrefs(DEFAULT_PREFS);
+  signIn("A");
+});
+afterEach(() => {
+  // Unmount every hook: a mounted one from an earlier test would still answer to the shared store.
+  cleanup();
+  vi.useRealTimers();
+});
+
+describe("useFeedPrefsSync: the first read with nothing changing meanwhile (unchanged behaviour)", () => {
+  it("replaces the local copy with the saved row, saves nothing back, then saves each later change once", async () => {
+    await mount();
+    expect(reads.map((r) => r.userId)).toEqual(["A"]);
+    await answer(reads[0], A_ROW);
+    expect(local()).toEqual(normalizeFeedPrefs({ ...A_ROW!.prefs, savedViews: [WEEKEND_VIEW] }));
+    await advance(5_000);
+    expect(upserts).toEqual([]);
+
+    change({ sortBy: "nearest" });
+    change({ sortBy: "soonest" });
+    change({ sortBy: "nearest" });
+    await advance(FEED_PREFS_SAVE_DEBOUNCE_MS - 1);
+    expect(upserts).toEqual([]);
+    await advance(1);
+    expect(upserts).toHaveLength(1);
+    expect(upserts[0]!.user_id).toBe("A");
+    expect(written(upserts[0]!)).toEqual(local());
+    expect(written(upserts[0]!).sortBy).toBe("nearest");
+    expect(written(upserts[0]!).savedViews).toEqual([WEEKEND_VIEW]);
+    // One read answered is the account's first read: nothing asks again.
+    await advance(120_000);
+    expect(reads).toHaveLength(1);
+  });
+
+  it("adopts and saves the local copy when the account has no saved row yet, then saves later changes", async () => {
+    setFeedPrefs({ ...DEFAULT_PREFS, preferredSports: ["Basketball"] } as Prefs);
+    await mount();
+    await answer(reads[0], null);
+    expect(upserts).toHaveLength(1);
+    expect(upserts[0]!.user_id).toBe("A");
+    expect(written(upserts[0]!).preferredSports).toEqual(["Basketball"]);
+    await advance(5_000);
+    expect(upserts).toHaveLength(1);
+
+    // The first device for the account has had its answer too: later changes are saved, not dropped.
+    change({ sortBy: "soonest" });
+    await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
+    expect(upserts).toHaveLength(2);
+    expect(upserts[1]!.user_id).toBe("A");
+    expect(written(upserts[1]!).sortBy).toBe("soonest");
+    expect(written(upserts[1]!).preferredSports).toEqual(["Basketball"]);
+  });
+
+  it("adopts a local copy stored in an older shape once, in the current shape", async () => {
+    // A legacy section key from an older version, which normalizing drops.
+    setFeedPrefs({
+      ...DEFAULT_PREFS,
+      sortBy: "soonest",
+      sections: { ...DEFAULT_PREFS.sections, freeOnly: false },
+    } as Prefs);
+    await mount();
+    await answer(reads[0], null);
+    expect(upserts).toHaveLength(1);
+    expect((upserts[0]!.prefs as Prefs).sections).toEqual(DEFAULT_PREFS.sections);
+    expect(written(upserts[0]!).sortBy).toBe("soonest");
+    // What was saved is what the feed shows, so nothing is saved a second time.
+    await advance(5_000);
+    expect(upserts).toHaveLength(1);
+  });
+
+  it("saves a change back to the value the read gave, after an earlier change was saved", async () => {
+    await mount();
+    await answer(reads[0], A_ROW);
+    change({ sortBy: "nearest" });
+    await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
+    change({ sortBy: "soonest" });
+    await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
+    // The row now holds "soonest" again, not the "nearest" saved in between.
+    expect(upserts.map((u) => written(u).sortBy)).toEqual(["nearest", "soonest"]);
+  });
+});
+
+describe("useFeedPrefsSync: a local change while the first read is out", () => {
+  it("still applies the saved row, keeps the field changed here, saves the result, and saves later changes", async () => {
+    await mount();
+    expect(reads).toHaveLength(1);
+    // useProfileSportDefault applies the profile's sports while the read is out.
+    change({ preferredSports: ["Basketball"] as Prefs["preferredSports"] });
+    await advance(5_000);
+    // The read is neither cancelled nor sent again, and nothing is saved before it answers.
+    expect(reads).toHaveLength(1);
+    expect(reads[0]!.signal?.aborted ?? false).toBe(false);
+    expect(upserts).toEqual([]);
+
+    await answer(reads[0], A_ROW);
+    const merged = local();
+    // The account's saved preferences apply...
+    expect(merged.sortBy).toBe("soonest");
+    expect(merged.maxDistanceMi).toBe(10);
+    expect(merged.savedViews).toEqual([WEEKEND_VIEW]);
+    // ...except the field changed on this device during the read.
+    expect(merged.preferredSports).toEqual(["Basketball"]);
+
+    await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
+    expect(upserts).toHaveLength(1);
+    expect(written(upserts[0]!)).toEqual(merged);
+
+    change({ preferredSports: ["Basketball", "Soccer"] as Prefs["preferredSports"] });
+    await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
+    expect(upserts).toHaveLength(2);
+    expect(written(upserts[1]!).preferredSports).toEqual(["Basketball", "Soccer"]);
+    expect(upserts.map((u) => u.user_id)).toEqual(["A", "A"]);
+  });
+
+  it("ends the same for a write that sets a value, whether it comes just before or just after the answer", async () => {
+    const run = async (changeBeforeAnswer: boolean) => {
+      reads.length = 0;
+      upserts.length = 0;
+      setFeedPrefs(DEFAULT_PREFS);
+      const hook = await mount();
+      const sports = { preferredSports: ["Basketball"] as Prefs["preferredSports"] };
+      if (changeBeforeAnswer) change(sports);
+      await answer(reads[0], A_ROW);
+      if (!changeBeforeAnswer) change(sports);
+      await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
+      const result = { shown: local(), saved: upserts.map(written) };
+      hook.unmount();
+      return result;
+    };
+    const before = await run(true);
+    const after = await run(false);
+    expect(before).toEqual(after);
+    expect(before.saved).toEqual([before.shown]);
+    expect(before.shown.preferredSports).toEqual(["Basketball"]);
+    expect(before.shown.sortBy).toBe("soonest");
+  });
+
+  it("keeps a `?sport=` link applied on the same mount, after the read was sent, over the saved sports", async () => {
+    // As the feed route does: useFeedPrefsSync() first, then its one-time hydration from the URL, which writes the
+    // normalized copy with the link's fields on top.
+    renderHook(() => {
+      useFeedPrefsSync();
+      useEffect(() => {
+        setFeedPrefs({
+          ...normalizeFeedPrefs(getFeedPrefsSnapshot()),
+          preferredSports: ["Volleyball"] as Prefs["preferredSports"],
+          sortBy: "soonest",
+        });
+      }, []);
+    });
+    await advance(0);
+    expect(reads).toHaveLength(1);
+    await answer(reads[0], B_ROW);
+    expect(local().preferredSports).toEqual(["Volleyball"]);
+    expect(local().sortBy).toBe("soonest");
+    // Every field the link did not set comes from the saved row.
+    expect(local().moneyFilter).toBe("free");
+    await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
+    expect(upserts).toHaveLength(1);
+    expect(written(upserts[0]!)).toEqual(local());
+    expect(reads).toHaveLength(1);
+  });
+});
+
+describe("useFeedPrefsSync: a failed first read", () => {
+  it("saves nothing over the saved row, tries again, and applies the row once a try answers", async () => {
+    await mount();
+    await fail(reads[0]);
+    // A failure is not "no saved row": the local copy (defaults here) is not written.
+    expect(upserts).toEqual([]);
+    change({ preferredSports: ["Basketball"] as Prefs["preferredSports"] });
+    await advance(READ_RETRY_FIRST_MS - 1);
+    expect(reads).toHaveLength(1);
+    expect(upserts).toEqual([]);
+    await advance(1);
+    expect(reads).toHaveLength(2);
+    await fail(reads[1]);
+    await advance(2 * READ_RETRY_FIRST_MS);
+    expect(reads).toHaveLength(3);
+    expect(upserts).toEqual([]);
+
+    await answer(reads[2], A_ROW);
+    expect(local().sortBy).toBe("soonest");
+    expect(local().preferredSports).toEqual(["Basketball"]);
+    await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
+    expect(upserts).toHaveLength(1);
+    expect(written(upserts[0]!)).toEqual(local());
+  });
+
+  it("keeps a view saved here during a failed read beside the account's views, here and in the save", async () => {
+    await mount();
+    await fail(reads[0]);
+    // Saved the way FeedPreferencesSheet saves one: appended to the local list and made the active view.
+    const mine = {
+      id: "v2",
+      name: "Mine",
+      filters: { ...DEFAULT_FILTERS, preferredSports: ["Volleyball"] as Prefs["preferredSports"] },
+      createdAt: "2026-12-17T00:00:00.000Z",
+    };
+    change({ savedViews: [...local().savedViews, mine], activeViewId: "v2" });
+    await advance(READ_RETRY_FIRST_MS);
+    expect(reads).toHaveLength(2);
+    expect(upserts).toEqual([]);
+
+    await answer(reads[1], A_ROW);
+    // The account's Weekend view stays, and the view saved here is added after it.
+    expect(local().savedViews).toEqual([WEEKEND_VIEW, mine]);
+    expect(local().activeViewId).toBe("v2");
+    expect(local().sortBy).toBe("soonest");
+    await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
+    expect(upserts).toHaveLength(1);
+    expect(upserts[0]!.saved_views).toEqual([WEEKEND_VIEW, mine]);
+    expect(written(upserts[0]!)).toEqual(local());
+  });
+
+  it("does not take a missing session as an answer: it asks again once the client has one", async () => {
+    authState = { ...authState, session: null };
+    clientUserId = null;
+    await mount();
+    expect(reads).toEqual([]);
+    await advance(READ_RETRY_FIRST_MS);
+    expect(reads).toEqual([]);
+    expect(upserts).toEqual([]);
+    clientUserId = "A";
+    await advance(2 * READ_RETRY_FIRST_MS);
+    expect(reads).toHaveLength(1);
+    await answer(reads[0], A_ROW);
+    expect(local().sortBy).toBe("soonest");
+  });
+});
+
+describe("useFeedPrefsSync: a slow first read", () => {
+  it("keeps the slow try, starts another beside it, saves nothing meanwhile, and uses the first answer", async () => {
+    await mount();
+    change({ preferredSports: ["Basketball"] as Prefs["preferredSports"] });
+    await advance(READ_TRY_FIRST_DEADLINE_MS);
+    expect(reads).toHaveLength(2);
+    expect(reads[0]!.signal?.aborted).toBe(false);
+    await advance(20_000);
+    expect(upserts).toEqual([]);
+
+    await answer(reads[0], A_ROW);
+    expect(reads[1]!.signal?.aborted).toBe(true);
+    expect(local().sortBy).toBe("soonest");
+    expect(local().preferredSports).toEqual(["Basketball"]);
+    // The other try's late answer changes nothing.
+    await answer(reads[1], B_ROW);
+    expect(local().moneyFilter).toBe("all");
+    await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
+    expect(upserts).toHaveLength(1);
+    expect(written(upserts[0]!)).toEqual(local());
+  });
+
+  it("a token refresh while the read is out neither cancels it nor sends it again", async () => {
+    const { rerender } = await mount();
+    authState = { ...authState, session: sessionFor("A", "token-A-refreshed") };
+    rerender();
+    await advance(1_000);
+    expect(reads).toHaveLength(1);
+    expect(reads[0]!.signal?.aborted ?? false).toBe(false);
+    await answer(reads[0], A_ROW);
+    expect(local().sortBy).toBe("soonest");
+  });
+});
+
+describe("useFeedPrefsSync: the account changes while the first read is out", () => {
+  it("never applies the old account's answer to the new one, and saves only the new account's row", async () => {
+    const { rerender } = await mount();
+    expect(reads.map((r) => r.userId)).toEqual(["A"]);
+    signIn("B");
+    rerender();
+    await advance(0);
+    expect(reads[0]!.signal?.aborted ?? true).toBe(true);
+    expect(reads.map((r) => r.userId)).toEqual(["A", "B"]);
+
+    await answer(reads[0], A_ROW);
+    expect(local()).toEqual(normalizeFeedPrefs(DEFAULT_PREFS));
+    await answer(reads[1], B_ROW);
+    expect(local().preferredSports).toEqual(["Tennis"]);
+    expect(local().moneyFilter).toBe("free");
+    expect(local().sortBy).toBe("nearest");
+
+    change({ sortBy: "soonest" });
+    await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
+    expect(upserts.map((u) => u.user_id)).toEqual(["B"]);
+    expect(written(upserts[0]!).preferredSports).toEqual(["Tennis"]);
+  });
+
+  it("never adopts the old account's answer as the new account's first row", async () => {
+    const { rerender } = await mount();
+    signIn("B");
+    rerender();
+    await advance(0);
+    await answer(reads[0], A_ROW);
+    // B has no saved row yet: B adopts this device's copy, which A's answer never reached.
+    await answer(reads[1], null);
+    expect(upserts.map((u) => u.user_id)).toEqual(["B"]);
+    expect(written(upserts[0]!)).toEqual(normalizeFeedPrefs(DEFAULT_PREFS));
+    expect(local()).toEqual(normalizeFeedPrefs(DEFAULT_PREFS));
+  });
+
+  it("drops an answer that comes after the client moved to another account, before the page caught up", async () => {
+    await mount();
+    // The browser client already holds B; useAuth has not published it yet.
+    clientUserId = "B";
+    await answer(reads[0], A_ROW);
+    expect(local()).toEqual(normalizeFeedPrefs(DEFAULT_PREFS));
+    change({ sortBy: "soonest" });
+    await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
+    expect(upserts).toEqual([]);
+  });
+
+  it("does not adopt a no-row answer read after the client signed out, before the page caught up", async () => {
+    await mount();
+    // The browser client holds no session any more; useAuth still shows A.
+    clientUserId = null;
+    await answer(reads[0], null);
+    change({ sortBy: "soonest" });
+    await advance(5_000);
+    // Nothing is adopted or saved for A on an answer read without A's session.
+    expect(upserts).toEqual([]);
+    expect(reads).toHaveLength(2);
+
+    // A's session is back: the try still out answers for A, and only then is the local copy adopted.
+    clientUserId = "A";
+    await answer(reads[1], null);
+    expect(upserts).toHaveLength(1);
+    expect(upserts[0]!.user_id).toBe("A");
+    expect(written(upserts[0]!).sortBy).toBe("soonest");
+  });
+
+  it("drops the answer and saves nothing when the member signs out while the read is out", async () => {
+    const { rerender } = await mount();
+    authState = { user: null, session: null, loading: false };
+    clientUserId = null;
+    rerender();
+    await answer(reads[0], A_ROW);
+    expect(local()).toEqual(normalizeFeedPrefs(DEFAULT_PREFS));
+    change({ sortBy: "soonest" });
+    await advance(30_000);
+    expect(upserts).toEqual([]);
+    expect(reads).toHaveLength(1);
+  });
+
+  it("saves nothing for an account that signs in again until its new first read answers", async () => {
+    const { rerender } = await mount();
+    await answer(reads[0], A_ROW);
+    authState = { user: null, session: null, loading: false };
+    clientUserId = null;
+    rerender();
+    await advance(0);
+    signIn("A");
+    rerender();
+    await advance(0);
+    expect(reads).toHaveLength(2);
+
+    // A change while A's new first read is out (it may still fail) is not written over A's row.
+    change({ sortBy: "nearest" });
+    await advance(5_000);
+    expect(upserts).toEqual([]);
+
+    await answer(reads[1], A_ROW);
+    expect(local().sortBy).toBe("nearest");
+    expect(local().maxDistanceMi).toBe(10);
+    await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
+    expect(upserts).toHaveLength(1);
+    expect(upserts[0]!.user_id).toBe("A");
+    expect(written(upserts[0]!).sortBy).toBe("nearest");
+  });
+
+  it("cancels the read when the page closes while it is out, and its answer changes nothing", async () => {
+    const hook = await mount();
+    hook.unmount();
+    expect(reads[0]!.signal?.aborted).toBe(true);
+    await answer(reads[0], A_ROW);
+    expect(local()).toEqual(normalizeFeedPrefs(DEFAULT_PREFS));
+    await advance(60_000);
+    expect(reads).toHaveLength(1);
+    expect(upserts).toEqual([]);
+  });
+});
+
+describe("mergeFirstRead", () => {
+  const saved = normalizeFeedPrefs({ ...A_ROW!.prefs, savedViews: [WEEKEND_VIEW] });
+
+  it("is the saved row exactly when nothing changed during the read", () => {
+    const sent = { ...DEFAULT_PREFS, preferredSports: ["Golf"] };
+    expect(mergeFirstRead(saved, sent, { ...sent })).toEqual(saved);
+  });
+
+  it("keeps each field changed during the read and takes every other one from the saved row", () => {
+    const sent = { ...DEFAULT_PREFS };
+    const now = { ...DEFAULT_PREFS, preferredSports: ["Golf"], distanceUnit: "km" };
+    expect(mergeFirstRead(saved, sent, now)).toEqual({
+      ...saved,
+      preferredSports: ["Golf"],
+      distanceUnit: "km",
+    });
+  });
+
+  const view = (id: string, sport: string) => ({
+    id,
+    name: `View ${id}`,
+    filters: { ...DEFAULT_FILTERS, preferredSports: [sport] },
+    createdAt: "2026-11-01T10:00:00.000Z",
+  });
+  const viewSports = (prefs: Prefs) =>
+    prefs.savedViews.map((v) => `${v.id}:${v.filters.preferredSports.join("+")}`);
+
+  it("merges saved views by id: adds one saved here, drops one deleted here, takes one edited here", () => {
+    const account = normalizeFeedPrefs({
+      ...A_ROW!.prefs,
+      savedViews: [view("a", "Soccer"), view("b", "Tennis"), view("c", "Golf")],
+    });
+    // Before the read this device had b, c and its own older view d, which the account does not have.
+    const sent = {
+      ...DEFAULT_PREFS,
+      savedViews: [view("b", "Tennis"), view("c", "Golf"), view("d", "Running")],
+    };
+    // During the read: b edited, c deleted, e saved; d left alone.
+    const now = {
+      ...DEFAULT_PREFS,
+      savedViews: [view("b", "Baseball"), view("d", "Running"), view("e", "Softball")],
+    };
+    const merged = mergeFirstRead(account, sent, now);
+    // d was not touched here, so the account's list decides and it is not added, as before.
+    expect(viewSports(merged)).toEqual(["a:Soccer", "b:Baseball", "e:Softball"]);
+    expect({ ...merged, savedViews: [] }).toEqual({ ...account, savedViews: [] });
+  });
+
+  it("caps the merged views at 12, dropping the oldest, as the sheet does when a view is saved", () => {
+    const twelve = Array.from({ length: 12 }, (_, i) => view(`a${i}`, "Soccer"));
+    const account = normalizeFeedPrefs({ ...A_ROW!.prefs, savedViews: twelve });
+    const merged = mergeFirstRead(account, DEFAULT_PREFS, {
+      ...DEFAULT_PREFS,
+      savedViews: [view("new", "Tennis")],
+    });
+    expect(merged.savedViews.map((v) => v.id)).toEqual([
+      ...twelve.slice(1).map((v) => v.id),
+      "new",
+    ]);
+    // With no view saved, edited or deleted here, the account's list is kept exactly, however long it is.
+    const thirteen = normalizeFeedPrefs({
+      ...A_ROW!.prefs,
+      savedViews: [...twelve, view("x", "Golf")],
+    });
+    expect(mergeFirstRead(thirteen, DEFAULT_PREFS, { ...DEFAULT_PREFS }).savedViews).toHaveLength(
+      13,
+    );
+  });
+
+  it("does not count the same preferences written back in normalized form as a change", () => {
+    // A copy stored by an older version: a legacy section key, a saved view with no creation time and partial filters.
+    const legacyView = { id: "old", name: "Old view", filters: { preferredSports: ["Golf"] } };
+    const stored = {
+      ...DEFAULT_PREFS,
+      sections: { showUrgent: true, showForYou: true, freeOnly: false },
+      savedViews: [legacyView],
+    };
+    // The feed's URL hydration writes { ...useFeedPrefs(), ...patch }: the normalized copy, one field changed.
+    const rewritten = { ...normalizeFeedPrefs(stored), preferredSports: ["Basketball"] };
+    expect(mergeFirstRead(saved, stored, rewritten)).toEqual({
+      ...saved,
+      preferredSports: ["Basketball"],
+    });
+  });
+
+  it("does not count a stored saved view with no creation time as changed", () => {
+    // Normalizing such a view stamps the current time, which differs from call to call.
+    let tick = 0;
+    const iso = vi
+      .spyOn(Date.prototype, "toISOString")
+      .mockImplementation(() => `2026-12-14T00:00:0${tick++ % 10}.000Z`);
+    try {
+      const legacyView = { id: "old", name: "Old view", filters: {} };
+      const stored = { ...DEFAULT_PREFS, savedViews: [legacyView] };
+      expect(mergeFirstRead(saved, stored, JSON.parse(JSON.stringify(stored)))).toEqual(saved);
+    } finally {
+      iso.mockRestore();
+    }
+  });
+});
