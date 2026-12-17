@@ -29,6 +29,17 @@ describe("imageUploadErrorMessage", () => {
     expect(imageUploadErrorMessage(new Error(sentence!), FALLBACK)).toBe(sentence);
   });
 
+  it("shows the promotion's processing refusal as it is (G3b: a cleaned copy that is not the same picture)", async () => {
+    // The sentence promoteStagedImage throws, taken from the server module so the two cannot drift apart.
+    const { PROCESSING_REFUSAL } = await import("@/lib/image-promotion.server");
+    expect(PROCESSING_REFUSAL).toBe(
+      "This image could not be processed. Please try a different photo.",
+    );
+    expect(imageUploadErrorMessage(new Error(PROCESSING_REFUSAL), FALLBACK)).toBe(
+      PROCESSING_REFUSAL,
+    );
+  });
+
   it("never shows a storage or unknown error raw", () => {
     expect(
       imageUploadErrorMessage(new Error("new row violates row-level security policy"), FALLBACK),
