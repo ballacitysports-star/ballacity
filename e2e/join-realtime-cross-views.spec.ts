@@ -9,6 +9,16 @@ import {
   leaveIfJoinedViaApi,
 } from "./helpers/realtime-join";
 import { profileGamesHeading } from "./helpers/realtime-counters";
+import { crossDeviceTestTimeoutMs, surfacesBudgetMs } from "./helpers/surface-load-core";
+import {
+  FirstLoadLog,
+  describeSurfaces,
+  feedFacts,
+  openSurface,
+  profileFacts,
+  trackRequests,
+  watchNavigations,
+} from "./helpers/surface-load";
 
 /**
  * E2E: joining a game from the game-detail view must propagate in real time
@@ -68,6 +78,8 @@ async function clearJoinedState(page: Page) {
 test("joining from game detail updates feed, profile, and detail CTA in real time", async ({
   browser,
 }) => {
+  // The feed's and the profile's first loads share surfacesBudgetMs(2) (see below).
+  test.setTimeout(crossDeviceTestTimeoutMs(2));
   const ctx = await browser.newContext();
 
   // Seed session on a bootstrap page so every subsequent tab inherits it.
@@ -80,10 +92,18 @@ test("joining from game detail updates feed, profile, and detail CTA in real tim
 
   await answerSessionChecks(detailPage);
   await stubRiskAcknowledged(detailPage);
+  await trackRequests(detailPage, { name: "detail" });
   const feedPage = await ctx.newPage();
   await answerSessionChecks(feedPage);
+  await trackRequests(feedPage, { name: "feed" });
   const profilePage = await ctx.newPage();
   await answerSessionChecks(profilePage);
+  await trackRequests(profilePage, { name: "profile" });
+
+  // After the join, what changes on the feed and the profile has to arrive over realtime: neither
+  // tab may reload or navigate from then on.
+  const afterJoin = watchNavigations({ feed: feedPage, profile: profilePage });
+  const firstLoads = new FirstLoadLog();
 
   try {
     // Start un-joined: if a prior run left this account on the roster, leave
@@ -107,31 +127,47 @@ test("joining from game detail updates feed, profile, and detail CTA in real tim
     // (and with the game page, which reloads its data when they sign in), and
     // on CI (PR run 1334) the feed had not drawn its card 15 s later while the
     // backend answered every request in milliseconds. See the same change in
-    // join-cross-device-roster.spec.ts.
+    // join-cross-device-roster.spec.ts. As there, the two share one first-load
+    // budget, and each is reloaded at most once, only while it was still
+    // booting or waiting on a request (helpers/surface-load-core.ts).
     //
     // Feed card for this game shouldn't show a "Joined" pill yet. Cards link
     // to /games/<id> and carry the title as a heading; the "Needs you now"
     // row that appears once joined links there too, but has no heading.
-    await feedPage.goto(`/feed?q=${encodeURIComponent(title!)}`, {
-      waitUntil: "domcontentloaded",
-    });
+    const deadline = Date.now() + surfacesBudgetMs(2);
     const feedCard = feedPage
       .locator(`a[href="/games/${GAME_ID}"]`)
       .filter({ has: feedPage.getByRole("heading", { level: 3 }) })
       .first();
-    await expect(feedCard).toBeVisible({ timeout: 15_000 });
+    await openSurface(feedPage, {
+      name: "The feed's card for the game",
+      short: "feed",
+      url: `/feed?q=${encodeURIComponent(title!)}`,
+      deadline,
+      log: firstLoads,
+      facts: (page) => feedFacts(page, GAME_ID),
+      ready: () => feedCard.isVisible(),
+    });
     // The badge is its own element reading exactly "Joined".
     await expect(feedCard.getByText(/^Joined$/)).toHaveCount(0);
 
     // Profile "Upcoming" list shouldn't include the game yet. Counted once the
     // member page has drawn its lists, so an empty count means something.
-    await profilePage.goto("/profile", { waitUntil: "domcontentloaded" });
-    await expect(profileGamesHeading(profilePage)).toBeVisible({ timeout: 15_000 });
+    await openSurface(profilePage, {
+      name: "The profile's games heading",
+      short: "profile",
+      url: "/profile",
+      deadline,
+      log: firstLoads,
+      facts: profileFacts,
+      ready: () => profileGamesHeading(profilePage).isVisible(),
+    });
     const profileCardBefore = profilePage.locator(`a[href*="/games/${GAME_ID}"]`);
     expect(await profileCardBefore.count()).toBe(0);
 
     // --- Action: join from the detail page (through "Join this game?") ---
     // Detail page flips locally (same tab, sync store update).
+    afterJoin.arm();
     await joinFreeRun(detailPage);
 
     // --- Realtime propagation to other tabs ---
@@ -142,6 +178,11 @@ test("joining from game detail updates feed, profile, and detail CTA in real tim
     await expect(profilePage.locator(`a[href*="/games/${GAME_ID}"]`).first()).toBeVisible({
       timeout: 15_000,
     });
+
+    expect(
+      afterJoin.navigations(),
+      "neither the feed nor the profile may reload or navigate after the join",
+    ).toEqual([]);
 
     // --- Reverse: leave and confirm state clears everywhere ---
     await leaveFreeRun(detailPage);
@@ -154,7 +195,21 @@ test("joining from game detail updates feed, profile, and detail CTA in real tim
       .toBe(0);
 
     await expect(feedCard.getByText(/^Joined$/)).toHaveCount(0, { timeout: 15_000 });
+    expect(
+      afterJoin.navigations(),
+      "neither the feed nor the profile may reload or navigate after the join",
+    ).toEqual([]);
+  } catch (e) {
+    // A check after the join failed: add what the feed and the profile showed and their requests
+    // (whether their realtime socket was open among them), and whether either tab navigated.
+    if (afterJoin.armed && e instanceof Error)
+      e.message += `\n\nThe other tabs:\n${await describeSurfaces({
+        feed: { page: feedPage, facts: (page) => feedFacts(page, GAME_ID) },
+        profile: { page: profilePage, facts: profileFacts },
+      })}\n${afterJoin.summary()}`;
+    throw e;
   } finally {
+    firstLoads.print();
     await leaveIfJoinedViaApi(detailPage);
     await ctx.close();
   }

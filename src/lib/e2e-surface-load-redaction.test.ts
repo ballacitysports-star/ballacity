@@ -1,0 +1,397 @@
+import { readFileSync, readdirSync } from "node:fs";
+import { describe, expect, it } from "vitest";
+import {
+  REDACTED,
+  TOKEN_ROUTES,
+  cleanText,
+  describeRequest,
+  readsLikeName,
+  readyErrorMeansNotReady,
+  requestLabel,
+  safePath,
+  safeSegment,
+} from "../../e2e/helpers/surface-load-core";
+
+/**
+ * Tests of what the first-load helper of the cross-device realtime specs
+ * (e2e/helpers/surface-load-core.ts) may print: request labels and paths that never carry a query,
+ * fragment, token, UUID, user info or the backend's host; the rule that tells a token from a name;
+ * and which failures of a ready check only mean "not ready yet". e2e-surface-load.test.ts tests the
+ * rest. No browser, no network, no Supabase project.
+ */
+
+const APP = "http://localhost:8080";
+const REF = "abcdefghijklmnopqrst";
+const BACKEND = `https://${REF}.supabase.co`;
+const ORIGINS = { app: APP, backend: BACKEND };
+const UUID = "3f2b8c1e-9a4d-4e6f-8b2a-1c3d5e7f9a0b";
+const JWT =
+  "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIzZjJiOGMxZSIsInJvbGUiOiJhdXRoZW50aWNhdGVkIn0.c2lnbmF0dXJl";
+/** A family invite token as src/lib/family-invites.functions.ts makes them (24 bytes, base64url). */
+const INVITE = "MqUZtEudlcbUQ9FFXPnmpsVV-16sz_zq";
+/** A family share token as src/lib/family-share.ts makes them (32 bytes, base64url). */
+const SHARE = "Zk3_q9XwPLm0vRt-7YbNc2HsJd8aGfUeKo1iWl5xTzA";
+/** A handover or consent token as src/lib/managed-handover.server.ts makes them (32 bytes, hex). */
+const HEX64 = "a1".repeat(32);
+
+/** Deterministic random bytes (mulberry32), so the token checks below are the same on every run. */
+function seededBytes(seed: number): (n: number) => Buffer {
+  let a = seed >>> 0;
+  return (n) => {
+    const out = Buffer.alloc(n);
+    for (let i = 0; i < n; i++) {
+      a = (a + 0x6d2b79f5) >>> 0;
+      let t = a;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      out[i] = (t ^ (t >>> 14)) & 0xff;
+    }
+    return out;
+  };
+}
+
+/** A `vite dev` server-function id: base64url JSON naming the module and export. */
+const devId = (name: string) =>
+  Buffer.from(
+    JSON.stringify({
+      file: "/src/lib/age.functions.ts?tss-serverfn-split",
+      export: `${name}_createServerFn_handler`,
+    }),
+  ).toString("base64url");
+
+describe("requestLabel", () => {
+  const label = (url: string, type = "fetch") => requestLabel(url, type, ORIGINS);
+
+  it("names a dev module by its path, without the query", () => {
+    expect(label(`${APP}/src/routes/_tabs.feed.tsx?tsr-split=component&t=1`, "script")).toBe(
+      "module /src/routes/_tabs.feed.tsx",
+    );
+    expect(label(`${APP}/src/routes/games.$gameId.index.tsx?t=2`, "script")).toBe(
+      "module /src/routes/games.$gameId.index.tsx",
+    );
+  });
+
+  it("names a pre-bundled dependency by its file", () => {
+    expect(label(`${APP}/node_modules/.vite/deps/react-dom_client.js?v=ab`, "script")).toBe(
+      "dep react-dom_client.js",
+    );
+  });
+
+  it("keeps no home-directory prefix of an /@fs/ path", () => {
+    const l = label(
+      `${APP}/@fs/home/runner/work/ballacity/ballacity/node_modules/seroval/dist/esm/index.mjs?v=1`,
+      "script",
+    );
+    expect(l).toBe("fs index.mjs");
+    expect(l).not.toMatch(/home|runner|work/);
+  });
+
+  it("names a document by its path only", () => {
+    expect(label(`${APP}/feed?q=Friday`, "document")).toBe("document /feed");
+    expect(label(`${APP}/auth/callback#access_token=${JWT}`, "document")).toBe(
+      "document /auth/callback",
+    );
+  });
+
+  it("names a server function by the export its dev id decodes to", () => {
+    expect(label(`${APP}/_serverFn/${devId("getMyAgeStatus")}?payload=%7B%22a%22%3A1%7D`)).toBe(
+      "server fn getMyAgeStatus",
+    );
+    expect(label(`${APP}/_serverFn/${encodeURIComponent(devId("getOnboardingStatus"))}`)).toBe(
+      "server fn getOnboardingStatus",
+    );
+  });
+
+  it("names a server function it cannot decode as unknown", () => {
+    expect(label(`${APP}/_serverFn/not-a-dev-id?payload=1`)).toBe("server fn (unknown)");
+    expect(label(`${APP}/_serverFn/%E0%A4%A`)).toBe("server fn (unknown)");
+  });
+
+  it("names backend reads by table, function, auth step, bucket and edge function", () => {
+    expect(label(`${BACKEND}/rest/v1/hosted_games?select=*&hidden_at=is.null`)).toBe(
+      "rest hosted_games",
+    );
+    expect(label(`${BACKEND}/rest/v1/rpc/x`)).toBe("rpc x");
+    expect(label(`${BACKEND}/auth/v1/token?grant_type=refresh_token`)).toBe("auth token");
+    expect(label(`${BACKEND}/auth/v1/user`)).toBe("auth user");
+    expect(label(`${BACKEND}/storage/v1/object/sign/avatars/${UUID}/a.png?token=${JWT}`)).toBe(
+      "storage avatars",
+    );
+    expect(label(`${BACKEND}/storage/v1/object/public/reels/x.mp4`)).toBe("storage reels");
+    expect(label(`${BACKEND}/functions/v1/send-push`)).toBe("function send-push");
+    expect(label(`${BACKEND}/realtime/v1/websocket?apikey=k&vsn=1.0.0`, "websocket")).toBe(
+      "realtime socket",
+    );
+  });
+
+  it("recognises a local backend by its host, and any Supabase project by its domain", () => {
+    const local = { app: APP, backend: "http://127.0.0.1:54321" };
+    expect(requestLabel("http://127.0.0.1:54321/rest/v1/profiles?id=eq.1", "fetch", local)).toBe(
+      "rest profiles",
+    );
+    expect(requestLabel(`${BACKEND}/rest/v1/profiles`, "fetch", { app: APP })).toBe(
+      "rest profiles",
+    );
+    expect(label("https://otherproject12345.supabase.co/rest/v1/x")).toBe("rest x");
+  });
+
+  it("names a third party by its bare host", () => {
+    expect(label("https://cdn.onesignal.com/sdks/web/v16/OneSignalSDK.page.js?v=1", "script")).toBe(
+      "cdn.onesignal.com",
+    );
+    expect(label("https://user:pass@api.example.com/x?apikey=1")).toBe("api.example.com");
+  });
+
+  it("names the dev server's own socket without its token", () => {
+    expect(label("ws://localhost:8080/?token=abc123", "websocket")).toBe("dev server socket");
+  });
+
+  it("puts (…) in place of a segment shaped like a token", () => {
+    expect(label(`${APP}/src/${JWT.slice(0, 40)}.js`, "script")).toBe(`module /src/${REDACTED}`);
+    expect(label(`${BACKEND}/rest/v1/${UUID}`)).toBe(`rest ${REDACTED}`);
+    expect(label(`${BACKEND}/functions/v1/apikey-rotate`)).toBe(`function ${REDACTED}`);
+    expect(label(`${APP}/games/${UUID}?invite=1`, "document")).toBe(`document /games/${REDACTED}`);
+    expect(label(`${APP}/_serverFn/${devId("readApikeyFor")}`)).toBe(`server fn ${REDACTED}`);
+    expect(label("not a url")).toBe(REDACTED);
+  });
+
+  it("marks the boot's modules and where each request went", () => {
+    expect(describeRequest(`${APP}/src/x.tsx`, "script", ORIGINS)).toEqual({
+      label: "module /src/x.tsx",
+      where: "dev-server",
+      module: true,
+    });
+    expect(describeRequest(`${APP}/_serverFn/${devId("a")}`, "fetch", ORIGINS)).toMatchObject({
+      where: "dev-server",
+      module: false,
+    });
+    expect(describeRequest(`${BACKEND}/rest/v1/x`, "fetch", ORIGINS).where).toBe("backend");
+    expect(describeRequest("https://cdn.example.com/a.js", "script", ORIGINS).where).toBe(
+      "third-party",
+    );
+  });
+
+  /** URLs as the specs' pages send them, holding every kind of secret a label must not carry. */
+  const SECRET_CORPUS: [string, string][] = [
+    [`${BACKEND}/rest/v1/game_participants?select=id&game_id=eq.g1&user_id=eq.${UUID}`, "fetch"],
+    [`${BACKEND}/rest/v1/guardian_links?select=*&parent_user_id=eq.${UUID}`, "fetch"],
+    [`${BACKEND}/auth/v1/token?grant_type=refresh_token`, "fetch"],
+    [`${BACKEND}/auth/v1/user?access_token=${JWT}`, "fetch"],
+    [`${BACKEND}/storage/v1/object/sign/avatars/${UUID}/a.png?token=${JWT}`, "image"],
+    [`${BACKEND}/realtime/v1/websocket?apikey=sb_publishable_abc123&vsn=1.0.0`, "websocket"],
+    [`${BACKEND}/rest/v1/${UUID}?apikey=x`, "fetch"],
+    [`${BACKEND}/functions/v1/${JWT}`, "fetch"],
+    [`https://someone@${REF}.supabase.co/rest/v1/profiles`, "fetch"],
+    [
+      `${APP}/_serverFn/${devId("getMyAgeStatus")}?payload=%7B%22token%22%3A%22${JWT}%22%7D`,
+      "fetch",
+    ],
+    [`${APP}/src/x.tsx?import&t=123#frag`, "script"],
+    [`${APP}/auth/callback#access_token=${JWT}&refresh_token=r`, "document"],
+    [`${APP}/games/${UUID}?invite=abc&exp=1`, "document"],
+    [`${APP}/@fs/home/runner/work/x/node_modules/.pnpm/@scope+pkg@1.0.0/index.js`, "script"],
+    [`${APP}/node_modules/.vite/deps/chunk-ABC.js?v=${JWT}`, "script"],
+    [`${APP}/${JWT}`, "fetch"],
+    [`${APP}/apikey/${UUID}`, "fetch"],
+    ["ws://localhost:8080/?token=abc", "websocket"],
+    [`https://user:pass@evil.example.com/p?apikey=1&access_token=${JWT}`, "fetch"],
+    [`https://${UUID}.example.com/x`, "fetch"],
+    ["data:text/plain;base64,ZXlKaGJHY2lPaUpJVXpJMU5pSjk=", "fetch"],
+    ["not a url ?apikey=1", "fetch"],
+    [`${APP}/handover/${HEX64}`, "document"],
+    [`${APP}/parent/consent/${HEX64}`, "document"],
+    [`${APP}/family/join/${INVITE}`, "document"],
+    [`${APP}/family-share/${SHARE}`, "document"],
+    [`${APP}/x/${INVITE}`, "document"],
+    [`${APP}/src/${INVITE}.js`, "script"],
+    [`${BACKEND}/storage/v1/object/public/${INVITE}/a.png`, "image"],
+    [`${APP}/x/eyJhbGciOiJIUzI1NiJ9`, "document"],
+    [`${APP}/x/eyJhbGciOiJ`, "document"],
+    [`${APP}/feed/%7Btoken%7D`, "document"],
+  ];
+
+  it("never carries a query, fragment, token, UUID, user info or the backend's host", () => {
+    for (const [url, type] of SECRET_CORPUS) {
+      const l = requestLabel(url, type, ORIGINS);
+      expect(l, url).not.toMatch(/[=?@#%]/);
+      expect(l, url).not.toContain("eyJ");
+      expect(l, url).not.toMatch(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
+      expect(l, url).not.toMatch(/apikey|access_token|refresh_token/i);
+      for (const token of [INVITE, SHARE, HEX64]) expect(l, url).not.toContain(token);
+      expect(l, url).not.toContain(REF);
+      expect(l, url).not.toContain("supabase");
+      expect(l, url).not.toMatch(/home|runner/);
+      expect(l.length, url).toBeLessThanOrEqual(160);
+    }
+  });
+
+  it("puts (…) in place of a link token, a short JWT piece and a percent-encoded segment", () => {
+    expect(label(`${APP}/handover/${HEX64}`, "document")).toBe(`document /handover/${REDACTED}`);
+    expect(label(`${APP}/family/join/${INVITE}`, "document")).toBe(
+      `document /family/join/${REDACTED}`,
+    );
+    expect(label(`${APP}/x/${INVITE}`, "document")).toBe(`document /x/${REDACTED}`);
+    expect(label(`${APP}/src/${INVITE}.js`, "script")).toBe(`module /src/${REDACTED}`);
+    expect(label(`${BACKEND}/storage/v1/object/public/${INVITE}/a.png`, "image")).toBe(
+      `storage ${REDACTED}`,
+    );
+    expect(label(`${APP}/x/eyJhbGciOiJIUzI1NiJ9`, "document")).toBe(`document /x/${REDACTED}`);
+    expect(label(`${APP}/x/eyJhbGciOiJ`, "document")).toBe(`document /x/${REDACTED}`);
+    expect(label(`${APP}/feed/%7Btoken%7D`, "document")).toBe(`document /feed/${REDACTED}`);
+  });
+});
+
+describe("token shapes", () => {
+  it("a run of 16 or more that reads like a name is kept", () => {
+    for (const name of [
+      "game_participants",
+      "guardian_links",
+      "getOnboardingStatus",
+      "getMyAgeStatus",
+      "use-feed-prefs-sync",
+      "react-dom_client",
+      "e2e-surface-load",
+      "hosted-games-v2",
+      "Responsibilities",
+    ])
+      expect(readsLikeName(name), name).toBe(true);
+    expect(safeSegment("react-dom_client.js")).toBe("react-dom_client.js");
+    expect(safeSegment("games.$gameId.index.tsx")).toBe("games.$gameId.index.tsx");
+    expect(safePath("/games/g1")).toBe("/games/g1");
+  });
+
+  it("a run with more than two digits, one capital in four, or a word that is not a word is not", () => {
+    expect(readsLikeName("games_v1_v2_v3_v4")).toBe(false);
+    expect(readsLikeName("AbCdEfGhIjKlMnOp")).toBe(false);
+    expect(readsLikeName("abcdefgHIJklmnopqrstuvw")).toBe(false);
+    expect(readsLikeName(INVITE)).toBe(false);
+    expect(readsLikeName(SHARE)).toBe(false);
+    expect(readsLikeName(HEX64)).toBe(false);
+    expect(safeSegment("a1b2c3d4e5f6a7b8")).toBe(REDACTED);
+  });
+
+  it("redacts random base64url and hex tokens of 18 bytes or more, broken up by - and _ or not", () => {
+    const bytes = seededBytes(20261217);
+    for (let i = 0; i < 2_000; i++) {
+      for (const token of [
+        bytes(18).toString("base64url"),
+        bytes(24).toString("base64url"),
+        bytes(32).toString("base64url"),
+        bytes(32).toString("hex"),
+      ]) {
+        expect(safeSegment(token), token).toBe(REDACTED);
+        expect(safePath(`/x/${token}/y`), token).toBe(`/x/${REDACTED}/y`);
+        expect(cleanText(`code ${token}.`, 400), token).toBe(`code ${REDACTED}.`);
+      }
+    }
+  });
+
+  it("redacts a UUID even when its groups read like words", () => {
+    // A v4 UUID always has a group that starts with a digit, so the run check catches it too;
+    // this one is caught by the UUID check alone.
+    const wordy = "abcdefab-cdef-abcd-efab-cdefabcdefab";
+    expect(safeSegment(wordy)).toBe(REDACTED);
+    expect(cleanText(`user ${wordy}`)).toBe(`user ${REDACTED}`);
+  });
+
+  it("a long path shows its last five segments, each made safe", () => {
+    expect(safePath(`/a/b/c/d/e/f/${INVITE}`)).toBe(`/…/c/d/e/f/${REDACTED}`);
+    expect(safePath("/family/join/plainword/a/b/c/d")).toBe(`/…/${REDACTED}/a/b/c/d`);
+  });
+
+  it("never prints the token of one of the app's token routes, whatever its shape", () => {
+    expect(safePath("/family/join/plainword")).toBe(`/family/join/${REDACTED}`);
+    expect(safePath("/family-share/plainword")).toBe(`/family-share/${REDACTED}`);
+    expect(safePath("/handover/plainword?x=1")).toBe(`/handover/${REDACTED}`);
+    expect(safePath("/parent/consent/plainword")).toBe(`/parent/consent/${REDACTED}`);
+    expect(safePath("/parent/consent")).toBe("/parent/consent");
+    expect(safePath("/parent/plainword")).toBe("/parent/plainword");
+  });
+
+  it("TOKEN_ROUTES covers every $token route in src/routes", () => {
+    const files = readdirSync("src/routes").filter((f) => /\$\w*(token|secret)/i.test(f));
+    expect(files.length).toBeGreaterThan(0);
+    for (const file of files) {
+      const words = file.replace(/\.tsx?$/, "").split(".");
+      const at = words.findIndex((w) => /^\$\w*(token|secret)/i.test(w));
+      const route = words
+        .slice(0, at)
+        .filter((w) => !w.startsWith("_"))
+        .join("/");
+      expect(TOKEN_ROUTES, file).toContain(route);
+      expect(safePath(`/${route}/plainword`), file).toBe(`/${route}/${REDACTED}`);
+    }
+  });
+
+  it("keeps every server function's name, so its label still names it", () => {
+    const names = new Set<string>();
+    const walk = (dir: string) => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const path = `${dir}/${entry.name}`;
+        if (entry.isDirectory()) walk(path);
+        else if (/\.tsx?$/.test(entry.name))
+          for (const m of readFileSync(path, "utf8").matchAll(
+            /export const (\w+) = createServerFn/g,
+          ))
+            names.add(m[1]!);
+      }
+    };
+    walk("src");
+    expect(names.size).toBeGreaterThan(100);
+    const hidden = [...names].filter(
+      (n) => safeSegment(n) !== n && !/secret|password|apikey|jwt|bearer/i.test(n),
+    );
+    expect(hidden).toEqual([]);
+  });
+
+  it("cleanText replaces a token, and keeps long words", () => {
+    expect(cleanText(`Your link: openrun.app/family/join/${INVITE}`, 400)).toBe(
+      `Your link: openrun.app/family/join/${REDACTED}`,
+    );
+    expect(cleanText(`code ${SHARE} or ${HEX64}`, 400)).toBe(`code ${REDACTED} or ${REDACTED}`);
+    expect(cleanText("Responsibilities of a host_organization")).toBe(
+      "Responsibilities of a host_organization",
+    );
+  });
+});
+
+describe("readyErrorMeansNotReady", () => {
+  const error = (message: string, name = "Error") => Object.assign(new Error(message), { name });
+
+  it("a check that failed while the page navigated, or that ran out of time, is only not ready", () => {
+    expect(
+      readyErrorMeansNotReady(
+        error(
+          "locator.isVisible: Execution context was destroyed, most likely because of a navigation",
+        ),
+      ),
+    ).toBe(true);
+    expect(readyErrorMeansNotReady(error("locator.count: Frame was detached"))).toBe(true);
+    expect(
+      readyErrorMeansNotReady(
+        error("locator.getAttribute: Timeout 5000ms exceeded.", "TimeoutError"),
+      ),
+    ).toBe(true);
+  });
+
+  it("anything else is thrown: a closed target, a strict-mode violation, a TypeError", () => {
+    expect(
+      readyErrorMeansNotReady(
+        error("locator.isVisible: Target page, context or browser has been closed"),
+      ),
+    ).toBe(false);
+    expect(readyErrorMeansNotReady(error("Navigation failed because page was closed!"))).toBe(
+      false,
+    );
+    expect(
+      readyErrorMeansNotReady(
+        error(
+          "locator.isVisible: Error: strict mode violation: getByRole('heading', { name: 'Pickup' }) " +
+            "resolved to 2 elements: 1) <h2>Pickup</h2> aka getByRole('navigation').getByRole('heading')",
+        ),
+      ),
+    ).toBe(false);
+    expect(readyErrorMeansNotReady(new TypeError("Cannot read properties of null"))).toBe(false);
+    expect(readyErrorMeansNotReady("navigating")).toBe(false);
+  });
+});

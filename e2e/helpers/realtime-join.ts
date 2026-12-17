@@ -18,6 +18,7 @@
  * in the backend the run targets.
  */
 import { expect, type Locator, type Page } from "@playwright/test";
+import { ledgerSummaryFor } from "./surface-load";
 
 /**
  * The sticky CTA's labels (src/routes/games.$gameId.index.tsx), for describeGamePage. The CTA is a button, except
@@ -82,7 +83,9 @@ export async function describeGamePage(page: Page): Promise<string> {
 
 /**
  * Wait for `locator` to be visible; on failure, add what the page showed instead
- * (describeGamePage) to the error, so a CI log says which state the page was in.
+ * (describeGamePage) to the error, so a CI log says which state the page was in,
+ * and, when the spec follows the page's requests (surface-load.ts trackRequests),
+ * which of them were still open, by label and age.
  */
 export async function expectCtaVisible(
   page: Page,
@@ -93,8 +96,11 @@ export async function expectCtaVisible(
   try {
     await expect(locator, message).toBeVisible({ timeout });
   } catch (e) {
-    if (e instanceof Error)
+    if (e instanceof Error) {
       e.message += `\n\nThe game page showed: ${await describeGamePage(page)}`;
+      const requests = ledgerSummaryFor(page);
+      if (requests) e.message += `\nIts requests: ${requests}`;
+    }
     throw e;
   }
 }
