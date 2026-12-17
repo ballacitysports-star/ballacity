@@ -374,7 +374,8 @@ describe("payments panels: a failed read is never an empty answer", () => {
   });
 
   it("applies the claim and status the server answered with, not the one asked for", async () => {
-    // The server reviews the player's latest claim; the host tapped an older one.
+    // Whatever claim the server answers for, that claim takes the status it holds and the tapped one goes back. (The
+    // server now refuses a review whose claim is not the newest; the test below sends the tapped claim's id.)
     rt.tableAnswer = (table) =>
       table === "payment_submissions"
         ? { data: [claim("s-new", 20), claim("s-old", 10)], error: null }
@@ -394,6 +395,35 @@ describe("payments panels: a failed read is never an empty answer", () => {
     // The tapped claim is pending again; the reviewed one left the pending list.
     expect(screen.getByText("$10")).toBeTruthy();
     expect(screen.queryByText("$20")).toBeNull();
+  });
+
+  it("sends the claim on the tapped row, so the server reviews only that claim", async () => {
+    rt.tableAnswer = (table) =>
+      table === "payment_submissions"
+        ? { data: [claim("s-new", 20), claim("s-old", 10)], error: null }
+        : { data: [], error: null };
+    vi.mocked(reviewPaymentAction).mockRejectedValue(
+      new Error("Payment status changed since you loaded the page. Please refresh."),
+    );
+    host();
+    await flush();
+    rt.tableAnswer = () => new Promise(() => {});
+    fireEvent.click(screen.getAllByText("Confirm received")[1]!);
+    await flush();
+    expect(reviewPaymentAction).toHaveBeenCalledWith({
+      data: {
+        gameId: "g9",
+        playerId: "p1",
+        next: "verified",
+        expectedFrom: "pending",
+        expectedId: "s-old",
+      },
+    });
+    expect(toast.error).toHaveBeenCalledWith(
+      "This payment changed since you loaded the page. Refresh and try again.",
+    );
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(pendingTab()).toContain("· 2");
   });
 
   it("shows the status the server holds when it answers 'no change' with another status", async () => {

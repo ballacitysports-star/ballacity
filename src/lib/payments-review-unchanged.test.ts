@@ -252,3 +252,56 @@ describe("reviewPaymentAction when its mark-paid insert lost a race", () => {
     expect(env.placed).toEqual([["g1", "player-1"]]);
   });
 });
+
+/**
+ * The host taps a claim: the call names it, and the server reviews only that claim. It used to review the player's
+ * newest claim for the game, whichever claim was tapped, so with two claims out a tap on the older one changed the newer
+ * one and the player was told about it.
+ */
+describe("reviewPaymentAction with the claim the host saw", () => {
+  const CHANGED = "Payment status changed since you loaded the page. Please refresh.";
+  const reviewClaim = (expectedId: string, next: "verified" | "rejected" = "verified") => {
+    env.latestReads = 0;
+    return reviewPaymentAction({
+      data: { gameId: "g1", playerId: "player-1", next, expectedFrom: "pending", expectedId },
+      context: { userId: "host-1", supabase: userClient },
+    } as never);
+  };
+  beforeEach(() => {
+    // Were the review to go ahead, its update would land.
+    env.update = { data: { ...CLAIM, status: "verified" }, error: null };
+  });
+
+  it("refuses when the newest claim is a different one: nothing written, nobody placed or told", async () => {
+    env.existing = { data: { ...CLAIM, id: "s2" }, error: null };
+    await expect(reviewClaim("s1")).rejects.toThrow(CHANGED);
+    await expect(reviewClaim("s1", "rejected")).rejects.toThrow(CHANGED);
+    expect(env.updates).toEqual([]);
+    expect(env.inserts).toEqual([]);
+    expect(env.placed).toEqual([]);
+  });
+
+  it("refuses, instead of 'already up to date', when a different newest claim already holds the asked status", async () => {
+    env.existing = { data: { ...CLAIM, id: "s2", status: "verified" }, error: null };
+    await expect(reviewClaim("s1")).rejects.toThrow(CHANGED);
+    expect(env.updates).toEqual([]);
+  });
+
+  it("refuses when the claim is gone, instead of marking a new one paid", async () => {
+    env.existing = { data: null, error: null };
+    await expect(reviewClaim("s1")).rejects.toThrow(CHANGED);
+    expect(env.inserts).toEqual([]);
+    expect(env.placed).toEqual([]);
+  });
+
+  it("reviews the claim when it is the newest one", async () => {
+    await expect(reviewClaim("s1")).resolves.toEqual({
+      ok: true,
+      changed: true,
+      placed: true,
+      submission: { ...CLAIM, status: "verified" },
+    });
+    expect(env.updates).toHaveLength(1);
+    expect(env.placed).toEqual([["g1", "player-1"]]);
+  });
+});

@@ -279,10 +279,77 @@ describe("payments: the Verify tab read", () => {
     await switchTo(view, /^pending/);
     await settle(() => sent[0]!.reject(FAILED));
     expect(screen.queryByRole("alert")).toBeNull();
+    expect(toast.error).not.toHaveBeenCalled();
     expect(screen.getByText("Loading payments…")).toBeTruthy();
 
     await settle(() => sent[4]!.resolve([CLAIM]));
     expect(screen.getByRole("button", { name: /Approve/ })).toBeTruthy();
+  });
+
+  it("an older read for another filter that answers after this filter's read failed leaves Try again", async () => {
+    const sent = holdReads(env.listSubs);
+    const view = render(<PaymentsHub />);
+    await flush();
+    await switchTo(view, /^verified/);
+    expect(sent.map((c) => c.status)).toEqual(["pending", "pending", "verified", "pending"]);
+    await settle(() => sent[2]!.reject(FAILED));
+    expect(screen.getByRole("alert").textContent).toContain("Couldn't load payments.");
+
+    // The pending read sent on open answers last: it is not the verified list's answer.
+    await settle(() => sent[0]!.resolve([CLAIM]));
+    expect(screen.getByRole("alert").textContent).toContain("Couldn't load payments.");
+    expect(screen.queryByText("Loading payments…")).toBeNull();
+    expect(screen.queryByRole("button", { name: /Approve/ })).toBeNull();
+  });
+
+  it("a review that answers after a filter switch reads the filter on screen", async () => {
+    const sent = holdReads(env.listSubs);
+    let answerReview: (v: unknown) => void = () => {};
+    env.review.mockImplementation(() => new Promise((resolve) => (answerReview = resolve)));
+    const view = render(<PaymentsHub />);
+    await flush();
+    await settle(() => sent[0]!.resolve([CLAIM]));
+    fireEvent.click(screen.getByRole("button", { name: /Approve/ }));
+    await flush();
+
+    await switchTo(view, /^verified/);
+    await settle(() => sent[2]!.resolve([]));
+    expect(screen.getByText("No verified submissions.")).toBeTruthy();
+
+    await settle(() =>
+      answerReview({
+        ok: true,
+        changed: true,
+        placed: true,
+        submission: { ...CLAIM, status: "verified" },
+      }),
+    );
+    // The refresh after the review is the newest read: it reads the verified list, not the pending one.
+    await settle(() => sent[4]!.resolve([]));
+    expect(screen.getByText("No verified submissions.")).toBeTruthy();
+    expect(screen.queryByText("Loading payments…")).toBeNull();
+    expect(sent.map((c) => c.status)).toEqual([
+      "pending",
+      "pending",
+      "verified",
+      "pending",
+      "verified",
+      "pending",
+    ]);
+  });
+
+  it("an older pending-count read never overwrites a newer one", async () => {
+    const sent = holdReads(env.listSubs);
+    const view = render(<PaymentsHub />);
+    await flush();
+    await switchTo(view, /^verified/);
+    const badge = () => screen.getByRole("button", { name: /^pending/ }).textContent;
+    await settle(() => sent[3]!.resolve([CLAIM, { ...CLAIM, id: "s2" }]));
+    expect(badge()).toBe("pending2");
+
+    // The count read sent on open answers last, with the one claim there was then.
+    await settle(() => sent[1]!.resolve([CLAIM]));
+    expect(badge()).toBe("pending2");
   });
 });
 
@@ -388,10 +455,51 @@ describe("payments: the Requests tab read", () => {
     await switchTo(view, /^pending/);
     await settle(() => sent[0]!.reject(FAILED));
     expect(screen.queryByRole("alert")).toBeNull();
+    expect(toast.error).not.toHaveBeenCalled();
     expect(screen.getByText("Loading requests…")).toBeTruthy();
 
     await settle(() => sent[2]!.resolve([REQUEST]));
     expect(screen.getByText('"Can I join?"')).toBeTruthy();
+  });
+
+  it("an older read for another filter that answers after this filter's read failed leaves Try again", async () => {
+    const sent = holdReads(env.listReqs);
+    const view = render(<PaymentsHub />);
+    await flush();
+    await switchTo(view, /^approved/);
+    expect(sent.map((c) => c.status)).toEqual(["pending", "approved"]);
+    await settle(() => sent[1]!.reject(FAILED));
+    expect(screen.getByRole("alert").textContent).toContain("Couldn't load join requests.");
+
+    // The pending read sent on open answers last: it is not the approved list's answer.
+    await settle(() => sent[0]!.resolve([REQUEST]));
+    expect(screen.getByRole("alert").textContent).toContain("Couldn't load join requests.");
+    expect(screen.queryByText("Loading requests…")).toBeNull();
+    expect(screen.queryByText('"Can I join?"')).toBeNull();
+  });
+
+  it("a review that answers after a filter switch reads the filter on screen", async () => {
+    const sent = holdReads(env.listReqs);
+    let answerReview: () => void = () => {};
+    env.reviewReq.mockImplementation(
+      () => new Promise<void>((resolve) => (answerReview = () => resolve())),
+    );
+    const view = render(<PaymentsHub />);
+    await flush();
+    await settle(() => sent[0]!.resolve([REQUEST]));
+    fireEvent.click(screen.getByRole("button", { name: /Approve/ }));
+    await flush();
+
+    await switchTo(view, /^approved/);
+    await settle(() => sent[1]!.resolve([]));
+    expect(screen.getByText("No approved requests.")).toBeTruthy();
+
+    await settle(() => answerReview());
+    // The refresh after the review is the newest read: it reads the approved list, not the pending one.
+    await settle(() => sent[2]!.resolve([]));
+    expect(screen.getByText("No approved requests.")).toBeTruthy();
+    expect(screen.queryByText("Loading requests…")).toBeNull();
+    expect(sent.map((c) => c.status)).toEqual(["pending", "approved", "approved"]);
   });
 });
 
@@ -415,11 +523,17 @@ describe("payments: approving or rejecting a payment from the Verify tab", () =>
     ...over,
   });
 
-  it("goes through reviewPaymentAction with the status the host saw", async () => {
+  it("goes through reviewPaymentAction with the claim on the card and the status the host saw", async () => {
     env.review.mockResolvedValue(answer({ placed: true }));
     await approve();
     expect(env.review).toHaveBeenCalledWith({
-      data: { gameId: "g1", playerId: "p1", next: "verified", expectedFrom: "pending" },
+      data: {
+        gameId: "g1",
+        playerId: "p1",
+        next: "verified",
+        expectedFrom: "pending",
+        expectedId: "s1",
+      },
     });
   });
 
@@ -530,7 +644,13 @@ describe("payments: approving or rejecting a payment from the Verify tab", () =>
     fireEvent.click(screen.getByRole("button", { name: "Reject" }));
     await flush();
     expect(env.review).toHaveBeenCalledWith({
-      data: { gameId: "g1", playerId: "p1", next: "rejected", expectedFrom: "pending" },
+      data: {
+        gameId: "g1",
+        playerId: "p1",
+        next: "rejected",
+        expectedFrom: "pending",
+        expectedId: "s1",
+      },
     });
     expect(toast.success).toHaveBeenCalledWith("Payment rejected");
     expect(env.notify).toHaveBeenCalledWith(expect.objectContaining({ type: "payment_rejected" }));

@@ -34,8 +34,6 @@ import { reviewPaymentAction } from "@/lib/payments.functions";
 import { hostCancelPaymentSubmission } from "@/lib/payments";
 import {
   CANCELLATION_REASON_LABELS,
-  CANCELLED_CLAIM_REVIEW_MESSAGE,
-  DECLINED_CLAIM_REVIEW_MESSAGE,
   PAYMENT_DISCLAIMER,
   PAYMENT_STATE_META,
   canHostConfirm,
@@ -52,18 +50,8 @@ import {
   PAYMENTS_BLOCKED_MESSAGE,
   PAYMENT_SAVE_FAILED_MESSAGE,
 } from "@/lib/payments-policy";
-import { errorText, paymentSubmissionErrorMessage, userErrorMessage } from "@/lib/user-error";
-
-/** The sentences reviewPaymentAction words itself for a host; shown as they are (WP 4.0). Same list as RosterPlayerRow. */
-const PAYMENT_REVIEW_SENTENCES: readonly string[] = [
-  "Only this game's host can review its payments.",
-  "This player isn't part of this game.",
-  "Payment coordination isn't available for this account yet.",
-  "Payment coordination isn't available for this player's account yet.",
-  "No payment submission to update.",
-  CANCELLED_CLAIM_REVIEW_MESSAGE,
-  DECLINED_CLAIM_REVIEW_MESSAGE,
-];
+import { paymentSubmissionErrorMessage, userErrorMessage } from "@/lib/user-error";
+import { paymentReviewErrorMessage } from "@/lib/payment-review-messages";
 
 /**
  * What a host sees when cancelling a claim or marking a refund sent fails: the payment mapper's words for a payment
@@ -72,16 +60,6 @@ const PAYMENT_REVIEW_SENTENCES: readonly string[] = [
 function hostPaymentActionErrorMessage(e: unknown, fallback: string): string {
   const mapped = paymentSubmissionErrorMessage(e);
   return mapped === PAYMENT_SAVE_FAILED_MESSAGE ? userErrorMessage(e, fallback) : mapped;
-}
-
-/** What a host sees when reviewing a payment fails: our own sentence, else the payment mapper's, never raw text. */
-function paymentReviewErrorMessage(e: unknown): string {
-  const text = errorText(e) ?? "";
-  if (text.startsWith("Payment status changed since you loaded the page")) {
-    return "This payment changed since you loaded the page. Refresh and try again.";
-  }
-  if (PAYMENT_REVIEW_SENTENCES.includes(text)) return text;
-  return paymentSubmissionErrorMessage(e);
 }
 import { MANUAL_GUARDIAN_HOLD_MESSAGE } from "@/lib/pay-entry-gate";
 import { useAuth } from "@/hooks/use-auth";
@@ -516,10 +494,17 @@ export function HostPaymentsPanel({
     // optimistic
     setRows((prev) => prev && prev.map((r) => (r.id === row.id ? { ...r, status: next } : r)));
     try {
+      // The claim on this row: the server refuses when the player's newest claim is another one.
       const res = await reviewPaymentAction({
-        data: { gameId: row.game_id, playerId: row.player_id, next, expectedFrom: row.status },
+        data: {
+          gameId: row.game_id,
+          playerId: row.player_id,
+          next,
+          expectedFrom: row.status,
+          expectedId: row.id,
+        },
       });
-      // What the server holds, not what was asked; the claim it answered for may be a later one than this row.
+      // What the server holds, not what was asked, on the claim it answered for.
       setRows(
         (prev) =>
           prev &&

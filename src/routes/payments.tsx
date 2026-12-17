@@ -18,7 +18,7 @@ import { UserAvatar } from "@/components/UserAvatar";
 import { UnpaidPlayersPanel } from "@/components/payments/UnpaidPlayersPanel";
 import { ErrorState } from "@/components/ui/error-state";
 import { toast } from "sonner";
-import { errorText, paymentSubmissionErrorMessage, userErrorMessage } from "@/lib/user-error";
+import { errorText, userErrorMessage } from "@/lib/user-error";
 import { useAuth } from "@/hooks/use-auth";
 import { readUntilAnswered } from "@/lib/read-retry";
 import { claimNewestRead, newReadOrder } from "@/lib/read-order";
@@ -41,10 +41,7 @@ import {
 } from "@/lib/payments";
 import { reviewPaymentAction } from "@/lib/payments.functions";
 import { PAID_NOT_PLACED_MESSAGE } from "@/lib/payments-policy";
-import {
-  CANCELLED_CLAIM_REVIEW_MESSAGE,
-  DECLINED_CLAIM_REVIEW_MESSAGE,
-} from "@/lib/payment-states";
+import { paymentReviewErrorMessage } from "@/lib/payment-review-messages";
 import { LegalNotice } from "@/components/LegalNotice";
 import { GAMES } from "@/lib/sample-data";
 import { formatGameWhen } from "@/lib/format";
@@ -518,8 +515,13 @@ function VerifyPanel() {
   const [failedFor, setFailedFor] = useState<typeof filter | null>(null);
   const [pendingCount, setPendingCount] = useState(0);
   const reads = useRef(newReadOrder());
+  const countReads = useRef(newReadOrder());
+  // The filter on screen now. A refresh asked for by an earlier render (a review that answers after a filter switch)
+  // reads this one, so the newest read is always for the list on screen.
+  const onScreen = useRef(filter);
+  onScreen.current = filter;
   const refresh = () => {
-    const forFilter = filter;
+    const forFilter = onScreen.current;
     const readNo = ++reads.current.sent;
     // A new read is loading until it answers, whatever an earlier read for this filter did.
     setFailedFor(null);
@@ -530,12 +532,17 @@ function VerifyPanel() {
         setFailedFor((f) => (f === forFilter ? null : f));
       })
       .catch((e) => {
-        // Only the latest read says the list failed; a failed refresh keeps the list on screen.
-        if (readNo === reads.current.sent) setFailedFor(forFilter);
+        // Only the latest read says the list failed, with no toast from an older one; a failed refresh keeps the
+        // list on screen.
+        if (readNo !== reads.current.sent) return;
+        setFailedFor(forFilter);
         toast.error(userErrorMessage(e, "Couldn't load payments. Please try again."));
       });
+    const countNo = ++countReads.current.sent;
     listHostSubmissions("pending")
-      .then((p) => setPendingCount(p.length))
+      .then((p) => {
+        if (claimNewestRead(countReads.current, countNo)) setPendingCount(p.length);
+      })
       .catch(() => {});
   };
   useEffect(() => {
@@ -598,27 +605,6 @@ function VerifyPanel() {
   );
 }
 
-/** The sentences reviewPaymentAction words itself for a host; shown as they are. Same list as GamePaymentsPanel. */
-const PAYMENT_REVIEW_SENTENCES: readonly string[] = [
-  "Only this game's host can review its payments.",
-  "This player isn't part of this game.",
-  "Payment coordination isn't available for this account yet.",
-  "Payment coordination isn't available for this player's account yet.",
-  "No payment submission to update.",
-  CANCELLED_CLAIM_REVIEW_MESSAGE,
-  DECLINED_CLAIM_REVIEW_MESSAGE,
-];
-
-/** What a host sees when reviewing a payment fails: our own sentence, else the payment mapper's, never raw text. */
-function paymentReviewErrorMessage(e: unknown): string {
-  const text = errorText(e) ?? "";
-  if (text.startsWith("Payment status changed since you loaded the page")) {
-    return "This payment changed since you loaded the page. Refresh and try again.";
-  }
-  if (PAYMENT_REVIEW_SENTENCES.includes(text)) return text;
-  return paymentSubmissionErrorMessage(e);
-}
-
 function SubmissionCard({ sub, onReviewed }: { sub: PaymentSubmission; onReviewed: () => void }) {
   const [proofUrl, setProofUrl] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -654,13 +640,15 @@ function SubmissionCard({ sub, onReviewed }: { sub: PaymentSubmission; onReviewe
     setBusy(true);
     try {
       const trimmed = note.trim();
-      // The checked path, as on the game page: the expected status, and a roster place for a verified payment.
+      // The checked path, as on the game page: the claim on this card and its expected status, and a roster place
+      // for a verified payment.
       const res = await reviewPaymentAction({
         data: {
           gameId: sub.game_id,
           playerId: sub.player_id,
           next: status,
           expectedFrom: sub.status,
+          expectedId: sub.id,
         },
       });
       const notPlaced = status === "verified" && res.placed === false;
@@ -856,8 +844,10 @@ function RequestsPanel() {
   const [reqs, setReqs] = useState<{ filter: typeof filter; list: JoinRequest[] } | null>(null);
   const [failedFor, setFailedFor] = useState<typeof filter | null>(null);
   const reads = useRef(newReadOrder());
+  const onScreen = useRef(filter);
+  onScreen.current = filter;
   const refresh = () => {
-    const forFilter = filter;
+    const forFilter = onScreen.current;
     const readNo = ++reads.current.sent;
     setFailedFor(null);
     return listHostJoinRequests(forFilter)
@@ -867,7 +857,8 @@ function RequestsPanel() {
         setFailedFor((f) => (f === forFilter ? null : f));
       })
       .catch((e) => {
-        if (readNo === reads.current.sent) setFailedFor(forFilter);
+        if (readNo !== reads.current.sent) return;
+        setFailedFor(forFilter);
         toast.error(userErrorMessage(e, "Couldn't load join requests. Please try again."));
       });
   };

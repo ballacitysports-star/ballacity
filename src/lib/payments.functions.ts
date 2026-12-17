@@ -52,6 +52,10 @@ async function placeVerifiedPlayer(gameId: string, playerId: string): Promise<bo
  * - Optional `expectedFrom` gives optimistic concurrency: if the row
  *   changed under the caller since they loaded it, we return a 409-ish
  *   error instead of blindly overwriting.
+ * - Optional `expectedId` is the claim the host is looking at. When the
+ *   player's newest claim is another one (or there is none), the call is
+ *   refused before anything is written, so a tap on one claim never
+ *   reviews another.
  * - `mark-paid` (no prior submission + next="verified") inserts once;
  *   a concurrent second call sees the row and returns `changed: false`.
  *
@@ -62,7 +66,13 @@ async function placeVerifiedPlayer(gameId: string, playerId: string): Promise<bo
 export const reviewPaymentAction = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
   .inputValidator(
-    (input: { gameId: string; playerId: string; next: Next; expectedFrom?: From | "none" }) => {
+    (input: {
+      gameId: string;
+      playerId: string;
+      next: Next;
+      expectedFrom?: From | "none";
+      expectedId?: string;
+    }) => {
       if (!input?.gameId || typeof input.gameId !== "string") {
         throw new Error("gameId is required.");
       }
@@ -77,7 +87,7 @@ export const reviewPaymentAction = createServerFn({ method: "POST" })
   )
   .handler(async ({ data, context }): Promise<ReviewPaymentResult> => {
     const { supabase, userId } = context;
-    const { gameId, playerId, next, expectedFrom } = data;
+    const { gameId, playerId, next, expectedFrom, expectedId } = data;
 
     // Defense in depth: cohorts blocked from `game_payments` (see
     // PERMISSION_MATRIX in child-policy.ts) may never record or confirm a
@@ -154,6 +164,11 @@ export const reviewPaymentAction = createServerFn({ method: "POST" })
       .limit(1)
       .maybeSingle();
     if (readErr) throw new Error(readErr.message);
+
+    // The host reviewed a claim they saw: when the newest claim is a different one (or none), refuse before any write.
+    if (expectedId !== undefined && existing?.id !== expectedId) {
+      throw new Error("Payment status changed since you loaded the page. Please refresh.");
+    }
 
     // No submission yet: only "verified" is meaningful (host marks as paid).
     if (!existing) {
