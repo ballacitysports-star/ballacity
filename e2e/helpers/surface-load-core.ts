@@ -103,11 +103,18 @@ const HUMP = /(?<=[a-z])(?=[A-Z])/;
  * between the humps is under 20 letters, so `getMyOrganizationMembership` reads like a name and a
  * 20-letter lowercase run with a capitalized word before or after it does not.
  *
- * Not every token is caught. In two runs of 200,000 random tokens of each size, these read like a
- * name and print: as base64url, 167 and 206 of 12 bytes (16 characters), 8 and 13 of 18 bytes,
- * and none of 24 bytes (the size of the app's family invites) or 32 bytes; as hex, 0 and 2 of
- * 8 bytes and none of 16 or 32 bytes; as lowercase letters only, almost all runs of 16 to 19 and
- * none of 20 or more. A run under 16 characters is not checked at all.
+ * Not every token is caught. In two runs of 1,000,000 random tokens of each size, these read like
+ * a name and print: as base64url, 895 and 890 of 12 bytes (16 characters, about 1 in 1,100),
+ * 68 and 71 of 16 bytes, 46 and 36 of 18 bytes, and 1 and 1 of 24 bytes (the size of the app's
+ * family invites), with 9 more in 5,000,000 (about 1 in 640,000 in all); none of 32 bytes did in
+ * those samples. As hex, 4 and 4 of 8 bytes printed, and none of 16 or 32 bytes in those samples.
+ * As lowercase letters only, every run of 16 to 19 reads like a name, and none of 20 or more does
+ * (the 20-letter rule). A run under 16 characters is not checked at all.
+ *
+ * A host name is not checked this way: URL parsing lowercases it, so the capitals check has
+ * nothing to work with. A third-party host prints only as its last two labels, each of at most
+ * 15 characters (describeRequest), so a token as a subdomain, or of 16 characters or more as
+ * either of the last two labels, is never printed. A shorter label is not checked, as above.
  */
 export function readsLikeName(run: string): boolean {
   return (
@@ -134,14 +141,19 @@ export function configuredBackend(): string | null {
   return env?.VITE_SUPABASE_URL || env?.SUPABASE_URL || null;
 }
 
-/** The configured backend's host name, lowercase, or null. */
-function backendHostname(): string | null {
+/** A URL's host name without its port, lowercase and without a trailing dot, or null. */
+function hostnameOf(origin: string | null | undefined): string | null {
+  if (!origin) return null;
   try {
-    const url = configuredBackend();
-    return url ? new URL(url).hostname.toLowerCase() || null : null;
+    return new URL(origin).hostname.toLowerCase().replace(/\.$/, "") || null;
   } catch {
     return null;
   }
+}
+
+/** The configured backend's host name, lowercase and without a trailing dot, or null. */
+function backendHostname(): string | null {
+  return hostnameOf(configuredBackend());
 }
 
 /** `text` with the configured backend's host, and whatever is attached to it, replaced. */
@@ -230,6 +242,32 @@ function hostOf(origin: string | null | undefined): string | null {
   }
 }
 
+/** The longest host label a third-party label keeps: no run of 16 or more is printed in a host. */
+const HOST_LABEL_MAX = 15;
+
+/**
+ * A third-party host name as its last two labels (`fonts.gstatic.com` prints `gstatic.com`), or
+ * REDACTED. URL parsing lowercases a host name, so readsLikeName's check on capitals cannot tell a
+ * token from a name there. Instead no label before the last two is printed, so a token as a
+ * subdomain never is, and each of the two must pass safeSegment and have at most HOST_LABEL_MAX
+ * characters. The last must start with a letter, so an IP address is not printed. A name that
+ * names a backend host (namesBackendHost), or whose last two labels are the configured backend's
+ * host or a domain above it, is not printed either.
+ */
+function thirdPartyHost(hostname: string): string {
+  if (!/^[a-z0-9.-]{1,253}$/.test(hostname) || namesBackendHost(hostname)) return REDACTED;
+  const labels = hostname.split(".").slice(-2);
+  if (
+    !/^[a-z]/.test(labels[labels.length - 1]!) ||
+    !labels.every((label) => label.length <= HOST_LABEL_MAX && safeSegment(label) === label)
+  )
+    return REDACTED;
+  const shown = labels.join(".");
+  const backend = backendHostname();
+  if (backend !== null && (backend === shown || backend.endsWith(`.${shown}`))) return REDACTED;
+  return shown;
+}
+
 /** Where the E2E app runs and which backend it talks to (whose host is never printed). */
 export type Origins = { app: string; backend?: string | null };
 
@@ -314,7 +352,11 @@ function backendInfo(segs: string[], resourceType: string): RequestInfo {
  *   `server fn getMyAgeStatus` (decoded from the dev id), `dev server socket`;
  * - the backend: `rest <table>`, `rpc <fn>`, `auth user|token`, `storage <bucket>`,
  *   `function <name>`, `realtime socket`;
- * - anything else: its bare host name (`cdn.onesignal.com`).
+ * - anything else: its host name's last two labels (`onesignal.com` for `cdn.onesignal.com`),
+ *   each of at most 15 characters (thirdPartyHost).
+ *
+ * The dev server is matched by host and port. The backend is matched by host name alone, whatever
+ * the port or case, so a request to its host on another port is still a backend request.
  */
 export function describeRequest(url: string, resourceType: string, origins: Origins): RequestInfo {
   let u: URL;
@@ -327,14 +369,12 @@ export function describeRequest(url: string, resourceType: string, origins: Orig
   if (protocol === "data" || protocol === "blob" || protocol === "about")
     return { label: protocol, where: "third-party", module: false };
   const host = u.host.toLowerCase();
+  const hostname = u.hostname.toLowerCase().replace(/\.$/, "");
   const segs = u.pathname.split("/").filter(Boolean);
   if (host === hostOf(origins.app)) return devServerInfo(segs, resourceType);
-  if (host === hostOf(origins.backend) || /\.supabase\.(co|in)$/i.test(u.hostname))
+  if (hostname === hostnameOf(origins.backend) || /\.supabase\.(co|in)$/i.test(hostname))
     return backendInfo(segs, resourceType);
-  const name = u.hostname.toLowerCase();
-  const safe =
-    /^[a-z0-9.-]{1,253}$/.test(name) && name.split(".").every((part) => safeSegment(part) === part);
-  return { label: safe ? name : REDACTED, where: "third-party", module: false };
+  return { label: thirdPartyHost(hostname), where: "third-party", module: false };
 }
 
 /** The label alone (describeRequest). */
