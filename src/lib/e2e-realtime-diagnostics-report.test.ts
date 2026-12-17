@@ -4,6 +4,7 @@ import {
   FAILURE_WORK_MS,
   FRAME_SLACK_MS,
   FrameLog,
+  MAX_FRAME_EVENTS,
   OBSERVER_VERDICTS,
   SIGNALS,
   VERDICTS,
@@ -76,16 +77,13 @@ const tick = (atMs: number, joined: number, row: "present" | "absent"): DbTick =
 function emptyWindow(): FrameWindow {
   return {
     updates: [],
-    updateCount: 0,
-    joinedSeen: [],
-    otherHosted: 0,
-    participants: { INSERT: 0, UPDATE: 0, DELETE: 0, other: 0 },
-    participantFirstMs: { INSERT: null, UPDATE: null, DELETE: null, other: null },
+    participants: [],
     closes: { hosted: 0, all: 0 },
     errors: { hosted: 0, all: 0 },
     replyErrors: { hosted: 0, all: 0 },
     system: [],
     systemCount: 0,
+    notKept: 0,
   };
 }
 
@@ -124,6 +122,8 @@ function tabFrames(
       binary: 0,
       unparsed: 0,
       updates: 1,
+      otherHosted: 12,
+      otherParticipants: 3,
       closes: 0,
       errors: 0,
       system: 2,
@@ -195,6 +195,69 @@ describe("classify", () => {
     expect(c.verdict).toBe("no-frame");
     expect(c.observers).toBe("only A's detail header stale");
     expect(c.fits).toBe("channel");
+  });
+
+  it("B's own view alone beside A's stale header does not make it A's channel", () => {
+    // roster-realtime-reconnect's INSERT: B's POST answered 201, the row is in the DB, no frame on
+    // A's detail tab and no trouble on its channel. B's header (B is the writer) is the only other
+    // observer: whether it could be read must not change what the evidence fits.
+    const insert = (b: number | "unreadable") =>
+      leaveReport({
+        spec: "roster-realtime-reconnect",
+        step: "INSERT",
+        change: "join",
+        db: { ticks: [tick(0, 0, "absent"), tick(1_000, 1, "present")], limitReached: false },
+        writes: {
+          records: [
+            {
+              method: "POST",
+              startMs: 2_000,
+              durationMs: 120,
+              status: 201,
+              code: null,
+              error: null,
+            },
+          ],
+          dropped: 0,
+        },
+        frames: [tabFrames("aDetail")],
+        observers: [
+          { key: "aDetail", value: 0, before: 0, expected: 1 },
+          { key: "bDetail", value: b, before: 0, expected: 1 },
+        ],
+      });
+    expect(fixed(classify(insert(1)))).toEqual({
+      verdict: "no-frame",
+      observers: "only A's detail header stale (the only other view read is B's own)",
+      fits: "delivery",
+      signals: [],
+    });
+    expect(classify(insert("unreadable"))).toEqual({
+      verdict: "no-frame",
+      observers: "no other observer read",
+      fits: "delivery",
+      signals: [],
+    });
+    expect(formatStepReport(insert(1))).toContain(
+      "observers: only A's detail header stale (the only other view read is B's own)",
+    );
+    // Trouble on A's channel still fits the channel.
+    const deaf = {
+      ...insert(1),
+      frames: [tabFrames("aDetail", {}, {}, [...HEALTHY, ev(3_000, "phx_close")])],
+    };
+    expect(classify(deaf).fits).toBe("channel");
+    // Another of A's views current beside B's: only A's header stale, so A's channel.
+    const roster = leaveReport({ observers: leaveObservers(1, 0, 0) });
+    expect(classify(roster)).toMatchObject({
+      observers: "only A's detail header stale",
+      fits: "channel",
+    });
+    // B's view alone, not with A's tab followed: undetermined, not the channel.
+    expect(classify({ ...insert(1), frames: [] })).toMatchObject({
+      verdict: "frames-not-tracked",
+      fits: "undetermined",
+    });
   });
 
   it("names trouble on A's channel: phx_close, phx_error, an error reply, a system error", () => {
@@ -380,8 +443,6 @@ describe("classify", () => {
     const withFrame = [
       tabFrames("aDetail", {
         updates: [{ atMs: 2_500, commit: "2026-12-17T01:45:23.000Z", joined: 0 }],
-        updateCount: 1,
-        joinedSeen: [{ joined: 0, atMs: 2_500 }],
       }),
     ];
     const c = fixed(classify(leaveReport({ frames: withFrame })));
@@ -391,8 +452,6 @@ describe("classify", () => {
     const stale = [
       tabFrames("aDetail", {
         updates: [{ atMs: 2_500, commit: "x", joined: 1 }],
-        updateCount: 1,
-        joinedSeen: [{ joined: 1, atMs: 2_500 }],
       }),
     ];
     expect(classify(leaveReport({ frames: stale })).verdict).toBe("no-frame");
@@ -405,13 +464,93 @@ describe("classify", () => {
       ],
       frames: [
         tabFrames("aProfile", {
-          participants: { INSERT: 0, UPDATE: 0, DELETE: 1, other: 0 },
-          participantFirstMs: { INSERT: null, UPDATE: null, DELETE: 2_600, other: null },
+          participants: [{ atMs: 2_600, type: "DELETE" }],
         }),
       ],
     });
     expect(fixed(classify(profile)).verdict).toBe("frame-view-unchanged");
     expect(classify({ ...profile, frames: [tabFrames("aProfile")] }).verdict).toBe("no-frame");
+  });
+
+  it("a busy shared sandbox never pushes the game's UPDATE out; dropped frames are never 'no frame'", () => {
+    const hosted = (id: string, joined: number) =>
+      JSON.stringify([
+        null,
+        null,
+        "realtime:hosted_games:all",
+        "postgres_changes",
+        { data: { table: "hosted_games", type: "UPDATE", record: { id, joined, title: TITLE } } },
+      ]);
+    const roster = JSON.stringify([
+      null,
+      null,
+      `realtime:game_participants:roster:${GAME}`,
+      "postgres_changes",
+      { data: { table: "game_participants", type: "DELETE" } },
+    ]);
+    const tab = (log: FrameLog): TabFrames => ({
+      tab: "aDetail",
+      during: log.window(0, 22_160, 0),
+      after: log.window(22_161, 30_000, 0),
+      totals: log.totalsNow(),
+      channels: log.channels(22_160, 0),
+      socketsOpen: null,
+    });
+    // The game's UPDATE at +1500 ms, then 300 other changes (and as many roster changes) before
+    // the wait ends; A's header stays stale.
+    let t = 0;
+    const busy = new FrameLog(GAME, () => t);
+    t = 1_500;
+    busy.received(hosted(GAME, 0));
+    for (let i = 0; i < 300; i++) {
+      t = 1_600 + i * 10;
+      busy.received(hosted(`g${i + 9}`, i));
+      busy.received(roster);
+    }
+    const kept = fixed(classify(leaveReport({ frames: [tab(busy)] })));
+    expect(kept).toMatchObject({ verdict: "frame-header-unchanged", fits: "app" });
+    const text = formatStepReport(leaveReport({ frames: [tab(busy)] }));
+    expect(text).toContain(
+      "hosted_games UPDATE for the game 1 [+1500 ms commit unreadable joined 0]",
+    );
+    expect(text).toContain(
+      "other hosted_games changes 300, participant changes on other channels 300",
+    );
+    expect(text).not.toContain("not kept");
+    expectClean(text);
+
+    // More of the game's own events than a tab keeps, the last dropped during the step: the
+    // change may have been one of them, so not "no frame"; and the frames line says so.
+    const flood = new FrameLog(GAME, () => t);
+    for (let i = 0; i < MAX_FRAME_EVENTS + 25; i++) {
+      t = 1_000 + i;
+      flood.received(hosted(GAME, 1));
+    }
+    const lost = leaveReport({ frames: [tab(flood)] });
+    expect(fixed(classify(lost))).toMatchObject({
+      verdict: "frames-not-kept",
+      fits: "undetermined",
+    });
+    expect(formatStepReport(lost)).toContain(
+      "verdict: DB changed, some of A's frames for the game were not kept",
+    );
+    expect(formatStepReport(lost)).toMatch(
+      /A's detail tab frames during the step \(times after the step started\): .*; system frames 0; 25 earlier events not kept\n/,
+    );
+    // Caught up after the wait with none of its frames kept: undetermined, not late delivery.
+    expect(classify({ ...lost, observers: leaveObservers(0, 0, 0) }).fits).toBe("undetermined");
+    // Nor a late frame: what came after the wait may have come during it too.
+    t = 25_000;
+    flood.received(hosted(GAME, 0));
+    expect(classify(leaveReport({ frames: [tab(flood)] })).signals).not.toContain("late-frame");
+    // Dropped before the step started: nothing of the step can be missing; no frame is no frame.
+    const old = new FrameLog(GAME, () => t);
+    for (let i = 0; i < MAX_FRAME_EVENTS + 25; i++) {
+      t = -60_000 + i;
+      old.received(hosted(GAME, 1));
+    }
+    expect(classify(leaveReport({ frames: [tab(old)] })).verdict).toBe("no-frame");
+    expect(formatStepReport(leaveReport({ frames: [tab(old)] }))).not.toContain("not kept");
   });
 
   it("A caught up after the wait: late delivery, or the app when the frame came in time", () => {
@@ -425,8 +564,6 @@ describe("classify", () => {
               {},
               {
                 updates: [{ atMs: 23_000, commit: "x", joined: 0 }],
-                updateCount: 1,
-                joinedSeen: [{ joined: 0, atMs: 23_000 }],
               },
             ),
           ],
@@ -439,8 +576,6 @@ describe("classify", () => {
     const inTime = [
       tabFrames("aDetail", {
         updates: [{ atMs: 2_300, commit: "x", joined: 0 }],
-        updateCount: 1,
-        joinedSeen: [{ joined: 0, atMs: 2_300 }],
       }),
     ];
     expect(classify(leaveReport({ observers: leaveObservers(0, 0, 0), frames: inTime })).fits).toBe(
@@ -575,8 +710,6 @@ describe("classify: the end of the wait, the DB's count, and the reconnect's pha
   };
   const updateAt = (atMs: number, joined = 0): Partial<FrameWindow> => ({
     updates: [{ atMs, commit: "2026-12-17T01:45:23.000Z", joined }],
-    updateCount: 1,
-    joinedSeen: [{ joined, atMs }],
   });
   const FAILED = 22_160;
 
@@ -701,68 +834,220 @@ describe("classify: the end of the wait, the DB's count, and the reconnect's pha
     );
   });
 
-  it("the reconnect's resync: judged by A's channel rejoining after it came back online", () => {
-    const resync = (channel: ChannelEvent[], aValue = 0) =>
-      leaveReport({
-        spec: "roster-realtime-reconnect",
-        step: "reconnect",
-        change: "join",
-        subject: "aDetail",
-        phase: "resync",
-        phaseMs: 5_000,
-        failedMs: 30_000,
-        db: { ticks: [tick(0, 1, "present")], limitReached: false },
-        frames: [tabFrames("aDetail", {}, {}, channel)],
-        observers: [
-          { key: "aDetail", value: aValue, before: 0, expected: 1 },
-          { key: "bDetail", value: 1, before: 0, expected: 1 },
-        ],
-      });
-    // The outage's close and error come before the phase: ignored. No rejoin after it.
-    const outage = [...HEALTHY, ev(2_000, "phx_error"), ev(2_100, "phx_close")];
-    const none = fixed(classify(resync(outage)));
-    expect(none).toEqual({
-      verdict: "no-rejoin",
-      observers: "only A's detail header stale",
-      fits: "channel",
+  // The reconnect step's resync phase: A comes back online at PHASE, the wait ends at END.
+  const PHASE = 5_000;
+  const END = 30_000;
+  const resync = (tab: TabFrames | null, aValue = 0, b: number | "unreadable" = 1) =>
+    leaveReport({
+      spec: "roster-realtime-reconnect",
+      step: "reconnect",
+      change: "join",
+      subject: "aDetail",
+      phase: "resync",
+      phaseMs: PHASE,
+      failedMs: END,
+      db: { ticks: [tick(0, 1, "present")], limitReached: false },
+      frames: tab ? [tab] : [],
+      observers: [
+        { key: "aDetail", value: aValue, before: 0, expected: 1 },
+        { key: "bDetail", value: b, before: 0, expected: 1 },
+      ],
+    });
+  /** When the step started on the clock of aDetailTab's FrameLog. */
+  const STEP = 60_000;
+  /** A's detail tab, as its FrameLog keeps it: `feed` gets the frames at the times it sets. */
+  const aDetailTab = (feed: (at: (t: number, frame: string) => void) => void): TabFrames => {
+    let now = 0;
+    const log = new FrameLog(GAME, () => now);
+    log.received(
+      JSON.stringify(["1", "1", "realtime:hosted_games:all", "phx_reply", { status: "ok" }]),
+    );
+    feed((t, frame) => {
+      now = t;
+      log.received(frame);
+    });
+    return {
+      tab: "aDetail",
+      during: log.window(STEP, STEP + END, STEP),
+      after: log.window(STEP + END + 1, STEP + END + 10_000, STEP),
+      totals: log.totalsNow(),
+      channels: log.channels(STEP + END, STEP),
+      socketsOpen: ["realtime socket"],
+    };
+  };
+  const hostedUpdate = (id: string, joined: number) =>
+    JSON.stringify([
+      null,
+      null,
+      "realtime:hosted_games:all",
+      "postgres_changes",
+      {
+        data: {
+          table: "hosted_games",
+          type: "UPDATE",
+          commit_timestamp: "2026-12-17T01:45:23.000Z",
+          record: { id, joined, title: TITLE },
+        },
+      },
+    ]);
+  /** A's channel rejoined (its "ok" join reply, realtime-js's SUBSCRIBED) at `atMs`. */
+  const rejoinedAt = (atMs: number) =>
+    tabFrames("aDetail", {}, {}, [...HEALTHY, ev(atMs, "join reply", "ok")]);
+
+  it("the reconnect's resync, held frames: the UPDATE that came once A was back online decides first", () => {
+    // Chromium's setOffline held the socket's frames and delivered them in a burst the moment A
+    // was back online: the game's UPDATE with the DB's new count among other games' changes.
+    const held = aDetailTab((at) => {
+      for (let i = 0; i < 40; i++) at(STEP + PHASE + 20 + i, hostedUpdate(`g${i + 9}`, i));
+      at(STEP + PHASE + 30, hostedUpdate(GAME, 1));
+    });
+    expect(held.during.updates).toEqual([
+      { atMs: PHASE + 30, commit: "2026-12-17T01:45:23.000Z", joined: 1 },
+    ]);
+    const app = fixed(classify(resync(held)));
+    expect(app).toEqual({
+      verdict: "frame-header-unchanged",
+      observers: "only A's detail header stale (the only other view read is B's own)",
+      fits: "app",
       signals: [],
     });
-    expect(formatStepReport(resync(outage))).toContain(
-      "verdict: A's hosted_games channel did not rejoin after A came back online",
+    const text = formatStepReport(resync(held));
+    expect(text).toContain(
+      "the reconnect step failed while waiting on A's detail header (the resync after A came back online).",
     );
+    expect(text).toContain("verdict: frame on A, header unchanged");
+    expect(text).toContain("evidence fits: A received the change but did not show it in time");
+    expect(text).toContain("hosted_games UPDATE for the game 1 [+5030 ms commit");
+    expect(text).toContain("other hosted_games changes 40");
+    expect(text).toContain("resync phase from +5000 ms");
+    expectClean(text);
+    // The same held UPDATE in the wait's last FRAME_SLACK_MS was never checked: late delivery.
+    const atEnd = tabFrames("aDetail", updateAt(END - 100, 1));
+    expect(fixed(classify(resync(atEnd)))).toMatchObject({
+      verdict: "frame-at-end",
+      fits: "delivery",
+    });
+    expect(classify(resync(tabFrames("aDetail", updateAt(END - FRAME_SLACK_MS, 1))))).toMatchObject(
+      { verdict: "frame-header-unchanged", fits: "app" },
+    );
+    // Only after the wait ended: late delivery, named both ways.
+    const after = tabFrames("aDetail", {}, updateAt(END + 400, 1));
+    expect(fixed(classify(resync(after)))).toEqual({
+      verdict: "frame-after-wait",
+      observers: "only A's detail header stale (the only other view read is B's own)",
+      fits: "delivery",
+      signals: ["late-frame"],
+    });
+    expect(formatStepReport(resync(after))).toContain(
+      "verdict: frame on A only after the wait ended",
+    );
+    // A frame first, even with the channel rejoined: the held frame is what reached A.
+    const both = {
+      ...rejoinedAt(PHASE + 800),
+      during: { ...emptyWindow(), ...updateAt(PHASE + 900, 1) },
+    };
+    expect(classify(resync(both))).toMatchObject({
+      verdict: "frame-header-unchanged",
+      fits: "app",
+    });
+    // An UPDATE before A was back online, or one carrying another count, is not the held change.
+    for (const early of [
+      tabFrames("aDetail", updateAt(PHASE - 1, 1)),
+      tabFrames("aDetail", updateAt(PHASE + 300, 0)),
+    ])
+      expect(classify(resync(early)).verdict).toBe("no-frame-no-rejoin");
+    expect(classify(resync(tabFrames("aDetail", updateAt(PHASE, 1)))).verdict).toBe(
+      "frame-header-unchanged",
+    );
+  });
+
+  it("the reconnect's resync, no held frame: the rejoin, else no frame and no rejoin", () => {
+    // No frame and no rejoin: Realtime did not deliver the change, unless the channel shows trouble.
+    const quiet = fixed(classify(resync(tabFrames("aDetail"))));
+    expect(quiet).toEqual({
+      verdict: "no-frame-no-rejoin",
+      observers: "only A's detail header stale (the only other view read is B's own)",
+      fits: "delivery",
+      signals: [],
+    });
+    expect(formatStepReport(resync(tabFrames("aDetail")))).toContain(
+      "verdict: DB changed, no frame on A after it came back online, and its hosted_games channel did not rejoin",
+    );
+    // A dropped socket's close and error came before the phase (the outage): ignored.
+    const outage = [...HEALTHY, ev(2_000, "phx_error"), ev(2_100, "phx_close")];
+    expect(classify(resync(tabFrames("aDetail", {}, {}, outage)))).toMatchObject({
+      verdict: "no-frame-no-rejoin",
+      fits: "delivery",
+      signals: [],
+    });
+    // Trouble after A was back online, never confirmed away: the channel.
+    const deaf = [...HEALTHY, ev(PHASE + 500, "system", "error", "postgres_changes")];
+    expect(classify(resync(tabFrames("aDetail", {}, {}, deaf)))).toMatchObject({
+      verdict: "no-frame-no-rejoin",
+      fits: "channel",
+      signals: ["subject-system-error", "channel-unconfirmed"],
+    });
     // Rejoined (SUBSCRIBED, which runs the reload), but A did not resync.
-    const rejoined = [...outage, ev(6_000, "join reply", "ok")];
-    expect(fixed(classify(resync(rejoined)))).toMatchObject({
+    expect(fixed(classify(resync(rejoinedAt(PHASE + 1_000))))).toMatchObject({
       verdict: "rejoined-no-resync",
       fits: "resync",
       signals: [],
     });
+    expect(formatStepReport(resync(rejoinedAt(PHASE + 1_000)))).toContain(
+      "evidence fits: A rejoined but its resync reload did not show the change in time",
+    );
+    // A rejoin before A was back online is not the resync's.
+    expect(classify(resync(rejoinedAt(PHASE - 1))).verdict).toBe("no-frame-no-rejoin");
     // Trouble after the rejoin, never confirmed again: the channel.
-    const lost = [...rejoined, ev(7_000, "phx_close")];
+    const lost = tabFrames("aDetail", {}, {}, [
+      ...HEALTHY,
+      ev(PHASE + 1_000, "join reply", "ok"),
+      ev(PHASE + 2_000, "phx_close"),
+    ]);
     expect(classify(resync(lost))).toMatchObject({
       verdict: "rejoined-no-resync",
       fits: "channel",
       signals: ["subject-close", "channel-unconfirmed"],
     });
-    // Caught up after the wait: the resync came late.
-    expect(classify(resync(rejoined, 1))).toMatchObject({ verdict: "caught-up", fits: "resync" });
-    expect(classify(resync(outage, 1))).toMatchObject({ verdict: "caught-up", fits: "channel" });
-    // No UPDATE frame is expected after an outage: no frame verdict, no late-frame signal.
-    const late = resync(rejoined);
-    const withFrame = {
-      ...late,
-      frames: [tabFrames("aDetail", {}, updateAt(31_000, 1), rejoined)],
-    };
-    expect(classify(withFrame).signals).not.toContain("late-frame");
-    const text = formatStepReport(resync(rejoined));
-    expect(text).toContain(
-      "the reconnect step failed while waiting on A's detail header (the resync after A came back online).",
-    );
-    expect(text).toContain("verdict: A's channel rejoined but A did not resync");
-    expect(text).toContain(
-      "evidence fits: A rejoined but its resync reload did not show the change in time",
-    );
-    expect(text).toContain("resync phase from +5000 ms");
+    // The tab dropped some of the game's events during the step: never "no frame".
+    const dropped = tabFrames("aDetail", { notKept: 4 });
+    expect(fixed(classify(resync(dropped)))).toMatchObject({
+      verdict: "frames-not-kept",
+      fits: "undetermined",
+    });
+    expect(classify(resync(tabFrames("aDetail", { notKept: 4 }, {}, deaf)))).toMatchObject({
+      verdict: "frames-not-kept",
+      fits: "channel",
+    });
+    // The DB's count is not the one A waited for; A's tab not followed.
+    expect(
+      classify({
+        ...resync(tabFrames("aDetail")),
+        db: { ticks: [tick(0, 2, "present")], limitReached: false },
+      }),
+    ).toMatchObject({ verdict: "db-count-mismatch", fits: "undetermined" });
+    expect(classify(resync(null))).toMatchObject({
+      verdict: "frames-not-tracked",
+      fits: "undetermined",
+    });
+  });
+
+  it("the reconnect's resync, caught up after the wait: what came, and when", () => {
+    const caught = (tab: TabFrames | null) => classify(resync(tab, 1));
+    expect(fixed(caught(tabFrames("aDetail", updateAt(PHASE + 30, 1))))).toMatchObject({
+      verdict: "caught-up",
+      fits: "app",
+    });
+    expect(caught(tabFrames("aDetail", updateAt(END - 100, 1))).fits).toBe("delivery");
+    // A late held frame fits delivery.
+    expect(caught(tabFrames("aDetail", {}, updateAt(END + 400, 1))).fits).toBe("delivery");
+    expect(caught(rejoinedAt(PHASE + 1_000)).fits).toBe("resync");
+    expect(caught(tabFrames("aDetail")).fits).toBe("delivery");
+    expect(
+      caught(tabFrames("aDetail", {}, {}, [...HEALTHY, ev(PHASE + 500, "phx_error")])).fits,
+    ).toBe("channel");
+    expect(caught(tabFrames("aDetail", { notKept: 2 })).fits).toBe("undetermined");
+    expect(caught(null).fits).toBe("undetermined");
   });
 });
 
@@ -829,9 +1114,9 @@ describe("formatStepReport", () => {
       "  DB truth (B's session, about every 1000 ms from B's flip; times after the flip): 4 reads; joined: 2 HTTP 200, 1 timed out, 1 HTTP 503, median 80 ms, max 2500 ms; own row: 3 HTTP 200, 1 skipped (stopped), median 80 ms, max 80 ms",
       "    own row absent (as expected) from +1100 ms; joined 1 at +0 ms, then joined 0 at +1100 ms; last read at +5000 ms: joined HTTP 503 code PGRST003 in 30 ms, own row absent; A waited for joined 0, the DB's joined after the change: 0",
       "    reads that did not answer 2xx: joined at +2300 ms timed out after 2500 ms; joined at +5000 ms HTTP 503 code PGRST003 in 30 ms",
-      "  A's detail tab frames during the step (times after the step started): hosted_games UPDATE for the game 0; other hosted_games changes 0; participant changes INSERT 0, DELETE 0, UPDATE 0; phx_close 0 (hosted_games 0); phx_error 0 (hosted_games 0); error replies 0 (hosted_games 0); system frames 1 [+500 ms hosted_games postgres_changes error]",
-      "    after the wait ended: hosted_games UPDATE for the game 0; other hosted_games changes 0; participant changes INSERT 0, DELETE 0, UPDATE 0; phx_close 0 (hosted_games 0); phx_error 0 (hosted_games 0); error replies 0 (hosted_games 0); system frames 0",
-      "    since the tab opened: 40 frames (0 binary, 0 unparsed), hosted_games UPDATE for the game 1 (last commit 2026-12-17T01:45:20.123Z, joined 1), phx_close 0, phx_error 0, system 2; sockets open now: realtime socket, dev server socket",
+      "  A's detail tab frames during the step (times after the step started): hosted_games UPDATE for the game 0; own participants channel changes INSERT 0, DELETE 0, UPDATE 0; phx_close 0 (hosted_games 0); phx_error 0 (hosted_games 0); error replies 0 (hosted_games 0); system frames 1 [+500 ms hosted_games postgres_changes error]",
+      "    after the wait ended: hosted_games UPDATE for the game 0; own participants channel changes INSERT 0, DELETE 0, UPDATE 0; phx_close 0 (hosted_games 0); phx_error 0 (hosted_games 0); error replies 0 (hosted_games 0); system frames 0",
+      "    since the tab opened: 40 frames (0 binary, 0 unparsed), hosted_games UPDATE for the game 1 (last commit 2026-12-17T01:45:20.123Z, joined 1), other hosted_games changes 12, participant changes on other channels 3, phx_close 0, phx_error 0, system 2; sockets open now: realtime socket, dev server socket",
       "    hosted_games channel until the wait ended (times after the step started): system frames postgres_changes ok 1, postgres_changes error 1; join replies ok 1; phx_close 0, phx_error 0, error replies 0; last system frame +500 ms postgres_changes error; last join reply -60000 ms ok; subscription not confirmed after its last error or close",
       "    own participants channel until the wait ended (times after the step started): system frames postgres_changes ok 1; join replies ok 1; phx_close 0, phx_error 0, error replies 0; last system frame -59900 ms postgres_changes ok; last join reply -60000 ms ok; no error or close",
       "  observers at failure: A's detail header 1 (expected 0, before 1, stale); A's feed card count 0 (expected 0, before 1, current); A's map spots left unreadable (expected 10, before 9, unreadable); A's profile link absent (expected absent, before present, current); B's detail header 0 (expected 0, before 1, current)",
@@ -941,15 +1226,16 @@ describe("formatStepReport", () => {
         frames: [
           {
             ...tabFrames("aMap", {
-              updates: Array.from({ length: 6 }, (_, i) => ({
+              updates: Array.from({ length: 8 }, (_, i) => ({
                 atMs: i,
                 commit: "2026-12-17T01:45:20.123Z",
                 joined: 1,
               })),
-              updateCount: 8,
-              joinedSeen: [{ joined: 1, atMs: 0 }],
-              participants: { INSERT: 1, UPDATE: 0, DELETE: 2, other: 0 },
-              participantFirstMs: { INSERT: 2_500, UPDATE: null, DELETE: 2_300, other: null },
+              participants: [
+                { atMs: 2_300, type: "DELETE" },
+                { atMs: 2_400, type: "DELETE" },
+                { atMs: 2_500, type: "INSERT" },
+              ],
             }),
             socketsOpen: [],
           },
@@ -968,11 +1254,13 @@ describe("formatStepReport", () => {
       "hosted_games UPDATE for the game 8 [+0 ms commit 2026-12-17T01:45:20.123Z joined 1,",
     );
     expect(limit).toContain("+5 ms commit 2026-12-17T01:45:20.123Z joined 1, …]");
-    expect(limit).toContain("participant changes INSERT 1, DELETE 2, UPDATE 0 (first at +2300 ms)");
+    expect(limit).toContain(
+      "own participants channel changes INSERT 1, DELETE 2, UPDATE 0 (first at +2300 ms)",
+    );
     expect(limit).toContain("; sockets open now: none");
     expect(limit).toContain("the feed tab frames during the step");
     expect(limit).toMatch(
-      /hosted_games UPDATE for the game 1, phx_close 0, phx_error 0, system 2\n/,
+      /hosted_games UPDATE for the game 1, other hosted_games changes 12, participant changes on other channels 3, phx_close 0, phx_error 0, system 2\n/,
     );
     expect(limit).toContain("verdict: write not visible in DB");
     expect(limit).toContain("evidence fits: B's write failed or stalled");
@@ -1033,7 +1321,6 @@ describe("formatStepReport", () => {
         {
           ...tabFrames(UUID as never, {
             updates: [{ atMs: 1, commit: TITLE, joined: UUID as never }],
-            updateCount: 1,
             system: [
               {
                 atMs: 1,

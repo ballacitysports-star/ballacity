@@ -35,8 +35,15 @@ export const DB_INTERVAL_MS = 1_000;
 /** Each of the two requests of one database read may take this long (Playwright's own timeout). */
 export const DB_REQUEST_MS = 2_500;
 
-/** One database read (two requests one after the other), however Playwright's timeouts behave. */
-export const DB_TICK_MS = 2 * DB_REQUEST_MS + 500;
+/** Reading the session the page holds (for the database reads and the probe). */
+export const SESSION_READ_MS = 2_000;
+
+/**
+ * One database read, however Playwright's timeouts behave: the first read of a step's actor reads
+ * the page's session first (bounded at SESSION_READ_MS), then sends the two requests one after the
+ * other (each DB_REQUEST_MS at most). A read that takes all of that still answers within this.
+ */
+export const DB_TICK_MS = SESSION_READ_MS + 2 * DB_REQUEST_MS + 500;
 
 /** The poller reads at most this many times per step (about 50 s at one read a second). */
 export const MAX_DB_READS = 40;
@@ -53,16 +60,17 @@ export const PROBE_REQUEST_MS = PROBE_MS - 500;
 /** Reading the PostgREST code out of an error answer of one of B's writes. */
 export const WRITE_CODE_MS = 2_000;
 
-/** Reading the session the page holds (for the database reads and the probe). */
-export const SESSION_READ_MS = 2_000;
-
 /** The most that runs when a step fails: observers, probe and the rest, all at once. */
 export const FAILURE_WORK_MS = 5_000;
 
 /** With less than this left, the observers and the probe are skipped; what is in memory is printed. */
 export const MIN_ASYNC_MS = 1_000;
 
-/** B's writes kept per step, and frame events kept per tab. */
+/**
+ * B's writes kept per step; and per tab, the game's own frame events kept (its hosted_games UPDATEs
+ * and the watched channels' participant changes), and as many of its closes, errors, replies and
+ * system frames, each in a list of its own. Other games' changes are only counted.
+ */
 export const MAX_WRITES = 10;
 export const MAX_FRAME_EVENTS = 300;
 
@@ -382,12 +390,16 @@ export function requestErrorWord(message: unknown): string {
   return NODE_NET_ERRORS.find((code) => new RegExp(`\\b${code}\\b`).test(message)) ?? "failed";
 }
 
-/** Why a request was not sent. */
+/**
+ * Why a request was not sent, or (the last) why its answer was not waited for: a probe read whose
+ * bound had to be cut below PROBE_MS to keep the spec's reserve, and that had not answered by then.
+ */
 export const SKIP_REASONS = [
   "no session",
   "no backend configured",
   "stopped",
   "previous read in flight",
+  "cut short by the time bound",
 ] as const;
 export type SkipReason = (typeof SKIP_REASONS)[number];
 
@@ -782,25 +794,33 @@ export function classifyFrame(text: string | null, gameId: string): FrameEvent {
   }
 }
 
-type StoredFrame = Exclude<FrameEvent, { kind: "ignored" } | { kind: "unparsed" }> & { t: number };
+/** A frame event the game's own list keeps: an UPDATE of the game, or a participant change. */
+type GameFrame = Extract<FrameEvent, { kind: "update" } | { kind: "participant" }> & { t: number };
 
-/** Counts over one span of a tab's frames; times in ms after the step started. */
+/** A frame event about a channel itself: a close, an error, a reply or a system frame. */
+type ControlFrame = Exclude<
+  FrameEvent,
+  { kind: "update" | "other-hosted" | "participant" | "ignored" | "unparsed" }
+> & { t: number };
+
+/** One span of a tab's frames, as kept; times in ms after the step started. */
 export type FrameWindow = {
-  /** The first LISTED UPDATEs of hosted_games for the game, and how many there were. */
+  /** Every kept UPDATE of hosted_games for the game, in order (the first LISTED are printed). */
   updates: { atMs: number; commit: string; joined: number | null }[];
-  updateCount: number;
-  /** Each joined count those UPDATEs carried, once, with when it first came (at most 20). */
-  joinedSeen: { joined: number; atMs: number }[];
-  otherHosted: number;
-  participants: Record<ParticipantType | "other", number>;
-  /** When the first participant change of each type came, or null. */
-  participantFirstMs: Record<ParticipantType | "other", number | null>;
+  /** Every kept participant change on a watched channel (the viewer's own one), in order. */
+  participants: { atMs: number; type: ParticipantType | "other" }[];
   closes: { hosted: number; all: number };
   errors: { hosted: number; all: number };
   /** Error replies, join replies with an error status among them. */
   replyErrors: { hosted: number; all: number };
   system: { atMs: number; channel: ChannelKind; status: string; extension: string }[];
   systemCount: number;
+  /**
+   * How many of the tab's kept events were dropped (the oldest first, all of them older than every
+   * one kept), when the last one dropped came at or after the window's start: the window may miss
+   * some of its events then. 0 when none can be missing from it.
+   */
+  notKept: number;
 };
 
 export type FrameTotals = {
@@ -808,6 +828,9 @@ export type FrameTotals = {
   binary: number;
   unparsed: number;
   updates: number;
+  /** Other games' hosted_games changes, and participant changes on channels not watched: counted only. */
+  otherHosted: number;
+  otherParticipants: number;
   closes: number;
   errors: number;
   system: number;
@@ -856,11 +879,11 @@ const LISTED = 6;
 const isWatched = (kind: unknown): kind is WatchedChannel =>
   (WATCHED_CHANNELS as readonly unknown[]).includes(kind);
 
-/** A stored frame as an event of one of the WATCHED_CHANNELS, or null when it is not one. */
+/** A control frame as an event of one of the WATCHED_CHANNELS, or null when it is not one. */
 function channelEventOf(
-  e: StoredFrame,
+  e: ControlFrame,
 ): { channel: WatchedChannel; event: Omit<ChannelEvent, "atMs"> } | null {
-  const channel = "channel" in e ? e.channel : null;
+  const channel = e.channel;
   if (!isWatched(channel)) return null;
   const at = (event: Omit<ChannelEvent, "atMs">) => ({ channel, event });
   switch (e.kind) {
@@ -874,19 +897,44 @@ function channelEventOf(
       return at({ what: "phx_close", status: "none", extension: "none" });
     case "error":
       return at({ what: "phx_error", status: "none", extension: "none" });
-    default:
-      return null;
+  }
+}
+
+/** At most `max` items, each with when it came; the oldest is dropped first, and counted. */
+class CappedList<T extends { t: number }> {
+  readonly items: T[] = [];
+  private dropped = 0;
+  /** When the last dropped item came: every item kept came at or after it. */
+  private lastDroppedAt: number | null = null;
+
+  constructor(private readonly max: number) {}
+
+  push(item: T): void {
+    this.items.push(item);
+    if (this.items.length <= this.max) return;
+    const gone = this.items.shift()!;
+    this.dropped += 1;
+    this.lastDroppedAt = gone.t;
+  }
+
+  /** How many were dropped, when the last one dropped came at or after `from`; else 0. */
+  droppedFrom(from: number): number {
+    return this.lastDroppedAt !== null && this.lastDroppedAt >= from ? this.dropped : 0;
   }
 }
 
 /**
- * One tab's received Realtime frames, as typed events (classifyFrame) and counts; at most
- * MAX_FRAME_EVENTS events are kept, the oldest dropped first. Each of the WATCHED_CHANNELS' own
- * events are kept apart (at most MAX_CHANNEL_EVENTS each), so a busy sandbox's changes never push
- * out the system frame of the tab's first join.
+ * One tab's received Realtime frames, as typed events (classifyFrame) and counts, each kind in a
+ * list of its own so a busy shared sandbox never pushes out what a failure is judged on: the game's
+ * own events (its hosted_games UPDATEs and the watched channels' participant changes, at most
+ * MAX_FRAME_EVENTS), the channels' closes, errors, replies and system frames (as many), and each of
+ * the WATCHED_CHANNELS' own events (at most MAX_CHANNEL_EVENTS each), the oldest dropped first and
+ * counted. Other games' hosted_games changes and participant changes on channels not watched are
+ * only counted.
  */
 export class FrameLog {
-  private readonly events: StoredFrame[] = [];
+  private readonly game = new CappedList<GameFrame>(MAX_FRAME_EVENTS);
+  private readonly control = new CappedList<ControlFrame>(MAX_FRAME_EVENTS);
   private readonly channelEvents: Record<
     WatchedChannel,
     (Omit<ChannelEvent, "atMs"> & { t: number })[]
@@ -900,6 +948,8 @@ export class FrameLog {
     binary: 0,
     unparsed: 0,
     updates: 0,
+    otherHosted: 0,
+    otherParticipants: 0,
     closes: 0,
     errors: 0,
     system: 0,
@@ -922,21 +972,30 @@ export class FrameLog {
   }
 
   private add(event: FrameEvent): void {
-    if (event.kind === "ignored") return;
-    if (event.kind === "unparsed") {
-      this.totals.unparsed += 1;
-      return;
-    }
-    if (event.kind === "update") {
-      this.totals.updates += 1;
-      this.totals.lastUpdate = { commit: event.commit, joined: event.joined };
+    switch (event.kind) {
+      case "ignored":
+        return;
+      case "unparsed":
+        this.totals.unparsed += 1;
+        return;
+      case "other-hosted":
+        this.totals.otherHosted += 1;
+        return;
+      case "update":
+        this.totals.updates += 1;
+        this.totals.lastUpdate = { commit: event.commit, joined: event.joined };
+        this.game.push({ ...event, t: this.now() });
+        return;
+      case "participant":
+        if (isWatched(event.channel)) this.game.push({ ...event, t: this.now() });
+        else this.totals.otherParticipants += 1;
+        return;
     }
     if (event.kind === "close") this.totals.closes += 1;
     if (event.kind === "error") this.totals.errors += 1;
     if (event.kind === "system") this.totals.system += 1;
-    const stored: StoredFrame = { ...event, t: this.now() };
-    this.events.push(stored);
-    if (this.events.length > MAX_FRAME_EVENTS) this.events.shift();
+    const stored: ControlFrame = { ...event, t: this.now() };
+    this.control.push(stored);
     const kept = channelEventOf(stored);
     if (kept) {
       const list = this.channelEvents[kept.channel];
@@ -952,39 +1011,23 @@ export class FrameLog {
   window(from: number, to: number, origin: number): FrameWindow {
     const w: FrameWindow = {
       updates: [],
-      updateCount: 0,
-      joinedSeen: [],
-      otherHosted: 0,
-      participants: { INSERT: 0, UPDATE: 0, DELETE: 0, other: 0 },
-      participantFirstMs: { INSERT: null, UPDATE: null, DELETE: null, other: null },
+      participants: [],
       closes: { hosted: 0, all: 0 },
       errors: { hosted: 0, all: 0 },
       replyErrors: { hosted: 0, all: 0 },
       system: [],
       systemCount: 0,
+      notKept: this.game.droppedFrom(from) + this.control.droppedFrom(from),
     };
-    for (const e of this.events) {
-      if (e.t < from || e.t > to) continue;
+    const inSpan = (e: { t: number }) => e.t >= from && e.t <= to;
+    for (const e of this.game.items.filter(inSpan)) {
+      const atMs = e.t - origin;
+      if (e.kind === "update") w.updates.push({ atMs, commit: e.commit, joined: e.joined });
+      else w.participants.push({ atMs, type: e.type });
+    }
+    for (const e of this.control.items.filter(inSpan)) {
       const atMs = e.t - origin;
       switch (e.kind) {
-        case "update":
-          w.updateCount += 1;
-          if (w.updates.length < LISTED)
-            w.updates.push({ atMs, commit: e.commit, joined: e.joined });
-          if (
-            e.joined !== null &&
-            !w.joinedSeen.some((j) => j.joined === e.joined) &&
-            w.joinedSeen.length < 20
-          )
-            w.joinedSeen.push({ joined: e.joined, atMs });
-          break;
-        case "other-hosted":
-          w.otherHosted += 1;
-          break;
-        case "participant":
-          w.participants[e.type] += 1;
-          w.participantFirstMs[e.type] ??= atMs;
-          break;
         case "join-reply":
           // An error answer to a join is an error reply too.
           if (e.status !== "ok") {
@@ -1186,17 +1229,26 @@ export const VERDICTS = {
   "write-not-visible": "write not visible in DB",
   "caught-up": "A caught up after the wait",
   "db-count-mismatch": "DB count is not the count A waited for",
-  "no-rejoin": "A's {channel} channel did not rejoin after A came back online",
+  "no-frame-no-rejoin":
+    "DB changed, no frame on A after it came back online, and its {channel} channel did not rejoin",
   "rejoined-no-resync": "A's channel rejoined but A did not resync",
   "frames-not-tracked": "DB changed, A's frames not followed",
   "frame-header-unchanged": "frame on A, header unchanged",
   "frame-view-unchanged": "frame on A, view unchanged",
   "frame-at-end": "frame on A only at the end of the wait",
+  "frame-after-wait": "frame on A only after the wait ended",
+  "frames-not-kept": "DB changed, some of A's frames for the game were not kept",
   "no-frame": "DB changed, no frame on A",
 } as const;
 export type Verdict = keyof typeof VERDICTS;
 
-/** What the observers show, from a fixed list ("only <label> stale" takes OBSERVERS' labels). */
+/** The observer verdict that leaves only the one waited on stale, beside B's own view alone. */
+const BESIDE_B_ONLY = "(the only other view read is B's own)";
+
+/**
+ * What the observers show, from a fixed list ("only <label> stale" takes OBSERVERS' labels, and so
+ * does its BESIDE_B_ONLY form).
+ */
 export const OBSERVER_VERDICTS = [
   "observers unreadable",
   "no other observer read",
@@ -1204,6 +1256,7 @@ export const OBSERVER_VERDICTS = [
   "no observer stale",
   "some observers stale",
   ...Object.values(OBSERVERS).map((o) => `only ${o.label} stale`),
+  ...Object.values(OBSERVERS).map((o) => `only ${o.label} stale ${BESIDE_B_ONLY}`),
 ] as const;
 
 /** Which co-lead the evidence fits, from a fixed list. */
@@ -1295,7 +1348,9 @@ export function dbFacts(report: Pick<StepReport, "db" | "change">) {
  * The observers in brief (OBSERVER_VERDICTS): "all observers stale", "only <label> stale" (the
  * observer waited on is stale and every other one read shows the change), "some observers stale",
  * "no observer stale", "no other observer read" (only the one waited on could be judged) or
- * "observers unreadable".
+ * "observers unreadable". When the only other observer read is on B (no tab of A: B's own view,
+ * which B's write updates itself), "only <label> stale" says so (BESIDE_B_ONLY): it tells nothing of
+ * what reached A's other tabs.
  */
 export function observerVerdict(
   observers: ObserverReading[],
@@ -1316,25 +1371,35 @@ export function observerVerdict(
     stale.length === 1 &&
     stale[0]!.key === subject &&
     others.every((o) => o.state === "current")
-  )
-    return `only ${meta.label} stale` as Classification["observers"];
+  ) {
+    const onA = others.some((o) => Boolean(observerMeta(o.key)?.tab));
+    return (
+      onA ? `only ${meta.label} stale` : `only ${meta.label} stale ${BESIDE_B_ONLY}`
+    ) as Classification["observers"];
+  }
   return "some observers stale";
 }
 
 /**
- * When the change first reached a tab in `w` (ms after the step started), or null: the UPDATE with
- * the new joined count (any UPDATE when the DB's count is not known), or the participant change.
+ * When the change first reached a tab in `w` at or after `fromMs` (ms after the step started), or
+ * null: the UPDATE with the new joined count (any UPDATE when the DB's count is not known), or the
+ * participant change.
  */
 function firstArrival(
   w: FrameWindow,
   meta: ObserverMeta,
   change: Change,
   joinedAfter: number | null,
+  fromMs: number,
 ): number | null {
-  if (meta.shows === "presence")
-    return w.participantFirstMs[change === "join" ? "INSERT" : "DELETE"];
-  if (joinedAfter === null) return w.updateCount > 0 ? (w.updates[0]?.atMs ?? null) : null;
-  return w.joinedSeen.find((j) => j.joined === joinedAfter)?.atMs ?? null;
+  if (meta.shows === "presence") {
+    const type = change === "join" ? "INSERT" : "DELETE";
+    return w.participants.find((p) => p.type === type && p.atMs >= fromMs)?.atMs ?? null;
+  }
+  return (
+    w.updates.find((u) => u.atMs >= fromMs && (joinedAfter === null || u.joined === joinedAfter))
+      ?.atMs ?? null
+  );
 }
 
 const CHANNEL_SIGNALS: readonly Signal[] = [
@@ -1391,16 +1456,26 @@ export function classify(report: StepReport): Classification {
     const poor = (r: HttpRead<null>) =>
       r.outcome !== "skipped" && (r.outcome !== "ok" || r.ms > SLOW_REQUEST_MS);
     if (poor(report.probe.game) || poor(report.probe.auth)) signals.push("probe-slow");
+    // A probe read whose bound was cut below PROBE_MS to keep the spec's reserve, unanswered by
+    // then: too little time, not a slow backend.
+    const cut = (r: HttpRead<null>) =>
+      r.outcome === "skipped" && r.reason === "cut short by the time bound";
+    if (cut(report.probe.game) || cut(report.probe.auth)) signals.push("no-time");
   }
   if (report.cutShort) signals.push("cut-short");
 
   const observers = observerVerdict(report.observers, subject);
+  // When the change reached the subject's tab; in the resync only from the phase's start (what came
+  // before A was back online is not the resync).
   const arrival = (w: FrameWindow) =>
-    meta ? firstArrival(w, meta, report.change, db.joinedAfter) : null;
+    meta ? firstArrival(w, meta, report.change, db.joinedAfter, fromMs) : null;
+  // The tab dropped some of its kept events during the step: the change may have been among them.
+  const lost = tab !== null && (wholeNumber(tab.during?.notKept) ?? 0) > 0;
   if (
     tab &&
-    phase === null &&
+    phase !== "offline" &&
     report.flipMs !== null &&
+    !lost &&
     arrival(tab.after) !== null &&
     arrival(tab.during) === null
   )
@@ -1429,29 +1504,53 @@ export function classify(report: StepReport): Classification {
   const want = reading ? expectedJoined(reading) : null;
   const mismatch = want !== null && db.joinedAfter !== null && db.joinedAfter !== want;
   const channelTrouble = signals.some((s) => CHANNEL_SIGNALS.includes(s));
-
-  if (phase === "resync") {
-    // No UPDATE frame is expected here: the change happened while A was offline, and the resync
-    // is the reload A runs on SUBSCRIBED (the "ok" join reply) once its channel has rejoined.
-    const rejoined = channel !== null && channel.firstConfirmationMs !== null;
-    if (current) return done("caught-up", rejoined ? "resync" : tab ? "channel" : "undetermined");
-    if (mismatch) return done("db-count-mismatch", "undetermined");
-    if (!tab) return done("frames-not-tracked", "undetermined");
-    if (!rejoined) return done("no-rejoin", "channel");
-    return done("rejoined-no-resync", channelTrouble ? "channel" : "resync");
-  }
-
   const arrivedMs = tab ? arrival(tab.during) : null;
   const inTime = arrivedMs !== null && arrivedMs <= report.failedMs - FRAME_SLACK_MS;
-  if (current) return done("caught-up", inTime ? "app" : "delivery");
+  // Frames of the game that were dropped leave "no frame" unknown: the channel, or undetermined.
+  const notKept = (): Classification =>
+    done("frames-not-kept", channelTrouble ? "channel" : "undetermined");
+
+  if (phase === "resync") {
+    // Two ways A can catch up here. Chromium's setOffline keeps an open websocket and holds its
+    // frames, delivering them the moment A is back online: the held UPDATE then carries the change,
+    // and no rejoin happens. A socket that did drop rejoins instead, and its SUBSCRIBED (the "ok"
+    // join reply) runs the resync reload. So the frames are judged first, then the rejoin.
+    const rejoined = channel !== null && channel.firstConfirmationMs !== null;
+    const lateMs = tab ? arrival(tab.after) : null;
+    if (current) {
+      if (!tab) return done("caught-up", "undetermined");
+      if (inTime) return done("caught-up", "app");
+      if (arrivedMs !== null || lateMs !== null) return done("caught-up", "delivery");
+      if (rejoined) return done("caught-up", "resync");
+      if (lost) return done("caught-up", "undetermined");
+      return done("caught-up", channelTrouble ? "channel" : "delivery");
+    }
+    if (mismatch) return done("db-count-mismatch", "undetermined");
+    if (!tab || !meta) return done("frames-not-tracked", "undetermined");
+    if (inTime) return done(meta.header ? "frame-header-unchanged" : "frame-view-unchanged", "app");
+    if (arrivedMs !== null) return done("frame-at-end", "delivery");
+    if (lateMs !== null) return done("frame-after-wait", "delivery");
+    if (rejoined) return done("rejoined-no-resync", channelTrouble ? "channel" : "resync");
+    if (lost) return notKept();
+    return done("no-frame-no-rejoin", channelTrouble ? "channel" : "delivery");
+  }
+
+  if (current)
+    return done(
+      "caught-up",
+      inTime ? "app" : arrivedMs === null && lost ? "undetermined" : "delivery",
+    );
   if (mismatch) return done("db-count-mismatch", "undetermined");
-  const onlySubject = observers.startsWith("only ");
+  // Only the subject stale, with another of A's views current (B's own view alone says nothing of
+  // what reached A): the change reached A, but not the subject's view.
+  const onlySubject = meta !== null && observers === `only ${meta.label} stale`;
   if (!tab || !meta) {
     if (observers === "all observers stale") return done("frames-not-tracked", "delivery");
     return done("frames-not-tracked", onlySubject ? "channel" : "undetermined");
   }
   if (inTime) return done(meta.header ? "frame-header-unchanged" : "frame-view-unchanged", "app");
   if (arrivedMs !== null) return done("frame-at-end", "delivery");
+  if (lost) return notKept();
   return done("no-frame", channelTrouble || onlySubject ? "channel" : "delivery");
 }
 
@@ -1584,17 +1683,18 @@ function formatWindow(w: FrameWindow): string {
     `${offset(s.atMs)} ${word(s.channel, CHANNEL_KINDS)} ${word(s.extension, SYSTEM_EXTENSIONS)} ` +
     word(s.status, SYSTEM_STATUSES);
   const more = (shown: number, all: number) => (all > shown ? ", …" : "");
-  const firsts = Object.values(w.participantFirstMs).filter((t): t is number => t !== null);
-  const firstParticipant = firsts.length ? Math.min(...firsts) : null;
+  const updates = Array.isArray(w.updates) ? w.updates : [];
+  const participants = Array.isArray(w.participants) ? w.participants : [];
+  const ofType = (type: ParticipantType) => participants.filter((p) => p.type === type).length;
+  const notKept = wholeNumber(w.notKept) ?? 0;
   return [
-    `hosted_games UPDATE for the game ${count(w.updateCount)}` +
-      (w.updates.length
-        ? ` [${w.updates.map(update).join(", ")}${more(w.updates.length, w.updateCount)}]`
+    `hosted_games UPDATE for the game ${count(updates.length)}` +
+      (updates.length
+        ? ` [${updates.slice(0, LISTED).map(update).join(", ")}${more(LISTED, updates.length)}]`
         : ""),
-    `other hosted_games changes ${count(w.otherHosted)}`,
-    `participant changes INSERT ${count(w.participants.INSERT)}, DELETE ` +
-      `${count(w.participants.DELETE)}, UPDATE ${count(w.participants.UPDATE)}` +
-      (firstParticipant === null ? "" : ` (first at ${offset(firstParticipant)})`),
+    `own participants channel changes INSERT ${count(ofType("INSERT"))}, DELETE ` +
+      `${count(ofType("DELETE"))}, UPDATE ${count(ofType("UPDATE"))}` +
+      (participants.length ? ` (first at ${offset(participants[0]!.atMs)})` : ""),
     `phx_close ${count(w.closes.all)} (hosted_games ${count(w.closes.hosted)})`,
     `phx_error ${count(w.errors.all)} (hosted_games ${count(w.errors.hosted)})`,
     `error replies ${count(w.replyErrors.all)} (hosted_games ${count(w.replyErrors.hosted)})`,
@@ -1602,6 +1702,7 @@ function formatWindow(w: FrameWindow): string {
       (w.system.length
         ? ` [${w.system.map(system).join(", ")}${more(w.system.length, w.systemCount)}]`
         : ""),
+    ...(notKept > 0 ? [`${count(notKept)} earlier events not kept`] : []),
   ].join("; ");
 }
 
@@ -1688,8 +1789,9 @@ function formatFrames(report: StepReport): string[] {
     lines.push(
       `  since the tab opened: ${count(t.frames)} frames (${count(t.binary)} binary, ` +
         `${count(t.unparsed)} unparsed), hosted_games UPDATE for the game ${count(t.updates)}` +
-        `${last}, phx_close ${count(t.closes)}, phx_error ${count(t.errors)}, system ` +
-        `${count(t.system)}${sockets}`,
+        `${last}, other hosted_games changes ${count(t.otherHosted)}, participant changes on ` +
+        `other channels ${count(t.otherParticipants)}, phx_close ${count(t.closes)}, phx_error ` +
+        `${count(t.errors)}, system ${count(t.system)}${sockets}`,
     );
     for (const channel of WATCHED_CHANNELS)
       lines.push(`  ${formatChannel(channel, f.channels?.[channel])}`);

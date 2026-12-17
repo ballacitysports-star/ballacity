@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   DB_INTERVAL_MS,
+  DB_REQUEST_MS,
   DB_TICK_MS,
   DIAGNOSED_SPECS,
   FAILURE_WORK_MS,
@@ -9,6 +10,7 @@ import {
   OBSERVER_READ_MS,
   PROBE_MS,
   PROBE_REQUEST_MS,
+  SESSION_READ_MS,
   UNREADABLE_REPORT,
   WRITE_CODE_MS,
   WriteLog,
@@ -257,7 +259,8 @@ describe("a diagnosed step", () => {
     expect(text).toContain("signals: no game_participants write by B was seen; the latency probe");
     expect(text).not.toContain("(cut short)");
 
-    // A probe read that throws is "failed", and slow too; a short budget bounds both reads by it.
+    // A probe read that throws is "failed", and slow too; a short budget bounds both reads by it,
+    // and a read it cuts short is that, not a timeout.
     const thrown = fakeStep({
       remainingMs: () => RESERVE + 1_200,
       probeGame: async () => {
@@ -272,9 +275,47 @@ describe("a diagnosed step", () => {
     await flush();
     expect(short.settled).toBe(true);
     expect(thrown.printed[0]).toContain(
-      "latency probe: game row read failed (failed) after 0 ms; auth health timed out after 1200 ms",
+      "latency probe: game row read failed (failed) after 0 ms; auth health skipped (cut short by the time bound)",
     );
     expectClean(thrown.printed[0]!);
+  });
+
+  it("a probe whose bound the reserve cut is cut short by the time bound, not slow", async () => {
+    vi.useFakeTimers();
+    // 1.5 s of budget left beyond the reserve; both probe reads are healthy (1.6 s, under the
+    // 2 s that counts as slow) but answer after the budget.
+    const answersIn = (msTaken: number) => async () => {
+      await after(msTaken);
+      return ok(null, msTaken);
+    };
+    const short = fakeStep({
+      remainingMs: () => RESERVE + 1_500,
+      probeGame: answersIn(1_600),
+      probeAuth: answersIn(1_600),
+    });
+    const run = track(runDiagnosedStep(short.recorder, async () => Promise.reject(new Error("x"))));
+    await vi.advanceTimersByTimeAsync(1_500);
+    await flush();
+    expect(run.settled).toBe(true);
+    const text = short.printed[0]!;
+    expect(text).toContain(
+      "latency probe: game row read skipped (cut short by the time bound); auth health skipped (cut short by the time bound)",
+    );
+    expect(text).toContain("too little test time was left for the observers and the probe");
+    expect(text).not.toContain("the latency probe was slow");
+    expect(text).not.toContain("timed out after 1500 ms");
+    expect(text).toContain("of a 1500 ms bound");
+    // With the full PROBE_MS, a read that does not answer in it is still a timeout, and slow.
+    const full = fakeStep({ probeGame: answersIn(PROBE_MS + 100), probeAuth: answersIn(20) });
+    const fullRun = track(
+      runDiagnosedStep(full.recorder, async () => Promise.reject(new Error("y"))),
+    );
+    await vi.advanceTimersByTimeAsync(PROBE_MS);
+    await flush();
+    expect(fullRun.settled).toBe(true);
+    expect(full.printed[0]).toContain(`game row read timed out after ${PROBE_MS} ms`);
+    expect(full.printed[0]).toContain("the latency probe was slow");
+    expect(full.printed[0]).not.toContain("too little test time");
   });
 
   it("the failure work ends at its budget even when a part of it never would", async () => {
@@ -362,6 +403,33 @@ describe("a diagnosed step", () => {
     await expect(runDiagnosedStep(d.recorder, async () => Promise.reject(err))).rejects.toBe(err);
     expect(d.printed[0]).toContain("A's detail header unreadable");
     expect(d.printed[0]).toContain("A's feed card count unreadable");
+  });
+
+  it("waits out a first read that reads the session and sends both requests at their limits", async () => {
+    vi.useFakeTimers();
+    // The first read of a step's actor reads the page's session (bounded at SESSION_READ_MS), then
+    // sends the two requests one after the other (each DB_REQUEST_MS at most).
+    const longest = SESSION_READ_MS + 2 * DB_REQUEST_MS;
+    expect(DB_TICK_MS).toBeGreaterThan(longest);
+    const readDb = vi.fn(async () => {
+      await after(longest);
+      return {
+        joined: ok<number | "no row" | "unreadable">(0, DB_REQUEST_MS),
+        row: ok<"present" | "absent" | "unreadable">("absent", DB_REQUEST_MS),
+      };
+    });
+    const { recorder, printed } = fakeStep({ readDb });
+    const run = runDiagnosedStep(recorder, async () => {
+      recorder.flipped();
+      await vi.advanceTimersByTimeAsync(longest + 500);
+      throw new Error("detail roster header did not revert");
+    });
+    await expect(run).rejects.toThrow("did not revert");
+    const text = printed[0]!;
+    // Its answer is kept, not a timeout of the whole read with its row "stopped".
+    expect(text).toContain("own row absent (as expected) from +0 ms; joined 0 at +0 ms");
+    expect(text).not.toContain("timed out");
+    expect(text).not.toContain("skipped (stopped)");
   });
 
   it("reads the database from B's flip, about once a second, at most MAX_DB_READS times", async () => {

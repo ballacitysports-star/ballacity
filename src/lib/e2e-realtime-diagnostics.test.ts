@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   CHROMIUM_NET_ERRORS,
+  DIAGNOSED_SPECS,
   FrameLog,
   MAX_CHANNEL_EVENTS,
   MAX_FRAME_EVENTS,
@@ -712,7 +713,7 @@ describe("frames", () => {
     expect(isRealtimeSocketUrl("nonsense")).toBe(false);
   });
 
-  it("summarises a tab's frames by window, and keeps at most MAX_FRAME_EVENTS", () => {
+  it("summarises a tab's frames by window, and keeps at most MAX_FRAME_EVENTS of the game's", () => {
     let t = 0;
     const log = new FrameLog(GAME, () => t);
     t = 900;
@@ -739,42 +740,72 @@ describe("frames", () => {
     const during = log.window(1_000, 20_000, 1_000);
     expect(during).toEqual<FrameWindow>({
       updates: [{ atMs: 500, commit: "2026-12-17T01:45:20.123Z", joined: 2 }],
-      updateCount: 1,
-      joinedSeen: [{ joined: 2, atMs: 500 }],
-      otherHosted: 1,
-      participants: { INSERT: 1, UPDATE: 0, DELETE: 0, other: 0 },
-      participantFirstMs: { INSERT: 1_000, UPDATE: null, DELETE: null, other: null },
+      participants: [{ atMs: 1_000, type: "INSERT" }],
       closes: { hosted: 1, all: 1 },
       errors: { hosted: 0, all: 1 },
       replyErrors: { hosted: 1, all: 1 },
       system: [{ atMs: 500, channel: "hosted_games", status: "ok", extension: "postgres_changes" }],
       systemCount: 1,
+      notKept: 0,
     });
-    expect(log.window(20_001, 40_000, 1_000).joinedSeen).toEqual([{ joined: 3, atMs: 29_000 }]);
+    const commit = "2026-12-17T01:45:20.123Z";
+    expect(log.window(20_001, 40_000, 1_000).updates).toEqual([
+      { atMs: 29_000, commit, joined: 3 },
+    ]);
     // Both ends of a window are in it: a frame at the very moment the wait ended is "during".
-    expect(log.window(1_500, 1_500, 0).updateCount).toBe(1);
-    expect(log.window(30_000, 30_000, 0).joinedSeen).toEqual([{ joined: 3, atMs: 30_000 }]);
-    expect(log.window(1_501, 29_999, 0).updateCount).toBe(0);
+    expect(log.window(1_500, 1_500, 0).updates).toHaveLength(1);
+    expect(log.window(30_000, 30_000, 0).updates).toEqual([{ atMs: 30_000, commit, joined: 3 }]);
+    expect(log.window(1_501, 29_999, 0).updates).toHaveLength(0);
     expect(log.totalsNow()).toEqual({
       frames: 11,
       binary: 1,
       unparsed: 1,
       updates: 3,
+      otherHosted: 1,
+      otherParticipants: 0,
       closes: 1,
       errors: 1,
       system: 1,
-      lastUpdate: { commit: "2026-12-17T01:45:20.123Z", joined: 3 },
+      lastUpdate: { commit, joined: 3 },
     });
 
+    // The game's own events: at most MAX_FRAME_EVENTS, the oldest dropped first and counted. A
+    // window that may have lost some says how many were not kept.
     const many = new FrameLog(GAME, () => t);
     for (let i = 0; i < MAX_FRAME_EVENTS + 50; i++) {
       t = i;
       many.received(update(GAME, i % 7));
     }
     const all = many.window(0, Number.MAX_SAFE_INTEGER, 0);
-    expect(all.updateCount).toBe(MAX_FRAME_EVENTS);
-    expect(all.updates).toHaveLength(6);
+    expect(all.updates).toHaveLength(MAX_FRAME_EVENTS);
+    expect(all.updates[0]!.atMs).toBe(50);
+    expect(all.notKept).toBe(50);
     expect(many.totalsNow().updates).toBe(MAX_FRAME_EVENTS + 50);
+    // The last one dropped came at 49: a window from 49 on may miss some, one from 50 misses none.
+    expect(many.window(49, Number.MAX_SAFE_INTEGER, 0).notKept).toBe(50);
+    expect(many.window(50, Number.MAX_SAFE_INTEGER, 0).notKept).toBe(0);
+    // Only the game's UPDATEs and the watched channels' participant changes share that list.
+    const own = `realtime:game_participants:me:${UUID}`;
+    const roster = `realtime:game_participants:roster:${GAME}`;
+    const participant = (topic: string, type: string) =>
+      frame(topic, "postgres_changes", { data: { table: "game_participants", type } });
+    const busy = new FrameLog(GAME, () => t);
+    t = 1_000;
+    busy.received(participant(own, "DELETE"));
+    busy.received(update(GAME, 0));
+    for (let i = 0; i < MAX_FRAME_EVENTS * 2; i++) {
+      t = 1_001 + i;
+      busy.received(update(`g${i + 9}`, i));
+      busy.received(participant(roster, "INSERT"));
+    }
+    const kept = busy.window(0, Number.MAX_SAFE_INTEGER, 0);
+    expect(kept.updates).toEqual([{ atMs: 1_000, commit, joined: 0 }]);
+    expect(kept.participants).toEqual([{ atMs: 1_000, type: "DELETE" }]);
+    expect(kept.notKept).toBe(0);
+    expect(busy.totalsNow()).toMatchObject({
+      otherHosted: MAX_FRAME_EVENTS * 2,
+      otherParticipants: MAX_FRAME_EVENTS * 2,
+    });
   });
 });
 
@@ -960,6 +991,22 @@ describe("observers", () => {
     expect(observerVerdict([{ key: "aDetail", value: 1, before: 1, expected: 0 }], "aDetail")).toBe(
       "no other observer read",
     );
+    // B's own view (B is the writer) is the only other one read: said so, not "only <label> stale".
+    const withB = (b: ObserverReading["value"]): ObserverReading[] => [
+      { key: "aDetail", value: 1, before: 1, expected: 0 },
+      { key: "bDetail", value: b, before: 1, expected: 0 },
+    ];
+    expect(observerVerdict(withB(0), "aDetail")).toBe(
+      "only A's detail header stale (the only other view read is B's own)",
+    );
+    expect(observerVerdict(withB("unreadable"), "aDetail")).toBe("no other observer read");
+    expect(observerVerdict(withB(1), "aDetail")).toBe("all observers stale");
+    expect(
+      observerVerdict(
+        [...withB(0), { key: "aFeed", value: "unreadable", before: 1, expected: 0 }],
+        "aDetail",
+      ),
+    ).toBe("only A's detail header stale (the only other view read is B's own)");
     expect(
       observerVerdict(
         [
@@ -1028,8 +1075,8 @@ describe("observers", () => {
       "A's tab got phx_close on its hosted_games channel",
     );
     // No subject, or one not in OBSERVERS: hosted_games; the slot never takes the subject itself.
-    expect(withChannel(VERDICTS["no-rejoin"], null)).toBe(
-      "A's hosted_games channel did not rejoin after A came back online",
+    expect(withChannel(VERDICTS["no-frame-no-rejoin"], null)).toBe(
+      "DB changed, no frame on A after it came back online, and its hosted_games channel did not rejoin",
     );
     expect(withChannel("{channel} {channel}", UUID as never)).toBe("hosted_games hosted_games");
     expect(withChannel("no slot", "aProfile")).toBe("no slot");
@@ -1303,8 +1350,10 @@ describe("source", () => {
     expect(core.match(/deps\.probe(?:Game|Auth)\b/g) ?? []).toHaveLength(2);
     expect(core).toContain("this.probeRead(deps.probeGame, probeLimit),");
     expect(core).toContain("this.probeRead(deps.probeAuth, probeLimit),");
-    expect(functionBody(core, "  private probeRead(")).toContain(
-      'return within<HttpRead<null>>(answered, limitMs, { outcome: "timeout", ms: limitMs });',
+    const probeRead = functionBody(core, "  private probeRead(");
+    expect(probeRead).toContain("return within<HttpRead<null>>(answered, limitMs, unanswered);");
+    expect(probeRead).toMatch(
+      /const unanswered: HttpRead<null> =\s*limitMs < PROBE_MS\s*\? skipped\("cut short by the time bound"\)\s*: \{ outcome: "timeout", ms: limitMs \};/,
     );
     expect(functionBody(core, "export function diagnoseStep<T>(")).toMatch(
       /detachWrites = wiring\.followWrites\(writes\);[\s\S]*return runDiagnosedStep\(recorder, \(\) => body\(handle\)\);\s*$/,
@@ -1361,5 +1410,206 @@ describe("source", () => {
     expect(source("e2e/join-cross-device-roster.spec.ts")).toMatch(
       /key: "aMap",[^}]*capacity: rosterHeaderCapacity\(beforeRoster\),\s*\}/,
     );
+  });
+
+  it("the Playwright side counts the test's time from its deadline, keeps the reserve, and sleeps for real", () => {
+    const side = withoutComments(source(SIDE));
+    // The deadline: the test's own timeout from the diagnostics' construction, which each spec
+    // makes right after test.setTimeout with the same value (pinned above).
+    expect(functionBody(side, "  constructor(").trim()).toBe(
+      "this.deadline = Date.now() + options.testTimeoutMs;",
+    );
+    expect(side).toContain("private readonly deadline: number;");
+    expect(side.match(/this\.deadline\b/g) ?? []).toHaveLength(2);
+    const [args] = callArgs(functionBody(side, "  async step<T>("), "diagnoseStep");
+    // The spec's name, which names its reserve (DIAGNOSED_SPECS), and the time left against it.
+    expect(args).toMatch(
+      /^\{ spec: this\.options\.spec, step: options\.step, change: options\.change \}, options\.observers \?\? \[\], \{/,
+    );
+    expect(args).toContain("remainingMs: () => this.deadline - Date.now(),");
+    // The poller waits for real between reads.
+    expect(args).toContain("sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),");
+    // The step runner budgets the failure work against that time and the spec's reserve.
+    const step = source(STEP);
+    expect(step).toContain(
+      "const reserve = DIAGNOSED_SPECS[this.info.spec]?.reserveMs ?? FAILURE_WORK_MS * 3;",
+    );
+    expect(step).toContain("const budget = failureBudgetMs(Number(deps.remainingMs()), reserve);");
+  });
+
+  it("the Playwright side removes every listener it adds, and follows only what it should", () => {
+    const side = withoutComments(source(SIDE));
+    // B's writes: four listeners on, the same four off in the remover it returns.
+    const writes = functionBody(side, "function followWrites(");
+    const pairs = (verb: "on" | "off") =>
+      [...writes.matchAll(new RegExp(`page\\.${verb}\\("(\\w+)", (\\w+)\\);`, "g"))].map(
+        (m) => `${m[1]} ${m[2]}`,
+      );
+    expect(pairs("on")).toEqual([
+      "request onRequest",
+      "response onResponse",
+      "requestfinished onFinished",
+      "requestfailed onFailed",
+    ]);
+    expect(pairs("off")).toEqual(pairs("on"));
+    expect(writes).toMatch(/return \(\) => \{\s*(?:page\.off\("\w+", \w+\);\s*){4}\};\s*$/);
+    // A write answered with 400 or more has its PostgREST code read; a failed one keeps its error
+    // word; a finished one its time.
+    expect(writes).toMatch(
+      /if \(status >= 400\)\s*log\.code\(r, within\(res\.text\(\)\.then\(pgCodeFromBody\), WRITE_CODE_MS, "unreadable"\)\);/,
+    );
+    expect(writes).toContain(
+      'const onFailed = (r: Request) => log.fail(r, r.failure()?.errorText ?? "");',
+    );
+    expect(writes).toContain("const onFinished = (r: Request) => log.finish(r);");
+    expect(writes).toContain("const onResponse = (res: Response) => {");
+    expect(writes).toContain("if (method) log.start(r, method);");
+    // A's frames: only Realtime websockets, each frame listener removed by the tab's detach.
+    const frames = functionBody(side, "  followFrames(");
+    expect(frames).toMatch(
+      /const onSocket = \(ws: WebSocket\) => \{\s*if \(!isRealtimeSocketUrl\(ws\.url\(\)\)\) return;/,
+    );
+    expect(frames).toContain('ws.on("framereceived", onFrame);');
+    expect(frames).toContain('page.on("websocket", onSocket);');
+    expect(frames).toMatch(
+      /const detach = \(\) => \{\s*page\.off\("websocket", onSocket\);\s*for \(const \{ ws, onFrame \} of sockets\.splice\(0\)\) ws\.off\("framereceived", onFrame\);\s*\};/,
+    );
+    expect(frames).toContain("this.tabs.set(tab, { page, log, detach });");
+    // dispose() detaches every tab, each inside its own try, then forgets them.
+    expect(functionBody(side, "  dispose(")).toMatch(
+      /^\s*for \(const \{ detach \} of this\.tabs\.values\(\)\) \{\s*try \{\s*detach\(\);\s*\} catch \{\s*\}\s*\}\s*this\.tabs\.clear\(\);\s*$/,
+    );
+    // The reads: the game's row by id only (select=id), joined, the own row, auth's health.
+    expect(functionBody(side, "async function probeGameRow(")).toContain(
+      "`${be.base}/rest/v1/hosted_games?select=id&id=eq.${encodeURIComponent(gameId)}`",
+    );
+    expect(functionBody(side, "async function probeAuthHealth(")).toContain(
+      "`${be.base}/auth/v1/health`",
+    );
+    const db = functionBody(side, "async function readDbTruth(");
+    expect(db).toContain("`${be.base}/rest/v1/hosted_games?select=joined&id=eq.${game}`");
+    expect(db).toMatch(
+      /`\$\{be\.base\}\/rest\/v1\/game_participants\?select=id&game_id=eq\.\$\{game\}` \+\s*`&user_id=eq\.\$\{encodeURIComponent\(s\.userId\)\}`/,
+    );
+    expect(side.match(/\/rest\/v1\/|\/auth\/v1\//g) ?? []).toHaveLength(4);
+  });
+
+  /**
+   * Each spec's steps, as wired: per step its name, change and actor; which of A's tabs is followed
+   * under which key; and the page each observer key names (what its read and a wait on it use).
+   */
+  const WIRING: Record<
+    keyof typeof SPECS,
+    {
+      steps: [step: string, change: "join" | "leave", actor: string][];
+      follows: string[];
+      pages: Record<string, string>;
+    }
+  > = {
+    "e2e/join-cross-device-roster.spec.ts": {
+      steps: [
+        ["join", "join", "bDetail"],
+        ["leave", "leave", "bDetail"],
+      ],
+      follows: ['aDetail, "aDetail"', 'aFeed, "aFeed"', 'aMap, "aMap"', 'aProfile, "aProfile"'],
+      pages: {
+        aDetail: "aDetail",
+        aFeed: "aFeed",
+        aMap: "aMap",
+        aProfile: "aProfile",
+        bDetail: "bDetail",
+      },
+    },
+    "e2e/roster-realtime-reconnect.spec.ts": {
+      steps: [
+        ["INSERT", "join", "bDetail"],
+        ["DELETE", "leave", "bDetail"],
+        ["reconnect", "join", "bDetail"],
+        ["cleanup leave", "leave", "bDetail"],
+      ],
+      follows: ['aDetail, "aDetail"'],
+      pages: { aDetail: "aDetail", bDetail: "bDetail" },
+    },
+    "e2e/join-realtime-cross-views.spec.ts": {
+      steps: [
+        ["join", "join", "detailPage"],
+        ["leave", "leave", "detailPage"],
+      ],
+      follows: ['feedPage, "feed"', 'profilePage, "profile"'],
+      // The feed's badge is read off its card, a locator on the feed tab.
+      pages: { feedBadge: "feedCard", profileLink: "profilePage", feedCount: "feedPage" },
+    },
+  };
+
+  it("each spec's diagnostics carry its own reserve, and dispose() runs first in its finally", () => {
+    const paths = Object.keys(SPECS) as (keyof typeof SPECS)[];
+    const names = paths.map((path) => /e2e\/(.+)\.spec\.ts$/.exec(path)![1]!);
+    expect([...names].sort()).toEqual(Object.keys(DIAGNOSED_SPECS).sort());
+    for (const [path, name] of paths.map((p, i) => [p, names[i]!] as const)) {
+      const src = withoutComments(source(path));
+      // One diagnostics object, made with this spec's name (so DIAGNOSED_SPECS gives its reserve),
+      // and every step run through it.
+      expect(src.match(/new RealtimeDiagnostics\(/g) ?? [], path).toHaveLength(1);
+      expect(src, path).toMatch(
+        new RegExp(
+          `const diag = new RealtimeDiagnostics\\(\\{\\s*spec: "${name}",\\s*gameId: GAME_ID,`,
+        ),
+      );
+      expect(src.match(/\.step\(/g) ?? [], path).toHaveLength(SPECS[path].steps);
+      expect(src.match(/\bdiag\.step\(/g) ?? [], path).toHaveLength(SPECS[path].steps);
+      // The frame listeners go first, before the cleanup that may wait on the backend.
+      expect(src.match(/\} finally \{/g) ?? [], path).toHaveLength(1);
+      expect(src, path).toMatch(/\} finally \{\s*diag\.dispose\(\);/);
+    }
+  });
+
+  it("each spec's steps name their actor, change, followed tabs, observers and waits as wired", () => {
+    for (const [path, wiring] of Object.entries(WIRING)) {
+      const src = withoutComments(source(path));
+      const pageNames = Object.values(wiring.pages);
+      const pagesIn = (text: string) =>
+        pageNames.filter((p) => new RegExp(`\\b${p}\\b`).test(text));
+      // Each of A's tabs followed under its own key.
+      expect(callArgs(src, "diag.followFrames"), path).toEqual(wiring.follows);
+      // Each observer reads the page its key names, and no other.
+      const listAt = src.indexOf("const observers = (change: Change): ObserverSpec[] => [");
+      expect(listAt, path).toBeGreaterThan(-1);
+      const list = src.slice(listAt, src.indexOf("];", listAt));
+      const reads = [
+        ...list
+          .replace(/\s+/g, " ")
+          .matchAll(/\{ key: "(\w+)", read: (.*?), (?:\.\.\.beforeAfter\(|before: )/g),
+      ];
+      expect(reads.map((m) => m[1]).sort(), path).toEqual(Object.keys(wiring.pages).sort());
+      for (const [, key, read] of reads)
+        expect(pagesIn(read!), `${path}: ${key} reads ${read}`).toEqual([wiring.pages[key!]]);
+      const steps = callArgs(src, "diag.step");
+      expect(steps).toHaveLength(wiring.steps.length);
+      steps.forEach((args, i) => {
+        const [name, change, actor] = wiring.steps[i]!;
+        const m =
+          /^\{ step: "([^"]+)", change: "(\w+)", actor: (\w+), observers: observers\("(\w+)"\) \}, async \(step\) => \{([\s\S]*)\}$/.exec(
+            args,
+          );
+        expect(m, `${path}: ${args.slice(0, 120)}`).not.toBeNull();
+        expect(m!.slice(1, 5), path).toEqual([name, change, actor, change]);
+        const body = m![5]!;
+        // B's action is the actor's own join or leave, as the change says, and nothing else.
+        expect(body.match(/\b(?:joinFreeRun|leaveFreeRun)\(\w+\)/g), `${path}: ${name}`).toEqual([
+          `${change === "join" ? "joinFreeRun" : "leaveFreeRun"}(${actor})`,
+        ]);
+        // Each wait named comes right before it, on the page its observer names.
+        const named = [...body.matchAll(/step\.waitingOn\("(\w+)"\);/g)];
+        expect(named.length, `${path}: ${name}`).toBeGreaterThan(0);
+        named.forEach((w, j) => {
+          const end = named[j + 1]?.index ?? body.length;
+          const wait = body.slice(w.index! + w[0].length, end);
+          expect(wait, `${path}: ${name} ${w[1]}`).toMatch(/^\s*await /);
+          expect(pagesIn(wait), `${path}: ${name} waits on ${w[1]}: ${wait}`).toEqual([
+            wiring.pages[w[1]!],
+          ]);
+        });
+      });
+    }
   });
 });

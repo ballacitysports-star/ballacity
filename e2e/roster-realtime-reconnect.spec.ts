@@ -214,9 +214,10 @@ test("roster stays consistent across INSERT, DELETE, and reconnect", async ({ br
           "Device A should still show baseline while offline",
         ).toBe(baseline!);
 
-        // Bring A back online → channel reconnects → SUBSCRIBED reload runs. No UPDATE frame is
-        // expected from here (the change happened while A was offline): the "resync" phase judges
-        // a failure by A's channel rejoining, from this point on.
+        // Bring A back online → channel reconnects → SUBSCRIBED reload runs. Chromium's setOffline
+        // may instead keep the socket open and hold its frames, delivering them (B's change
+        // included) the moment A is back online, with no rejoin. The "resync" phase judges a
+        // failure from this point on by both: a held UPDATE frame first, then A's channel rejoining.
         step.phase("resync");
         await deviceA.setOffline(false);
         step.waitingOn("aDetail");
