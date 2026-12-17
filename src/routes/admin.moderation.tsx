@@ -256,8 +256,11 @@ function ReportCard({ report, onDone }: { report: ModerationReport; onDone: () =
       toast.success("Report updated");
       onDone();
     },
-    onError: (e: unknown) =>
-      toast.error(moderationErrorMessage(e, "Couldn't update the report. Please try again.")),
+    onError: (e: unknown) => {
+      toast.error(moderationErrorMessage(e, "Couldn't update the report. Please try again."));
+      // Reload after a refusal too, as an action does, so the card shows the report as it is now (gone, say).
+      onDone();
+    },
   });
 
   const actionMutation = useMutation({

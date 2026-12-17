@@ -3,8 +3,10 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 /**
  * The legal publishing writes' error handling and audit (findings F5, F6). Publish and unpublish stop on a failed read
  * of the version before the rpc, so their audit entries always name the version they changed; a version that is gone
- * is refused. A draft delete that removed no row (another admin published or deleted it first, which the row policy
- * skips without an error) is refused and audits nothing. A server function is its handler here.
+ * is refused, and so are a publish of a version that is already published and an unpublish of one that is no longer
+ * live (the rpc would change nothing). A draft delete that removed no row (another admin published or deleted it
+ * first, which the row policy skips without an error) is refused and audits nothing. A failed rpc or delete rejects and
+ * audits nothing. A server function is its handler here.
  */
 
 vi.mock("@tanstack/react-start", () => ({
@@ -39,6 +41,7 @@ vi.mock("@/lib/audit-log.server", () => ({
 
 import {
   LEGAL_DRAFT_GONE,
+  LEGAL_NOT_LIVE,
   LEGAL_VERSION_GONE,
   adminDeleteLegalDraft,
   adminPublishLegalDocument,
@@ -57,17 +60,21 @@ const state = {
   /** The legal_documents rows the admin can read. */
   rows: [] as Record<string, unknown>[],
   readError: null as Result["error"],
+  /** What the legal rpcs answer: they succeed unless this is set. */
+  rpcError: null as Result["error"],
+  /** What the delete answers: it removes the matching rows unless this is set. */
+  deleteError: null as Result["error"],
   /** Every rpc other than has_role, and every delete, in order. */
   calls: [] as string[],
 };
 
-/** The admin's own client: has_role says admin; the legal rpcs succeed. */
+/** The admin's own client: has_role says admin; the legal rpcs succeed unless state.rpcError is set. */
 function client() {
   return {
     rpc: vi.fn(async (name: string) => {
       if (name === "has_role") return { data: true, error: null };
       state.calls.push(name);
-      return { data: null, error: null };
+      return { data: null, error: state.rpcError };
     }),
     from: (_table: string) => {
       const filters: Record<string, unknown> = {};
@@ -105,6 +112,7 @@ function client() {
           return d;
         };
         d.select = async (): Promise<Result> => {
+          if (state.deleteError) return { data: null, error: state.deleteError };
           // As the row policy does, a delete removes only the rows its filters match, without an error.
           const removed = matching();
           state.rows = state.rows.filter((r) => !removed.includes(r));
@@ -125,13 +133,18 @@ const doc = (over: Record<string, unknown> = {}) => ({
   version: "2026-12-01",
   effective_date: "2026-12-01",
   requires_reacceptance: true,
+  published: false,
   published_at: null,
   ...over,
 });
+const LIVE = { published: true, published_at: "2026-12-01T00:00:00Z" };
+const RPC_REFUSED = { message: "Cannot publish an empty document" };
 
 beforeEach(() => {
   state.rows = [doc()];
   state.readError = null;
+  state.rpcError = null;
+  state.deleteError = null;
   state.calls = [];
   log.entries = [];
 });
@@ -175,11 +188,25 @@ describe("adminPublishLegalDocument", () => {
     expect(state.calls).toEqual([]);
     expect(log.entries).toEqual([]);
   });
+
+  it("refuses a version another admin already published, before the rpc, with no second legal.publish entry", async () => {
+    state.rows = [doc(LIVE)];
+    await expect(call(adminPublishLegalDocument, { id: DOC })).rejects.toThrow(LEGAL_DRAFT_GONE);
+    expect(state.calls).toEqual([]);
+    expect(log.entries).toEqual([]);
+  });
+
+  it("rejects when the rpc fails, and audits nothing", async () => {
+    state.rpcError = RPC_REFUSED;
+    await expect(call(adminPublishLegalDocument, { id: DOC })).rejects.toThrow();
+    expect(state.calls).toEqual(["publish_legal_document"]);
+    expect(log.entries).toEqual([]);
+  });
 });
 
 describe("adminUnpublishLegalDocument", () => {
   beforeEach(() => {
-    state.rows = [doc({ published_at: "2026-12-01T00:00:00Z" })];
+    state.rows = [doc(LIVE)];
   });
 
   it("unpublishes, then audits the version it unpublished, as before", async () => {
@@ -212,6 +239,21 @@ describe("adminUnpublishLegalDocument", () => {
       LEGAL_VERSION_GONE,
     );
     expect(state.calls).toEqual([]);
+    expect(log.entries).toEqual([]);
+  });
+
+  it("refuses a version that is no longer live (unpublished or replaced first), before the rpc, and audits nothing", async () => {
+    state.rows = [doc({ ...LIVE, published: false, archived_at: "2026-12-02T00:00:00Z" })];
+    await expect(call(adminUnpublishLegalDocument, { id: DOC })).rejects.toThrow(LEGAL_NOT_LIVE);
+    expect(LEGAL_NOT_LIVE).toBe("This version is no longer live.");
+    expect(state.calls).toEqual([]);
+    expect(log.entries).toEqual([]);
+  });
+
+  it("rejects when the rpc fails, and audits nothing", async () => {
+    state.rpcError = TIMEOUT;
+    await expect(call(adminUnpublishLegalDocument, { id: DOC })).rejects.toThrow();
+    expect(state.calls).toEqual(["unpublish_legal_document"]);
     expect(log.entries).toEqual([]);
   });
 });
@@ -252,6 +294,16 @@ describe("adminDeleteLegalDraft", () => {
     state.rows = [];
     await expect(call(adminDeleteLegalDraft, { id: DOC })).rejects.toThrow(LEGAL_DRAFT_GONE);
     expect(state.calls).toEqual([]);
+    expect(log.entries).toEqual([]);
+  });
+
+  it("rejects when the delete fails, never as a draft already gone, and audits nothing", async () => {
+    state.deleteError = TIMEOUT;
+    const thrown = await call(adminDeleteLegalDraft, { id: DOC }).catch((e: unknown) => e);
+    expect(thrown).toBeInstanceOf(Error);
+    expect((thrown as Error).message).not.toBe(LEGAL_DRAFT_GONE);
+    expect(state.calls).toEqual(["delete"]);
+    expect(state.rows).toHaveLength(1);
     expect(log.entries).toEqual([]);
   });
 });

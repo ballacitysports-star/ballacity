@@ -5,8 +5,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
  * Resolve, Dismiss) stops on a failed read of the report rather than write its notes over with NULL, and refuses a
  * write that matched no report; only a confirmed write is audited. Warn keeps the warning it wrote when the member's
  * notice could not be written, but says so: the audit entry records notified false, the failure is reported, and the
- * moderator is told "Warning recorded, but the member couldn't be notified." instead of "Warning issued". These run the
- * queue's server functions against the in-memory database in moderation-restore-test-db.ts.
+ * moderator is told "Warning recorded, but the member couldn't be notified." instead of "Warning issued" (after "Warning
+ * issued (it was already restricted)." when Warn found the account restricted). These run the queue's server functions
+ * against the in-memory database in moderation-restore-test-db.ts.
  */
 
 const reported = vi.hoisted(() => ({ calls: [] as Array<[unknown, unknown]> }));
@@ -101,7 +102,8 @@ describe("setReportStatus: a failed step is never 'Report updated' (finding F1)"
 
   it("fails visibly when the write fails, and audits nothing", async () => {
     h.failWrite = (table) => table === "user_reports";
-    await expect(status("dismissed")).rejects.toThrow();
+    // The write's own failure, never "Report not found": the report is still there.
+    await expect(status("dismissed")).rejects.toThrow(/^write failed$/);
     expect(reportNow()).toMatchObject({ status: "resolved", resolution_notes: NOTES });
     expect(audits()).toEqual([]);
   });
@@ -163,6 +165,26 @@ describe("Warn when the member's notice could not be written (finding F3)", () =
     expect(reported.calls).toEqual([
       [{ message: "insert failed" }, "/_serverFn/applyModerationAction"],
     ]);
+  });
+
+  it("keeps 'it was already restricted' and adds that the member wasn't notified, in the existing sentences", async () => {
+    h.db.profiles = [author({ moderation_state: "suspended" })];
+    h.failInsert = (table) => table === "notifications";
+    await expect(warn()).resolves.toEqual({
+      ok: true,
+      summary: `${ACTION_SUMMARY.warn}${ALREADY_RESTRICTED_NOTE}. ${WARN_NOT_NOTIFIED}`,
+      notified: false,
+    });
+    // The suspension stays, and the notes keep Warn's own summary with the note, which Restore reads.
+    expect(profileNow()?.moderation_state).toBe("suspended");
+    expect(reportNow()).toMatchObject({
+      status: "resolved",
+      resolution_notes: `${ACTION_SUMMARY.warn}${ALREADY_RESTRICTED_NOTE} — abuse`,
+    });
+    const entries = audits().filter((a) => a.action === "user.warn");
+    expect(entries).toHaveLength(1);
+    expect(entries[0].after).toMatchObject({ notified: false });
+    expect(reported.calls).toHaveLength(1);
   });
 
   it("says both, with one period between, when the notice failed and rewriting the notes failed too", async () => {

@@ -8,7 +8,8 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
  * The moderation queue (/admin/moderation): an action that fails still reloads the queue, since it may have changed
  * something before it failed (Remove content hid the post, but its report could not be marked resolved:
  * ACTION_NOT_RESOLVED). The card then shows the post, the account and "Restore keeps in place" as they are now, not as
- * they were before the action. The error is shown in our own words.
+ * they were before the action. The error is shown in our own words. A refused status change (Investigating, Escalate,
+ * Resolve, Dismiss) reloads the queue too.
  */
 
 const REPORT_ID = "11111111-1111-4111-8111-111111111111";
@@ -40,6 +41,7 @@ const report = {
 
 const listReports = vi.fn(async (_: unknown) => ({ reports: [report] }));
 const applyAction = vi.fn(async (_: unknown): Promise<unknown> => ({ ok: true, summary: "x" }));
+const setStatus = vi.fn(async (_: unknown): Promise<unknown> => ({ ok: true }));
 
 vi.mock("@tanstack/react-router", () => ({
   createFileRoute: () => (options: unknown) => ({ options }),
@@ -51,7 +53,7 @@ vi.mock("@/lib/moderation.functions", () => ({
   REPORT_SUBJECT_FILTERS: ["user", "game", "message", "reel", "post"],
   moderationCheck: async () => ({ isModerator: true, userId: "mod-1" }),
   listReports: (a: unknown) => listReports(a),
-  setReportStatus: async () => ({ ok: true }),
+  setReportStatus: (a: unknown) => setStatus(a),
   applyModerationAction: (a: unknown) => applyAction(a),
   listModerationAudit: async () => ({ entries: [] }),
 }));
@@ -114,6 +116,28 @@ describe("the moderation queue after an action", () => {
     fireEvent.click(screen.getByRole("button", { name: "Warn" }));
     await waitFor(() => expect(toast.warning).toHaveBeenCalledWith(said));
     expect(toast.success).not.toHaveBeenCalled();
+    await waitFor(() => expect(listReports).toHaveBeenCalledTimes(2));
+  });
+});
+
+describe("the moderation queue after a status change", () => {
+  it("reloads the queue when the change is refused, and shows our own sentence", async () => {
+    setStatus.mockRejectedValueOnce(new Error("Report not found"));
+    await openQueue();
+    expect(listReports).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith("Report not found"));
+    await waitFor(() => expect(listReports).toHaveBeenCalledTimes(2));
+    expect(toast.success).not.toHaveBeenCalled();
+  });
+
+  it("reloads the queue after a change that worked, as before", async () => {
+    await openQueue();
+    fireEvent.click(screen.getByRole("button", { name: "Escalate" }));
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith("Report updated"));
+    expect(setStatus).toHaveBeenCalledWith({
+      data: { reportId: REPORT_ID, status: "escalated", notes: "" },
+    });
     await waitFor(() => expect(listReports).toHaveBeenCalledTimes(2));
   });
 });

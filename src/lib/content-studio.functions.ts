@@ -14,7 +14,6 @@ import { z } from "zod";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import type { PublishPayload } from "@/lib/content-studio.server";
 import { getAdmin, writeAudit } from "@/lib/superadmin.server";
-import { errorInsteadOf } from "@/lib/error-report";
 import {
   CONTENT_STUDIO_SETTINGS_KEY,
   DRAFT_KINDS,
@@ -601,6 +600,16 @@ const PUBLISH_ERRORS: Record<string, string> = {
   NOT_SUPERADMIN: "Only a superadmin can publish.",
 };
 
+/** Files a failure a handler answers with words instead of throwing (the error middleware never sees it). */
+async function reportCaught(failure: unknown, fn: string): Promise<void> {
+  try {
+    const { reportServerFnError } = await import("@/lib/server-fn-report.server");
+    await reportServerFnError(failure, `/_serverFn/${fn}`);
+  } catch {
+    // Reporting never changes the answer.
+  }
+}
+
 export type PublishResult =
   | { status: "published"; postId: string }
   | { status: "failed"; code: PublishErrorCode; message: string }
@@ -688,11 +697,18 @@ export const publishStudioDraft = createServerFn({ method: "POST" })
             .maybeSingle()
         : { data: null, error: null };
     // A failed read says nothing about the token, so it is never recorded as TOKEN_EXPIRED. Nothing was posted: the
-    // attempt is closed as failed (a pending one would keep the draft publishing, with no way to retry it).
+    // attempt is closed as failed (a pending one would keep the draft publishing, with no way to retry it). The answer is
+    // a failed one, like the others, so the studio starts the next publish as a new attempt instead of replaying this
+    // one; the reporter keeps the read's failure.
     const readErr = connErr ?? tokErr;
     if (readErr) {
-      await finish(false, null, "READ_FAILED", "Couldn't load the Page connection.");
-      throw errorInsteadOf(readErr, "Couldn't publish the draft. Please try again.");
+      await finish(false, null, "READ_FAILED", PUBLISH_ERROR_MESSAGES.READ_FAILED);
+      await reportCaught(readErr, "publishStudioDraft");
+      return {
+        status: "failed",
+        code: "READ_FAILED",
+        message: PUBLISH_ERROR_MESSAGES.READ_FAILED,
+      };
     }
     if (!conn || conn.status !== "active" || !tok) {
       await finish(false, null, "TOKEN_EXPIRED", "No active token for the destination Page");

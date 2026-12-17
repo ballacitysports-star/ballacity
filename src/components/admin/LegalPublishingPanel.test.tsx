@@ -26,6 +26,7 @@ vi.mock("@/lib/legal-documents.functions", () => ({
   adminUnpublishLegalDocument: (a: unknown) => unpublishDoc(a),
   LEGAL_VERSION_GONE: "This version no longer exists.",
   LEGAL_DRAFT_GONE: "This draft was already published or deleted.",
+  LEGAL_NOT_LIVE: "This version is no longer live.",
 }));
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 
@@ -255,6 +256,20 @@ describe("LegalPublishingPanel reads the list again after a refusal", () => {
     expect(await screen.findByText(FALLBACK)).toBeTruthy();
     expect(screen.queryByText("Current version")).toBeNull();
     expect(screen.queryByRole("button", { name: "Unpublish" })).toBeNull();
+    expect(toast.success).not.toHaveBeenCalled();
+  });
+
+  it("says a version another admin unpublished first is no longer live, then shows what is live now", async () => {
+    listDocs.mockResolvedValueOnce([liveGuidelines()]).mockResolvedValueOnce([]);
+    unpublishDoc.mockRejectedValueOnce(new Error("This version is no longer live."));
+    renderPanel();
+    fireEvent.click(await screen.findByRole("button", { name: "Community Guidelines" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Unpublish" }));
+    await vi.waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith("This version is no longer live."),
+    );
+    await vi.waitFor(() => expect(listDocs).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText(FALLBACK)).toBeTruthy();
     expect(toast.success).not.toHaveBeenCalled();
   });
 });

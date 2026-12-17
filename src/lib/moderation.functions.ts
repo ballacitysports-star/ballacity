@@ -1648,8 +1648,14 @@ export const applyModerationAction = createServerFn({ method: "POST" })
 
     await auditEntry(wrote, recheckFailed ? { recheckFailed: true } : undefined);
 
-    // The notes keep Warn's own summary (Restore reads them); the moderator is told the notice went unsent.
-    const told = wrote.notified === false ? WARN_NOT_NOTIFIED : summary;
+    // The notes keep Warn's own summary (Restore reads them); the moderator is told the notice went unsent, after Warn's
+    // summary when that says the account was already restricted, so neither is lost.
+    const told =
+      wrote.notified !== false
+        ? summary
+        : summary.endsWith(ALREADY_RESTRICTED_NOTE)
+          ? `${summary}. ${WARN_NOT_NOTIFIED}`
+          : WARN_NOT_NOTIFIED;
     return {
       ok: true,
       summary: notesFailed ? `${told.replace(/\.?$/, ".")} ${ACTION_NOTES_NOT_UPDATED}` : told,

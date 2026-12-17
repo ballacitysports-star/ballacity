@@ -53,6 +53,8 @@ export async function loadPublishedLegalDocuments(): Promise<{
 /** Staff refusals for a version that is gone, or a draft another admin published or deleted first. */
 export const LEGAL_VERSION_GONE = "This version no longer exists.";
 export const LEGAL_DRAFT_GONE = "This draft was already published or deleted.";
+/** Staff refusal for an unpublish of a version another admin unpublished or replaced first. */
+export const LEGAL_NOT_LIVE = "This version is no longer live.";
 
 export type AdminLegalDocument = PublishedLegalDocument & {
   created_by: string | null;
@@ -227,19 +229,23 @@ export const adminPublishLegalDocument = createServerFn({ method: "POST" })
     await assertAdmin(context.supabase as never, context.userId);
     const { data: doc, error: readErr } = await context.supabase
       .from("legal_documents")
-      .select("document_type, version, effective_date, requires_reacceptance")
+      .select("document_type, version, effective_date, requires_reacceptance, published")
       .eq("id", data.id)
       .maybeSingle();
     // Stop before the rpc: the audit entry needs the version it published.
     if (readErr) throw errorInsteadOf(readErr, "Couldn't publish this legal document.");
     if (!doc) throw new Error(LEGAL_VERSION_GONE);
+    // Another admin published it first: the rpc would change nothing, so there is no second legal.publish entry. The rpc
+    // does not say whether it changed a row, so only a database change could close the window between this read and it.
+    if (doc.published === true) throw new Error(LEGAL_DRAFT_GONE);
+    const { published: _published, ...version } = doc;
     const { error } = await context.supabase.rpc("publish_legal_document", { _id: data.id });
     if (error) throw new Error(error.message);
     await auditLegal(context.userId, {
       action: "legal.publish",
       targetId: data.id,
-      after: doc,
-      metadata: { materialChange: doc?.requires_reacceptance === true },
+      after: version,
+      metadata: { materialChange: version.requires_reacceptance === true },
     });
     return { ok: true };
   });
@@ -253,12 +259,16 @@ export const adminUnpublishLegalDocument = createServerFn({ method: "POST" })
     await assertAdmin(context.supabase as never, context.userId);
     const { data: doc, error: readErr } = await context.supabase
       .from("legal_documents")
-      .select("document_type, version, effective_date")
+      .select("document_type, version, effective_date, published")
       .eq("id", data.id)
       .maybeSingle();
     // Stop before the rpc: the audit entry needs the version it unpublished.
     if (readErr) throw errorInsteadOf(readErr, "Couldn't unpublish this legal document.");
     if (!doc) throw new Error(LEGAL_VERSION_GONE);
+    // Another admin unpublished or replaced it first: the rpc would change nothing, so nothing is audited. The rpc does
+    // not say whether it changed a row, so only a database change could close the window between this read and it.
+    if (doc.published !== true) throw new Error(LEGAL_NOT_LIVE);
+    const { published: _published, ...version } = doc;
     const { error } = await context.supabase.rpc("unpublish_legal_document", {
       _id: data.id,
       _reason: data.reason ?? undefined,
@@ -268,7 +278,7 @@ export const adminUnpublishLegalDocument = createServerFn({ method: "POST" })
       action: "legal.unpublish",
       targetId: data.id,
       reason: data.reason ?? null,
-      before: doc,
+      before: version,
     });
     return { ok: true };
   });
