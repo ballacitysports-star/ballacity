@@ -42,7 +42,9 @@ vi.mock("@tanstack/react-start", () => ({
 }));
 vi.mock("@/integrations/supabase/auth-middleware", () => ({ requireSupabaseAuth: {} }));
 vi.mock("@/lib/reels-pipeline.server", () => ({ MAX_ATTEMPTS: 3, STUCK_AFTER_MS: 600_000 }));
-vi.mock("@/lib/image-moderation.server", () => ({
+vi.mock("@/lib/image-moderation.server", async (importOriginal) => ({
+  // G3b: the listing names a picture's uploader from its moderation row when Storage records no owner (the real one).
+  uploaderIds: (await importOriginal<typeof import("@/lib/image-moderation.server")>()).uploaderIds,
   imageObjectUrl: async (_admin: unknown, bucket: string, path: string) =>
     `https://images.test/${bucket}/${path}`,
   clearImageReferences: async () => 0,

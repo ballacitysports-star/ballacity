@@ -78,7 +78,38 @@ bucket is unused. The exposure window closes only when all three later steps are
    `image-staging` rows; account deletion removing the user's staging folder; and an E2E spec that uploads a GPS-tagged
    picture through staging and checks the published bytes. `finalizeImageUpload` stays for cached copies of the old app
    while the switch is open. Deploy order: this migration on staging, the app's CI green against staging, this
-   migration on production, then merge and publish the app.
+   migration on production, then merge and publish the app. Built as `promoteImageUpload`
+   (`src/lib/image-promotion.server.ts`, unit tests beside it) and `e2e/g3b-image-staging.spec.ts`. Every upload
+   screen goes through `uploadDataUrlToBucket` or `uploadImageFileToBucket`, so none writes to a destination bucket.
+   Each staged file is claimed before the server reads it: `promoteStagedImage` inserts an `image_moderation` row for
+   it (status `pending`, reason `Processing upload`), and the table's (bucket, path) key lets exactly one call win.
+   While that row exists, any other call on the file is refused without reading it, whatever the row says: being
+   processed, held, flagged, approved or refused. Once a file is published its staged copy and row are deleted, so a
+   later call finds nothing to read. So two racing calls cannot both publish one file, or publish what the other
+   flagged. Just before publishing, the call moves its claim to `Publishing upload` with a conditional update. A
+   reviewer never writes over a live claim: the Images tool says the upload is still being processed, and its own write on a
+   staging row is a compare-and-swap on what it read (status, reason and last update), recorded before it deletes
+   the file. If the staged file is gone by the time the row is read, the upload was already processed and the tool
+   says so instead of recording a decision. So exactly one side decides each file.
+   A flagged file keeps its row as `quarantined`. A refused or published file has its staged copy deleted and then its
+   row deleted too, so uploads do not grow the blocklist every member's app loads (`blocked_image_paths`). Only when
+   the staged copy cannot be deleted does the row stay, as `removed`, so the copy is never processed again. A call
+   that fails before any of that releases its claim. A claim left by a crash (or by a flagged file whose quarantine
+   record failed) stays `pending` and is listed for review; once it has been untouched for 15 minutes
+   (`STALE_CLAIM_MS`) a reviewer can decide it. A promotion works within a budget of 5 minutes
+   (`PROMOTION_BUDGET_MS`, a third of the stale cutoff, leaving ten minutes for the server's and the database's clocks
+   to differ): the scan is cut off at the budget, nothing is published past it, a copy whose upload outlasts it is
+   taken back down (if that fails too, the copy stays public with no record and the claim is kept, as below), and the staged original is deleted only within it and only while the row is still the call's own
+   open claim. A flag records `quarantined` only over the call's own claim, so a reviewer's decision taken meanwhile
+   stands (a child-safety hit is still escalated). If a published copy's moderation record fails and the copy cannot
+   be taken down either, the claim is kept so a retry cannot publish the file twice; the copy is listed as pending,
+   with no recorded uploader (its path is only in the server log), so "Also suspend the uploader" finds nobody for it.
+   The Images tool shows the staging refusals as they are (still being processed, changed, already processed).
+   A published picture has no Storage owner (a service-key write; the trust rule requires it), so the superadmin
+   Images tool takes the uploader from the picture's `image_moderation` row, and a review never writes null over it.
+   `finalizeImageUpload` (kept for old clients) no longer re-scans a picture that already has a quarantined, removed
+   or reviewed row, and its passing write only replaces a row that is still unreviewed and pending (or inserts a new
+   one), so a fresh "safe" verdict cannot undo a quarantine that lands while it runs.
 2. **Closing the switch (a release cutover, its own approval).** After the staging client has been published and has had
    time to replace cached copies. Then every direct upload is refused, and the G3b window and F06 are closed.
 3. **Removing the legacy write policies** (`Users write own avatar`, the entity-image policies, the game cover policies,

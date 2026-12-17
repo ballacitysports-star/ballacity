@@ -525,6 +525,12 @@ export const FEATURE_ERROR_MESSAGES = {
   // the host's invitation meanwhile (WP 5.5).
   declineAlreadyApproved:
     "This player already has a place in this game, so there's nothing to decline. To take it back, use Remove on the roster.",
+  // superadminReviewImage on a held upload in image-staging (G3b): the upload is being processed, the row changed
+  // between reading and writing, or the upload was already processed and is no longer there.
+  imageReviewBusy: "This upload is still being processed. Try again in a moment.",
+  imageReviewChanged: "This upload changed while you were looking at it. Reload and try again.",
+  imageReviewGone:
+    "This upload has already been processed and is no longer in staging. Reload to see where it is now.",
 } as const;
 
 /**
