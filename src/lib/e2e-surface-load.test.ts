@@ -800,4 +800,41 @@ describe("the specs that use it", () => {
       expect(source, spec).toMatch(/test\.setTimeout\(/);
     }
   });
+
+  it("the helpers' catches throw the original error, never one of their own", () => {
+    /** A top-level function of `source`, from its signature to its closing brace. */
+    const fn = (source: string, signature: string) => {
+      const start = source.indexOf(signature);
+      expect(start, signature).toBeGreaterThanOrEqual(0);
+      return source.slice(start, source.indexOf("\n}\n", start));
+    };
+    /** Each `catch (e) { … }` in `text`, up to the brace that closes it. */
+    const catches = (text: string) =>
+      [...text.matchAll(/catch \(e\) \{/g)].map(({ index }) => {
+        let depth = 0;
+        for (let i = index + "catch (e) ".length; i < text.length; i++) {
+          if (text[i] === "{") depth += 1;
+          else if (text[i] === "}" && (depth -= 1) === 0) return text.slice(index, i + 1);
+        }
+        return text.slice(index);
+      });
+    const throws = (text: string) => text.match(/\bthrow\b[^;]*;/g);
+    const join = readFileSync("e2e/helpers/realtime-join.ts", "utf8");
+    const load = readFileSync("e2e/helpers/surface-load.ts", "utf8");
+    // expectCtaVisible adds what the game page showed to Playwright's error, then throws it.
+    const cta = catches(fn(join, "export async function expectCtaVisible("));
+    expect(cta).toHaveLength(1);
+    expect(cta[0]).toContain("e.message +=");
+    // openSurface: the navigation's catch (a timeout is a miss) and the one that logs the failure.
+    const open = catches(fn(load, "export async function openSurface("));
+    expect(open).toHaveLength(2);
+    expect(open[0]).toContain('return "timed-out";');
+    expect(open[1]).toContain("failed: true,");
+    for (const block of [...cta, ...open]) {
+      expect(block.slice(0, -1).trimEnd().split("\n").pop()!.trim(), block).toBe("throw e;");
+      expect(throws(block), block).toEqual(["throw e;"]);
+    }
+    // boundedReady: a ready check's error that does not mean "not ready yet" is thrown as it is.
+    expect(throws(fn(load, "async function boundedReady("))).toEqual(["throw out.error;"]);
+  });
 });

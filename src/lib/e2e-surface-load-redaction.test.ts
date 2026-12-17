@@ -146,12 +146,59 @@ describe("requestLabel", () => {
     expect(label("https://otherproject12345.supabase.co/rest/v1/x")).toBe("rest x");
   });
 
-  it("names a third party by its bare host", () => {
+  it("names a third party by its host's last two labels", () => {
     expect(label("https://cdn.onesignal.com/sdks/web/v16/OneSignalSDK.page.js?v=1", "script")).toBe(
-      "cdn.onesignal.com",
+      "onesignal.com",
     );
-    expect(label("https://user:pass@api.example.com/x?apikey=1")).toBe("api.example.com");
-    expect(label(`https://${REF}.example.com/x`)).toBe(REDACTED);
+    expect(label("https://user:pass@api.example.com/x?apikey=1")).toBe("example.com");
+    expect(label("https://fonts.gstatic.com/s/sora/v12/x.woff2", "font")).toBe("gstatic.com");
+    expect(label("https://fonts.googleapis.com/css2?family=Sora", "stylesheet")).toBe(
+      "googleapis.com",
+    );
+    expect(label("https://maps.googleapis.com/maps/api/js?key=k", "script")).toBe("googleapis.com");
+    expect(label("https://js.stripe.com/v3", "script")).toBe("stripe.com");
+    expect(label("https://example.com./x")).toBe("example.com");
+    expect(label("http://localhost:3000/x")).toBe("localhost");
+    // A subdomain is never printed, so neither is a token as one.
+    expect(label(`https://${REF}.example.com/x`)).toBe("example.com");
+    expect(label(`https://${UUID}.cdn.example.net/x`)).toBe("example.net");
+  });
+
+  it("puts (…) in place of a third-party host whose last two labels are not safe", () => {
+    // A host name is lowercased, so a label of 16 or more characters is not printed, even one
+    // that reads like a name (cloudflareinsights has 18).
+    expect(label("https://static.cloudflareinsights.com/beacon.min.js", "script")).toBe(REDACTED);
+    expect(label(`https://cdn.${REF.slice(0, 16)}.net/x`)).toBe(REDACTED);
+    expect(label(`https://cdn.${REF.slice(0, 15)}.net/x`)).toBe(`${REF.slice(0, 15)}.net`);
+    expect(label(`https://${REF}.com/x`)).toBe(REDACTED);
+    expect(label("https://cdn.example.abcdefghijklmnop/x")).toBe(REDACTED);
+    // Each of the two must pass safeSegment.
+    expect(label("https://cdn.apikey.dev/x")).toBe(REDACTED);
+    // An IP address, or a host name with a character no label has.
+    expect(label("http://10.1.2.3:9000/x")).toBe(REDACTED);
+    expect(label("http://[::1]:9000/x")).toBe(REDACTED);
+    expect(label("https://a_b.example.com/x")).toBe(REDACTED);
+  });
+
+  it("never prints a random token in a third-party host, as a subdomain or as either label", () => {
+    const bytes = seededBytes(20261218);
+    const tokens = () => [
+      bytes(12).toString("base64url"),
+      bytes(18).toString("base64url"),
+      bytes(24).toString("base64url"),
+      bytes(32).toString("base64url"),
+      bytes(8).toString("hex"),
+      bytes(16).toString("hex"),
+    ];
+    for (let i = 0; i < 500; i++) {
+      for (const raw of tokens()) {
+        // `-` in place of `_`, which the label check would refuse anyway.
+        const token = raw.replace(/_/g, "-").toLowerCase();
+        expect(label(`https://${token}.cdn.example.net/a`), token).toBe("example.net");
+        expect(label(`https://cdn.${token}.net/a`), token).toBe(REDACTED);
+        expect(label(`https://${token}.com/a`), token).toBe(REDACTED);
+      }
+    }
   });
 
   it("names the dev server's own socket without its token", () => {
@@ -434,9 +481,43 @@ describe("backend hosts", () => {
     vi.stubEnv("SUPABASE_URL", "https://API.Backend-Host.example:8443");
     expect(cleanText("down: api.backend-host.example:8443/rest")).toBe(`down: ${REDACTED}`);
     expect(safeSegment("api.backend-host.example")).toBe(REDACTED);
+    // A request to its host on another port, with no port, in upper case or over ws on another
+    // port is still a backend request, whose label never names the host.
+    const custom = { app: APP, backend: "https://API.Backend-Host.example:8443" };
+    const elsewhere: [string, string][] = [
+      ["https://api.backend-host.example:9000/x", "fetch"],
+      ["https://api.backend-host.example/x", "fetch"],
+      ["https://API.BACKEND-HOST.EXAMPLE:9000/x", "fetch"],
+      ["wss://api.backend-host.example:9443/socket", "websocket"],
+    ];
+    for (const [url, type] of elsewhere) {
+      expect(describeRequest(url, type, custom), url).toEqual({
+        label: `backend ${REDACTED}`,
+        where: "backend",
+        module: false,
+      });
+    }
+    expect(requestLabel("https://api.backend-host.example/rest/v1/games", "fetch", custom)).toBe(
+      "rest games",
+    );
+    // A third-party host that holds the backend's host, or whose last two labels are a domain
+    // above it, is not printed.
+    expect(requestLabel("https://api.backend-host.example.evil.net/x", "fetch", custom)).toBe(
+      REDACTED,
+    );
+    expect(requestLabel("https://cdn.backend-host.example/x", "fetch", custom)).toBe(REDACTED);
+    expect(requestLabel("https://cdn.other-host.example/x", "fetch", custom)).toBe(
+      "other-host.example",
+    );
     vi.stubEnv("VITE_SUPABASE_URL", "http://127.0.0.1:54321");
     expect(cleanText("could not reach 127.0.0.1:54321")).toBe(`could not reach ${REDACTED}`);
     expect(safeSegment("127.0.0.1")).toBe(REDACTED);
+    const local = { app: APP, backend: "http://127.0.0.1:54321" };
+    expect(requestLabel("http://127.0.0.1:54322/rest/v1/games", "fetch", local)).toBe("rest games");
+    expect(requestLabel("ws://127.0.0.1:54323/socket", "websocket", local)).toBe(
+      `backend ${REDACTED}`,
+    );
+    expect(requestLabel("http://127.0.0.1/x", "fetch", local)).toBe(`backend ${REDACTED}`);
   });
 
   it("with no backend configured, a plain text is kept", () => {
@@ -504,6 +585,19 @@ describe("feedFilterFacts", () => {
     expect(text).toBe(
       "showing no loader; headings []; facts: mine filter other, sports Soccer+2 other, saved games 2",
     );
+    // A count of other entries prints only as feedFilterFacts writes it, with up to six digits.
+    const counted = formatSurfaceState({
+      facts: {
+        "mine filter": `${title} other`,
+        "money filter": "1234567 other",
+        sports: ["Soccer", `${title} other`, "123456 other"],
+      },
+    });
+    expect(counted).toBe(
+      "showing no loader; headings []; facts: mine filter other, money filter other, " +
+        "sports Soccer+123456 other+1 other",
+    );
+    expect(counted).not.toMatch(/Jordan|Friday|1234567/);
   });
 
   it("its lists are the app's own", () => {
@@ -555,6 +649,20 @@ describe("formatGamePage", () => {
         'dialogs ["Join this game?","Before you join","+1 other"]',
     );
     expect(text).not.toMatch(/Jordan|Friday|12\.00/);
+  });
+
+  it("keeps a count of up to six digits and prints a longer one as N", () => {
+    const text = formatGamePage({
+      statuses: ["1234567 spots left", "123456 spots"],
+      headings: ["Roster (1234567/10)", "Roster (123456/10)"],
+      ctas: [{ label: "Join Game · 1234567 spots left", hidden: false }],
+    });
+    expect(text).toBe(
+      'showing no loader; status ["N spots left","123456 spots"]; ' +
+        'headings ["Roster (N/10)","Roster (123456/10)"]; CTA ["Join Game · N spots left"]; ' +
+        "dialogs []",
+    );
+    expect(text).not.toContain("1234567");
   });
 
   it("drops fields it does not know, such as the page's text", () => {
