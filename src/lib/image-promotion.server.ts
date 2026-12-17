@@ -102,8 +102,9 @@ export { PROCESSING_REFUSAL };
  * then its row deleted too: the file no longer exists, so no later call can read it, and a permanent row per upload
  * would only grow the blocklist every member's app loads (blocked_image_paths returns every removed row). Only when the
  * staged copy could not be deleted does the row stay, as `removed`, so the copy is never processed again. A call that
- * fails before any of that deletes its own claim, so the member can retry; a claim left by a crash stays `pending` and
- * is listed for review with the staged original, and a reviewer can decide it once it is STALE_CLAIM_MS old.
+ * fails before any of that deletes its own claim, so the member can retry, except after a failed destination upload
+ * (which may still commit), which keeps it. A claim kept that way or left by a crash stays `pending` and is listed for
+ * review with the staged original, and a reviewer can decide it once it is STALE_CLAIM_MS old.
  */
 export { PROMOTION_CLAIM_REASON, PROMOTION_PUBLISHING_REASON };
 

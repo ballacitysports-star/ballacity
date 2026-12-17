@@ -93,26 +93,43 @@ bucket is unused. The exposure window closes only when all three later steps are
    staging row is a compare-and-swap on what it read (status, reason and last update), recorded before it deletes
    the file. If the staged file is gone by the time the row is read, the upload was already processed and the tool
    says so instead of recording a decision; a decision inserted for a file that has no row is checked again after the
-   insert, and taken back if the file has gone meanwhile. So exactly one side decides each file. If deleting a staged
-   file fails after the decision was recorded, the tool says so and Remove can be pressed again. In the destination
+   insert, and taken back if the file has gone meanwhile (the take-back deletes only the row exactly as this call
+   wrote it, so another reviewer's row is left alone). So exactly one side decides each file. If deleting a staged
+   file fails after the decision was recorded, the decision is taken back: a row the call inserted is deleted, and a
+   row it updated is written back to what was read (status, reason, reviewer, review and quarantine times), again only
+   while the row is still exactly what the call wrote. The upload is then listed as before and the tool says nothing
+   was changed, so Remove can simply be pressed again. (The database's touch trigger refreshes the row's last update,
+   so if the row read was a claim left behind, the written-back claim reads as live again and the retry waits out
+   `STALE_CLAIM_MS`.) If another reviewer rewrote the row meanwhile, their row stands and the tool says the upload
+   changed. If the take-back fails too, the upload stays marked as removed with its file still there, and the tool
+   says so: it is listed under Removed, where the tool offers only Reopen, so Reopen and then Remove deletes it.
+   Staging references are cleared only once the file is deleted (a staged file is never referenced). In the destination
    buckets the decision is recorded after the file is deleted, as on `main`, so a failed delete leaves the moderation
    row as it was and the reviewer can retry.
    Only a member's own upload (`{user id}/{file}`) is listed or decided in staging: a `_scan/` scratch copy is not.
+   The list's total is the listing function's as it is, scratch copies included, so it is the same on every page and
+   every page stays reachable; a page holding a scratch copy shows fewer rows than the page size.
    A flagged file keeps its row as `quarantined`. A refused or published file has its staged copy deleted and then its
    row deleted too, so uploads do not grow the blocklist every member's app loads (`blocked_image_paths`). Only when
    the staged copy cannot be deleted does the row stay, as `removed`, so the copy is never processed again. A call
-   that fails before any of that releases its claim. A claim left by a crash (or by a flagged file whose quarantine
+   that fails before any of that releases its claim, except after a failed destination upload (below), which keeps it. A claim left by a crash (or by a flagged file whose quarantine
    record failed) stays `pending` and is listed for review; once it has been untouched for 15 minutes
    (`STALE_CLAIM_MS`) a reviewer can decide it. A promotion works within a budget of 5 minutes
    (`PROMOTION_BUDGET_MS`, a third of the stale cutoff, leaving ten minutes for the server's and the database's clocks
    to differ): the scan is cut off at the budget, nothing is published past it, a copy whose upload outlasts it is
    taken back down (if that fails too, the copy stays public with no record and the claim is kept, as below), and the staged original is deleted only within it (checked again right before the delete) and only while the row is still the call's own
-   open claim. A destination upload that reports an error is treated the same way, since it may have stored the copy. A flag records `quarantined` only over the call's own claim, so a reviewer's decision taken meanwhile
+   open claim. A destination upload that reports an error may still have stored the copy, or (a gateway timeout with
+   the request still in flight) may commit it later. Its path is taken down and logged, and the claim is always kept,
+   whether or not the take-down worked, so that staged file is never published a second time: the member has to upload
+   the picture again, and the old staged file waits for a reviewer once its claim is stale. A known residual: a copy
+   that commits after the take-down is public with no moderation row and no recorded uploader. The Images tool still
+   lists it as pending, because `admin_list_storage_objects` (`20260824140223`) lists every object in the reviewed
+   buckets with a `LEFT JOIN` on `image_moderation` and `COALESCE(m.status, 'pending')`. A flag records `quarantined` only over the call's own claim, so a reviewer's decision taken meanwhile
    stands (a child-safety hit is still escalated). If a published copy's moderation record fails and the copy cannot
    be taken down either, the claim is kept so a retry cannot publish the file twice; the copy is listed as pending,
    with no recorded uploader (its path is only in the server log), so "Also suspend the uploader" finds nobody for it.
    The Images tool shows the staging refusals as they are (still being processed, changed, already processed, not an
-   upload, file not deleted).
+   upload, file not deleted and nothing changed, marked as removed but file not deleted).
    A known residual, cosmetic: if a published file's claim row cannot be deleted after its staged copy was, the row
    stays `pending` with no object, so the Images counts include one pending upload that the list never shows.
    A published picture has no Storage owner (a service-key write; the trust rule requires it), so the superadmin
@@ -137,8 +154,8 @@ bucket is unused. The exposure window closes only when all three later steps are
 - **Abandoned staged files.** A file uploaded to staging whose promotion never runs stays in the private bucket. No
   member can read it, so it costs storage but exposes nothing. A scheduled sweep, and its retention window, are not
   built yet. The same goes for a `_scan/` scratch copy (a large picture's clean bytes, scanned through a signed URL)
-  left behind by a crash; the Images tool neither lists nor decides those, although the listing's total can still
-  count one that is on another page.
+  left behind by a crash; the Images tool neither lists nor decides those. The listing's total still counts them
+  (it keeps the page count stable), so a page holding one shows one row fewer than the page size.
 - **Flagged originals at account deletion.** Account deletion removes a user's files in the destination buckets today,
   flagged ones included; the app change extends that to their staging folder, the same rule. Keeping flagged originals
   for review after deletion would be a separate decision. A child-safety escalation records the original as
