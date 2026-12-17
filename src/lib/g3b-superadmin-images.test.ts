@@ -403,6 +403,64 @@ describe("a reviewer and an upload being processed (G3b staging)", () => {
     expect(db.removed).toEqual([]);
   });
 
+  it("a decided upload whose file is already gone is reported, and its row is not written over", async () => {
+    // A row exists, so the insert path's own re-check does not apply: only the check before the write catches this.
+    db.moderation = [
+      {
+        bucket: "image-staging",
+        path: held,
+        owner_id: UPLOADER,
+        status: "quarantined",
+        reason: "x",
+      },
+    ];
+    await expect(
+      (superadminReviewImage as unknown as Run)({
+        data: { bucket: "image-staging", path: held, action: "keep" },
+        context: listing([]),
+      }),
+    ).rejects.toThrow(FEATURE_ERROR_MESSAGES.imageReviewGone);
+    expect(db.moderation[0]).toMatchObject({ status: "quarantined", reason: "x" });
+    expect(db.ops).toEqual([]);
+    expect(db.audits).toEqual([]);
+  });
+
+  it("with a row present, the file is looked for after the row is read (a promotion that finishes in between is caught)", async () => {
+    // A stale claim whose promotion finishes (deletes the file) just after the row is read: a check of the file made
+    // before that read would still find it, and the compare-and-swap on the unchanged row would go through.
+    db.moderation = [
+      {
+        bucket: "image-staging",
+        path: held,
+        owner_id: UPLOADER,
+        status: "pending",
+        reason: "Processing upload",
+        updated_at: minutesAgo(16),
+      },
+    ];
+    const ctx2 = {
+      userId: ADMIN_USER,
+      supabase: {
+        rpc: vi.fn(async () => {
+          const rows =
+            db.rowReads === 0 ? [{ bucket_id: "image-staging", name: held, owner: UPLOADER }] : [];
+          return {
+            data: rows.map((r) => ({ ...r, total: rows.length, status: "pending" })),
+            error: null,
+          };
+        }),
+      },
+    };
+    await expect(
+      (superadminReviewImage as unknown as Run)({
+        data: { bucket: "image-staging", path: held, action: "quarantine" },
+        context: ctx2,
+      }),
+    ).rejects.toThrow(FEATURE_ERROR_MESSAGES.imageReviewGone);
+    expect(db.moderation[0]).toMatchObject({ status: "pending", reason: "Processing upload" });
+    expect(db.ops).toEqual([]);
+  });
+
   it("records the decision before deleting the file, so a promotion in progress sees it first", async () => {
     db.moderation = [
       {
