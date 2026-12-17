@@ -96,7 +96,7 @@ describe("game page guardian needs for the host's requests", () => {
     const list = page.indexOf("{hostRequests.map((r) => (", from);
     const block = page.slice(from, list);
     expect(block).toMatch(
-      /\{guardianNeeds\.failed \? \([\s\S]*<ErrorState[\s\S]*title="Couldn't load parent approvals"[\s\S]*onRetry=\{guardianNeeds\.retry\}/,
+      /\{guardianNeeds\.failed \? \([\s\S]*<ErrorState[\s\S]*title="Couldn't load parent approvals\."[\s\S]*onRetry=\{guardianNeeds\.retry\}\s*retryBusy=\{guardianNeeds\.fetching\}/,
     );
     expect(page).toContain("guardian={guardianNeedByRequest.get(r.id)}");
   });

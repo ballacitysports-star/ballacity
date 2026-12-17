@@ -6,9 +6,14 @@ type GuardianNeed = Awaited<ReturnType<typeof getJoinGuardianNeeds>>[number];
 export type JoinGuardianNeeds = {
   /** The answer by request id; empty until one comes. */
   byRequest: Map<string, GuardianNeed>;
-  /** The read failed with no answer for these requests: the host is told so, never "no parent needed". */
+  /**
+   * The read failed with no answer for these requests: the host is told so, never "no parent needed". It stays true
+   * while a later read is out (with no answer, that read puts the query back to pending), until one answers.
+   */
   failed: boolean;
   retry: () => void;
+  /** A read is out, Try again's included: Try again is disabled until it answers. */
+  fetching: boolean;
 };
 
 /**
@@ -32,7 +37,8 @@ export function useJoinGuardianNeeds(
   });
   return {
     byRequest: new Map((query.data ?? []).map((n) => [n.requestId, n] as const)),
-    failed: !query.data && query.isError,
+    failed: !query.data && (query.isError || query.errorUpdateCount > 0),
     retry: () => void query.refetch(),
+    fetching: query.isFetching,
   };
 }

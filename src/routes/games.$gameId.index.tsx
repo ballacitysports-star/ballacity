@@ -2913,9 +2913,10 @@ function GameDetail() {
                 // No answer on which requests need a parent too: said, never shown as none.
                 <ErrorState
                   className="mb-2 rounded-lg px-4 py-5"
-                  title="Couldn't load parent approvals"
+                  title="Couldn't load parent approvals."
                   description="It's usually temporary — try again in a moment."
                   onRetry={guardianNeeds.retry}
+                  retryBusy={guardianNeeds.fetching}
                 />
               ) : null}
               <div className="space-y-2">

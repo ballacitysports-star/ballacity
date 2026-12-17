@@ -300,16 +300,18 @@ function PlayerProfilePage() {
   };
 
   // No answer yet (loading, paused offline, or retrying): the skeleton. A failed read with no answer offers Try again,
-  // never "unavailable"; a failed later refresh keeps the profile on screen.
+  // never "unavailable", and keeps it, disabled, while Try again's read is out (with no answer, that read puts the
+  // query back to pending); a failed later refresh keeps the profile on screen.
   if (!profileQuery.data) {
     return (
       <div className="page-shell-content pt-6 pb-24">
-        {profileQuery.isError ? (
+        {profileQuery.isError || profileQuery.errorUpdateCount > 0 ? (
           <ErrorState
             className="rounded-lg px-4 py-5"
             title="Couldn't load this profile."
             description="It's usually temporary — try again in a moment."
             onRetry={() => void profileQuery.refetch()}
+            retryBusy={profileQuery.isFetching}
           />
         ) : (
           <div data-testid="player-profile-loading">

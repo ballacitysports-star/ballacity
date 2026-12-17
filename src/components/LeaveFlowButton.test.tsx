@@ -198,3 +198,54 @@ describe("LeaveFlowButton waits for the roster row's delete", () => {
     },
   );
 });
+
+// A delete with no answer (a throw, or a failure that never reached the database) may have gone through, so the
+// message no longer says the spot is kept; the game page says the same then. A refused delete keeps its words.
+describe("LeaveFlowButton when the roster row's delete fails after the release", () => {
+  const KEPT = "Couldn't leave the game. You still have your spot. Please try again.";
+  const UNKNOWN = "Couldn't leave this game. Please try again.";
+
+  it.each([
+    ["refused by the database: the spot is kept", { message: "refused", code: "P0001" }, KEPT],
+    ["thrown, with no answer: the spot is not said to be kept", new Error("boom"), UNKNOWN],
+    [
+      "aborted before any answer: the spot is not said to be kept",
+      { message: "AbortError: The operation was aborted.", details: "", hint: "", code: "" },
+      UNKNOWN,
+    ],
+  ] as const)("the delete %s", async (_case, failure, message) => {
+    h.status = "confirmed";
+    h.leave.mockRejectedValue(failure);
+    const done = vi.fn();
+    render(<LeaveFlowButton gameId="g1" gameTitle="Run" variant="danger" onDone={done} />);
+    fireEvent.click(screen.getByRole("button", { name: /leave game/i }));
+    fireEvent.click(screen.getAllByRole("button", { name: /leave game/i }).at(-1)!);
+    await waitFor(() => expect(h.toast.error).toHaveBeenCalled());
+    expect(h.toast.error).toHaveBeenCalledWith(message);
+    expect(h.toast.error).toHaveBeenCalledTimes(1);
+    expect(h.withdraw).toHaveBeenCalledWith("g1");
+    expect(h.leave).toHaveBeenCalledWith("g1");
+    expect(h.toast.success).not.toHaveBeenCalled();
+    expect(h.notify).not.toHaveBeenCalled();
+    expect(done).not.toHaveBeenCalled();
+  });
+
+  it("still says the spot is kept when the release itself throws: no delete was sent", async () => {
+    h.status = "confirmed";
+    h.withdraw.mockRejectedValue(new Error("boom"));
+    render(<LeaveFlowButton gameId="g1" gameTitle="Run" variant="danger" />);
+    fireEvent.click(screen.getByRole("button", { name: /leave game/i }));
+    fireEvent.click(screen.getAllByRole("button", { name: /leave game/i }).at(-1)!);
+    await waitFor(() => expect(h.toast.error).toHaveBeenCalledWith(KEPT));
+    expect(h.leave).not.toHaveBeenCalled();
+  });
+
+  it("keeps the withdraw words when that delete throws", async () => {
+    h.status = "payment_submitted";
+    h.leave.mockRejectedValue(new Error("boom"));
+    render(<LeaveFlowButton gameId="g1" gameTitle="Run" variant="danger" />);
+    fireEvent.click(screen.getByRole("button", { name: /withdraw from game/i }));
+    fireEvent.click(screen.getAllByRole("button", { name: /withdraw/i }).at(-1)!);
+    await waitFor(() => expect(h.toast.error).toHaveBeenCalledWith("Could not withdraw."));
+  });
+});

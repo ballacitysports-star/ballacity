@@ -464,7 +464,8 @@ export function leaveGame(id: string): Promise<void> {
     let sent = false;
     try {
       const uid = await getCurrentUserId();
-      // Signed out: no delete goes, so the leave is not done (and there is no place here to put back).
+      // Signed out: no delete goes, so the leave is not done, and the device's list is deliberately not restored for a
+      // viewer with no session.
       if (!uid) throw new Error("AUTH_REQUIRED");
       sent = true;
       const { error } = await supabase

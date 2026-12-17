@@ -15,7 +15,8 @@ vi.mock("@/lib/join-guardian.functions", () => ({ getJoinGuardianNeeds: h.read }
 
 import { useJoinGuardianNeeds } from "./use-join-guardian-needs";
 
-const requests = [
+type Row = { id: string; status: string; guardian_approved_at: string | null };
+const requests: Row[] = [
   { id: "r-kid", status: "pending", guardian_approved_at: null },
   { id: "r-adult", status: "pending", guardian_approved_at: null },
 ];
@@ -61,11 +62,30 @@ describe("useJoinGuardianNeeds", () => {
     expect(h.read).toHaveBeenCalledTimes(2);
   });
 
+  it("keeps the failure up, busy, while Try again's read is out", async () => {
+    h.read.mockRejectedValue(FAILED);
+    const { result } = render();
+    await waitFor(() => expect(result.current.failed).toBe(true));
+    expect(result.current.fetching).toBe(false);
+    let answerRead!: (a: typeof answer) => void;
+    h.read.mockReturnValue(new Promise((r) => (answerRead = r)));
+    act(() => result.current.retry());
+    await waitFor(() => expect(result.current.fetching).toBe(true));
+    // No answer yet: still said, never shown as requests that need no parent.
+    expect(result.current.failed).toBe(true);
+    expect(result.current.byRequest.size).toBe(0);
+    await act(async () => answerRead(answer));
+    await waitFor(() => expect(result.current.fetching).toBe(false));
+    expect(result.current.failed).toBe(false);
+    expect(result.current.byRequest.get("r-kid")?.needsGuardian).toBe(true);
+  });
+
   it("is not failed while the read is out", async () => {
     h.read.mockReturnValue(new Promise(() => {}));
     const { result } = render();
     await waitFor(() => expect(h.read).toHaveBeenCalledTimes(1));
     expect(result.current.failed).toBe(false);
+    expect(result.current.fetching).toBe(true);
   });
 
   it("keeps the answer when a later refresh fails", async () => {
@@ -78,6 +98,26 @@ describe("useJoinGuardianNeeds", () => {
     await waitFor(() => expect(client.getQueryCache().getAll()[0]?.state.status).toBe("error"));
     expect(result.current.failed).toBe(false);
     expect(result.current.byRequest.get("r-kid")?.needsGuardian).toBe(true);
+  });
+
+  it("asks again when a parent approves, with the same requests and statuses", async () => {
+    h.read.mockResolvedValue(answer);
+    const { result, rerender } = renderHook(
+      ({ rows }: { rows: Row[] }) => useJoinGuardianNeeds("g1", rows, true),
+      { wrapper, initialProps: { rows: requests } },
+    );
+    await waitFor(() => expect(result.current.byRequest.size).toBe(2));
+    expect(h.read).toHaveBeenCalledTimes(1);
+    const approved = [
+      { requestId: "r-kid", needsGuardian: true, guardianApproved: true },
+      answer[1],
+    ];
+    h.read.mockResolvedValue(approved);
+    rerender({
+      rows: [{ ...requests[0], guardian_approved_at: "2026-12-14T10:00:00Z" }, requests[1]],
+    });
+    await waitFor(() => expect(h.read).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(result.current.byRequest.get("r-kid")?.guardianApproved).toBe(true));
   });
 
   it("asks nothing for a viewer who is not the host", () => {

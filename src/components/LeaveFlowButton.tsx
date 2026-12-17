@@ -80,6 +80,20 @@ const COPY: Record<
   },
 };
 
+// The game page's own sentence for a leave whose roster-row delete has no answer: it may have gone through, so this
+// does not say the spot is kept.
+const LEAVE_OUTCOME_UNKNOWN = "Couldn't leave this game. Please try again.";
+
+/**
+ * Whether a failed roster-row delete was refused by the database, whose answer carries a code: the row is still there.
+ * Anything else (a throw, or a failure that never reached the database) leaves the outcome unknown. Signed out, no
+ * delete goes and the message is the sign-in one either way.
+ */
+function deleteRefused(e: unknown): boolean {
+  const code = e && typeof e === "object" ? (e as { code?: unknown }).code : undefined;
+  return typeof code === "string" && code !== "";
+}
+
 export function LeaveFlowButton({
   gameId,
   gameTitle,
@@ -126,6 +140,8 @@ export function LeaveFlowButton({
 
   const run = async () => {
     setBusy(true);
+    // The approved request is released but the roster row's delete never answered: the leave may have gone through.
+    let outcomeUnknown = false;
     try {
       if (action === "cancel") {
         await cancelMyJoinRequest(gameId);
@@ -144,7 +160,10 @@ export function LeaveFlowButton({
         // behind with no roster row it would seat the player again on their next visit.
         await withdrawMyApprovedJoinRequest(gameId);
         await cancelMyJoinRequest(gameId).catch(() => {});
-        await leaveGame(gameId);
+        await leaveGame(gameId).catch((e: unknown) => {
+          outcomeUnknown = !deleteRefused(e);
+          throw e;
+        });
         void notifyHostOfLeave(gameId, gameTitle);
       }
       toast.success(copy.success);
@@ -154,7 +173,7 @@ export function LeaveFlowButton({
         void navigate({ to: navigateTo });
       }
     } catch (e: any) {
-      toast.error(userErrorMessage(e, copy.error));
+      toast.error(userErrorMessage(e, outcomeUnknown ? LEAVE_OUTCOME_UNKNOWN : copy.error));
     } finally {
       setBusy(false);
     }

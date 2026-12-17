@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider, onlineManager } from "@tanstack/react-query";
 
 // The player profile route, rendered on its own. Under RLS a nonexistent player and one
@@ -141,7 +141,7 @@ function renderPage() {
     </QueryClientProvider>
   );
   const rendered = render(page());
-  return { ...rendered, rerenderPage: () => rendered.rerender(page()) };
+  return { ...rendered, client, rerenderPage: () => rendered.rerender(page()) };
 }
 
 async function renderUnavailable(answer: QueryAnswer) {
@@ -179,6 +179,28 @@ describe("player profile reads", () => {
     expect(profileReads).toBe(2);
   });
 
+  it("keeps the error up with Try again disabled while Try again's read is out", async () => {
+    profileAnswer = { data: null, error: { message: "TypeError: Failed to fetch" } };
+    renderPage();
+    await screen.findByText(COULD_NOT_LOAD);
+    const tryAgain = screen.getByRole("button", { name: "Try again" }) as HTMLButtonElement;
+    expect(tryAgain.disabled).toBe(false);
+    let answer!: (a: QueryAnswer) => void;
+    profileAnswer = new Promise<QueryAnswer>((r) => (answer = r));
+    fireEvent.click(tryAgain);
+    await waitFor(() =>
+      expect(
+        (screen.getByRole("button", { name: "Try again" }) as HTMLButtonElement).disabled,
+      ).toBe(true),
+    );
+    expect(screen.getByRole("alert")).toBeTruthy();
+    expect(screen.queryByTestId("player-profile-loading")).toBeNull();
+    expect(profileReads).toBe(2);
+    await act(async () => answer({ data: PROFILE, error: null }));
+    expect(await screen.findByRole("heading", { level: 1, name: /Pat Player/ })).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
   it("keeps the skeleton while there is no answer (offline), and shows the answer once it comes", async () => {
     onlineManager.setOnline(false);
     renderPage();
@@ -202,6 +224,27 @@ describe("player profile reads", () => {
     expect(screen.getByText("Open availability")).toBeTruthy();
     expect(screen.getByText("Weeknights after six")).toBeTruthy();
     expect(screen.queryByTestId("player-profile-loading")).toBeNull();
+  });
+
+  it("keeps the profile on screen when a later refresh fails: no error, no 'unavailable'", async () => {
+    profileAnswer = { data: PROFILE, error: null };
+    const { client } = renderPage();
+    expect(await screen.findByRole("heading", { level: 1, name: /Pat Player/ })).toBeTruthy();
+    // The next read fails (a refocus, a reconnect or another screen asking for it again).
+    profileAnswer = { data: null, error: { message: "TypeError: Failed to fetch" } };
+    await act(() => client.invalidateQueries({ queryKey: ["player-profile"] }));
+    // The page hears of the failed read on the next tick.
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(profileReads).toBe(2);
+    expect(client.getQueryState(["player-profile", "u1", "viewer"])?.status).toBe("error");
+    expect(screen.getByRole("heading", { level: 1, name: /Pat Player/ })).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByText(COULD_NOT_LOAD)).toBeNull();
+    expect(screen.queryByText(PRIVATE)).toBeNull();
+    expect(screen.queryByText(/Failed to fetch/)).toBeNull();
+    expect(toastError).not.toHaveBeenCalled();
   });
 
   it("leaves the availability card out when its read fails, and still shows the profile", async () => {
