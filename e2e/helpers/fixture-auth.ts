@@ -13,8 +13,9 @@
  * underneath. Same technique as `child-lifecycle-cohorts.spec.ts`: TanStack
  * encodes server-fn results with seroval and flags them `x-tss-serialized`.
  */
-import { expect, type Page } from "@playwright/test";
+import { expect, type Page, type Request } from "@playwright/test";
 import { toJSONAsync } from "seroval";
+import { describeGrantOutcome, pageTexts, seconds, type GrantOutcome } from "./wait-diagnostics";
 import {
   SUPERADMIN_TEST_ACCOUNT,
   TEST_ACCOUNTS,
@@ -31,17 +32,97 @@ export function account(key: FixtureAccountKey) {
   return a;
 }
 
-/** Sign in via the real email/password form and wait until we leave /auth. */
+/** How long signInAs waits to leave /auth after the click. */
+const SIGN_IN_URL_TIMEOUT_MS = 30_000;
+
+/**
+ * Sign in via the real email/password form and wait until we leave /auth.
+ *
+ * When the page is still on /auth after the wait, the error says what the form was waiting on: the browser's password
+ * grant (its status and time, or that it had no response), the submit button's label ("Please wait…" while the grant
+ * is pending, "Sign in" once it has ended), and any alert or toast on the page. Status and timing only: the grant's
+ * body holds tokens. A sandbox slow enough to hold the grant past the wait has been seen (managed-child.spec.ts), and
+ * the call log alone could not tell a grant that hung from one that was refused.
+ */
 export async function signInAs(page: Page, key: FixtureAccountKey) {
   const a = account(key);
   await page.goto("/auth", { waitUntil: "domcontentloaded" });
   await page.getByPlaceholder("Email").fill(a.email);
   await page.getByPlaceholder("Password").fill(a.password);
-  await page.getByRole("button", { name: /^Sign in$/ }).click();
-  await expect(page, `${a.email} should be signed in`).not.toHaveURL(/\/auth(?:[?#].*)?$/, {
-    timeout: 30_000,
-  });
+  const grant = watchPasswordGrant(page, SIGN_IN_URL_TIMEOUT_MS + 5_000);
+  // The watcher is stopped however this ends, a click that throws included. A click error is passed on as it is: the
+  // diagnosis below is only for a click that went through and left the page on /auth.
+  try {
+    await page.getByRole("button", { name: /^Sign in$/ }).click();
+    const clicked = Date.now();
+    try {
+      await expect(page, `${a.email} should be signed in`).not.toHaveURL(/\/auth(?:[?#].*)?$/, {
+        timeout: SIGN_IN_URL_TIMEOUT_MS,
+      });
+    } catch (error) {
+      const elapsed = Date.now() - clicked;
+      const form = page.locator("form", { has: page.getByPlaceholder("Password") });
+      const read = (texts: Promise<string[]>) => texts.catch(() => ["(could not be read)"]);
+      const label = pageTexts(await read(form.locator('button[type="submit"]').allInnerTexts()), 1);
+      const notes = pageTexts(
+        await read(page.locator('[role="alert"], [data-sonner-toast]').allInnerTexts()),
+      );
+      throw new Error(
+        [
+          `${a.email} is still on /auth ${seconds(elapsed)} after the sign-in click.`,
+          describeGrantOutcome(grant.outcome(), elapsed),
+          `submit button: ${label.length ? `"${label[0]}"` : "not found"}`,
+          `alerts and toasts: ${notes.length ? notes.map((n) => `"${n}"`).join(", ") : "none"}`,
+          "",
+          error instanceof Error ? error.message : String(error),
+        ].join("\n"),
+        { cause: error },
+      );
+    }
+  } finally {
+    grant.stop();
+  }
   return a;
+}
+
+/**
+ * Follow the browser's password grant from before the click: the first answer to its POST to /auth/v1/token (by
+ * waitForResponse, bounded by `boundMs`), or the request failing outright. Records status and timing only, and blocks
+ * nothing: the caller reads `outcome()` only when its own wait has failed.
+ */
+function watchPasswordGrant(page: Page, boundMs: number) {
+  const started = Date.now();
+  let outcome: GrantOutcome = null;
+  const isGrant = (r: Request) => {
+    if (r.method() !== "POST") return false;
+    const url = new URL(r.url());
+    return (
+      url.pathname.endsWith("/auth/v1/token") && url.searchParams.get("grant_type") === "password"
+    );
+  };
+  page
+    .waitForResponse((res) => isGrant(res.request()), { timeout: boundMs })
+    .then((res) => {
+      outcome ??= { kind: "response", status: res.status(), ms: Date.now() - started };
+    })
+    .catch(() => {
+      /* no response within the bound, or the page closed: outcome stays as it is */
+    });
+  const onFailed = (r: Request) => {
+    if (isGrant(r))
+      outcome ??= {
+        kind: "failed",
+        ms: Date.now() - started,
+        reason: r.failure()?.errorText ?? "",
+      };
+  };
+  page.on("requestfailed", onFailed);
+  return {
+    outcome: () => outcome,
+    stop: () => {
+      page.off("requestfailed", onFailed);
+    },
+  };
 }
 
 export type ConsentStatus = "required" | "pending" | "approved" | "revoked" | "expired";
