@@ -186,11 +186,14 @@ async function switchAccount(feed: { rerender: () => void }, id: string) {
   await advance(0);
 }
 
-/** What the feed shows, this device's copy, and the stored copy with its owner. */
+/**
+ * What the feed shows, this device's copy, and the stored copy with its owner and its synced value: once every save
+ * was accepted, the account's row holds what the feed shows.
+ */
 function expectShown(shown: Prefs, expected: Prefs, owner = "A") {
   expect(shown).toEqual(expected);
   expect(local()).toEqual(expected);
-  expect(storedCopy()).toEqual({ ...expected, syncedFor: owner });
+  expect(storedCopy()).toEqual({ ...expected, syncedFor: owner, syncedValue: expected });
 }
 
 /** The account's only upsert: exactly `expected`, its saved views in their own column. */

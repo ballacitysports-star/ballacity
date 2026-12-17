@@ -322,7 +322,9 @@ describe("useFeedPrefsSync: a local change while the first read is out", () => {
     const run = async (changeBeforeAnswer: boolean) => {
       reads.length = 0;
       upserts.length = 0;
-      setFeedPrefs(DEFAULT_PREFS);
+      // Each run starts from a copy never synced, as beforeEach sets it: the first run's copy is A's, with a synced
+      // value, so writing the defaults over it would be a change made here that A's next read keeps.
+      setFeedPrefsFor(null, DEFAULT_PREFS);
       const hook = await mount();
       const sports = { preferredSports: ["Basketball"] as Prefs["preferredSports"] };
       if (changeBeforeAnswer) change(sports);
@@ -655,9 +657,11 @@ describe("useFeedPrefsSync: this browser's storage refuses the local write", () 
     expect(upserts.map((u) => u.user_id)).toEqual(["B"]);
     expect(local()).toEqual(normalizeFeedPrefs(DEFAULT_PREFS));
     expect(getFeedPrefsOwner()).toBe("B");
-    // The stored copy is still the previous account's, which B's claim marked, when B's read was sent, as a copy whose
-    // owner cannot be read: neither account adopts it.
-    expect(storedCopy()).toEqual({ ...A_PREFS, syncedFor: "unknown" });
+    // The refused write left the stored copy the previous account's, which B's claim marked, when B's read was sent, as
+    // a copy whose owner cannot be read. The write that then recorded B's accepted first row stored this page's copy,
+    // B's defaults, as B's, with that row as its synced value. A's copy is never stored as B's.
+    const defaults = normalizeFeedPrefs(DEFAULT_PREFS);
+    expect(storedCopy()).toEqual({ ...defaults, syncedFor: "B", syncedValue: defaults });
   });
 
   it("keeps the change in memory for this page and shows it to every reader", async () => {
@@ -673,7 +677,12 @@ describe("useFeedPrefsSync: this browser's storage refuses the local write", () 
     // A's later change is stored, with A's copy, as A's.
     change({ sortBy: "nearest" });
     await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
-    expect(storedCopy()).toEqual({ ...A_PREFS, sortBy: "nearest", syncedFor: "A" });
+    expect(storedCopy()).toEqual({
+      ...A_PREFS,
+      sortBy: "nearest",
+      syncedFor: "A",
+      syncedValue: { ...A_PREFS, sortBy: "nearest" },
+    });
     await switchAccount(hook, "B");
     await answer(reads[1], null);
     expect(upserts.map((u) => u.user_id)).toEqual(["A", "B"]);
@@ -967,7 +976,11 @@ describe("useFeedPrefsSync: an account with no saved row on a device another acc
     expect(upserts.map((u) => u.user_id)).toEqual(["B"]);
     expectDefaultsOnly(upserts[0]);
     expect(local()).toEqual(written(upserts[0]!));
-    expect(storedCopy()).toEqual({ ...written(upserts[0]!), syncedFor: "B" });
+    expect(storedCopy()).toEqual({
+      ...written(upserts[0]!),
+      syncedFor: "B",
+      syncedValue: written(upserts[0]!),
+    });
   });
 });
 

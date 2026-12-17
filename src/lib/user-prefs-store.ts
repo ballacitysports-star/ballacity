@@ -192,10 +192,23 @@ export function normalizeFeedPrefs(raw: unknown): FeedPrefs {
  * they were, together. It is never part of the copy readers get, so it is never saved to an account.
  */
 const OWNER_FIELD = "syncedFor";
+/**
+ * The field of a stored copy that holds its synced value: what the owner's saved row held when the copy and the row
+ * last matched (the row as its first read answered, or the value of the owner's last save the server accepted). Only a
+ * copy owned by an account has one. It is stored in the same value as the copy and its owner, so one write stores all
+ * three, and a refused write leaves all three as they were. Like the owner, it is never part of the copy readers get,
+ * so it is never saved to an account.
+ */
+const SYNCED_FIELD = "syncedValue";
 /** Where an earlier build kept the owner, under its own key: read only for a stored copy without the owner field. */
 const LEGACY_OWNER_KEY = "openrun.feedPrefs.owner.v1";
 /** The owner of a copy whose owner cannot be read. No account has this id, so the copy counts as another account's. */
 const UNKNOWN_OWNER = "unknown";
+
+/** Whether an owner names an account: a copy never synced (null), or one whose owner cannot be read, has no synced value. */
+function ownedByAccount(owner: string | null): owner is string {
+  return owner !== null && owner !== UNKNOWN_OWNER;
+}
 
 /** The account a stored copy was last synced for, from its owner field, or from the earlier key for a copy without one. */
 function storedOwner(field: unknown): string | null {
@@ -210,16 +223,29 @@ function storedOwner(field: unknown): string | null {
 }
 
 /**
- * A copy kept in memory for the page and in this browser's storage, with the account it was last synced for. The page's
- * copy and its owner are loaded together, change together, and are stored together; nothing else changes them (a
- * change another tab stores is not picked up), so the owner always names the account of the copy this page holds.
+ * A copy kept in memory for the page and in this browser's storage, with the account it was last synced for and its
+ * synced value (SYNCED_FIELD). The page's copy, its owner and its synced value are loaded together, change together,
+ * and are stored together; nothing else changes them (a change another tab stores is not picked up), so the owner
+ * always names the account of the copy this page holds, and the synced value is always that account's.
  */
 function makeStore<T extends object>(key: string, fallback: T) {
   const listeners = new Set<() => void>();
   let cache: T = fallback;
   let owner: string | null = null;
+  let synced: T | null = null;
   let loaded = false;
   let snap = JSON.stringify(fallback);
+
+  /**
+   * A stored synced value, for the owner loaded with it. None for a copy not owned by an account, for a copy stored
+   * without one (by an earlier build), and for one that cannot be read: anything but an object with every field of
+   * the fallback.
+   */
+  function storedSynced(field: unknown, forOwner: string | null): T | null {
+    if (!ownedByAccount(forOwner)) return null;
+    if (!field || typeof field !== "object" || Array.isArray(field)) return null;
+    return Object.keys(fallback).every((name) => name in field) ? (field as T) : null;
+  }
 
   function load() {
     if (loaded || typeof window === "undefined") return;
@@ -227,13 +253,31 @@ function makeStore<T extends object>(key: string, fallback: T) {
     try {
       const raw = window.localStorage.getItem(key);
       if (raw) {
-        const { [OWNER_FIELD]: field, ...value } = JSON.parse(raw) as Record<string, unknown>;
+        const {
+          [OWNER_FIELD]: field,
+          [SYNCED_FIELD]: syncedField,
+          ...value
+        } = JSON.parse(raw) as Record<string, unknown>;
         cache = { ...fallback, ...(value as Partial<T>) };
         snap = JSON.stringify(cache);
         owner = storedOwner(field);
+        synced = storedSynced(syncedField, owner);
       }
     } catch {
       cache = fallback;
+    }
+  }
+  /** Stores the page's copy with its owner and its synced value, in one write. Returns whether it was stored. */
+  function store(): boolean {
+    if (typeof window === "undefined") return false;
+    try {
+      const value: Record<string, unknown> = { ...cache, [OWNER_FIELD]: owner };
+      if (synced !== null) value[SYNCED_FIELD] = synced;
+      window.localStorage.setItem(key, JSON.stringify(value));
+      return true;
+    } catch {
+      // The page keeps its copy, owner and synced value in memory.
+      return false;
     }
   }
   function getSnapshot() {
@@ -246,25 +290,37 @@ function makeStore<T extends object>(key: string, fallback: T) {
   }
   /**
    * Sets the copy, as the given account's (null: never synced), or, with no account given, still as the account the
-   * copy it replaces was for. Returns whether the copy was stored: storage can be full or unavailable, and then this
-   * page keeps it, and its owner, in memory, while the stored copy keeps its own owner.
+   * copy it replaces was for. The synced value stays while the owner stays, and is cleared when the owner changes;
+   * `nextSynced` sets it instead (for a copy owned by an account only). Returns whether the copy was stored: storage
+   * can be full or unavailable, and then this page keeps it, its owner and its synced value in memory, while the stored
+   * copy keeps its own.
    */
-  function set(next: T, nextOwner?: string | null): boolean {
+  function set(next: T, nextOwner?: string | null, nextSynced?: T): boolean {
     load();
     cache = next;
     snap = JSON.stringify(next);
-    if (nextOwner !== undefined) owner = nextOwner;
-    let stored = false;
-    if (typeof window !== "undefined") {
-      try {
-        window.localStorage.setItem(key, JSON.stringify({ ...next, [OWNER_FIELD]: owner }));
-        stored = true;
-      } catch {
-        // The change still reaches every reader on this page.
-      }
+    if (nextOwner !== undefined && nextOwner !== owner) {
+      owner = nextOwner;
+      synced = null;
     }
+    if (nextSynced !== undefined) synced = nextSynced;
+    if (!ownedByAccount(owner)) synced = null;
+    const stored = store();
+    // The change reaches every reader on this page, stored or not.
     listeners.forEach((l) => l());
     return stored;
+  }
+  /**
+   * Sets the synced value while the copy's owner is the given account, and stores it with the copy and its owner. The
+   * copy readers get does not change. Returns whether it was set: nothing is set for a copy owned by any other
+   * account, never synced, or whose owner cannot be read.
+   */
+  function recordSynced(forOwner: string, value: T): boolean {
+    load();
+    if (!ownedByAccount(owner) || owner !== forOwner) return false;
+    synced = value;
+    store();
+    return true;
   }
   function get(): T {
     load();
@@ -274,7 +330,11 @@ function makeStore<T extends object>(key: string, fallback: T) {
     load();
     return owner;
   }
-  return { getSnapshot, subscribe, set, get, getOwner };
+  function getSynced(): T | null {
+    load();
+    return synced;
+  }
+  return { getSnapshot, subscribe, set, get, getOwner, recordSynced, getSynced };
 }
 
 const prefsStore = makeStore<FeedPrefs>(PREFS_KEY, DEFAULT_PREFS);
@@ -511,7 +571,8 @@ export function useDistanceUnit(): DistanceUnit {
 }
 
 /**
- * Sets the feed preferences, which stay the copy of the account they were last synced for (`getFeedPrefsOwner`).
+ * Sets the feed preferences, which stay the copy of the account they were last synced for (`getFeedPrefsOwner`), with
+ * the synced value they had (`getFeedPrefsSyncedFor`): a change made here is not a change the account's row holds.
  * Returns whether this browser stored them, or only this page holds them.
  */
 export function setFeedPrefs(next: FeedPrefs): boolean {
@@ -520,11 +581,45 @@ export function setFeedPrefs(next: FeedPrefs): boolean {
 
 /**
  * Sets the feed preferences as the copy last synced for the given account (null: a copy never synced). This page keeps
- * that owner with the copy whatever this browser's storage does, and stores it in the same write as the copy. Returns
- * whether this browser stored them.
+ * that owner with the copy whatever this browser's storage does, and stores it in the same write as the copy. When the
+ * owner changes, the copy's synced value is cleared; with `synced` (what the account's row holds now), it is set to
+ * that instead, in the same write. A copy never synced has none. Returns whether this browser stored them.
  */
-export function setFeedPrefsFor(userId: string | null, next: FeedPrefs): boolean {
-  return prefsStore.set(next, userId);
+export function setFeedPrefsFor(
+  userId: string | null,
+  next: FeedPrefs,
+  synced?: FeedPrefs,
+): boolean {
+  return prefsStore.set(
+    next,
+    userId,
+    synced === undefined ? undefined : normalizeFeedPrefs(synced),
+  );
+}
+
+/**
+ * What the account's saved row held when this copy and the row last matched (the copy's synced value), or null when
+ * the copy is not this account's or has none. Each field of the copy that differs from it was changed on this device
+ * since, and its save has not reached the account as far as this device knows. A copy has none when it was never
+ * synced, when it is another account's or its owner cannot be read, when its owner changed since (`claimFeedPrefsCopy`,
+ * `setFeedPrefsFor` with another account), when it was stored without one (by an earlier build), or when the one stored
+ * cannot be read. It is never part of the copy readers get (`useFeedPrefs`, `getFeedPrefsSnapshot`), so it is never
+ * saved to an account.
+ */
+export function getFeedPrefsSyncedFor(userId: string): FeedPrefs | null {
+  if (prefsStore.getOwner() !== userId) return null;
+  const synced = prefsStore.getSynced();
+  return synced === null ? null : normalizeFeedPrefs(synced);
+}
+
+/**
+ * Records `value` as the copy's synced value after the account's row was set to it (a save the server accepted), only
+ * while the copy is still that account's: nothing is recorded for a copy that is another account's, never synced, or
+ * whose owner cannot be read. The copy readers get and its owner do not change; all three are stored in one write.
+ * Returns whether it was recorded.
+ */
+export function recordFeedPrefsSynced(userId: string, value: FeedPrefs): boolean {
+  return prefsStore.recordSynced(userId, normalizeFeedPrefs(value));
 }
 
 /**
@@ -539,6 +634,9 @@ export function setFeedPrefsFor(userId: string | null, next: FeedPrefs): boolean
  * was sent; the sync drops its answer when the browser client no longer holds that read's account. A first read sent
  * on another account's copy, or on one whose owner cannot be read, keeps nothing set on this device while it is out,
  * a screen's write included: the account gets its row exactly, or the defaults when it has none.
+ * A claim that changes the owner clears the copy's synced value (`getFeedPrefsSyncedFor`), so nothing another account
+ * left in the copy counts as changed here for this account. On the account's own copy the synced value stays, so a
+ * screen's write counts as changed here, and the account's next first read keeps it and saves it.
  */
 export function claimFeedPrefsCopy(userId: string): void {
   const owner = prefsStore.getOwner();
@@ -601,7 +699,18 @@ export function getFeedPrefsSnapshot(): FeedPrefs {
  * counts as another account's. When an account claims the copy (`claimFeedPrefsCopy`), a copy never synced becomes
  * that account's, and another account's copy becomes one whose owner cannot be read. The feed's sync takes the owner
  * when an account's first read is sent: when it is another account or cannot be read, nothing set on this device while
- * that read is out is kept, and the account gets its row exactly, or the defaults when it has none.
+ * that read is out is kept, and the account gets its row exactly, or the defaults when it has none. When it is this
+ * account, a field changed here keeps this device's value: one changed while the read was out, or since the copy last
+ * matched the row, which the copy's synced value (`getFeedPrefsSyncedFor`) tells. The synced value is cleared whenever
+ * the owner changes. After a rollback, an older build's write that spreads the stored copy keeps the synced value too,
+ * so what it changed counts as changed on this device, for the account the copy names, on that account's next first
+ * read here, and is saved to that account's row. That holds whichever account made the change: a build from before the
+ * owner field never claims the copy, so another account signed in under it can change a copy that still names this
+ * account, and this account then keeps that other account's values and saves them to its own row (before the synced
+ * value, it got its row exactly). A build with the owner field claims another account's copy before writing it, so that
+ * copy's owner can no longer be read and its synced value is dropped. An older build's saves are not recorded as the
+ * synced value, so the fields it changed and saved also count as changed here, and win over a newer value another
+ * device saved since.
  */
 export function getFeedPrefsOwner(): string | null {
   return prefsStore.getOwner();
