@@ -1,0 +1,215 @@
+// @vitest-environment jsdom
+/**
+ * /availability is the athlete's page; in Parent Mode it sends a guardian back to Home. Parent Mode rests on the
+ * guardian check, whose reads now have a deadline: a check that failed or hung used to read as "not Parent Mode" once
+ * the deadline passed, which showed a guardian the athlete's page and opened posting. A check with no answer now
+ * shows an error with Try again: neither the page, nor the redirect, nor posting. Rendered from the route with the
+ * real useParentMode and useIsGuardianAccount; Supabase, the user, the profile list, the posting check, navigation
+ * and the page's own sheets and lists are stubbed.
+ */
+import type { ReactNode } from "react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import {
+  QueryClient,
+  QueryClientProvider,
+  defaultScheduler,
+  notifyManager,
+  onlineManager,
+} from "@tanstack/react-query";
+
+type Links = "hang" | { count: number | null; error: { message: string } | null };
+const env = vi.hoisted(() => ({
+  navigate: vi.fn(),
+  search: { compose: "" } as { compose: string },
+  links: [] as Links[],
+  linksCalls: 0,
+}));
+
+vi.mock("@tanstack/react-router", () => ({
+  createFileRoute: () => (opts: Record<string, unknown>) => ({
+    options: opts,
+    useSearch: () => env.search,
+  }),
+  useNavigate: () => env.navigate,
+  useLocation: () => ({ pathname: "/availability", searchStr: "" }),
+  Navigate: ({ to }: { to: string }) => <p>Redirect to {to}</p>,
+}));
+vi.mock("sonner", () => ({ toast: { error: vi.fn(), success: vi.fn() } }));
+vi.mock("@/hooks/use-auth", () => ({
+  useAuth: () => ({ user: { id: "u1", user_metadata: {}, app_metadata: {} }, loading: false }),
+}));
+vi.mock("@/components/RequireAuth", () => ({
+  withRequireAuth: (C: () => ReactNode) => C,
+}));
+vi.mock("@/lib/account-profiles", () => ({
+  useMyProfiles: () => ({ active: { id: "player", kind: "player" }, loading: false }),
+}));
+vi.mock("@/lib/availability-gate", () => ({
+  useAvailabilityGate: () => ({ canPost: true, reason: null, loading: false }),
+}));
+vi.mock("@/components/layout/BackHeader", () => ({
+  BackHeader: ({ title }: { title: string }) => <header>{title}</header>,
+}));
+vi.mock("@/components/players/MineView", () => ({
+  MineView: () => <section aria-label="Your posts, invitations and requests" />,
+}));
+vi.mock("@/components/availability/AvailabilityRequiredNotice", () => ({
+  AvailabilityRequiredNotice: () => null,
+}));
+vi.mock("@/components/availability/QuickAvailabilitySheet", () => ({
+  QuickAvailabilitySheet: ({ open }: { open: boolean }) =>
+    open ? <div role="dialog" aria-label="I'm available sheet" /> : null,
+}));
+vi.mock("@/components/availability/PostAvailabilityDialog", () => ({
+  PostAvailabilityDialog: () => <div role="dialog" aria-label="Full availability form" />,
+}));
+vi.mock("@/integrations/supabase/client", () => {
+  const answer = (table: string, signal: AbortSignal | undefined): Promise<unknown> => {
+    if (table === "profiles") {
+      return Promise.resolve({ data: { account_type: "player" }, error: null });
+    }
+    if (table === "managed_accounts") return Promise.resolve({ data: null, count: 0, error: null });
+    env.linksCalls += 1;
+    const b = env.links.length > 1 ? env.links.shift()! : env.links[0]!;
+    if (b !== "hang") return Promise.resolve({ data: null, ...b });
+    return new Promise((resolve) =>
+      signal?.addEventListener("abort", () =>
+        resolve({ data: null, count: null, error: { message: "AbortError: aborted" } }),
+      ),
+    );
+  };
+  const from = (table: string) => {
+    let signal: AbortSignal | undefined;
+    const b: Record<string, unknown> = {};
+    for (const m of ["select", "eq", "neq", "maybeSingle"]) b[m] = () => b;
+    b.abortSignal = (s: AbortSignal) => ((signal = s), b);
+    b.then = (ok: (v: unknown) => unknown, bad: (e: unknown) => unknown) =>
+      answer(table, signal).then(ok, bad);
+    return b;
+  };
+  return { supabase: { from, auth: { updateUser: vi.fn() } } };
+});
+
+import { Route } from "@/routes/availability";
+import { GUARDIAN_ACCOUNT_READ_DEADLINE_MS } from "@/components/child/GuardianProfileCard";
+
+const Page = (Route as unknown as { options: { component: () => ReactNode } }).options.component;
+
+const TITLE = "Couldn't load this page.";
+const NO = { count: 0, error: null };
+const YES = { count: 1, error: null };
+const FAILED = { count: null, error: { message: "permission denied for table guardian_links" } };
+
+let qc: QueryClient;
+function show() {
+  qc = new QueryClient();
+  render(
+    <QueryClientProvider client={qc}>
+      <Page />
+    </QueryClientProvider>,
+  );
+}
+async function advance(ms: number) {
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(ms);
+  });
+}
+const pageShown = () =>
+  screen.queryByRole("region", { name: "Your posts, invitations and requests" }) !== null;
+const sheetOpen = () => screen.queryByRole("dialog") !== null;
+const redirected = () => screen.queryByText("Redirect to /feed") !== null;
+
+/** Still asking: the page's skeleton, nothing else. */
+function expectWaiting() {
+  expect(document.querySelector('main[aria-busy="true"]')).not.toBeNull();
+  expect(pageShown()).toBe(false);
+  expect(sheetOpen()).toBe(false);
+  expect(redirected()).toBe(false);
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(env.navigate).not.toHaveBeenCalled();
+}
+
+/** No answer: an error with Try again; not the page, the redirect or posting, and the compose flag untouched. */
+function expectUnknown() {
+  const alert = screen.getByRole("alert");
+  expect(alert.textContent).toContain(TITLE);
+  expect(screen.getByRole("button", { name: "Try again" })).toBeTruthy();
+  expect(document.body.textContent).not.toContain("permission denied");
+  expect(document.body.textContent).not.toContain("AbortError");
+  expect(pageShown()).toBe(false);
+  expect(sheetOpen()).toBe(false);
+  expect(redirected()).toBe(false);
+  expect(env.navigate).not.toHaveBeenCalled();
+}
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  notifyManager.setScheduler((cb) => queueMicrotask(cb));
+  env.navigate.mockReset();
+  env.search = { compose: "quick" };
+  env.links = [];
+  env.linksCalls = 0;
+});
+afterEach(() => {
+  cleanup();
+  qc?.clear();
+  onlineManager.setOnline(true);
+  notifyManager.setScheduler(defaultScheduler);
+  vi.useRealTimers();
+});
+
+describe("/availability guardian check", () => {
+  it("shows the page and opens posting once the check says no", async () => {
+    env.links = [NO];
+    show();
+    expectWaiting();
+    await advance(0);
+    expect(pageShown()).toBe(true);
+    expect(sheetOpen()).toBe(true);
+    expect(env.navigate).toHaveBeenCalledWith({ search: { compose: "" }, replace: true });
+  });
+
+  it("sends a guardian back to Home, without posting, once the check says yes", async () => {
+    env.links = [YES];
+    show();
+    await advance(0);
+    expect(redirected()).toBe(true);
+    expect(pageShown()).toBe(false);
+    expect(sheetOpen()).toBe(false);
+    expect(env.navigate).not.toHaveBeenCalled();
+  });
+
+  it("shows an error, not the athlete's page or posting, when the check hangs past its deadline", async () => {
+    env.links = ["hang"];
+    show();
+    await advance(2 * GUARDIAN_ACCOUNT_READ_DEADLINE_MS + 1000 - 1);
+    expectWaiting();
+    await advance(1);
+    expectUnknown();
+    // Long after, still no guess.
+    await advance(60_000);
+    expectUnknown();
+  });
+
+  it("shows an error when the check fails; Try again asks again and then acts on the answer", async () => {
+    env.links = [FAILED, FAILED, NO];
+    show();
+    await advance(1000);
+    expectUnknown();
+    expect(env.linksCalls).toBe(2);
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await advance(0);
+    expect(env.linksCalls).toBe(3);
+    expect(pageShown()).toBe(true);
+    expect(sheetOpen()).toBe(true);
+  });
+
+  it("waits, with neither the page nor the error, while the check is held offline", async () => {
+    onlineManager.setOnline(false);
+    env.links = [NO];
+    show();
+    await advance(60_000);
+    expectWaiting();
+  });
+});

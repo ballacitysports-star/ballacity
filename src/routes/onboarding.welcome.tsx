@@ -132,13 +132,19 @@ function OnboardingWelcomePage() {
 
   // Parents never see the athlete setup — send them to add their child.
   const sendGuardianAway = guardian.isGuardian && (!type || type === "player");
+  // Only the athlete setup waits on the guardian check: a team, trainer or gym setup never needs its answer, and an
+  // account type that did not load shows the page below either way.
+  const playerSetup = type === "player";
+  // A guardian check that failed (or ran past its deadline) is not a "no": it must not open the athlete setup for a
+  // parent either.
+  const guardianUnknown = guardian.isError && playerSetup;
   useEffect(() => {
     if (sendGuardianAway) {
       nav({ to: "/players/add", search: { from: "onboarding" } as never, replace: true });
     }
   }, [sendGuardianAway, nav]);
 
-  if (authLoading || typeLoading || guardian.loading || sendGuardianAway) {
+  if (authLoading || typeLoading || (playerSetup && guardian.loading) || sendGuardianAway) {
     return (
       <div className="grid min-h-dvh place-items-center bg-background">
         <LoadingState label="Loading your account…" />
@@ -146,15 +152,22 @@ function OnboardingWelcomePage() {
     );
   }
   // The lookup finished without an answer (offline, or the request failed): say
-  // so and offer a way on, instead of leaving a blank page.
-  if (!type) {
+  // so and offer a way on, instead of leaving a blank page. The same when the
+  // guardian check failed for a player setup.
+  if (!type || guardianUnknown) {
     return (
       <OnboardingShell
         title="We couldn't load your account"
         description="Check your connection and try again. Nothing you entered has been lost."
       >
         <div className="space-y-2">
-          <PrimaryCTA type="button" onClick={refetchType}>
+          <PrimaryCTA
+            type="button"
+            onClick={() => {
+              if (!type) refetchType();
+              if (guardian.isError) guardian.refetch();
+            }}
+          >
             Try again
           </PrimaryCTA>
           <button

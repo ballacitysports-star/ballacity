@@ -89,7 +89,7 @@ import { ProfileAboutSheet, AboutBlock, AboutStats } from "@/components/profile/
 import { ChannelTabs } from "@/components/profile/ChannelTabs";
 import { ProfileVisibilityRow } from "@/components/profile/ProfileVisibilityRow";
 import { MyWaitlistCard } from "@/components/MyWaitlistCard";
-import { useIsGuardianAccount } from "@/components/child/GuardianProfileCard";
+import { ProfileGuardianGate } from "@/components/profile/ProfileGuardianGate";
 import { PreviewGate } from "@/components/public/PreviewGate";
 import { useAuthSearchHere } from "@/lib/auth-return";
 import { useParentMode } from "@/hooks/use-parent-mode";
@@ -128,29 +128,21 @@ function ProfileRouteGate() {
  */
 function ProfileRoute() {
   const { active, loading } = useMyProfiles();
-  const guardian = useIsGuardianAccount();
-  const navigate = useNavigate();
-  useEffect(() => {
-    if (guardian.isGuardian) navigate({ to: "/parent", replace: true });
-  }, [guardian.isGuardian, navigate]);
-  if (guardian.loading || guardian.isGuardian) {
-    return (
-      <div className="flex justify-center py-16">
-        <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" aria-hidden />
-      </div>
-    );
-  }
-  if (!loading && active && active.kind !== "player") {
-    return (
-      <div className="page-shell-flush">
-        <div className="flex items-center justify-between gap-2 px-4 pt-3">
-          <ProfileSwitcher />
+  // A guardian goes to the Parent Center; until the guardian check answers, neither view shows (ProfileGuardianGate).
+  return (
+    <ProfileGuardianGate>
+      {!loading && active && active.kind !== "player" ? (
+        <div className="page-shell-flush">
+          <div className="flex items-center justify-between gap-2 px-4 pt-3">
+            <ProfileSwitcher />
+          </div>
+          <ActiveProfileView profile={active} />
         </div>
-        <ActiveProfileView profile={active} />
-      </div>
-    );
-  }
-  return <PlayerProfile />;
+      ) : (
+        <PlayerProfile />
+      )}
+    </ProfileGuardianGate>
+  );
 }
 
 function PlayerProfile() {

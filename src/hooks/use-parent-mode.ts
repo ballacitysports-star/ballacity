@@ -18,5 +18,12 @@ export function useParentMode() {
   return {
     isParentMode,
     loading: guardian.loading || profiles.loading,
+    /**
+     * The guardian check failed with no answer (an error, or no answer within its deadline), so whether this is
+     * Parent Mode is not known; isParentMode is false then. A page that must not show a guardian the athlete's screen
+     * checks this, and offers `refetch` (ask again).
+     */
+    isError: guardian.isError,
+    refetch: guardian.refetch,
   };
 }
