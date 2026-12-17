@@ -5,7 +5,7 @@
  */
 import sharp from "sharp";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { METADATA_IMAGE_REFUSAL } from "./image-upload-errors";
+import { IMAGE_FLAGGED_MESSAGE, METADATA_IMAGE_REFUSAL } from "./image-upload-errors";
 import { ATTACHMENT_METADATA_MESSAGE } from "./message-attachment-validation";
 
 const enc = new TextEncoder();
@@ -45,6 +45,11 @@ const h = vi.hoisted(() => ({
   moderation: [] as Record<string, unknown>[],
   removed: [] as string[],
   scanned: [] as string[],
+  /** finalizeImageUpload's read of the picture's moderation row, before anything else (G3b). */
+  prior: null as Record<string, unknown> | null,
+  priorError: null as { message: string } | null,
+  /** The row as it is when the final write lands; undefined means unchanged since the prior read. */
+  current: undefined as Record<string, unknown> | null | undefined,
 }));
 
 vi.mock("@tanstack/react-start", () => ({
@@ -79,17 +84,53 @@ vi.mock("@/integrations/supabase/client.server", () => {
     eq: () => member,
     maybeSingle: async () => ({ data: { user_id: USER }, error: null }),
   };
+  // image_moderation: the prior read (select ... maybeSingle), and the final write: a quarantine upsert, a conditional
+  // update of the prior row (update ... eq/is ... select), or an insert that loses to a row added meanwhile.
+  const moderation = () => {
+    const filters: Record<string, unknown> = {};
+    let set: Record<string, unknown> | null = null;
+    const now = () => (h.current === undefined ? h.prior : h.current);
+    const q: Record<string, unknown> = {
+      select: () => q,
+      eq: (k: string, v: unknown) => ((filters[k] = v), q),
+      is: (k: string, v: unknown) => ((filters[k] = v), q),
+      maybeSingle: async () => ({ data: h.prior, error: h.priorError }),
+      update: (row: Record<string, unknown>) => ((set = row), q),
+      then: (resolve: (v: unknown) => unknown) => {
+        const cur = now();
+        const hit =
+          !!cur &&
+          Object.entries(filters).every(
+            ([k, v]) => k === "bucket" || k === "path" || (cur[k] ?? null) === v,
+          );
+        if (hit && set) h.moderation.push(set);
+        return resolve({ data: hit ? [{ path: filters.path }] : [], error: null });
+      },
+      upsert: async (row: Record<string, unknown>) => {
+        h.moderation.push(row);
+        return { error: null };
+      },
+      insert: async (row: Record<string, unknown>) => {
+        if (now()) return { error: { code: "23505", message: "duplicate key" } };
+        h.moderation.push(row);
+        return { error: null };
+      },
+    };
+    return q;
+  };
   return {
     supabaseAdmin: {
       from: (table: string) =>
         table === "conversation_participants"
           ? member
-          : {
-              upsert: async (row: Record<string, unknown>) => {
-                (table === "image_moderation" ? h.moderation : h.checks).push(row);
-                return { error: null };
+          : table === "image_moderation"
+            ? moderation()
+            : {
+                upsert: async (row: Record<string, unknown>) => {
+                  (table === "image_moderation" ? h.moderation : h.checks).push(row);
+                  return { error: null };
+                },
               },
-            },
       storage: {
         from: (bucket: string) => ({
           download: async (path: string) => {
@@ -152,6 +193,9 @@ beforeEach(() => {
   h.moderation.length = 0;
   h.removed.length = 0;
   h.scanned.length = 0;
+  h.prior = null;
+  h.priorError = null;
+  h.current = undefined;
 });
 
 describe("finalizeImageUpload strips the stored image (G3)", () => {
@@ -225,6 +269,70 @@ describe("finalizeImageUpload strips the stored image (G3)", () => {
     expect(h.removed).toEqual([path]);
     expect(h.scanned).toEqual([]);
     expect(h.moderation.map((m) => m.status)).toEqual(["removed"]);
+  });
+});
+
+describe("finalizeImageUpload never undoes a decision (G3b, kept for older clients)", () => {
+  const path = `${USER}/gallery.jpg`;
+  const run = () =>
+    attempt(() => finalizeImage({ data: { bucket: "avatars", path }, context: { userId: USER } }));
+
+  it("prior decided: a quarantined, removed, approved or reviewed picture is not scanned again", async () => {
+    const cases: [Record<string, unknown>, string][] = [
+      [{ status: "quarantined", reviewed_at: null }, IMAGE_FLAGGED_MESSAGE],
+      [{ status: "removed", reviewed_at: null }, IMAGE_FLAGGED_MESSAGE],
+      [{ status: "kept", reviewed_at: null }, "This picture has already been reviewed."],
+      [
+        { status: "pending", reviewed_at: "2026-12-01T00:00:00Z" },
+        "This picture has already been reviewed.",
+      ],
+    ];
+    for (const [prior, message] of cases) {
+      h.prior = prior;
+      h.files.set(path, await gpsJpeg());
+      h.scanned.length = 0;
+      h.uploads.length = 0;
+      const r = await run();
+      expect(r.error).toBe(message);
+      expect(h.scanned).toEqual([]);
+      expect(h.uploads).toEqual([]);
+      expect(h.moderation).toEqual([]);
+    }
+  });
+
+  it("fails closed when the prior row cannot be read", async () => {
+    h.priorError = { message: "db down" };
+    h.files.set(path, await gpsJpeg());
+    const r = await run();
+    expect(r.error).toBe("Uploaded file could not be read");
+    expect(h.scanned).toEqual([]);
+    expect(h.moderation).toEqual([]);
+  });
+
+  it("a quarantine racing in mid-run is not written over by a safe verdict", async () => {
+    h.prior = { status: "pending", reviewed_at: null };
+    h.current = { status: "quarantined", reviewed_at: null };
+    h.files.set(path, await gpsJpeg());
+    const r = await run();
+    expect(r.error).toBe(IMAGE_FLAGGED_MESSAGE);
+    expect(h.moderation).toEqual([]);
+  });
+
+  it("a row that appears mid-run (a quarantine) is not replaced: the insert loses and the upload is refused", async () => {
+    h.current = { status: "quarantined", reviewed_at: null };
+    h.files.set(path, await gpsJpeg());
+    const r = await run();
+    expect(r.error).toBe(IMAGE_FLAGGED_MESSAGE);
+    expect(h.moderation).toEqual([]);
+  });
+
+  it("re-finalize of a pending row updates that row in place", async () => {
+    h.prior = { status: "pending", reviewed_at: null };
+    h.files.set(path, await cleanJpeg());
+    const r = await run();
+    expect(r.error).toBeUndefined();
+    expect(h.moderation).toHaveLength(1);
+    expect(h.moderation[0]).toMatchObject({ bucket: "avatars", path, status: "pending" });
   });
 });
 
