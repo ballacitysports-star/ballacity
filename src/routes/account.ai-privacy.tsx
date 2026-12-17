@@ -7,6 +7,7 @@ import { Film, Loader2, Sparkles, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { pageHead } from "@/lib/seo";
 import { Switch } from "@/components/ui/switch";
+import { ErrorState } from "@/components/ui/error-state";
 import { SettingsGroup, SettingsStaticRow } from "@/components/settings/SettingsRow";
 import { AiDisclosureBody } from "@/components/reels/AiVideoDisclosure";
 import { AI_RESULTS_CAVEAT, AI_TRAINING_NOTE } from "@/lib/ai-video-privacy";
@@ -157,7 +158,7 @@ function AnalysisCard({
 }
 
 function AiVideoPrivacyPage() {
-  const { prefs, isLoading, saving, update } = useMyPrivacy();
+  const { prefs, isError, refetch, saving, update } = useMyPrivacy();
   const qc = useQueryClient();
 
   const analyses = useQuery({
@@ -208,31 +209,49 @@ function AiVideoPrivacyPage() {
         </section>
 
         <SettingsGroup title="AI preferences">
-          <SettingsStaticRow
-            icon={Sparkles}
-            label="AI analysis of my clips"
-            description="Generate titles, captions, hashtags and coaching notes from clips you upload. Turning this off stops all AI analysis."
-            trailing={
-              <Switch
-                checked={prefs.ai_processing}
-                disabled={isLoading || saving}
-                onCheckedChange={(v) => save({ ai_processing: v })}
-                aria-label="AI analysis of my clips"
+          {!prefs ? (
+            // No answer yet, or a failed read: the switches wait, never showing (or saving) the defaults.
+            <SettingsStaticRow>
+              {isError ? (
+                <ErrorState
+                  className="w-full rounded-lg px-4 py-5"
+                  title="Couldn't load your AI preferences."
+                  description="It's usually temporary — try again in a moment."
+                  onRetry={() => void refetch()}
+                />
+              ) : (
+                <p className="text-sm text-muted-foreground">Loading…</p>
+              )}
+            </SettingsStaticRow>
+          ) : (
+            <>
+              <SettingsStaticRow
+                icon={Sparkles}
+                label="AI analysis of my clips"
+                description="Generate titles, captions, hashtags and coaching notes from clips you upload. Turning this off stops all AI analysis."
+                trailing={
+                  <Switch
+                    checked={prefs.ai_processing}
+                    disabled={saving}
+                    onCheckedChange={(v) => save({ ai_processing: v })}
+                    aria-label="AI analysis of my clips"
+                  />
+                }
               />
-            }
-          />
-          <SettingsStaticRow
-            label={AI_TRAINING_NOTE.settingLabel}
-            description={AI_TRAINING_NOTE.settingDescription}
-            trailing={
-              <Switch
-                checked={prefs.ai_training_opt_in}
-                disabled={isLoading || saving}
-                onCheckedChange={(v) => save({ ai_training_opt_in: v })}
-                aria-label={AI_TRAINING_NOTE.settingLabel}
+              <SettingsStaticRow
+                label={AI_TRAINING_NOTE.settingLabel}
+                description={AI_TRAINING_NOTE.settingDescription}
+                trailing={
+                  <Switch
+                    checked={prefs.ai_training_opt_in}
+                    disabled={saving}
+                    onCheckedChange={(v) => save({ ai_training_opt_in: v })}
+                    aria-label={AI_TRAINING_NOTE.settingLabel}
+                  />
+                }
               />
-            }
-          />
+            </>
+          )}
         </SettingsGroup>
 
         <SettingsGroup title="Your AI analyses">

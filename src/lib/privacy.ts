@@ -1,6 +1,7 @@
 import { useCallback } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
+import { useAuth } from "@/hooks/use-auth";
 
 /**
  * Privacy preferences — single source of truth for the app's privacy controls.
@@ -123,22 +124,51 @@ export function privacyLabel<T extends string>(
 
 const QUERY_KEY = ["privacy-preferences"] as const;
 
-/** Reads and updates the signed-in user's privacy preferences. */
+/** What a failed privacy read or a refused save is thrown as: words, never the database's text. */
+const PRIVACY_NOT_LOADED = "Couldn't load your privacy settings. Please try again.";
+
+/**
+ * The read's answer: whose settings these are and what is stored. A member with no row yet has
+ * never saved one, so the defaults are their settings; that is an answer too.
+ */
+type PrivacyAnswer = { userId: string; prefs: PrivacyPreferences };
+
+/**
+ * Reads and updates the signed-in user's privacy preferences.
+ *
+ * `prefs` is undefined until the read answers (offline included) and stays undefined when it
+ * fails: a failed read is never shown or saved as the defaults. `update` writes only onto the
+ * stored answer and refuses without one.
+ *
+ * Read per account: right after an account switch (a guardian acting as a managed child
+ * included) another account's answer is never shown or saved; `prefs` stays undefined until the
+ * signed-in account is known and its own read answers. While the client's session is still
+ * another account's, the read is an error (with Try again), not an endless wait.
+ */
 export function useMyPrivacy() {
   const qc = useQueryClient();
+  const { user } = useAuth();
+  const userId = user?.id ?? null;
+  const queryKey = [...QUERY_KEY, userId] as const;
 
   const query = useQuery({
-    queryKey: QUERY_KEY,
-    queryFn: async (): Promise<PrivacyPreferences> => {
-      const { data: auth } = await supabase.auth.getUser();
-      if (!auth.user) return DEFAULT_PRIVACY;
+    queryKey,
+    enabled: !!userId,
+    queryFn: async ({ queryKey: [, keyUserId] }): Promise<PrivacyAnswer> => {
+      const { data: auth, error: authError } = await supabase.auth.getUser();
+      if (authError || !auth.user) throw authError ?? new Error(PRIVACY_NOT_LOADED);
+      // Only the account this read is for: a session still answering as another one is an error.
+      if (auth.user.id !== keyUserId) throw new Error(PRIVACY_NOT_LOADED);
       const { data, error } = await supabase
         .from("privacy_preferences" as never)
         .select("*")
         .eq("user_id", auth.user.id)
         .maybeSingle();
       if (error) throw error;
-      return { ...DEFAULT_PRIVACY, ...((data ?? {}) as Partial<PrivacyPreferences>) };
+      return {
+        userId: auth.user.id,
+        prefs: { ...DEFAULT_PRIVACY, ...((data ?? {}) as Partial<PrivacyPreferences>) },
+      };
     },
   });
 
@@ -146,7 +176,12 @@ export function useMyPrivacy() {
     mutationFn: async (patch: Partial<PrivacyPreferences>) => {
       const { data: auth } = await supabase.auth.getUser();
       if (!auth.user) throw new Error("Sign in to change privacy settings");
-      const next = { ...(query.data ?? DEFAULT_PRIVACY), ...patch };
+      // Merged onto this member's stored settings only: with no answer from the read, nothing is written.
+      const stored = qc.getQueryData<PrivacyAnswer>(queryKey);
+      if (!stored || stored.userId !== userId || stored.userId !== auth.user.id) {
+        throw new Error(PRIVACY_NOT_LOADED);
+      }
+      const next = { ...stored.prefs, ...patch };
       const { error } = await supabase
         .from("privacy_preferences" as never)
         .upsert({ user_id: auth.user.id, ...next } as never, { onConflict: "user_id" });
@@ -154,9 +189,24 @@ export function useMyPrivacy() {
       return next;
     },
     onMutate: (patch) => {
-      qc.setQueryData(QUERY_KEY, { ...(query.data ?? DEFAULT_PRIVACY), ...patch });
+      const previous = qc.getQueryData<PrivacyAnswer>(queryKey);
+      if (previous) {
+        qc.setQueryData<PrivacyAnswer>(queryKey, {
+          ...previous,
+          prefs: { ...previous.prefs, ...patch },
+        });
+      }
+      // The account this change was made for, even if the signed-in account changes meanwhile.
+      return { queryKey, previous };
     },
-    onError: () => {
+    onSuccess: (next, _patch, context) => {
+      qc.setQueryData<PrivacyAnswer>(context.queryKey, (current) =>
+        current ? { ...current, prefs: next } : current,
+      );
+    },
+    onError: (_error, _patch, context) => {
+      // Back to what is stored, then read it again.
+      if (context?.previous) qc.setQueryData(context.queryKey, context.previous);
       void qc.invalidateQueries({ queryKey: QUERY_KEY });
     },
   });
@@ -166,9 +216,13 @@ export function useMyPrivacy() {
     [mutation],
   );
 
+  // Only the signed-in account's own answer.
+  const answer = query.data?.userId === userId ? query.data : undefined;
+
   return {
-    prefs: query.data ?? DEFAULT_PRIVACY,
-    isLoading: query.isLoading,
+    prefs: answer?.prefs,
+    isError: query.isError,
+    refetch: query.refetch,
     saving: mutation.isPending,
     update,
   };

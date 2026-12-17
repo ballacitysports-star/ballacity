@@ -2,6 +2,7 @@ import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import { computeAthleteProgress, type AthleteProgress } from "@/lib/athlete-xp";
+import { errorInsteadOf } from "@/lib/error-report";
 import { teamAvatarDisplay } from "@/lib/team-avatar";
 import { keepsMinorPrivacyFloor } from "@/lib/minor-privacy-floor";
 
@@ -43,6 +44,13 @@ export type PlayerPassport = {
 const EMPTY: PlayerPassport = { teams: [], accolades: [], upcomingRuns: [], progress: null };
 
 /**
+ * What getPlayerPassport throws when a read that decides what the passport may show fails
+ * (errorInsteadOf): words, never the database's text. The section shows nothing for a failed call,
+ * so a failed read never shows what a member hid, nor a passport across a block.
+ */
+const PASSPORT_READ_FAILED = "Couldn't load this player's passport. Please try again.";
+
+/**
  * A player's footprint on the platform for `/players/$userId`: team badges,
  * verified tryout/camp attendance and the public runs they've joined.
  *
@@ -64,10 +72,19 @@ export const getPlayerPassport = createServerFn({ method: "GET" })
       supabaseAdmin.rpc("public_privacy_flags" as never, { _ids: [userId] } as never),
       supabaseAdmin.from("profiles").select("suspended_at").eq("id", userId).maybeSingle(),
     ]);
+    if (visRes.error) throw errorInsteadOf(visRes.error, PASSPORT_READ_FAILED);
     const visibility = visRes.data as string | null;
     if (visibility !== "public" && visibility !== "members") return EMPTY;
-    if (blockRes.data === true) return EMPTY;
+    // Only a block check that answered "no block" lets the passport through.
+    const { data: blocked, error: blockErr, status: blockStatus } = blockRes;
+    if (blockErr || typeof blocked !== "boolean") {
+      throw errorInsteadOf(blockErr ?? { status: blockStatus }, PASSPORT_READ_FAILED);
+    }
+    if (blocked) return EMPTY;
+    if (profRes.error) throw errorInsteadOf(profRes.error, PASSPORT_READ_FAILED);
     if (!profRes.data || profRes.data.suspended_at) return EMPTY;
+    // What the member hid (games played): a failed read fails the passport, never shows it.
+    if (flagsRes.error) throw errorInsteadOf(flagsRes.error, PASSPORT_READ_FAILED);
 
     // Fails closed: an unknown age or a failed lookup keeps the minor floor (src/lib/minor-privacy-floor.ts).
     const isMinor = keepsMinorPrivacyFloor(cohortRes.data, Boolean(cohortRes.error));

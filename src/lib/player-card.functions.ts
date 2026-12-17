@@ -1,6 +1,7 @@
 import { createServerFn } from "@tanstack/react-start";
 import type { PublicXp } from "@/lib/athlete-xp";
 import { FEED_GAME_COLUMNS, publicFeedGame, type FeedGameRow } from "@/lib/highlight-feed-game";
+import { errorInsteadOf } from "@/lib/error-report";
 import { isConfirmedMinorCohort, keepsMinorPrivacyFloor } from "@/lib/minor-privacy-floor";
 
 export type PlayerCardGame = {
@@ -39,6 +40,13 @@ export type PlayerCardData = {
 };
 
 /**
+ * What getPlayerCard throws when a read that decides what the card may show fails (errorInsteadOf):
+ * words, never the database's text. The page shows its "unavailable" screen for a failed call, so a
+ * failed read never shows what a member hid, nor a minor's card without the guardian contact.
+ */
+const CARD_READ_FAILED = "Couldn't load this player card. Please try again.";
+
+/**
  * Public, read-only summary used by the mobile player card page: profile
  * basics, recent/upcoming games (hosted + joined) and aggregate stats.
  * No auth required — only publicly shareable fields are returned.
@@ -63,14 +71,18 @@ export const getPlayerCard = createServerFn({ method: "GET" })
 
     // Privacy gate: this endpoint is public, so only surface players whose
     // profile visibility is "public" and who are not suspended/hidden.
-    const [{ data: visibility }, { data: flagRows }, { data: avatarRows }] = await Promise.all([
+    const [visRes, flagsRes, { data: avatarRows }] = await Promise.all([
       supabaseAdmin.rpc("profile_visibility_of" as never, { _user: data.userId } as never),
       supabaseAdmin.rpc("public_privacy_flags" as never, { _ids: [data.userId] } as never),
       supabaseAdmin.rpc("visible_avatars" as never, { _ids: [data.userId] } as never),
     ]);
-    if ((visibility as unknown as string) !== "public") return empty;
+    if (visRes.error) throw errorInsteadOf(visRes.error, CARD_READ_FAILED);
+    if ((visRes.data as unknown as string) !== "public") return empty;
+    // What the member hid (games played, sports): a failed read fails the card, never shows them.
+    if (flagsRes.error) throw errorInsteadOf(flagsRes.error, CARD_READ_FAILED);
 
-    const flags = ((flagRows ?? []) as any[])[0] ?? {};
+    const flags =
+      ((flagsRes.data ?? []) as { show_sports?: boolean; show_games_played?: boolean }[])[0] ?? {};
     const avatar = ((avatarRows ?? []) as any[])[0] ?? {};
     const showGames = flags.show_games_played !== false;
     const showSports = flags.show_sports !== false;
@@ -104,6 +116,7 @@ export const getPlayerCard = createServerFn({ method: "GET" })
         .is("hidden_at", null),
     ]);
 
+    if (profRes.error) throw errorInsteadOf(profRes.error, CARD_READ_FAILED);
     const prof = profRes.data as any | null;
     if (!prof || prof.suspended_at) return empty;
 
@@ -111,6 +124,8 @@ export const getPlayerCard = createServerFn({ method: "GET" })
       "age_cohort_of" as never,
       { _user: data.userId } as never,
     );
+    // A failed age lookup fails the card: a minor's card is never shown without the guardian badge and contact.
+    if (cohortError) throw errorInsteadOf(cohortError, CARD_READ_FAILED);
     // A confirmed minor: the guardian badge, contact through the guardian, opt-in public XP.
     const isMinor = isConfirmedMinorCohort(cohortRaw);
     // Where they will be is hidden for anyone not confirmed adult: an unknown age (no birthday) or a
