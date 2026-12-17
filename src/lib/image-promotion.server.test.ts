@@ -101,6 +101,10 @@ function fakeAdmin(
   opts: {
     moderation?: any[];
     failUpload?: string;
+    /** An upload into this bucket stores the object and then reports an error (a reply lost after the write). */
+    uploadStoresThenFails?: string;
+    /** Runs just before a row is read with maybeSingle (to move the clock while the read is in flight). */
+    beforeRowRead?: () => void;
     failModeration?: boolean;
     /** The claim insert fails with an error other than a unique violation. */
     failClaim?: boolean;
@@ -139,6 +143,9 @@ function fakeAdmin(
           if (opts.beforeUploadTo?.bucket === bucket) opts.beforeUploadTo.run();
           if (opts.failUpload === bucket) return { error: { message: "boom" } };
           files.set(`${bucket}/${path}`, body);
+          if (opts.uploadStoresThenFails === bucket) {
+            return { error: { name: "StorageUnknownError", message: "fetch failed" } };
+          }
           return { error: null };
         },
         remove: async (paths: string[]) => {
@@ -199,6 +206,7 @@ function fakeAdmin(
         then: (resolve: (v: unknown) => void, reject: (e: unknown) => void) =>
           q._op ? resolve(finish()) : reject(new Error("awaited a query with no operation")),
         maybeSingle: async () => {
+          opts.beforeRowRead?.();
           if (opts.failLookup) return { data: null, error: { message: "lookup down" } };
           return { data: moderation.find(matches) ?? null, error: null };
         },
@@ -662,6 +670,31 @@ describe("promoteStagedImage (G3b)", () => {
     expect(f.calls.filter((c) => c.op === "upload" && c.bucket === "avatars")).toHaveLength(1);
   });
 
+  it("an upload that reports an error after storing the copy: the copy is taken down and the claim released", async () => {
+    const f = fakeAdmin(new Map([[`image-staging/${STAGED}`, await cleanJpeg()]]), {
+      uploadStoresThenFails: "avatars",
+    });
+    await expect(run(f.admin)).rejects.toThrow("Uploaded file could not be published");
+    // Nothing is left public, the member can retry, and the staged original is untouched.
+    expect([...f.files.keys()]).toEqual([`image-staging/${STAGED}`]);
+    expect(f.moderation).toEqual([]);
+    expect(f.calls.some((c) => c.op === "remove" && c.bucket === "avatars")).toBe(true);
+  });
+
+  it("an upload that reports an error after storing the copy, which cannot be taken down: the claim is kept, no second publish", async () => {
+    const f = fakeAdmin(new Map([[`image-staging/${STAGED}`, await cleanJpeg()]]), {
+      uploadStoresThenFails: "avatars",
+      failRemoveIn: "avatars",
+    });
+    await expect(run(f.admin)).rejects.toThrow("Uploaded file could not be published");
+    expect(f.moderation).toEqual([
+      expect.objectContaining({ bucket: "image-staging", path: STAGED, status: "pending" }),
+    ]);
+    expect(f.files.has(`image-staging/${STAGED}`)).toBe(true);
+    await expect(run(f.admin)).rejects.toThrow();
+    expect(f.calls.filter((c) => c.op === "upload" && c.bucket === "avatars")).toHaveLength(1);
+  });
+
   it("a missing staged file (already promoted, or never uploaded) is refused", async () => {
     const f = fakeAdmin(new Map());
     await expect(run(f.admin)).rejects.toThrow("Uploaded file could not be read");
@@ -852,6 +885,31 @@ describe("the promotion's budget, and a reviewer deciding while it runs (G3b)", 
     expect(r).toMatchObject({ ok: true, quarantined: false });
     expect(f.files.has(`image-staging/${STAGED}`)).toBe(true);
     expect(f.calls.some((c) => c.op === "remove" && c.bucket === "image-staging")).toBe(false);
+  });
+
+  it("out of time while the claim is read before the delete: published, but the staged original is left for review", async () => {
+    const t = { now: 0 };
+    let published = false;
+    const f = fakeAdmin(new Map([[`image-staging/${STAGED}`, await cleanJpeg()]]), {
+      beforeUpsert: (row) => {
+        if (row.bucket === "avatars") published = true;
+      },
+      // The guard read in finishStaged is the only row read after the copy is recorded; it outlasts the budget.
+      beforeRowRead: () => {
+        if (published) t.now = PROMOTION_BUDGET_MS + 1;
+      },
+    });
+    const r = await promoteStagedImage(
+      { ...deps(f.admin), now: () => t.now },
+      { userId: UID, bucket: "avatars", stagingPath: STAGED },
+    );
+    expect(r).toMatchObject({ ok: true, quarantined: false });
+    expect(f.files.has(`image-staging/${STAGED}`)).toBe(true);
+    expect(f.calls.some((c) => c.op === "remove" && c.bucket === "image-staging")).toBe(false);
+    expect(f.moderation.find((m) => m.bucket === "image-staging")).toMatchObject({
+      status: "pending",
+      reason: PROMOTION_PUBLISHING_REASON,
+    });
   });
 
   it("a decision that lands while the staged copy's delete fails is not written over as removed", async () => {

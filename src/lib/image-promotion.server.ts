@@ -131,10 +131,12 @@ async function finishStaged(
   ended: { reason: string; scan: Record<string, unknown>; facts?: Record<string, unknown> },
   inBudget: () => boolean,
 ) {
-  if (!inBudget()) {
+  const outOfTime = () => {
+    if (inBudget()) return false;
     console.error("[promoteStagedImage] out of time; the staged original is left for review");
-    return;
-  }
+    return true;
+  };
+  if (outOfTime()) return;
   const { data: cur, error: curErr } = await admin
     .from("image_moderation")
     .select("status, reason")
@@ -147,6 +149,8 @@ async function finishStaged(
     );
     return;
   }
+  // The read above has no deadline of its own, so the budget is checked again right before the delete.
+  if (outOfTime()) return;
   const { error: rmErr } = await admin.storage.from(IMAGE_STAGING_BUCKET).remove([stagingPath]);
   if (!rmErr) {
     await dropOpenClaim(admin, stagingPath);
@@ -468,7 +472,21 @@ async function processClaimedImage(
     // Public paths are random and never reused.
     cacheControl: isPublicImageBucket(bucket) ? "31536000" : "3600",
   });
-  if (upErr) throw new Error(PUBLISH_FAILED);
+  if (upErr) {
+    // A failed upload may still have stored the copy (the error can come after the write committed), so it is treated
+    // like a late or unrecorded copy: taken down, and if that fails too the claim is kept, so a retry cannot publish
+    // the file a second time.
+    const { error: upUndoErr } = await admin.storage.from(bucket).remove([path]);
+    if (upUndoErr) {
+      console.error(
+        "[promoteStagedImage] a failed upload may have left a copy",
+        `${bucket}/${path}`,
+        upUndoErr.message,
+      );
+      markHeld();
+    }
+    throw new Error(PUBLISH_FAILED);
+  }
   // The upload has no deadline of its own: if it outlasted the budget, a reviewer may now decide the claim, so the copy
   // is taken back down instead of published.
   if (!inBudget()) {
