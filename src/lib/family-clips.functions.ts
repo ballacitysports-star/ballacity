@@ -390,8 +390,8 @@ export const getFamilyClip = createServerFn({ method: "GET" })
   .handler(async ({ data, context }): Promise<FamilyClip> => {
     try {
       const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-      const { quarantinedMediaPaths, signablePath } = await import("@/lib/reel-visibility.server");
-      const { ownedMediaPathOrNull } = await import("@/lib/media-path-guard");
+      const { quarantinedMediaPaths, signableReelMedia } =
+        await import("@/lib/reel-visibility.server");
 
       const via = await clipAccess(supabaseAdmin, data.reelId, context.userId);
       if (!via) return { found: false };
@@ -403,21 +403,13 @@ export const getFamilyClip = createServerFn({ method: "GET" })
         .maybeSingle();
       if (!r) return { found: false };
       const row = r as any;
-      const owner = row.user_id as string;
 
       const quarantined = await quarantinedMediaPaths(supabaseAdmin, [
         row.playback_path,
         row.video_path,
         row.thumbnail_path,
       ]);
-      const primary = signablePath(
-        ownedMediaPathOrNull(owner, row.playback_path ?? row.video_path),
-        quarantined,
-      );
-      const original = row.playback_path
-        ? signablePath(ownedMediaPathOrNull(owner, row.video_path), quarantined)
-        : null;
-      const thumb = signablePath(ownedMediaPathOrNull(owner, row.thumbnail_path), quarantined);
+      const { primary, original, thumb } = signableReelMedia(row, quarantined);
       if (!primary) return { found: false };
 
       const sign = async (p: string | null) =>
