@@ -836,16 +836,16 @@ describe("a reviewer and an upload being processed (G3b staging)", () => {
     }
   });
 
-  it("a staging delete that reports an error, whose file then cannot be looked up, keeps the decision and says how to delete it from Removed", async () => {
+  it("a staging delete that reports an error, whose file then cannot be looked up, keeps the decision and says the delete is unconfirmed and nobody was suspended", async () => {
     for (const start of [[decided()], []]) {
       db.moderation = start.map((r) => ({ ...r }));
       db.ops.length = 0;
       db.removed.length = 0;
       deleteThatErrors();
       const err = await removeHeld(liveListing(true));
-      expect((err as Error).message).toBe(FEATURE_ERROR_MESSAGES.imageReviewRemovedNotDeleted);
+      expect((err as Error).message).toBe(FEATURE_ERROR_MESSAGES.imageReviewDeleteUnconfirmed);
       expect(userErrorMessage(err, "That action failed.")).toBe(
-        FEATURE_ERROR_MESSAGES.imageReviewRemovedNotDeleted,
+        FEATURE_ERROR_MESSAGES.imageReviewDeleteUnconfirmed,
       );
       // Cannot tell whether the file is gone, so the decision is not taken back (it may be over a deleted file).
       expect(afterRemove()).toEqual(["remove", "look"]);

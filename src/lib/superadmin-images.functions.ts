@@ -14,6 +14,7 @@ const STAGING_GONE = FEATURE_ERROR_MESSAGES.imageReviewGone;
 const STAGING_NOT_UPLOAD = FEATURE_ERROR_MESSAGES.imageReviewNotUpload;
 const STAGING_NOT_DELETED = FEATURE_ERROR_MESSAGES.imageReviewNotDeleted;
 const STAGING_REMOVED_NOT_DELETED = FEATURE_ERROR_MESSAGES.imageReviewRemovedNotDeleted;
+const STAGING_DELETE_UNCONFIRMED = FEATURE_ERROR_MESSAGES.imageReviewDeleteUnconfirmed;
 
 type StagingDecision = {
   bucket: string;
@@ -339,7 +340,7 @@ export const superadminReviewImage = createServerFn({ method: "POST" })
             return null;
           },
         );
-        if (stillThere === null) throw errorInsteadOf(delErr, STAGING_REMOVED_NOT_DELETED);
+        if (stillThere === null) throw errorInsteadOf(delErr, STAGING_DELETE_UNCONFIRMED);
         if (stillThere) {
           const undone = await undoStagingDecision();
           if (undone === "undone") throw errorInsteadOf(delErr, STAGING_NOT_DELETED);

@@ -110,12 +110,15 @@ bucket is unused. The exposure window closes only when all three later steps are
      take-back fails too, the upload stays marked as removed with its file still there, and the tool says so: it is
      listed under Removed, where the tool offers only Reopen, so Reopen and then Remove deletes it.
    - The lookup fails: the decision is kept, never taken back over a file that may already be gone, and the tool
-     says the upload is marked as removed but its file could not be deleted (Reopen, then Remove). If the file was in
-     fact deleted, that Reopen says the upload was already processed, and the row stays `removed` with no file; the
-     uploader is not suspended and the removal is not audited, so the reviewer suspends them from the Users tab.
+     says the delete could not be confirmed and nobody was suspended: after a reload, an upload still listed under
+     Removed is deleted with Reopen, then Remove, and the reviewer suspends the uploader from the Users tab if needed.
+     If the file was in fact deleted, nothing lists it again (the list starts from Storage), the row stays `removed`
+     with no file (counted in the Images totals, never listed), and the removal is not audited.
    Residual: a delete that reports an error and only goes through after the lookup found the file is taken back over
-   a file that then disappears, leaving the row as it was read (a `pending` or decided row with no file, counted in
-   the Images totals but never listed), as with an upload that commits late (below).
+   a file that then disappears. On the update path that leaves the row as it was read (a `pending` or decided row
+   with no file, counted in the Images totals but never listed); on the insert path the take-back deleted the row, so
+   nothing is left at all and nothing was suspended or audited. This needs a delete whose error arrives before it
+   commits, as with an upload that commits late (below).
    Staging references are cleared only once the file is deleted (a staged file is never referenced). In the destination
    buckets the decision is recorded after the file is deleted, as on `main`, so a failed delete leaves the moderation
    row as it was and the reviewer can retry.

@@ -543,14 +543,18 @@ export const FEATURE_ERROR_MESSAGES = {
     "This upload has already been processed and is no longer in staging. Reload to see where it is now.",
   // superadminReviewImage on a staging path that is not a member's upload (a `_scan/` scratch copy a promotion is
   // scanning); a staging Remove whose file could not be deleted, with the decision taken back (the upload is listed as
-  // it was, so the reviewer can retry); and the same when taking the decision back failed too, so the upload is listed
-  // under Removed, where the tool offers only Reopen (Reopen, then Remove, deletes the file).
+  // it was, so the reviewer can retry); the same when taking the decision back failed too, so the upload is listed
+  // under Removed, where the tool offers only Reopen (Reopen, then Remove, deletes the file); and a failed delete whose
+  // file could not be looked up again, so nobody can tell whether it is gone (the decision is kept, and nothing is
+  // suspended or audited).
   imageReviewNotUpload:
     "This file is a temporary copy made while an upload is checked, not an upload, so it can't be reviewed.",
   imageReviewNotDeleted:
     "The upload's file could not be deleted, so nothing was changed. Try again.",
   imageReviewRemovedNotDeleted:
     "The upload is marked as removed and hidden, but its file could not be deleted. To delete it, find it under Removed, Reopen it, then Remove it.",
+  imageReviewDeleteUnconfirmed:
+    "The upload is marked as removed and hidden, but it couldn't be confirmed that its file was deleted, and nobody was suspended. Reload: if it is still under Removed, Reopen it, then Remove it. Suspend the uploader from the Users tab if needed.",
 } as const;
 
 /**
