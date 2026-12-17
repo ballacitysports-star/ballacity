@@ -42,24 +42,27 @@ describe("readWithin", () => {
     expect(remove).toHaveBeenCalledWith("abort", add.mock.calls[0]![1]);
   });
 
-  it("cancels the request and rejects at the deadline, not before", async () => {
+  it("cancels the request and rejects at the deadline, not before, and leaves no listener behind", async () => {
+    const outer = new AbortController();
+    const add = vi.spyOn(outer.signal, "addEventListener");
+    const remove = vi.spyOn(outer.signal, "removeEventListener");
     let signal: AbortSignal | undefined;
     let settled: string | undefined;
-    const p = readWithin(
-      (s) => ((signal = s), new Promise(() => {})),
-      new AbortController().signal,
-      1000,
-    ).then(
+    const p = readWithin((s) => ((signal = s), new Promise(() => {})), outer.signal, 1000).then(
       () => (settled = "answered"),
       (e: Error) => (settled = e.message),
     );
     await vi.advanceTimersByTimeAsync(999);
     expect(signal!.aborted).toBe(false);
     expect(settled).toBeUndefined();
+    // Until the deadline, the caller's signal can still cancel the request.
+    expect(add).toHaveBeenCalledTimes(1);
+    expect(remove).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1);
     await p;
     expect(signal!.aborted).toBe(true);
     expect(settled).toBe("no answer within 1000 ms");
+    expect(remove).toHaveBeenCalledWith("abort", add.mock.calls[0]![1]);
   });
 
   it("cancels the request as soon as the caller's signal is aborted", async () => {
@@ -81,17 +84,33 @@ describe("readWithin", () => {
     expect(seen[0]!.aborted).toBe(true);
   });
 
-  it("rejects with what a read throws before it returns", async () => {
+  it("rejects with what a read throws before it returns, and leaves no timer or listener behind", async () => {
+    const outer = new AbortController();
+    const add = vi.spyOn(outer.signal, "addEventListener");
+    const remove = vi.spyOn(outer.signal, "removeEventListener");
     const boom = new Error("boom");
     await expect(
       readWithin(
         () => {
           throw boom;
         },
-        new AbortController().signal,
+        outer.signal,
         1000,
       ),
     ).rejects.toBe(boom);
     expect(vi.getTimerCount()).toBe(0);
+    expect(add).toHaveBeenCalledTimes(1);
+    expect(remove).toHaveBeenCalledWith("abort", add.mock.calls[0]![1]);
+  });
+
+  it("rejects with what a read's request rejects with, and leaves no timer or listener behind", async () => {
+    const outer = new AbortController();
+    const add = vi.spyOn(outer.signal, "addEventListener");
+    const remove = vi.spyOn(outer.signal, "removeEventListener");
+    const boom = new Error("boom");
+    await expect(readWithin(() => Promise.reject(boom), outer.signal, 1000)).rejects.toBe(boom);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(add).toHaveBeenCalledTimes(1);
+    expect(remove).toHaveBeenCalledWith("abort", add.mock.calls[0]![1]);
   });
 });

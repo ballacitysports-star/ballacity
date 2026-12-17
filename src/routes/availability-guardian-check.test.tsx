@@ -3,10 +3,11 @@
  * /availability is the athlete's page; in Parent Mode it sends a guardian back to Home. Parent Mode rests on the
  * guardian check, whose reads now have a deadline: a check that failed or hung used to read as "not Parent Mode" once
  * the deadline passed, which showed a guardian the athlete's page and opened posting. A check with no answer now
- * shows an error with Try again: neither the page, nor the redirect, nor posting. A team, trainer or gym profile, or a
- * managed child's session, is never Parent Mode, so there the page shows as it does after a yes. Rendered from the
- * route with the real useParentMode and useIsGuardianAccount; Supabase, the user, the profile list, the posting check,
- * navigation and the page's own sheets and lists are stubbed.
+ * shows an error with Try again: neither the page, nor the redirect, nor posting, whether or not the visit came to
+ * post. So does a yes while the active profile is not known (the profile list did not load). A team, trainer or gym
+ * profile, or a managed child's session, is never Parent Mode, so there the page shows as it does after a yes.
+ * Rendered from the route with the real useParentMode and useIsGuardianAccount; Supabase, the user, the profile list,
+ * the posting check, navigation and the page's own sheets and lists are stubbed.
  */
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -26,7 +27,8 @@ const env = vi.hoisted(() => ({
   links: [] as Links[],
   linksCalls: 0,
   managed: false,
-  active: { id: "player", kind: "player" },
+  active: { id: "player", kind: "player" } as { id: string; kind: string } | null,
+  askProfilesAgain: vi.fn(),
 }));
 
 vi.mock("@tanstack/react-router", () => ({
@@ -49,7 +51,7 @@ vi.mock("@/components/RequireAuth", () => ({
   withRequireAuth: (C: () => ReactNode) => C,
 }));
 vi.mock("@/lib/account-profiles", () => ({
-  useMyProfiles: () => ({ active: env.active, loading: false }),
+  useMyProfiles: () => ({ active: env.active, loading: false, refetch: env.askProfilesAgain }),
 }));
 vi.mock("@/lib/availability-gate", () => ({
   useAvailabilityGate: () => ({ canPost: true, reason: null, loading: false }),
@@ -110,13 +112,15 @@ const YES = { count: 1, error: null };
 const FAILED = { count: null, error: { message: "permission denied for table guardian_links" } };
 
 let qc: QueryClient;
+let view: ReturnType<typeof render>;
+const tree = () => (
+  <QueryClientProvider client={qc}>
+    <Page />
+  </QueryClientProvider>
+);
 function show() {
   qc = new QueryClient();
-  render(
-    <QueryClientProvider client={qc}>
-      <Page />
-    </QueryClientProvider>,
-  );
+  view = render(tree());
 }
 async function advance(ms: number) {
   await act(async () => {
@@ -173,6 +177,7 @@ beforeEach(() => {
   env.linksCalls = 0;
   env.managed = false;
   env.active = { id: "player", kind: "player" };
+  env.askProfilesAgain.mockReset();
 });
 afterEach(() => {
   cleanup();
@@ -227,6 +232,57 @@ describe("/availability guardian check", () => {
     expect(pageShown()).toBe(true);
     expect(sheetOpen()).toBe(true);
   });
+
+  it("shows an error, not the athlete's page or posting, when the check fails on an ordinary visit", async () => {
+    env.search = { compose: "" };
+    env.links = [FAILED];
+    show();
+    await advance(1000 - 1);
+    expectWaiting();
+    await advance(1);
+    expectUnknown();
+    expect(env.linksCalls).toBe(2);
+  });
+
+  it("shows an error, not the athlete's page or posting, when the check hangs past its deadline on an ordinary visit", async () => {
+    env.search = { compose: "" };
+    env.links = ["hang"];
+    show();
+    await advance(2 * GUARDIAN_ACCOUNT_READ_DEADLINE_MS + 1000 - 1);
+    expectWaiting();
+    await advance(1);
+    expectUnknown();
+    await advance(60_000);
+    expectUnknown();
+  });
+
+  it.each([
+    ["an ordinary visit", ""],
+    ["a visit to post", "quick"],
+  ])(
+    "on %s, a yes with no active profile known shows an error, not the athlete's page or posting; Try again asks for the profile list again",
+    async (_visit, compose) => {
+      env.search = { compose };
+      env.active = null;
+      env.links = [YES];
+      show();
+      await advance(0);
+      expect(qc.getQueryState(KEY)?.data).toBe(true);
+      expectUnknown();
+      fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+      expect(env.askProfilesAgain).toHaveBeenCalledTimes(1);
+      await advance(0);
+      // The list answers with the player profile: Parent Mode, so back to Home, still without posting.
+      env.active = { id: "player", kind: "player" };
+      view.rerender(tree());
+      await advance(0);
+      expect(redirected()).toBe(true);
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(pageShown()).toBe(false);
+      expect(sheetOpen()).toBe(false);
+      expect(env.navigate).not.toHaveBeenCalled();
+    },
+  );
 
   it.each(["team", "trainer", "gym"])(
     "with a %s profile active, Parent Mode never applies: the page shows after a failed check, as after a yes",

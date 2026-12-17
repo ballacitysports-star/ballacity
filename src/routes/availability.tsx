@@ -68,7 +68,7 @@ function AvailabilityPage() {
   // Arriving to post (back from "Complete my profile", or Home's "More options"): open it once if the check passes.
   // The flag is cleared either way, so a member who still can't post sees the explanation below and never loops.
   // Never in parent mode, and not before we know whether it is parent mode: the page redirects to /feed then, and
-  // clearing the flag here would race that redirect. Nor when the guardian check failed: it is still not known.
+  // clearing the flag here would race that redirect. Nor when parent mode is not known (parentUnknown).
   useEffect(() => {
     if (!search.compose || gate.loading || parentLoading || parentUnknown || isParentMode) return;
     const which = search.compose;
@@ -104,8 +104,9 @@ function AvailabilityPage() {
       </div>
     );
   }
-  // The guardian check failed: whether this is a guardian's account is not known, so neither this page (a parent would
-  // see the athlete's page) nor the redirect (a player would be sent away). Try again asks again.
+  // The guardian check failed, or it said yes and the active profile is not known: whether this is Parent Mode is not
+  // known, so neither this page (a parent would see the athlete's page) nor the redirect (a player would be sent away).
+  // Try again asks again.
   if (parentUnknown) {
     return (
       <div className="min-h-dvh bg-background pb-24">

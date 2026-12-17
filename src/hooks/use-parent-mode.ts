@@ -1,3 +1,4 @@
+import { useCallback } from "react";
 import { useIsGuardianAccount } from "@/components/child/GuardianProfileCard";
 import { useAuth } from "@/hooks/use-auth";
 import { useMyProfiles } from "@/lib/account-profiles";
@@ -19,17 +20,28 @@ export function useParentMode() {
   // that is not known) a failed check stays a failure.
   const answerMatters =
     !isManagedUser(user) && (profiles.active === null || profiles.active.kind === "player");
+  // The profile list has settled with no active profile (its read failed). After a yes, the active profile decides
+  // Parent Mode, so Parent Mode is not known either: never taken as "not Parent Mode".
+  const activeUnknown = !profiles.loading && profiles.active === null;
+  const { refetch: askGuardianAgain } = guardian;
+  const { refetch: askProfilesAgain } = profiles;
+  const refetch = useCallback(() => {
+    askGuardianAgain();
+    if (activeUnknown) void askProfilesAgain();
+  }, [askGuardianAgain, askProfilesAgain, activeUnknown]);
 
   return {
     isParentMode,
     loading: guardian.loading || profiles.loading,
     /**
-     * The guardian check failed with no answer (an error, or no answer within its deadline), so whether this is
-     * Parent Mode is not known; isParentMode is false then. A page that must not show a guardian the athlete's screen
-     * checks this, and offers `refetch` (ask again). Only where the answer decides Parent Mode: never with a team,
-     * trainer or gym profile active, or in a managed child's session, where isParentMode is false even after a yes.
+     * Whether this is Parent Mode is not known, so isParentMode is false then: the guardian check failed with no
+     * answer (an error, or no answer within its deadline), or it said yes and the active profile is not known. A page
+     * that must not show a guardian the athlete's screen checks this, and offers `refetch` (ask again: the guardian
+     * check, and the profile list when it has no active profile). Only where the answer decides Parent Mode: never
+     * with a team, trainer or gym profile active, or in a managed child's session, where isParentMode is false even
+     * after a yes.
      */
-    isError: guardian.isError && answerMatters,
-    refetch: guardian.refetch,
+    isError: answerMatters && (guardian.isError || (guardian.isGuardian && activeUnknown)),
+    refetch,
   };
 }

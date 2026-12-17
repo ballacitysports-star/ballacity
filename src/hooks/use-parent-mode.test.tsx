@@ -6,8 +6,9 @@
  * again; a page that must not guess (/availability) shows an error then rather than the athlete's page. isParentMode
  * is false until the answer is yes. A Parent Mode already known stays while a later refresh fails. A team, trainer or
  * gym profile, or a managed child's session, is never Parent Mode, so there a failed check is not an error; with the
- * player profile, or no active profile known, it is. Real useIsGuardianAccount; Supabase, the user and the profile
- * list are stubbed.
+ * player profile, or no active profile known, it is. A yes while no active profile is known (the profile list did not
+ * load) is not known either: an error, with `refetch` asking for the profile list again. Real useIsGuardianAccount;
+ * Supabase, the user and the profile list are stubbed.
  */
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -25,6 +26,8 @@ const env = vi.hoisted(() => ({
   links: [] as Links[],
   managed: false,
   active: null as { id: string; kind: string } | null,
+  profilesLoading: false,
+  askProfilesAgain: vi.fn(),
 }));
 
 vi.mock("@/hooks/use-auth", () => ({
@@ -34,7 +37,11 @@ vi.mock("@/hooks/use-auth", () => ({
   }),
 }));
 vi.mock("@/lib/account-profiles", () => ({
-  useMyProfiles: () => ({ active: env.active, loading: false }),
+  useMyProfiles: () => ({
+    active: env.active,
+    loading: env.profilesLoading,
+    refetch: env.askProfilesAgain,
+  }),
 }));
 vi.mock("@/integrations/supabase/client", () => {
   const answer = (table: string, signal: AbortSignal | undefined): Promise<unknown> => {
@@ -75,8 +82,9 @@ function mount() {
   const wrapper = ({ children }: { children: ReactNode }) => (
     <QueryClientProvider client={qc}>{children}</QueryClientProvider>
   );
-  const { result } = renderHook(() => useParentMode(), { wrapper });
+  const { result, rerender } = renderHook(() => useParentMode(), { wrapper });
   return {
+    rerender,
     get current() {
       const { isParentMode, loading, isError } = result.current;
       return { isParentMode, loading, isError };
@@ -96,6 +104,8 @@ beforeEach(() => {
   env.links = [];
   env.managed = false;
   env.active = { id: "player", kind: "player" };
+  env.profilesLoading = false;
+  env.askProfilesAgain.mockReset();
 });
 afterEach(() => {
   cleanup();
@@ -143,6 +153,52 @@ describe("useParentMode", () => {
     await advance(1000);
     expect(qc.getQueryState(KEY)?.status).toBe("error");
     expect(result.current).toEqual({ isParentMode: false, loading: false, isError: true });
+  });
+
+  it("says Parent Mode is not known after a yes when the active profile is not known; refetch asks for the profile list again", async () => {
+    env.active = null;
+    env.links = [YES];
+    const result = mount();
+    await advance(0);
+    expect(qc.getQueryState(KEY)?.data).toBe(true);
+    expect(result.current).toEqual({ isParentMode: false, loading: false, isError: true });
+    act(() => result.refetch());
+    expect(env.askProfilesAgain).toHaveBeenCalledTimes(1);
+    // The list answers with the player profile.
+    env.active = { id: "player", kind: "player" };
+    result.rerender();
+    expect(result.current).toEqual({ isParentMode: true, loading: false, isError: false });
+    // With the active profile known, asking again asks the guardian check only.
+    act(() => result.refetch());
+    expect(env.askProfilesAgain).toHaveBeenCalledTimes(1);
+  });
+
+  it("is loading, not an error, after a yes while the profile list is still loading", async () => {
+    env.active = null;
+    env.profilesLoading = true;
+    env.links = [YES];
+    const result = mount();
+    await advance(0);
+    expect(qc.getQueryState(KEY)?.data).toBe(true);
+    expect(result.current).toEqual({ isParentMode: false, loading: true, isError: false });
+  });
+
+  it("is not Parent Mode and not an error after a no when the active profile is not known", async () => {
+    env.active = null;
+    env.links = [{ count: 0, error: null }];
+    const result = mount();
+    await advance(0);
+    expect(result.current).toEqual({ isParentMode: false, loading: false, isError: false });
+  });
+
+  it("in a managed child's session, a yes with no active profile known is not an error", async () => {
+    env.managed = true;
+    env.active = null;
+    env.links = [YES];
+    const result = mount();
+    await advance(0);
+    expect(qc.getQueryState(KEY)?.data).toBe(true);
+    expect(result.current).toEqual({ isParentMode: false, loading: false, isError: false });
   });
 
   it.each(["team", "trainer", "gym"])(
