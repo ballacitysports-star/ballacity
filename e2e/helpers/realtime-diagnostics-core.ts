@@ -391,15 +391,15 @@ export function requestErrorWord(message: unknown): string {
 }
 
 /**
- * Why a request was not sent, or (the last) why its answer was not waited for: a probe read whose
- * bound had to be cut below PROBE_MS to keep the spec's reserve, and that had not answered by then.
+ * Why a request was not sent, or, for "stopped", why a database read's answer was not waited for
+ * (its step had ended, or the read ran past DB_TICK_MS). A probe read that was sent but not answered
+ * within a bound the budget cut is not a skip: it is a ProbeRead "cut".
  */
 export const SKIP_REASONS = [
   "no session",
   "no backend configured",
   "stopped",
   "previous read in flight",
-  "cut short by the time bound",
 ] as const;
 export type SkipReason = (typeof SKIP_REASONS)[number];
 
@@ -436,6 +436,19 @@ export function answeredRead<T>(
   return ok
     ? { outcome: "ok", status, ms: elapsedMs, value: parse(body) }
     : { outcome: "http-error", status, ms: elapsedMs, code: pgCodeFromBody(body) };
+}
+
+/**
+ * One read of the latency probe: an HttpRead, or "cut": sent, but not answered within `ms`, a bound
+ * the budget cut below PROBE_MS to keep the spec's reserve (too little time, not a slow backend).
+ */
+export type ProbeRead = HttpRead<null> | { outcome: "cut"; ms: number };
+
+/** A probe read on one line: formatRead's, or a cut read as not answered within its cut bound. */
+export function formatProbeRead(read: ProbeRead): string {
+  return read?.outcome === "cut"
+    ? `not answered within its cut bound of ${ms(read.ms)} (cut short by the time bound)`
+    : formatRead(read);
 }
 
 /** One HttpRead on one line ("HTTP 200 in 85 ms"); `value` prints an ok answer's value. */
@@ -803,6 +816,13 @@ type ControlFrame = Exclude<
   { kind: "update" | "other-hosted" | "participant" | "ignored" | "unparsed" }
 > & { t: number };
 
+/**
+ * How many of a window's events a tab dropped (its list was full: the oldest go first). When the
+ * tab dropped so many that it can no longer tell which came in the window, `sinceOpened` is true and
+ * `count` is every event that list dropped since the tab opened.
+ */
+export type NotKept = { count: number; sinceOpened: boolean };
+
 /** One span of a tab's frames, as kept; times in ms after the step started. */
 export type FrameWindow = {
   /** Every kept UPDATE of hosted_games for the game, in order (the first LISTED are printed). */
@@ -816,11 +836,12 @@ export type FrameWindow = {
   system: { atMs: number; channel: ChannelKind; status: string; extension: string }[];
   systemCount: number;
   /**
-   * How many of the tab's kept events were dropped (the oldest first, all of them older than every
-   * one kept), when the last one dropped came at or after the window's start: the window may miss
-   * some of its events then. 0 when none can be missing from it.
+   * The game's own events (its UPDATEs, the watched channels' participant changes) that came in this
+   * window and were dropped: the window misses that many of them. 0 when it misses none.
    */
-  notKept: number;
+  notKept: NotKept;
+  /** As many of the channels' closes, errors, replies and system frames, counted apart. */
+  controlNotKept: NotKept;
 };
 
 export type FrameTotals = {
@@ -900,12 +921,19 @@ function channelEventOf(
   }
 }
 
-/** At most `max` items, each with when it came; the oldest is dropped first, and counted. */
+/**
+ * At most `max` items, each with when it came; the oldest is dropped first, and counted. Items come
+ * in time order, so the dropped ones are always the oldest. When each dropped item came is kept too,
+ * as runs of one time each (a burst within one ms is one run), at most `max` runs, the oldest
+ * forgotten first: a window's count of dropped items is exact unless a run it may hold was forgotten.
+ */
 class CappedList<T extends { t: number }> {
   readonly items: T[] = [];
   private dropped = 0;
-  /** When the last dropped item came: every item kept came at or after it. */
-  private lastDroppedAt: number | null = null;
+  /** When the dropped items came, in time order: `n` of them at `t`. */
+  private readonly runs: { t: number; n: number }[] = [];
+  /** When the newest forgotten run came; null while none was forgotten. */
+  private forgottenUpTo: number | null = null;
 
   constructor(private readonly max: number) {}
 
@@ -914,12 +942,25 @@ class CappedList<T extends { t: number }> {
     if (this.items.length <= this.max) return;
     const gone = this.items.shift()!;
     this.dropped += 1;
-    this.lastDroppedAt = gone.t;
+    const last = this.runs[this.runs.length - 1];
+    if (last && last.t === gone.t) {
+      last.n += 1;
+      return;
+    }
+    this.runs.push({ t: gone.t, n: 1 });
+    if (this.runs.length > this.max) this.forgottenUpTo = this.runs.shift()!.t;
   }
 
-  /** How many were dropped, when the last one dropped came at or after `from`; else 0. */
-  droppedFrom(from: number): number {
-    return this.lastDroppedAt !== null && this.lastDroppedAt >= from ? this.dropped : 0;
+  /**
+   * How many of the items that came from `from` to `to` (both included) were dropped. When a run
+   * that may fall in that span was forgotten, every item dropped since the list began, so marked.
+   */
+  droppedIn(from: number, to: number): NotKept {
+    if (this.forgottenUpTo !== null && this.forgottenUpTo >= from)
+      return { count: this.dropped, sinceOpened: true };
+    let count = 0;
+    for (const run of this.runs) if (run.t >= from && run.t <= to) count += run.n;
+    return { count, sinceOpened: false };
   }
 }
 
@@ -929,8 +970,9 @@ class CappedList<T extends { t: number }> {
  * own events (its hosted_games UPDATEs and the watched channels' participant changes, at most
  * MAX_FRAME_EVENTS), the channels' closes, errors, replies and system frames (as many), and each of
  * the WATCHED_CHANNELS' own events (at most MAX_CHANNEL_EVENTS each), the oldest dropped first and
- * counted. Other games' hosted_games changes and participant changes on channels not watched are
- * only counted.
+ * counted. A window says how many of the game's events and of the channels' events that came in it
+ * were dropped, each apart. Other games' hosted_games changes and participant changes on channels
+ * not watched are only counted.
  */
 export class FrameLog {
   private readonly game = new CappedList<GameFrame>(MAX_FRAME_EVENTS);
@@ -1017,7 +1059,8 @@ export class FrameLog {
       replyErrors: { hosted: 0, all: 0 },
       system: [],
       systemCount: 0,
-      notKept: this.game.droppedFrom(from) + this.control.droppedFrom(from),
+      notKept: this.game.droppedIn(from, to),
+      controlNotKept: this.control.droppedIn(from, to),
     };
     const inSpan = (e: { t: number }) => e.t >= from && e.t <= to;
     for (const e of this.game.items.filter(inSpan)) {
@@ -1195,7 +1238,7 @@ function observerValueText(value: ObserverValue | "unreadable" | "skipped"): str
   return count(value);
 }
 
-export type Probe = { game: HttpRead<null>; auth: HttpRead<null> };
+export type Probe = { game: ProbeRead; auth: ProbeRead };
 
 export type StepReport = {
   spec: SpecName;
@@ -1235,6 +1278,7 @@ export const VERDICTS = {
   "frames-not-tracked": "DB changed, A's frames not followed",
   "frame-header-unchanged": "frame on A, header unchanged",
   "frame-view-unchanged": "frame on A, view unchanged",
+  "frame-while-offline": "frame on A while it was offline, not shown after it came back online",
   "frame-at-end": "frame on A only at the end of the wait",
   "frame-after-wait": "frame on A only after the wait ended",
   "frames-not-kept": "DB changed, some of A's frames for the game were not kept",
@@ -1435,8 +1479,11 @@ export function classify(report: StepReport): Classification {
   const frames = report.frames === "unreadable" ? [] : report.frames;
   const tab = meta?.tab ? (frames.find((f) => f.tab === meta.tab) ?? null) : null;
   // The channel the subject's view is fed by: hosted_games for a count, the viewer's own
-  // game_participants channel for a link or a badge. In the resync, what it said before A came
-  // back online is the outage itself.
+  // game_participants channel for a link or a badge. Its trouble of each kind is counted during the
+  // step, in the resync from the phase's start (A's rejoin is judged from there too). Whether its
+  // last trouble was left unconfirmed is judged since the tab opened, in every phase: Chromium's
+  // setOffline keeps the socket open, so trouble from before A came back online is the channel's,
+  // not the outage's, and a confirmation after it (a rejoin) still clears it.
   const health = tab && meta ? tab.channels?.[meta.channel] : undefined;
   const phaseMs = typeof report.phaseMs === "number" ? report.phaseMs : 0;
   const fromMs = phase === "resync" ? phaseMs : 0;
@@ -1446,38 +1493,40 @@ export function classify(report: StepReport): Classification {
     if (channel.errors > 0) signals.push("subject-error");
     if (channel.errorReplies > 0) signals.push("subject-reply-error");
     if (channel.systemErrors > 0) signals.push("subject-system-error");
-    const since = phase === "resync" ? phaseMs : -Infinity;
-    if (channelFacts(health, since, report.failedMs).unconfirmed)
+    if (channelFacts(health, -Infinity, report.failedMs).unconfirmed)
       signals.push("channel-unconfirmed");
   }
   if (report.probe === "skipped") signals.push("no-time");
   else if (report.probe === "unreadable") signals.push("probe-slow");
   else {
-    const poor = (r: HttpRead<null>) =>
-      r.outcome !== "skipped" && (r.outcome !== "ok" || r.ms > SLOW_REQUEST_MS);
+    const poor = (r: ProbeRead) =>
+      r.outcome !== "skipped" &&
+      r.outcome !== "cut" &&
+      (r.outcome !== "ok" || r.ms > SLOW_REQUEST_MS);
     if (poor(report.probe.game) || poor(report.probe.auth)) signals.push("probe-slow");
     // A probe read whose bound was cut below PROBE_MS to keep the spec's reserve, unanswered by
     // then: too little time, not a slow backend.
-    const cut = (r: HttpRead<null>) =>
-      r.outcome === "skipped" && r.reason === "cut short by the time bound";
+    const cut = (r: ProbeRead) => r.outcome === "cut";
     if (cut(report.probe.game) || cut(report.probe.auth)) signals.push("no-time");
   }
   if (report.cutShort) signals.push("cut-short");
 
   const observers = observerVerdict(report.observers, subject);
-  // When the change reached the subject's tab; in the resync only from the phase's start (what came
-  // before A was back online is not the resync).
-  const arrival = (w: FrameWindow) =>
-    meta ? firstArrival(w, meta, report.change, db.joinedAfter, fromMs) : null;
-  // The tab dropped some of its kept events during the step: the change may have been among them.
-  const lost = tab !== null && (wholeNumber(tab.during?.notKept) ?? 0) > 0;
+  // When the change reached the subject's tab from `from` on (ms after the step started).
+  const arrivalFrom = (w: FrameWindow, from: number) =>
+    meta ? firstArrival(w, meta, report.change, db.joinedAfter, from) : null;
+  // In the resync only from the phase's start: what came before A was back online is judged apart.
+  const arrival = (w: FrameWindow) => arrivalFrom(w, fromMs);
+  // The tab dropped some of the game's own events that came during the step: the change may have
+  // been among them. (The channels' dropped events are counted apart, and say nothing of it.)
+  const lost = tab !== null && (wholeNumber(asRecord(tab.during?.notKept)?.count) ?? 0) > 0;
   if (
     tab &&
     phase !== "offline" &&
     report.flipMs !== null &&
     !lost &&
     arrival(tab.after) !== null &&
-    arrival(tab.during) === null
+    arrivalFrom(tab.during, 0) === null
   )
     signals.push("late-frame");
   const done = (verdict: Verdict, fits: CoLead): Classification => ({
@@ -1514,13 +1563,18 @@ export function classify(report: StepReport): Classification {
     // Two ways A can catch up here. Chromium's setOffline keeps an open websocket and holds its
     // frames, delivering them the moment A is back online: the held UPDATE then carries the change,
     // and no rejoin happens. A socket that did drop rejoins instead, and its SUBSCRIBED (the "ok"
-    // join reply) runs the resync reload. So the frames are judged first, then the rejoin.
+    // join reply) runs the resync reload. So the frames are judged first, then the rejoin. Dropped
+    // frames of the game leave a late frame unknown (it may have come during the wait too).
     const rejoined = channel !== null && channel.firstConfirmationMs !== null;
     const lateMs = tab ? arrival(tab.after) : null;
+    // The change reached A before it was back online (A is offline from before the reconnect step
+    // starts until this phase): A had the change, and did not show it.
+    const offlineMs = tab ? arrivalFrom(tab.during, 0) : null;
+    const whileOffline = offlineMs !== null && offlineMs < phaseMs;
     if (current) {
       if (!tab) return done("caught-up", "undetermined");
-      if (inTime) return done("caught-up", "app");
-      if (arrivedMs !== null || lateMs !== null) return done("caught-up", "delivery");
+      if (inTime || whileOffline) return done("caught-up", "app");
+      if (arrivedMs !== null || (lateMs !== null && !lost)) return done("caught-up", "delivery");
       if (rejoined) return done("caught-up", "resync");
       if (lost) return done("caught-up", "undetermined");
       return done("caught-up", channelTrouble ? "channel" : "delivery");
@@ -1528,8 +1582,9 @@ export function classify(report: StepReport): Classification {
     if (mismatch) return done("db-count-mismatch", "undetermined");
     if (!tab || !meta) return done("frames-not-tracked", "undetermined");
     if (inTime) return done(meta.header ? "frame-header-unchanged" : "frame-view-unchanged", "app");
+    if (whileOffline) return done("frame-while-offline", "app");
     if (arrivedMs !== null) return done("frame-at-end", "delivery");
-    if (lateMs !== null) return done("frame-after-wait", "delivery");
+    if (lateMs !== null && !lost) return done("frame-after-wait", "delivery");
     if (rejoined) return done("rejoined-no-resync", channelTrouble ? "channel" : "resync");
     if (lost) return notKept();
     return done("no-frame-no-rejoin", channelTrouble ? "channel" : "delivery");
@@ -1686,7 +1741,13 @@ function formatWindow(w: FrameWindow): string {
   const updates = Array.isArray(w.updates) ? w.updates : [];
   const participants = Array.isArray(w.participants) ? w.participants : [];
   const ofType = (type: ParticipantType) => participants.filter((p) => p.type === type).length;
-  const notKept = wholeNumber(w.notKept) ?? 0;
+  // Dropped events, each list apart: "N of the game's events not kept", "N channel events not kept",
+  // each with " since the tab opened" when the tab can no longer tell which came in this window.
+  const dropped = (value: unknown, what: "of the game's events" | "channel events") => {
+    const n = wholeNumber(asRecord(value)?.count) ?? 0;
+    const since = asRecord(value)?.sinceOpened === true ? " since the tab opened" : "";
+    return n > 0 ? [`${count(n)} ${what} not kept${since}`] : [];
+  };
   return [
     `hosted_games UPDATE for the game ${count(updates.length)}` +
       (updates.length
@@ -1702,7 +1763,8 @@ function formatWindow(w: FrameWindow): string {
       (w.system.length
         ? ` [${w.system.map(system).join(", ")}${more(w.system.length, w.systemCount)}]`
         : ""),
-    ...(notKept > 0 ? [`${count(notKept)} earlier events not kept`] : []),
+    ...dropped(w.notKept, "of the game's events"),
+    ...dropped(w.controlNotKept, "channel events"),
   ].join("; ");
 }
 
@@ -1819,8 +1881,8 @@ function formatProbe(report: StepReport): string {
   if (report.probe === "skipped") return "latency probe: skipped (too little test time left)";
   if (report.probe === "unreadable") return "latency probe: unreadable";
   return (
-    `latency probe: game row read ${formatRead(report.probe.game)}; ` +
-    `auth health ${formatRead(report.probe.auth)}`
+    `latency probe: game row read ${formatProbeRead(report.probe.game)}; ` +
+    `auth health ${formatProbeRead(report.probe.auth)}`
   );
 }
 

@@ -83,9 +83,13 @@ function emptyWindow(): FrameWindow {
     replyErrors: { hosted: 0, all: 0 },
     system: [],
     systemCount: 0,
-    notKept: 0,
+    notKept: dropped(0),
+    controlNotKept: dropped(0),
   };
 }
+
+/** A window's count of dropped events, exact. */
+const dropped = (count: number) => ({ count, sinceOpened: false });
 
 /** One event of one of A's watched channels, `atMs` after the step started. */
 const ev = (
@@ -535,7 +539,7 @@ describe("classify", () => {
       "verdict: DB changed, some of A's frames for the game were not kept",
     );
     expect(formatStepReport(lost)).toMatch(
-      /A's detail tab frames during the step \(times after the step started\): .*; system frames 0; 25 earlier events not kept\n/,
+      /A's detail tab frames during the step \(times after the step started\): .*; system frames 0; 25 of the game's events not kept\n/,
     );
     // Caught up after the wait with none of its frames kept: undetermined, not late delivery.
     expect(classify({ ...lost, observers: leaveObservers(0, 0, 0) }).fits).toBe("undetermined");
@@ -551,6 +555,68 @@ describe("classify", () => {
     }
     expect(classify(leaveReport({ frames: [tab(old)] })).verdict).toBe("no-frame");
     expect(formatStepReport(leaveReport({ frames: [tab(old)] }))).not.toContain("not kept");
+    // 800 of the game's events dropped before the step, and just 1 of the step's: that window
+    // lost 1 (not the tab's 801), and 1 is enough to leave "no frame" unknown.
+    const one = new FrameLog(GAME, () => t);
+    for (let i = 0; i < MAX_FRAME_EVENTS + 800; i++) {
+      t = -60_000 + i;
+      one.received(hosted(GAME, 1));
+    }
+    t = 500; // the step's own event, the oldest still kept
+    one.received(hosted(GAME, 1));
+    for (let i = 0; i < MAX_FRAME_EVENTS; i++) {
+      t = 23_000 + i; // after the wait: they push the step's event out
+      one.received(hosted(GAME, 1));
+    }
+    const onlyOne = leaveReport({ frames: [tab(one)] });
+    expect(onlyOne.frames !== "unreadable" && onlyOne.frames[0]!.during.notKept).toEqual(
+      dropped(1),
+    );
+    expect(fixed(classify(onlyOne))).toMatchObject({
+      verdict: "frames-not-kept",
+      fits: "undetermined",
+    });
+    expect(formatStepReport(onlyOne)).toMatch(
+      /A's detail tab frames during the step \(times after the step started\): hosted_games UPDATE for the game 0; .*; system frames 0; 1 of the game's events not kept\n/,
+    );
+    // When the tab no longer knows when its oldest drops came, it says how many since it opened.
+    expect(
+      formatStepReport(
+        leaveReport({
+          frames: [tabFrames("aDetail", { notKept: { count: 1_100, sinceOpened: true } })],
+        }),
+      ),
+    ).toContain("system frames 0; 1100 of the game's events not kept since the tab opened\n");
+
+    // Over MAX_FRAME_EVENTS system frames on another channel during the step, and no frame for the
+    // game: none of the game's events was dropped, so no frame is no frame, and the channels' own
+    // dropped events are printed apart.
+    const sys = JSON.stringify([
+      null,
+      null,
+      "realtime:other",
+      "system",
+      { status: "ok", extension: "presence" },
+    ]);
+    const chatty = new FrameLog(GAME, () => t);
+    for (let i = 0; i < MAX_FRAME_EVENTS + 5; i++) {
+      t = 1_000 + i;
+      chatty.received(sys);
+    }
+    const loud = leaveReport({ frames: [tab(chatty)] });
+    expect(fixed(classify(loud))).toMatchObject({ verdict: "no-frame", fits: "delivery" });
+    const loudText = formatStepReport(loud);
+    expect(loudText).toMatch(
+      /A's detail tab frames during the step \(times after the step started\): .*; system frames 300 \[.*\]; 5 channel events not kept\n/,
+    );
+    expect(loudText).not.toContain("of the game's events not kept");
+    expect(
+      formatStepReport(
+        leaveReport({
+          frames: [tabFrames("aDetail", { controlNotKept: { count: 7, sinceOpened: true } })],
+        }),
+      ),
+    ).toContain("; 7 channel events not kept since the tab opened\n");
   });
 
   it("A caught up after the wait: late delivery, or the app when the frame came in time", () => {
@@ -950,15 +1016,73 @@ describe("classify: the end of the wait, the DB's count, and the reconnect's pha
       verdict: "frame-header-unchanged",
       fits: "app",
     });
-    // An UPDATE before A was back online, or one carrying another count, is not the held change.
-    for (const early of [
-      tabFrames("aDetail", updateAt(PHASE - 1, 1)),
-      tabFrames("aDetail", updateAt(PHASE + 300, 0)),
-    ])
-      expect(classify(resync(early)).verdict).toBe("no-frame-no-rejoin");
+    // One carrying another count is not the change.
+    expect(classify(resync(tabFrames("aDetail", updateAt(PHASE + 300, 0)))).verdict).toBe(
+      "no-frame-no-rejoin",
+    );
     expect(classify(resync(tabFrames("aDetail", updateAt(PHASE, 1)))).verdict).toBe(
       "frame-header-unchanged",
     );
+  });
+
+  it("the reconnect's resync, a frame while A was offline: A had the change, never 'delivery'", () => {
+    // The game's UPDATE with the new count reached A before it was back online (A is offline from
+    // before the step until the phase), and A's header stayed stale.
+    const offline = tabFrames("aDetail", updateAt(PHASE - 1, 1));
+    expect(fixed(classify(resync(offline)))).toEqual({
+      verdict: "frame-while-offline",
+      observers: "only A's detail header stale (the only other view read is B's own)",
+      fits: "app",
+      signals: [],
+    });
+    const text = formatStepReport(resync(offline));
+    expect(text).toContain(
+      "verdict: frame on A while it was offline, not shown after it came back online",
+    );
+    expect(text).toContain("evidence fits: A received the change but did not show it in time");
+    expect(text).toContain("hosted_games UPDATE for the game 1 [+4999 ms commit");
+    for (const atMs of [0, 2_140, PHASE - 1])
+      expect(classify(resync(tabFrames("aDetail", updateAt(atMs, 1)))).verdict).toBe(
+        "frame-while-offline",
+      );
+    // Before a frame at the end of the wait, after the wait or a rejoin: A had it first.
+    for (const tab of [
+      tabFrames("aDetail", {
+        updates: [...updateAt(1_000, 1).updates!, ...updateAt(END - 100, 1).updates!],
+      }),
+      tabFrames("aDetail", updateAt(1_000, 1), updateAt(END + 400, 1)),
+      { ...rejoinedAt(PHASE + 800), during: { ...emptyWindow(), ...updateAt(1_000, 1) } },
+    ])
+      expect(classify(resync(tab))).toMatchObject({ verdict: "frame-while-offline", fits: "app" });
+    // An offline frame and a held one in time: the held one names it, the app either way.
+    expect(
+      classify(
+        resync(
+          tabFrames("aDetail", {
+            updates: [...updateAt(1_000, 1).updates!, ...updateAt(PHASE + 30, 1).updates!],
+          }),
+        ),
+      ),
+    ).toMatchObject({ verdict: "frame-header-unchanged", fits: "app" });
+    // The change reached A before the wait ended: no late frame, even with another after it.
+    expect(
+      classify(resync(tabFrames("aDetail", updateAt(1_000, 1), updateAt(END + 400, 1)))).signals,
+    ).not.toContain("late-frame");
+    // Caught up after the wait, with the change on A since it was offline: the app, too.
+    expect(classify(resync(offline, 1))).toMatchObject({ verdict: "caught-up", fits: "app" });
+    // Another count while offline is not the change.
+    expect(classify(resync(tabFrames("aDetail", updateAt(PHASE - 1, 0)))).verdict).toBe(
+      "no-frame-no-rejoin",
+    );
+    // A frame at the phase's very start came once A was back online: judged as a held frame
+    // (here only in the wait's last FRAME_SLACK_MS), not as one from while it was offline.
+    const short = (atMs: number) =>
+      classify({
+        ...resync(tabFrames("aDetail", updateAt(atMs, 1))),
+        failedMs: PHASE + 1_000,
+      });
+    expect(short(PHASE)).toMatchObject({ verdict: "frame-at-end", fits: "delivery" });
+    expect(short(PHASE - 1)).toMatchObject({ verdict: "frame-while-offline", fits: "app" });
   });
 
   it("the reconnect's resync, no held frame: the rejoin, else no frame and no rejoin", () => {
@@ -973,12 +1097,58 @@ describe("classify: the end of the wait, the DB's count, and the reconnect's pha
     expect(formatStepReport(resync(tabFrames("aDetail")))).toContain(
       "verdict: DB changed, no frame on A after it came back online, and its hosted_games channel did not rejoin",
     );
-    // A dropped socket's close and error came before the phase (the outage): ignored.
-    const outage = [...HEALTHY, ev(2_000, "phx_error"), ev(2_100, "phx_close")];
-    expect(classify(resync(tabFrames("aDetail", {}, {}, outage)))).toMatchObject({
-      verdict: "no-frame-no-rejoin",
-      fits: "delivery",
-      signals: [],
+    // Trouble before A came back online (setOffline keeps the socket: these frames are the
+    // server's, not the outage's), never confirmed after it, and no frame and no rejoin: A's
+    // channel, as in any other step.
+    const beforeStep = [...HEALTHY, ev(-5_000, "system", "error", "postgres_changes")];
+    const beforePhase = [...HEALTHY, ev(2_000, "phx_error"), ev(2_100, "phx_close")];
+    for (const events of [beforeStep, beforePhase]) {
+      expect(fixed(classify(resync(tabFrames("aDetail", {}, {}, events))))).toEqual({
+        verdict: "no-frame-no-rejoin",
+        observers: "only A's detail header stale (the only other view read is B's own)",
+        fits: "channel",
+        signals: ["channel-unconfirmed"],
+      });
+    }
+    const deafText = formatStepReport(resync(tabFrames("aDetail", {}, {}, beforeStep)));
+    expect(deafText).toContain("evidence fits: A's channel closed, errored or joined but deaf");
+    expect(deafText).toContain(
+      "signals: A's hosted_games channel reported an error or closed (since the tab opened) and did not confirm its subscription after it",
+    );
+    expect(deafText).toContain("subscription not confirmed after its last error or close");
+    // The same evidence outside the resync gives the same co-lead.
+    expect(
+      classify({
+        ...resync(tabFrames("aDetail", {}, {}, beforeStep)),
+        step: "INSERT",
+        phase: null,
+        phaseMs: null,
+      }),
+    ).toMatchObject({ verdict: "no-frame", fits: "channel", signals: ["channel-unconfirmed"] });
+    // A rejoin after A was back online confirms it away: the resync's reload is what failed.
+    for (const events of [beforeStep, beforePhase])
+      expect(
+        fixed(
+          classify(
+            resync(
+              tabFrames("aDetail", {}, {}, [...events, ev(PHASE + 1_000, "join reply", "ok")]),
+            ),
+          ),
+        ),
+      ).toMatchObject({ verdict: "rejoined-no-resync", fits: "resync", signals: [] });
+    // So does a confirmation before the phase: no trouble left, Realtime delivery.
+    expect(
+      classify(
+        resync(tabFrames("aDetail", {}, {}, [...beforePhase, ev(3_000, "join reply", "ok")])),
+      ),
+    ).toMatchObject({ verdict: "no-frame-no-rejoin", fits: "delivery", signals: [] });
+    // A held frame still decides first.
+    expect(
+      classify(resync(tabFrames("aDetail", updateAt(PHASE + 30, 1), {}, beforeStep))),
+    ).toMatchObject({
+      verdict: "frame-header-unchanged",
+      fits: "app",
+      signals: ["channel-unconfirmed"],
     });
     // Trouble after A was back online, never confirmed away: the channel.
     const deaf = [...HEALTHY, ev(PHASE + 500, "system", "error", "postgres_changes")];
@@ -1010,15 +1180,30 @@ describe("classify: the end of the wait, the DB's count, and the reconnect's pha
       signals: ["subject-close", "channel-unconfirmed"],
     });
     // The tab dropped some of the game's events during the step: never "no frame".
-    const dropped = tabFrames("aDetail", { notKept: 4 });
-    expect(fixed(classify(resync(dropped)))).toMatchObject({
+    const someLost = tabFrames("aDetail", { notKept: dropped(4) });
+    expect(fixed(classify(resync(someLost)))).toMatchObject({
       verdict: "frames-not-kept",
       fits: "undetermined",
     });
-    expect(classify(resync(tabFrames("aDetail", { notKept: 4 }, {}, deaf)))).toMatchObject({
+    expect(classify(resync(tabFrames("aDetail", { notKept: dropped(4) }, {}, deaf)))).toMatchObject(
+      {
+        verdict: "frames-not-kept",
+        fits: "channel",
+      },
+    );
+    // Dropped frames during the wait and the change only after it: it may have come during the
+    // wait too, so not "only after the wait ended", and not a late frame.
+    const lateButLost = tabFrames("aDetail", { notKept: dropped(4) }, updateAt(END + 400, 1));
+    expect(fixed(classify(resync(lateButLost)))).toEqual({
       verdict: "frames-not-kept",
-      fits: "channel",
+      observers: "only A's detail header stale (the only other view read is B's own)",
+      fits: "undetermined",
+      signals: [],
     });
+    expect(
+      classify(resync(tabFrames("aDetail", { notKept: dropped(1) }, updateAt(END + 400, 1))))
+        .verdict,
+    ).toBe("frames-not-kept");
     // The DB's count is not the one A waited for; A's tab not followed.
     expect(
       classify({
@@ -1046,7 +1231,23 @@ describe("classify: the end of the wait, the DB's count, and the reconnect's pha
     expect(
       caught(tabFrames("aDetail", {}, {}, [...HEALTHY, ev(PHASE + 500, "phx_error")])).fits,
     ).toBe("channel");
-    expect(caught(tabFrames("aDetail", { notKept: 2 })).fits).toBe("undetermined");
+    expect(caught(tabFrames("aDetail", { notKept: dropped(2) })).fits).toBe("undetermined");
+    // Caught up with the change only after the wait, but some of the wait's frames dropped: the
+    // change may have come during it, so undetermined, not late delivery.
+    expect(
+      fixed(caught(tabFrames("aDetail", { notKept: dropped(2) }, updateAt(END + 400, 1)))),
+    ).toMatchObject({ verdict: "caught-up", fits: "undetermined", signals: [] });
+    expect(caught(tabFrames("aDetail", { notKept: dropped(1) }, updateAt(END + 400, 1))).fits).toBe(
+      "undetermined",
+    );
+    // With a rejoin as well: the rejoin's reload.
+    expect(
+      caught({
+        ...rejoinedAt(PHASE + 1_000),
+        during: { ...emptyWindow(), notKept: dropped(2) },
+        after: { ...emptyWindow(), ...updateAt(END + 400, 1) },
+      }).fits,
+    ).toBe("resync");
     expect(caught(null).fits).toBe("undetermined");
   });
 });

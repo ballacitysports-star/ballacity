@@ -39,6 +39,7 @@ import {
   type ObserverSpec,
   type ObserverValue,
   type PhaseName,
+  type ProbeRead,
   type SkipReason,
   type SpecName,
   type StepName,
@@ -261,20 +262,19 @@ export class StepRecorder {
 
   /**
    * One read of the latency probe, bounded on its own at `limitMs`: a read that has not answered by
-   * then is a timeout after `limitMs` when that is its own bound (PROBE_MS), and "cut short by the
-   * time bound" when the budget cut it below that; one that throws is "failed". Never rejects.
+   * then is a timeout after `limitMs` when that is its own bound (PROBE_MS), and "cut" (sent, not
+   * answered within the bound the budget cut below that) otherwise; one that throws is "failed".
+   * Never rejects.
    */
-  private probeRead(read: () => Promise<HttpRead<null>>, limitMs: number): Promise<HttpRead<null>> {
+  private probeRead(read: () => Promise<HttpRead<null>>, limitMs: number): Promise<ProbeRead> {
     const started = this.deps.now();
     const answered = (async () => read())().then(
-      (r) => r,
-      (): HttpRead<null> => ({ outcome: "failed", ms: this.deps.now() - started, error: "failed" }),
+      (r): ProbeRead => r,
+      (): ProbeRead => ({ outcome: "failed", ms: this.deps.now() - started, error: "failed" }),
     );
-    const unanswered: HttpRead<null> =
-      limitMs < PROBE_MS
-        ? skipped("cut short by the time bound")
-        : { outcome: "timeout", ms: limitMs };
-    return within<HttpRead<null>>(answered, limitMs, unanswered);
+    const unanswered: ProbeRead =
+      limitMs < PROBE_MS ? { outcome: "cut", ms: limitMs } : { outcome: "timeout", ms: limitMs };
+    return within<ProbeRead>(answered, limitMs, unanswered);
   }
 
   /**
