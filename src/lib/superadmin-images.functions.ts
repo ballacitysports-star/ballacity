@@ -13,6 +13,7 @@ const STAGING_CHANGED = FEATURE_ERROR_MESSAGES.imageReviewChanged;
 const STAGING_GONE = FEATURE_ERROR_MESSAGES.imageReviewGone;
 const STAGING_NOT_UPLOAD = FEATURE_ERROR_MESSAGES.imageReviewNotUpload;
 const STAGING_NOT_DELETED = FEATURE_ERROR_MESSAGES.imageReviewNotDeleted;
+const STAGING_REMOVED_NOT_DELETED = FEATURE_ERROR_MESSAGES.imageReviewRemovedNotDeleted;
 
 type StagingDecision = {
   bucket: string;
@@ -25,24 +26,37 @@ type StagingDecision = {
   quarantined_at: string | null;
 };
 
+/**
+ * Taking back a staging decision this call wrote: "undone" (the row is as it was before), "changed" (another writer's
+ * row is there now, and is left alone), or "failed" (the write errored, so the decision may still stand).
+ */
+type UndoOutcome = "undone" | "changed" | "failed";
+
+/** Narrow a write on image_moderation to the row exactly as this call wrote it, so another writer's row never matches. */
+function asWritten<Q extends { eq(c: string, v: string): Q; is(c: string, v: null): Q }>(
+  q: Q,
+  row: StagingDecision,
+): Q {
+  let w = q.eq("bucket", row.bucket).eq("path", row.path).eq("status", row.status);
+  w = row.reason == null ? w.is("reason", null) : w.eq("reason", row.reason);
+  w = row.reviewed_by == null ? w.is("reviewed_by", null) : w.eq("reviewed_by", row.reviewed_by);
+  w = row.reviewed_at == null ? w.is("reviewed_at", null) : w.eq("reviewed_at", row.reviewed_at);
+  return w;
+}
+
 /** Delete the decision row this call inserted, and only that one (another writer's row is left alone). */
-async function dropOwnDecision(admin: Awaited<ReturnType<typeof getAdmin>>, row: StagingDecision) {
-  let q = admin
-    .from("image_moderation")
-    .delete()
-    .eq("bucket", row.bucket)
-    .eq("path", row.path)
-    .eq("status", row.status);
-  q = row.reason == null ? q.is("reason", null) : q.eq("reason", row.reason);
-  q = row.reviewed_by == null ? q.is("reviewed_by", null) : q.eq("reviewed_by", row.reviewed_by);
-  q = row.reviewed_at == null ? q.is("reviewed_at", null) : q.eq("reviewed_at", row.reviewed_at);
-  const { error } = await q;
+async function dropOwnDecision(
+  admin: Awaited<ReturnType<typeof getAdmin>>,
+  row: StagingDecision,
+): Promise<UndoOutcome> {
+  const { data, error } = await asWritten(admin.from("image_moderation").delete(), row).select(
+    "path",
+  );
   if (error) {
-    console.error(
-      "[superadminReviewImage] could not take back a decision on a gone file",
-      error.message,
-    );
+    console.error("[superadminReviewImage] could not take back a decision", error.message);
+    return "failed";
   }
+  return Array.isArray(data) && data.length > 0 ? "undone" : "changed";
 }
 
 /**
@@ -57,10 +71,10 @@ async function writeStagingDecision(
   admin: Awaited<ReturnType<typeof getAdmin>>,
   stillStaged: () => Promise<boolean>,
   row: StagingDecision,
-) {
+): Promise<() => Promise<UndoOutcome>> {
   const { data: cur, error } = await admin
     .from("image_moderation")
-    .select("status, reason, updated_at")
+    .select("status, reason, reviewed_by, reviewed_at, quarantined_at, updated_at")
     .eq("bucket", row.bucket)
     .eq("path", row.path)
     .maybeSingle();
@@ -84,7 +98,7 @@ async function writeStagingDecision(
       await dropOwnDecision(admin, row);
       throw new Error(STAGING_GONE);
     }
-    return;
+    return () => dropOwnDecision(admin, row);
   }
   let q = admin
     .from("image_moderation")
@@ -97,6 +111,25 @@ async function writeStagingDecision(
   const { data: hit, error: upErr } = await q.select("path");
   if (upErr) throw new Error(upErr.message);
   if (!hit || hit.length !== 1) throw new Error(STAGING_CHANGED);
+  // Undo: write back what was read, only while the row is still exactly what this call wrote. The touch trigger
+  // refreshes updated_at, so a stale claim written back reads as live again until STALE_CLAIM_MS has passed.
+  return async () => {
+    const { data: back, error: backErr } = await asWritten(
+      admin.from("image_moderation").update({
+        status: cur.status,
+        reason: cur.reason ?? null,
+        reviewed_by: cur.reviewed_by ?? null,
+        reviewed_at: cur.reviewed_at ?? null,
+        quarantined_at: cur.quarantined_at ?? null,
+      }),
+      row,
+    ).select("path");
+    if (backErr) {
+      console.error("[superadminReviewImage] could not take back a decision", backErr.message);
+      return "failed";
+    }
+    return Array.isArray(back) && back.length === 1 ? "undone" : "changed";
+  };
 }
 
 export const superadminListImages = createServerFn({ method: "POST" })
@@ -140,13 +173,13 @@ export const superadminListImages = createServerFn({ method: "POST" })
 
     const raw = (rows ?? []) as any[];
     // G3b: a `_scan/` scratch copy in staging (a promotion's clean bytes while they are scanned) is not an upload and
-    // cannot be decided, so it is not listed. The total drops the ones on this page; the RPC's total still counts any
-    // on other pages (it has no path filter), a transient over-count while a large picture is scanned.
+    // cannot be decided, so it is not listed. The total is the RPC's as it is (it has no path filter, so it counts
+    // scratch copies too): the same on every page, so the page count is stable and every page stays reachable. A page
+    // holding a scratch copy therefore shows fewer rows than the page size.
     const list = raw.filter(
       (r) => r.bucket_id !== IMAGE_STAGING_BUCKET || isMemberStagingPath(r.name),
     );
-    const rawTotal = raw.length > 0 ? Number(raw[0].total ?? raw.length) : 0;
-    const total = Math.max(0, rawTotal - (raw.length - list.length));
+    const total = raw.length > 0 ? Number(raw[0].total ?? raw.length) : 0;
 
     // G3b: a picture the server published has no Storage owner; its moderation row names the uploader.
     const uploaders = await uploaderIds(
@@ -278,20 +311,29 @@ export const superadminReviewImage = createServerFn({ method: "POST" })
     };
     // Staging (G3b): the decision is recorded before the file is touched, so an upload being processed sees it and
     // stops (the compare-and-swap in writeStagingDecision).
-    if (isStaging) {
-      await writeStagingDecision(admin, async () => !!(await findObject()), decision);
-    }
+    const undoStagingDecision = isStaging
+      ? await writeStagingDecision(admin, async () => !!(await findObject()), decision)
+      : null;
 
     if (action === "remove") {
-      removedRefs = await clearImageReferences(admin, bucket, path);
+      // A staged file is never referenced (members cannot read staging), so its references are cleared only once it is
+      // deleted: a failed delete then changes nothing.
+      if (!isStaging) removedRefs = await clearImageReferences(admin, bucket, path);
 
       const { error: delErr } = await admin.storage.from(bucket).remove([path]);
       if (delErr) {
-        // Staging: the decision stands (the upload is hidden) and the file is still there; the row is no longer a
-        // claim, so Remove again deletes it. Elsewhere nothing has been recorded yet, as on main.
-        if (isStaging) throw errorInsteadOf(delErr, STAGING_NOT_DELETED);
+        // Staging: the decision is taken back, so the upload is listed as it was and the reviewer can retry from it.
+        // If that fails too, the upload stays marked as removed (Reopen, then Remove, deletes it). Elsewhere nothing
+        // has been recorded yet, as on main.
+        if (undoStagingDecision) {
+          const undone = await undoStagingDecision();
+          if (undone === "undone") throw errorInsteadOf(delErr, STAGING_NOT_DELETED);
+          if (undone === "changed") throw errorInsteadOf(delErr, STAGING_CHANGED);
+          throw errorInsteadOf(delErr, STAGING_REMOVED_NOT_DELETED);
+        }
         throw new Error(delErr.message);
       }
+      if (isStaging) removedRefs = await clearImageReferences(admin, bucket, path);
 
       if (data.suspendOwner && ownerId) {
         // The image is gone by now, so a failed suspension is reported, not thrown. The returned rows tell a

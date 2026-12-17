@@ -57,6 +57,10 @@ const db = vi.hoisted(() => ({
   audits: [] as Record<string, unknown>[],
   /** Storage removals from this bucket fail. */
   failRemoveIn: null as string | null,
+  /** Runs when a Storage removal is asked for (to simulate a change made while it is in flight). */
+  onRemove: null as null | (() => void),
+  /** Updates and deletes on image_moderation fail. */
+  failModerationWrites: false,
 }));
 
 type Row = Record<string, unknown>;
@@ -73,7 +77,9 @@ function chain(
     maybeSingle: async () => {
       if (table === "image_moderation") db.rowReads += 1;
       const res = run((r) => eqs.every(([k, v]) => (r[k] ?? null) === v));
-      return { data: (res.data as Row[])[0] ?? null, error: res.error };
+      // A copy, as a real read returns: a later write to the row does not change what was read.
+      const found = (res.data as Row[])[0];
+      return { data: found ? { ...found } : null, error: res.error };
     },
   };
   void table;
@@ -102,10 +108,14 @@ const fakeAdmin = {
     },
     delete: () => {
       const c = chain(table, (match) => {
+        if (table === "image_moderation" && db.failModerationWrites) {
+          return { data: null, error: { message: "db down" } };
+        }
         const hit = db.moderation.filter(match);
         for (const m of hit) db.moderation.splice(db.moderation.indexOf(m), 1);
         if (hit.length) db.ops.push("delete");
-        return { data: null, error: null };
+        // With select, the deleted rows come back, as supabase-js returns them.
+        return { data: hit.map((m) => ({ path: m.path })), error: null };
       });
       // Awaited at the end of the filter chain, as supabase-js does.
       (c as Record<string, unknown>).then = (
@@ -130,6 +140,7 @@ const fakeAdmin = {
           if (id) db.profileUpdates.push({ id, row });
           return { data: id ? [{ id }] : [], error: null };
         }
+        if (db.failModerationWrites) return { data: null, error: { message: "db down" } };
         db.beforeUpdate?.();
         const hit = db.moderation.filter(match);
         for (const m of hit) Object.assign(m, row);
@@ -144,6 +155,7 @@ const fakeAdmin = {
     from: (bucket: string) => ({
       remove: async (paths: string[]) => {
         db.ops.push("remove");
+        db.onRemove?.();
         if (db.failRemoveIn === bucket) return { data: null, error: { message: "storage busy" } };
         db.removed.push(...paths.map((p) => `${bucket}/${p}`));
         return { error: null };
@@ -202,6 +214,8 @@ beforeEach(() => {
   db.rowReads = 0;
   db.audits.length = 0;
   db.failRemoveIn = null;
+  db.onRemove = null;
+  db.failModerationWrites = false;
 });
 
 describe("uploaderIds", () => {
@@ -605,40 +619,134 @@ describe("a reviewer and an upload being processed (G3b staging)", () => {
     expect(db.audits).toEqual([]);
   });
 
-  it("a staging delete that fails after the decision is recorded is reported in a vetted sentence; Remove again deletes it", async () => {
-    db.moderation = [
-      {
-        bucket: "image-staging",
-        path: held,
-        owner_id: UPLOADER,
-        status: "quarantined",
-        reason: "x",
-      },
-    ];
-    db.failRemoveIn = "image-staging";
-    const err = await (superadminReviewImage as unknown as Run)({
-      data: { bucket: "image-staging", path: held, action: "remove" },
-      context: ctx(),
+  const OTHER_REVIEWER = "66666666-6666-4666-8666-666666666666";
+  const decided = () => ({
+    bucket: "image-staging",
+    path: held,
+    owner_id: UPLOADER,
+    status: "quarantined",
+    reason: "x",
+    reviewed_by: OTHER_REVIEWER,
+    reviewed_at: "2026-12-01T10:00:00.000Z",
+    quarantined_at: "2026-12-01T10:00:00.000Z",
+  });
+  const removeHeld = (context: unknown = ctx()) =>
+    (superadminReviewImage as unknown as Run)({
+      data: { bucket: "image-staging", path: held, action: "remove", suspendOwner: true },
+      context,
     }).catch((e: unknown) => e);
+
+  it("a staging delete that fails takes back a decision written over a row: the row is as it was, and Remove can be retried", async () => {
+    db.moderation = [decided()];
+    db.failRemoveIn = "image-staging";
+    const err = await removeHeld();
     expect(err).toBeInstanceOf(Error);
     expect((err as Error).message).toBe(FEATURE_ERROR_MESSAGES.imageReviewNotDeleted);
     expect(userErrorMessage(err, "That action failed.")).toBe(
       FEATURE_ERROR_MESSAGES.imageReviewNotDeleted,
     );
-    // The decision stands (the upload is hidden), the file is still there, and nothing is audited as done.
-    expect(db.moderation[0]).toMatchObject({ status: "removed" });
+    // Written back as read (status, reason, reviewer, times), so the list offers Remove again.
+    expect(db.moderation).toEqual([decided()]);
+    expect(db.removed).toEqual([]);
+    expect(db.profileUpdates).toEqual([]);
+    expect(db.audits).toEqual([]);
+
+    db.failRemoveIn = null;
+    await expect(removeHeld()).resolves.toMatchObject({ ok: true, status: "removed" });
+    expect(db.removed).toEqual([`image-staging/${held}`]);
+    expect(db.audits).toHaveLength(1);
+  });
+
+  it("a staging delete that fails takes back a decision it inserted: the row is deleted, and Remove can be retried", async () => {
+    db.moderation = [];
+    db.failRemoveIn = "image-staging";
+    const err = await removeHeld();
+    expect((err as Error).message).toBe(FEATURE_ERROR_MESSAGES.imageReviewNotDeleted);
+    expect(db.moderation).toEqual([]);
+    expect(db.ops).toEqual(["write", "remove", "delete"]);
     expect(db.removed).toEqual([]);
     expect(db.audits).toEqual([]);
 
     db.failRemoveIn = null;
+    await expect(removeHeld()).resolves.toMatchObject({ ok: true, status: "removed" });
+    expect(db.removed).toEqual([`image-staging/${held}`]);
+  });
+
+  it("a staging delete that fails, and whose decision cannot be taken back either, says how to delete it from Removed", async () => {
+    for (const start of [[decided()], []]) {
+      db.moderation = start.map((r) => ({ ...r }));
+      db.failModerationWrites = false;
+      db.failRemoveIn = "image-staging";
+      db.onRemove = () => {
+        db.failModerationWrites = true;
+      };
+      const err = await removeHeld();
+      expect((err as Error).message).toBe(FEATURE_ERROR_MESSAGES.imageReviewRemovedNotDeleted);
+      expect(userErrorMessage(err, "That action failed.")).toBe(
+        FEATURE_ERROR_MESSAGES.imageReviewRemovedNotDeleted,
+      );
+      expect(FEATURE_ERROR_MESSAGES.imageReviewRemovedNotDeleted).toContain(
+        "find it under Removed, Reopen it, then Remove it",
+      );
+      // The decision stands: listed under Removed, where the tool offers Reopen.
+      expect(db.moderation).toEqual([expect.objectContaining({ path: held, status: "removed" })]);
+      expect(db.removed).toEqual([]);
+      expect(db.audits).toEqual([]);
+    }
+  });
+
+  it("a staging delete that fails after another reviewer rewrote the row leaves their row and says the upload changed", async () => {
+    const theirs = {
+      ...decided(),
+      status: "kept",
+      reason: "fine",
+      reviewed_at: "2026-12-02T10:00:00.000Z",
+    };
+    for (const start of [[decided()], []]) {
+      db.moderation = start.map((r) => ({ ...r }));
+      db.failRemoveIn = "image-staging";
+      db.onRemove = () => {
+        db.moderation = [{ ...theirs }];
+      };
+      const err = await removeHeld();
+      expect((err as Error).message).toBe(FEATURE_ERROR_MESSAGES.imageReviewChanged);
+      expect(db.moderation).toEqual([theirs]);
+      expect(db.removed).toEqual([]);
+    }
+  });
+
+  it("taking back an inserted decision on a gone file leaves another writer's row alone", async () => {
+    db.moderation = [];
+    // Reviewer B reads this call's freshly inserted row, rewrites it as their own removal and deletes the file, all
+    // before this call looks again (the third ask). This call's take-back must not delete B's row.
+    const theirs = {
+      bucket: "image-staging",
+      path: held,
+      owner_id: UPLOADER,
+      status: "removed",
+      reason: "abuse",
+      reviewed_by: OTHER_REVIEWER,
+      reviewed_at: "2026-12-02T10:00:00.000Z",
+      quarantined_at: null,
+    };
+    const ctx5 = listingByCall((call) => {
+      if (call === 3) {
+        expect(db.moderation).toEqual([
+          expect.objectContaining({ status: "kept", reviewed_by: ADMIN_USER }),
+        ]);
+        db.moderation = [{ ...theirs }];
+        return false;
+      }
+      return true;
+    });
     await expect(
       (superadminReviewImage as unknown as Run)({
-        data: { bucket: "image-staging", path: held, action: "remove" },
-        context: ctx(),
+        data: { bucket: "image-staging", path: held, action: "keep" },
+        context: ctx5,
       }),
-    ).resolves.toMatchObject({ ok: true, status: "removed" });
-    expect(db.removed).toEqual([`image-staging/${held}`]);
-    expect(db.audits).toHaveLength(1);
+    ).rejects.toThrow(FEATURE_ERROR_MESSAGES.imageReviewGone);
+    expect(db.moderation).toEqual([theirs]);
+    expect(db.audits).toEqual([]);
   });
 });
 
@@ -676,7 +784,7 @@ describe("server-only scratch copies in staging (_scan/) are not uploads", () =>
     expect(db.audits).toEqual([]);
   });
 
-  it("the list leaves scratch copies out and does not count them", async () => {
+  it("the list leaves scratch copies out", async () => {
     const held = `${UPLOADER}/held.jpg`;
     const r = (await (superadminListImages as unknown as Run)({
       data: {},
@@ -690,7 +798,48 @@ describe("server-only scratch copies in staging (_scan/) are not uploads", () =>
       `image-staging/${held}`,
       `avatars/${PROMOTED}`,
     ]);
-    expect(r.total).toBe(2);
+    // The total is the RPC's, scratch copy included (see the next test).
+    expect(r.total).toBe(3);
+  });
+
+  it("the total stays the RPC's on every page, so a scratch copy on page 1 does not hide the last page", async () => {
+    // The Images tool's page size (48) and its page count, ceil(total / 48). 49 objects: page 1 holds a scratch copy
+    // and 47 uploads, page 2 the 49th upload.
+    const PAGE = 48;
+    const pageRows = (offset: number) => {
+      const all = [
+        { bucket_id: "image-staging", name: SCRATCH, owner: null },
+        ...Array.from({ length: 48 }, (_, i) => ({
+          bucket_id: "image-staging",
+          name: `${UPLOADER}/held-${i}.jpg`,
+          owner: UPLOADER,
+        })),
+      ];
+      return all
+        .slice(offset, offset + PAGE)
+        .map((r) => ({ ...r, total: all.length, status: "pending" }));
+    };
+    const ctx = {
+      userId: ADMIN_USER,
+      supabase: {
+        rpc: vi.fn(async (_fn: string, args: { _offset: number }) => ({
+          data: pageRows(args._offset),
+          error: null,
+        })),
+      },
+    };
+    const page = async (n: number) =>
+      (await (superadminListImages as unknown as Run)({
+        data: { limit: PAGE, offset: n * PAGE },
+        context: ctx,
+      })) as { total: number; images: { path: string }[] };
+    const p1 = await page(0);
+    const p2 = await page(1);
+    expect(p1.images).toHaveLength(47);
+    expect(p1.images.some((i) => i.path === SCRATCH)).toBe(false);
+    expect(p2.images.map((i) => i.path)).toEqual([`${UPLOADER}/held-47.jpg`]);
+    expect([p1.total, p2.total]).toEqual([49, 49]);
+    expect(Math.ceil(p1.total / PAGE)).toBe(2);
   });
 });
 

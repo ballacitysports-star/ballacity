@@ -259,7 +259,8 @@ export async function promoteStagedImage(
     throw new Error("Uploaded file could not be read");
   }
 
-  // Set once the staged file's fate is recorded (held for review), so a later failure keeps the claim.
+  // Set once the staged file's fate is recorded (held for review), or once a copy may have been published without a
+  // record (a failed upload or take-down), so a later failure keeps the claim.
   let held = false;
   try {
     return await processClaimedImage(deps, input, newId, budget, () => {
@@ -473,18 +474,19 @@ async function processClaimedImage(
     cacheControl: isPublicImageBucket(bucket) ? "31536000" : "3600",
   });
   if (upErr) {
-    // A failed upload may still have stored the copy (the error can come after the write committed), so it is treated
-    // like a late or unrecorded copy: taken down, and if that fails too the claim is kept, so a retry cannot publish
-    // the file a second time.
+    // A failed upload may still have stored the copy: the error can come after the write committed, or (a gateway
+    // timeout) while the request is still in flight, so it may commit after anything done here. The copy is taken
+    // down, and the claim is always kept, whether or not that worked, so this staged file is never published a second
+    // time. The claim goes stale after STALE_CLAIM_MS and a reviewer decides it; a copy that commits after the take-down
+    // is public with no moderation row, and the Images tool lists it as pending.
     const { error: upUndoErr } = await admin.storage.from(bucket).remove([path]);
-    if (upUndoErr) {
-      console.error(
-        "[promoteStagedImage] a failed upload may have left a copy",
-        `${bucket}/${path}`,
-        upUndoErr.message,
-      );
-      markHeld();
-    }
+    console.error(
+      "[promoteStagedImage] a failed upload may have left a copy",
+      `${bucket}/${path}`,
+      upErr.message,
+      upUndoErr ? `take-down failed: ${upUndoErr.message}` : "taken down",
+    );
+    markHeld();
     throw new Error(PUBLISH_FAILED);
   }
   // The upload has no deadline of its own: if it outlasted the budget, a reviewer may now decide the claim, so the copy

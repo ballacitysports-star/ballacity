@@ -542,12 +542,15 @@ export const FEATURE_ERROR_MESSAGES = {
   imageReviewGone:
     "This upload has already been processed and is no longer in staging. Reload to see where it is now.",
   // superadminReviewImage on a staging path that is not a member's upload (a `_scan/` scratch copy a promotion is
-  // scanning), and a staging Remove whose decision was recorded but whose file could not be deleted (Remove again
-  // deletes it: the row is no longer a claim, so the retry goes through).
+  // scanning); a staging Remove whose file could not be deleted, with the decision taken back (the upload is listed as
+  // it was, so the reviewer can retry); and the same when taking the decision back failed too, so the upload is listed
+  // under Removed, where the tool offers only Reopen (Reopen, then Remove, deletes the file).
   imageReviewNotUpload:
     "This file is a temporary copy made while an upload is checked, not an upload, so it can't be reviewed.",
   imageReviewNotDeleted:
-    "The upload is marked as removed and hidden, but its file could not be deleted. Try Remove again.",
+    "The upload's file could not be deleted, so nothing was changed. Try again.",
+  imageReviewRemovedNotDeleted:
+    "The upload is marked as removed and hidden, but its file could not be deleted. To delete it, find it under Removed, Reopen it, then Remove it.",
 } as const;
 
 /**

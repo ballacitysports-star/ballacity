@@ -600,13 +600,44 @@ describe("promoteStagedImage (G3b)", () => {
     ]);
   });
 
-  it("a failed upload publishes nothing and releases the claim, so the member can retry", async () => {
+  it("a failed upload publishes nothing and keeps the claim (the upload may still commit), so the file is never published twice", async () => {
     const f = fakeAdmin(new Map([[`image-staging/${STAGED}`, await cleanJpeg()]]), {
       failUpload: "avatars",
     });
     await expect(run(f.admin)).rejects.toThrow("Uploaded file could not be published");
-    expect(f.moderation).toEqual([]);
+    // Nothing is public, the copy's path was taken down anyway, and the claim stays for a reviewer once it is stale.
+    expect([...f.files.keys()]).toEqual([`image-staging/${STAGED}`]);
+    expect(f.calls.some((c) => c.op === "remove" && c.bucket === "avatars")).toBe(true);
+    expect(f.moderation).toEqual([
+      expect.objectContaining({
+        bucket: "image-staging",
+        path: STAGED,
+        status: "pending",
+        reason: "Publishing upload",
+      }),
+    ]);
+    await expect(run(f.admin)).rejects.toThrow();
+    expect(f.calls.filter((c) => c.op === "upload" && c.bucket === "avatars")).toHaveLength(1);
+  });
+
+  it("an upload that times out and commits after the take-down: the claim is kept, so no second publish", async () => {
+    const f = fakeAdmin(new Map([[`image-staging/${STAGED}`, await cleanJpeg()]]), {
+      failUpload: "avatars",
+    });
+    await expect(run(f.admin)).rejects.toThrow("Uploaded file could not be published");
+    // The take-down found nothing (the request was still in flight); then the upload commits.
+    const sent = f.calls.find((c) => c.op === "upload" && c.bucket === "avatars")!;
+    const undo = f.calls.find((c) => c.op === "remove" && c.bucket === "avatars")!;
+    expect(undo.path).toBe(sent.path);
+    f.files.set(`avatars/${sent.path}`, await cleanJpeg());
+    expect(f.moderation).toEqual([
+      expect.objectContaining({ bucket: "image-staging", path: STAGED, status: "pending" }),
+    ]);
     expect(f.files.has(`image-staging/${STAGED}`)).toBe(true);
+    // A retry of the same staged file publishes nothing more: one late copy at most, listed for review as pending.
+    await expect(run(f.admin)).rejects.toThrow();
+    expect(f.calls.filter((c) => c.op === "upload" && c.bucket === "avatars")).toHaveLength(1);
+    expect([...f.files.keys()].filter((k) => k.startsWith("avatars/"))).toHaveLength(1);
   });
 
   it("a scan that fails releases the claim and publishes nothing", async () => {
@@ -670,14 +701,17 @@ describe("promoteStagedImage (G3b)", () => {
     expect(f.calls.filter((c) => c.op === "upload" && c.bucket === "avatars")).toHaveLength(1);
   });
 
-  it("an upload that reports an error after storing the copy: the copy is taken down and the claim released", async () => {
+  it("an upload that reports an error after storing the copy: the copy is taken down and the claim kept", async () => {
     const f = fakeAdmin(new Map([[`image-staging/${STAGED}`, await cleanJpeg()]]), {
       uploadStoresThenFails: "avatars",
     });
     await expect(run(f.admin)).rejects.toThrow("Uploaded file could not be published");
-    // Nothing is left public, the member can retry, and the staged original is untouched.
+    // Nothing is left public and the staged original is untouched. The claim is kept even though the take-down
+    // worked (an upload error cannot tell a late commit from none), so this staged file is not published again.
     expect([...f.files.keys()]).toEqual([`image-staging/${STAGED}`]);
-    expect(f.moderation).toEqual([]);
+    expect(f.moderation).toEqual([
+      expect.objectContaining({ bucket: "image-staging", path: STAGED, status: "pending" }),
+    ]);
     expect(f.calls.some((c) => c.op === "remove" && c.bucket === "avatars")).toBe(true);
   });
 
