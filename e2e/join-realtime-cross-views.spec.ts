@@ -8,8 +8,10 @@ import {
   leaveFreeRun,
   leaveIfJoinedViaApi,
 } from "./helpers/realtime-join";
-import { profileGamesHeading } from "./helpers/realtime-counters";
+import { profileGamesHeading, readCardJoinedCount } from "./helpers/realtime-counters";
 import { crossDeviceTestTimeoutMs, surfacesBudgetMs } from "./helpers/surface-load-core";
+import { RealtimeDiagnostics, beforeAfter, linkToGameShown } from "./helpers/realtime-diagnostics";
+import type { Change, ObserverSpec } from "./helpers/realtime-diagnostics-core";
 import {
   FirstLoadLog,
   describeSurfaces,
@@ -80,6 +82,16 @@ test("joining from game detail updates feed, profile, and detail CTA in real tim
 }) => {
   // The feed's and the profile's first loads share surfacesBudgetMs(2) (see below).
   test.setTimeout(crossDeviceTestTimeoutMs(2));
+  // The join and the leave each run as a diagnosed step (helpers/realtime-diagnostics.ts): from the
+  // game page's action until the other tabs' waits end it follows the page's game_participants
+  // writes, the database's own count and the realtime frames on the feed and the profile, and prints
+  // them, classified, only if the step fails. It changes no wait and no timeout, and rethrows the
+  // step's own error.
+  const diag = new RealtimeDiagnostics({
+    spec: "join-realtime-cross-views",
+    gameId: GAME_ID,
+    testTimeoutMs: crossDeviceTestTimeoutMs(2),
+  });
   const ctx = await browser.newContext();
 
   // Seed session on a bootstrap page so every subsequent tab inherits it.
@@ -96,9 +108,11 @@ test("joining from game detail updates feed, profile, and detail CTA in real tim
   const feedPage = await ctx.newPage();
   await answerSessionChecks(feedPage);
   await trackRequests(feedPage, { name: "feed" });
+  diag.followFrames(feedPage, "feed");
   const profilePage = await ctx.newPage();
   await answerSessionChecks(profilePage);
   await trackRequests(profilePage, { name: "profile" });
+  diag.followFrames(profilePage, "profile");
 
   // After the join, what changes on the feed and the profile has to arrive over realtime: neither
   // tab may reload or navigate from then on.
@@ -165,19 +179,49 @@ test("joining from game detail updates feed, profile, and detail CTA in real tim
     const profileCardBefore = profilePage.locator(`a[href*="/games/${GAME_ID}"]`);
     expect(await profileCardBefore.count()).toBe(0);
 
+    // What a failed step reads off the other tabs, with what each showed before the join and should
+    // show after it (the other way round for the leave); the feed card's count is only printed.
+    // Read only if the step fails.
+    const observers = (change: Change): ObserverSpec[] => [
+      {
+        key: "feedBadge",
+        read: async () => (await feedCard.getByText(/^Joined$/).count()) > 0,
+        ...beforeAfter(change, false, true),
+      },
+      {
+        key: "profileLink",
+        read: () => linkToGameShown(profilePage, GAME_ID),
+        ...beforeAfter(change, false, true),
+      },
+      {
+        key: "feedCount",
+        read: () => readCardJoinedCount(feedPage, GAME_ID),
+        before: null,
+        expected: null,
+      },
+    ];
+
     // --- Action: join from the detail page (through "Join this game?") ---
-    // Detail page flips locally (same tab, sync store update).
-    afterJoin.arm();
-    await joinFreeRun(detailPage);
+    await diag.step(
+      { step: "join", change: "join", actor: detailPage, observers: observers("join") },
+      async (step) => {
+        // Detail page flips locally (same tab, sync store update).
+        afterJoin.arm();
+        await joinFreeRun(detailPage);
+        step.flipped();
 
-    // --- Realtime propagation to other tabs ---
-    // Feed: the "Joined" badge is rendered inside the card image overlay.
-    await expect(feedCard.getByText(/^Joined$/).first()).toBeVisible({ timeout: 15_000 });
+        // --- Realtime propagation to other tabs ---
+        // Feed: the "Joined" badge is rendered inside the card image overlay.
+        step.waitingOn("feedBadge");
+        await expect(feedCard.getByText(/^Joined$/).first()).toBeVisible({ timeout: 15_000 });
 
-    // Profile: the game must appear in the upcoming list via realtime.
-    await expect(profilePage.locator(`a[href*="/games/${GAME_ID}"]`).first()).toBeVisible({
-      timeout: 15_000,
-    });
+        // Profile: the game must appear in the upcoming list via realtime.
+        step.waitingOn("profileLink");
+        await expect(profilePage.locator(`a[href*="/games/${GAME_ID}"]`).first()).toBeVisible({
+          timeout: 15_000,
+        });
+      },
+    );
 
     expect(
       afterJoin.navigations(),
@@ -185,16 +229,24 @@ test("joining from game detail updates feed, profile, and detail CTA in real tim
     ).toEqual([]);
 
     // --- Reverse: leave and confirm state clears everywhere ---
-    await leaveFreeRun(detailPage);
+    await diag.step(
+      { step: "leave", change: "leave", actor: detailPage, observers: observers("leave") },
+      async (step) => {
+        await leaveFreeRun(detailPage);
+        step.flipped();
 
-    await expect
-      .poll(async () => await profilePage.locator(`a[href*="/games/${GAME_ID}"]`).count(), {
-        timeout: 15_000,
-        message: "profile still shows joined game after leaving",
-      })
-      .toBe(0);
+        step.waitingOn("profileLink");
+        await expect
+          .poll(async () => await profilePage.locator(`a[href*="/games/${GAME_ID}"]`).count(), {
+            timeout: 15_000,
+            message: "profile still shows joined game after leaving",
+          })
+          .toBe(0);
 
-    await expect(feedCard.getByText(/^Joined$/)).toHaveCount(0, { timeout: 15_000 });
+        step.waitingOn("feedBadge");
+        await expect(feedCard.getByText(/^Joined$/)).toHaveCount(0, { timeout: 15_000 });
+      },
+    );
     expect(
       afterJoin.navigations(),
       "neither the feed nor the profile may reload or navigate after the join",
@@ -209,6 +261,7 @@ test("joining from game detail updates feed, profile, and detail CTA in real tim
       })}\n${afterJoin.summary()}`;
     throw e;
   } finally {
+    diag.dispose();
     firstLoads.print();
     await leaveIfJoinedViaApi(detailPage);
     await ctx.close();

@@ -17,7 +17,15 @@
  * so the risk gate does not depend on whether this account has acknowledged `g1`
  * in the backend the run targets.
  */
-import { expect, type Locator, type Page } from "@playwright/test";
+import { errors, expect, type Locator, type Page } from "@playwright/test";
+import {
+  answeredRead,
+  parseRowBody,
+  requestError,
+  rosterReadFailure,
+  type HttpRead,
+  type RowValue,
+} from "./realtime-diagnostics-core";
 import { describeGamePageState, ledgerSummaryFor } from "./surface-load";
 import { formatGamePage } from "./surface-load-core";
 
@@ -123,9 +131,9 @@ export async function leaveFreeRun(page: Page): Promise<void> {
   await expectCtaVisible(page, joinCta(page), 10_000);
 }
 
-/** The signed-in session the page holds (supabase-js keeps it in localStorage). */
-async function pageSession(page: Page): Promise<{ accessToken: string; userId: string }> {
-  const session = await page.evaluate(() => {
+/** The signed-in session the page holds (supabase-js keeps it in localStorage), or null. */
+function sessionInPage(page: Page): Promise<{ accessToken: string; userId: string } | null> {
+  return page.evaluate(() => {
     for (let i = 0; i < window.localStorage.length; i++) {
       const key = window.localStorage.key(i);
       if (!key || !/^sb-.+-auth-token$/.test(key)) continue;
@@ -140,9 +148,31 @@ async function pageSession(page: Page): Promise<{ accessToken: string; userId: s
     }
     return null;
   });
+}
+
+/** The signed-in session the page holds (supabase-js keeps it in localStorage). */
+async function pageSession(page: Page): Promise<{ accessToken: string; userId: string }> {
+  const session = await sessionInPage(page);
   expect(session, "the page should hold a signed-in Supabase session").not.toBeNull();
   return session!;
 }
+
+/**
+ * The page's session for the failure diagnostics (./realtime-diagnostics.ts), which must never
+ * throw: null when the page holds none or cannot be read.
+ */
+export async function readPageSession(
+  page: Page,
+): Promise<{ accessToken: string; userId: string } | null> {
+  try {
+    return await sessionInPage(page);
+  } catch {
+    return null;
+  }
+}
+
+/** Playwright's own default for an API request (30 s), made explicit so the roster read is bounded. */
+const ROSTER_READ_MS = 30_000;
 
 /** Is this page's user on the game's roster, according to the database? */
 async function onRosterInDb(page: Page, gameId: string): Promise<boolean> {
@@ -150,13 +180,32 @@ async function onRosterInDb(page: Page, gameId: string): Promise<boolean> {
   const key = process.env.VITE_SUPABASE_PUBLISHABLE_KEY ?? process.env.SUPABASE_PUBLISHABLE_KEY;
   expect(base && key, "SUPABASE_URL and the publishable key are needed").toBeTruthy();
   const { accessToken, userId } = await pageSession(page);
-  const res = await page.request.get(
-    `${base}/rest/v1/game_participants?select=id&game_id=eq.${encodeURIComponent(gameId)}` +
-      `&user_id=eq.${userId}`,
-    { headers: { apikey: key!, authorization: `Bearer ${accessToken}` } },
-  );
-  expect(res.ok(), `roster read failed: ${res.status()} ${await res.text()}`).toBe(true);
-  return ((await res.json()) as unknown[]).length > 0;
+  // A failure names only fixed text (rosterReadFailure: the status and PostgREST code, an
+  // unreadable body, a timeout or a network error word). The body can name the user, and a
+  // request's error message carries Playwright's call log (the URL with the user's id, the apikey
+  // and the session token); CI logs are public. The body is parsed in memory, never printed.
+  const started = Date.now();
+  let read: HttpRead<RowValue>;
+  try {
+    const res = await page.request.get(
+      `${base}/rest/v1/game_participants?select=id&game_id=eq.${encodeURIComponent(gameId)}` +
+        `&user_id=eq.${userId}`,
+      {
+        headers: { apikey: key!, authorization: `Bearer ${accessToken}` },
+        timeout: ROSTER_READ_MS,
+      },
+    );
+    const body = await res.text().catch(() => "");
+    read = answeredRead(res.status(), res.ok(), body, Date.now() - started, parseRowBody);
+  } catch (e) {
+    read = requestError(
+      e instanceof Error ? e.message : "",
+      e instanceof errors.TimeoutError,
+      Date.now() - started,
+    );
+  }
+  expect(rosterReadFailure(read), "the roster read should answer").toBeNull();
+  return read.outcome === "ok" && read.value === "present";
 }
 
 /**

@@ -8,6 +8,9 @@ import {
   leaveFreeRun,
   leaveIfJoinedViaApi,
 } from "./helpers/realtime-join";
+import { RealtimeDiagnostics, beforeAfter } from "./helpers/realtime-diagnostics";
+import type { Change, ObserverSpec } from "./helpers/realtime-diagnostics-core";
+import { trackRequests } from "./helpers/surface-load";
 
 /**
  * E2E: roster + participant count stay in sync across two clients through
@@ -37,6 +40,10 @@ test.skip(
 
 // Free, no-approval game seeded by e2e/global-setup.ts (g1).
 const GAME_ID = "g1";
+
+// Each device's first load of the game page may take up to 30 s on the shared sandbox; the config's 60 s would
+// leave the INSERT, DELETE and reconnect polls little room after two slow loads (as invite-accept-roster does).
+const TEST_TIMEOUT_MS = 90_000;
 
 async function restoreSession(ctx: BrowserContext, page: Page) {
   // Answer the session checks every load starts (GET /auth/v1/user and the root gate's age, onboarding and
@@ -81,9 +88,16 @@ function joinedFromHeader(text: string | null): number | null {
 }
 
 test("roster stays consistent across INSERT, DELETE, and reconnect", async ({ browser }) => {
-  // Each device's first load of the game page may take up to 30 s on the shared sandbox; the config's 60 s would
-  // leave the INSERT, DELETE and reconnect polls little room after two slow loads (as invite-accept-roster does).
-  test.setTimeout(90_000);
+  test.setTimeout(TEST_TIMEOUT_MS);
+  // Each step that waits on Device A runs as a diagnosed step (helpers/realtime-diagnostics.ts): from
+  // B's action until A's wait ends it follows B's game_participants writes, the database's own count
+  // and the realtime frames on A's game page, and prints them, classified, only if the step fails. It
+  // changes no wait and no timeout, and rethrows the step's own error.
+  const diag = new RealtimeDiagnostics({
+    spec: "roster-realtime-reconnect",
+    gameId: GAME_ID,
+    testTimeoutMs: TEST_TIMEOUT_MS,
+  });
   // --- Device A: passive observer ---
   const deviceA = await browser.newContext();
   const bootA = await deviceA.newPage();
@@ -91,6 +105,9 @@ test("roster stays consistent across INSERT, DELETE, and reconnect", async ({ br
   await bootA.close();
   const aDetail = await deviceA.newPage();
   await answerSessionChecks(aDetail);
+  // Which sockets A's game page has open, for a failure (and its requests, for a CTA wait that fails).
+  await trackRequests(aDetail, { name: "Device A detail" });
+  diag.followFrames(aDetail, "aDetail");
 
   // --- Device B: actor ---
   const deviceB = await browser.newContext();
@@ -100,6 +117,7 @@ test("roster stays consistent across INSERT, DELETE, and reconnect", async ({ br
   const bDetail = await deviceB.newPage();
   await answerSessionChecks(bDetail);
   await stubRiskAcknowledged(bDetail);
+  await trackRequests(bDetail, { name: "Device B detail" });
 
   try {
     // Make sure B starts un-joined (a prior run may have left this account on
@@ -122,25 +140,54 @@ test("roster stays consistent across INSERT, DELETE, and reconnect", async ({ br
     const baseline = joinedFromHeader(baselineHeader);
     expect(baseline).not.toBeNull();
 
-    // ============ Step 1: INSERT propagates A ←— B ============
-    await joinFreeRun(bDetail);
+    // What a failed step reads off both game pages, with what each showed before a join and should
+    // show after it (the other way round for a leave). Read only if the step fails.
+    const observers = (change: Change): ObserverSpec[] => [
+      {
+        key: "aDetail",
+        read: async () => joinedFromHeader(await readRosterHeader(aDetail)),
+        ...beforeAfter(change, baseline!, baseline! + 1),
+      },
+      {
+        key: "bDetail",
+        read: async () => joinedFromHeader(await readRosterHeader(bDetail)),
+        ...beforeAfter(change, baseline!, baseline! + 1),
+      },
+    ];
 
-    await expect
-      .poll(async () => joinedFromHeader(await readRosterHeader(aDetail)), {
-        timeout: 20_000,
-        message: "INSERT: roster count on Device A did not increase after Device B joined",
-      })
-      .toBe((baseline ?? 0) + 1);
+    // ============ Step 1: INSERT propagates A ←— B ============
+    await diag.step(
+      { step: "INSERT", change: "join", actor: bDetail, observers: observers("join") },
+      async (step) => {
+        await joinFreeRun(bDetail);
+        step.flipped();
+
+        step.waitingOn("aDetail");
+        await expect
+          .poll(async () => joinedFromHeader(await readRosterHeader(aDetail)), {
+            timeout: 20_000,
+            message: "INSERT: roster count on Device A did not increase after Device B joined",
+          })
+          .toBe((baseline ?? 0) + 1);
+      },
+    );
 
     // ============ Step 2: DELETE propagates A ←— B (both online) ============
-    await leaveFreeRun(bDetail);
+    await diag.step(
+      { step: "DELETE", change: "leave", actor: bDetail, observers: observers("leave") },
+      async (step) => {
+        await leaveFreeRun(bDetail);
+        step.flipped();
 
-    await expect
-      .poll(async () => joinedFromHeader(await readRosterHeader(aDetail)), {
-        timeout: 20_000,
-        message: "DELETE: roster count on Device A did not decrease after Device B left",
-      })
-      .toBe(baseline!);
+        step.waitingOn("aDetail");
+        await expect
+          .poll(async () => joinedFromHeader(await readRosterHeader(aDetail)), {
+            timeout: 20_000,
+            message: "DELETE: roster count on Device A did not decrease after Device B left",
+          })
+          .toBe(baseline!);
+      },
+    );
 
     // ============ Step 3: reconnect resync (A offline during a change) ============
     // Take Device A offline → its Realtime websocket drops. Any events fired
@@ -150,37 +197,58 @@ test("roster stays consistent across INSERT, DELETE, and reconnect", async ({ br
     // the outage.
     await deviceA.setOffline(true);
 
-    // Verify A truly lost its websocket by making B change state; A must NOT
-    // see the update while offline.
-    await joinFreeRun(bDetail);
+    await diag.step(
+      { step: "reconnect", change: "join", actor: bDetail, observers: observers("join") },
+      async (step) => {
+        // Verify A truly lost its websocket by making B change state; A must NOT
+        // see the update while offline.
+        await joinFreeRun(bDetail);
+        step.flipped();
 
-    // Give the realtime event time to arrive (or not) on A.
-    await aDetail.waitForTimeout(2_500);
-    expect(
-      joinedFromHeader(await readRosterHeader(aDetail)),
-      "Device A should still show baseline while offline",
-    ).toBe(baseline!);
+        // Give the realtime event time to arrive (or not) on A. A failure of this check is A
+        // showing the change while offline, not a change A missed: the "offline" phase names it so.
+        step.phase("offline");
+        await aDetail.waitForTimeout(2_500);
+        expect(
+          joinedFromHeader(await readRosterHeader(aDetail)),
+          "Device A should still show baseline while offline",
+        ).toBe(baseline!);
 
-    // Bring A back online → channel reconnects → SUBSCRIBED reload runs.
-    await deviceA.setOffline(false);
+        // Bring A back online → channel reconnects → SUBSCRIBED reload runs. No UPDATE frame is
+        // expected from here (the change happened while A was offline): the "resync" phase judges
+        // a failure by A's channel rejoining, from this point on.
+        step.phase("resync");
+        await deviceA.setOffline(false);
+        step.waitingOn("aDetail");
 
-    await expect
-      .poll(async () => joinedFromHeader(await readRosterHeader(aDetail)), {
-        timeout: 25_000,
-        message:
-          "RECONNECT: Device A did not resync roster after coming back online " +
-          "(SUBSCRIBED-triggered reload missing?)",
-      })
-      .toBe((baseline ?? 0) + 1);
+        await expect
+          .poll(async () => joinedFromHeader(await readRosterHeader(aDetail)), {
+            timeout: 25_000,
+            message:
+              "RECONNECT: Device A did not resync roster after coming back online " +
+              "(SUBSCRIBED-triggered reload missing?)",
+          })
+          .toBe((baseline ?? 0) + 1);
+      },
+    );
 
     // Cleanup: leave from B while both online, and confirm A tracks it too.
-    await leaveFreeRun(bDetail);
-    await expect
-      .poll(async () => joinedFromHeader(await readRosterHeader(aDetail)), {
-        timeout: 20_000,
-      })
-      .toBe(baseline!);
+    await diag.step(
+      { step: "cleanup leave", change: "leave", actor: bDetail, observers: observers("leave") },
+      async (step) => {
+        await leaveFreeRun(bDetail);
+        step.flipped();
+
+        step.waitingOn("aDetail");
+        await expect
+          .poll(async () => joinedFromHeader(await readRosterHeader(aDetail)), {
+            timeout: 20_000,
+          })
+          .toBe(baseline!);
+      },
+    );
   } finally {
+    diag.dispose();
     await leaveIfJoinedViaApi(bDetail);
     await deviceA.close();
     await deviceB.close();
