@@ -68,8 +68,9 @@ export const MIN_ASYNC_MS = 1_000;
 
 /**
  * B's writes kept per step; and per tab, the game's own frame events kept (its hosted_games UPDATEs
- * and the watched channels' participant changes), and as many of its closes, errors, replies and
- * system frames, each in a list of its own. Other games' changes are only counted.
+ * and the watched channels' participant changes for the game or with no game id), and as many of
+ * its closes, errors, replies and system frames, each in a list of its own. Other games' changes are
+ * only counted.
  */
 export const MAX_WRITES = 10;
 export const MAX_FRAME_EVENTS = 300;
@@ -392,8 +393,8 @@ export function requestErrorWord(message: unknown): string {
 
 /**
  * Why a request was not sent, or, for "stopped", why a database read's answer was not waited for
- * (its step had ended, or the read ran past DB_TICK_MS). A probe read that was sent but not answered
- * within a bound the budget cut is not a skip: it is a ProbeRead "cut".
+ * (its step had ended, or the read ran past DB_TICK_MS). A probe read not answered (possibly not yet
+ * sent) within a bound the budget cut below PROBE_MS is not a skip: it is a ProbeRead "cut".
  */
 export const SKIP_REASONS = [
   "no session",
@@ -439,8 +440,9 @@ export function answeredRead<T>(
 }
 
 /**
- * One read of the latency probe: an HttpRead, or "cut": sent, but not answered within `ms`, a bound
- * the budget cut below PROBE_MS to keep the spec's reserve (too little time, not a slow backend).
+ * One read of the latency probe: an HttpRead, or "cut": not answered (possibly not yet sent) within
+ * `ms`, a bound the budget cut below PROBE_MS to keep the spec's reserve (too little time, not a
+ * slow backend). The game-row read waits on the page's session (SESSION_READ_MS) before it sends.
  */
 export type ProbeRead = HttpRead<null> | { outcome: "cut"; ms: number };
 
@@ -709,11 +711,35 @@ export const JOIN_REPLY_STATUSES = ["ok", "error", "timeout"] as const;
 export const PARTICIPANT_TYPES = ["INSERT", "UPDATE", "DELETE"] as const;
 export type ParticipantType = (typeof PARTICIPANT_TYPES)[number];
 
+/**
+ * Whether a game_participants change is for the game: its record's or old_record's game_id is the
+ * game's ("game"), another game's ("other"), or neither carries one ("unknown": a DELETE whose
+ * old_record has only the row's key, as Realtime sends it under RLS).
+ */
+export type ParticipantGame = "game" | "other" | "unknown";
+
+/** A participant change's ParticipantGame, from its record and old_record (only compared). */
+function participantGame(
+  record: Record<string, unknown> | null,
+  old: Record<string, unknown> | null,
+  gameId: string,
+): ParticipantGame {
+  const ids = [record?.game_id, old?.game_id].filter((id) => id !== undefined && id !== null);
+  if (ids.some((id) => id === gameId)) return "game";
+  return ids.length > 0 ? "other" : "unknown";
+}
+
 /** What one received frame says, down to typed values only. */
 export type FrameEvent =
   | { kind: "update"; commit: string; joined: number | null }
   | { kind: "other-hosted" }
-  | { kind: "participant"; type: ParticipantType | "other"; channel: ChannelKind }
+  | {
+      kind: "participant";
+      type: ParticipantType | "other";
+      channel: ChannelKind;
+      /** Whether it is for the game: its game_id is the game's, another one, or not there. */
+      game: ParticipantGame;
+    }
   | { kind: "close"; channel: ChannelKind }
   | { kind: "error"; channel: ChannelKind }
   | { kind: "reply-error"; channel: ChannelKind; status: "error" | "timeout" | "other" }
@@ -736,9 +762,10 @@ function asRecord(v: unknown): Record<string, unknown> | null {
  * A Realtime frame (vsn 2.0.0's `[join_ref, ref, topic, event, payload]`, or vsn 1.0.0's object)
  * down to what the diagnostics count: an UPDATE of hosted_games for `gameId` (its commit_timestamp
  * as an ISO time, and its joined count), another hosted_games change, a game_participants change
- * (its type), phx_close, phx_error, a join reply (its status), another error reply, or a system
- * frame (its status and extension, each from a fixed list). Nothing else of the frame is kept, and
- * `gameId` and the refs are only compared.
+ * (its type, and whether it is for the game: ParticipantGame), phx_close, phx_error, a join reply
+ * (its status), another error reply, or a system frame (its status and extension, each from a fixed
+ * list). Nothing else of the frame is kept, and `gameId`, the game_ids and the refs are only
+ * compared.
  */
 export function classifyFrame(text: string | null, gameId: string): FrameEvent {
   if (typeof text !== "string") return { kind: "unparsed" };
@@ -781,7 +808,12 @@ export function classifyFrame(text: string | null, gameId: string): FrameEvent {
         return { kind: "other-hosted" };
       }
       if (data.table === "game_participants")
-        return { kind: "participant", type: word(type, PARTICIPANT_TYPES), channel };
+        return {
+          kind: "participant",
+          type: word(type, PARTICIPANT_TYPES),
+          channel,
+          game: participantGame(asRecord(data.record), asRecord(data.old_record), gameId),
+        };
       return { kind: "ignored" };
     }
     case "phx_close":
@@ -807,7 +839,10 @@ export function classifyFrame(text: string | null, gameId: string): FrameEvent {
   }
 }
 
-/** A frame event the game's own list keeps: an UPDATE of the game, or a participant change. */
+/**
+ * A frame event the game's own list keeps: an UPDATE of the game, or a watched channel's participant
+ * change for the game or with no game id (never one for another game).
+ */
 type GameFrame = Extract<FrameEvent, { kind: "update" } | { kind: "participant" }> & { t: number };
 
 /** A frame event about a channel itself: a close, an error, a reply or a system frame. */
@@ -827,8 +862,11 @@ export type NotKept = { count: number; sinceOpened: boolean };
 export type FrameWindow = {
   /** Every kept UPDATE of hosted_games for the game, in order (the first LISTED are printed). */
   updates: { atMs: number; commit: string; joined: number | null }[];
-  /** Every kept participant change on a watched channel (the viewer's own one), in order. */
-  participants: { atMs: number; type: ParticipantType | "other" }[];
+  /**
+   * Every kept participant change on a watched channel (the viewer's own one) for the game, or with
+   * no game id (it may be for the game), in order. Those for another game are only counted.
+   */
+  participants: { atMs: number; type: ParticipantType | "other"; game: "game" | "unknown" }[];
   closes: { hosted: number; all: number };
   errors: { hosted: number; all: number };
   /** Error replies, join replies with an error status among them. */
@@ -836,11 +874,15 @@ export type FrameWindow = {
   system: { atMs: number; channel: ChannelKind; status: string; extension: string }[];
   systemCount: number;
   /**
-   * The game's own events (its UPDATEs, the watched channels' participant changes) that came in this
-   * window and were dropped: the window misses that many of them. 0 when it misses none.
+   * The game's own events (its UPDATEs, the watched channels' participant changes for the game or with
+   * no game id) that came in this window and were dropped: the window misses that many of them, 0
+   * when it misses none; or, when sinceOpened, every drop of the list since the tab opened.
    */
   notKept: NotKept;
-  /** As many of the channels' closes, errors, replies and system frames, counted apart. */
+  /**
+   * As many of the channels' closes, errors, replies and system frames, counted apart (and, when
+   * sinceOpened, every drop of that list since the tab opened).
+   */
   controlNotKept: NotKept;
 };
 
@@ -849,8 +891,12 @@ export type FrameTotals = {
   binary: number;
   unparsed: number;
   updates: number;
-  /** Other games' hosted_games changes, and participant changes on channels not watched: counted only. */
+  /**
+   * Counted only: other games' hosted_games changes, the watched channels' participant changes for
+   * another game, and participant changes on channels not watched.
+   */
   otherHosted: number;
+  otherGameParticipants: number;
   otherParticipants: number;
   closes: number;
   errors: number;
@@ -967,12 +1013,13 @@ class CappedList<T extends { t: number }> {
 /**
  * One tab's received Realtime frames, as typed events (classifyFrame) and counts, each kind in a
  * list of its own so a busy shared sandbox never pushes out what a failure is judged on: the game's
- * own events (its hosted_games UPDATEs and the watched channels' participant changes, at most
- * MAX_FRAME_EVENTS), the channels' closes, errors, replies and system frames (as many), and each of
- * the WATCHED_CHANNELS' own events (at most MAX_CHANNEL_EVENTS each), the oldest dropped first and
- * counted. A window says how many of the game's events and of the channels' events that came in it
- * were dropped, each apart. Other games' hosted_games changes and participant changes on channels
- * not watched are only counted.
+ * own events (its hosted_games UPDATEs and the watched channels' participant changes for the game or
+ * with no game id, at most MAX_FRAME_EVENTS), the channels' closes, errors, replies and system
+ * frames (as many), and each of the WATCHED_CHANNELS' own events (at most MAX_CHANNEL_EVENTS each),
+ * the oldest dropped first and counted. A window says how many of the game's events and of the
+ * channels' events that came in it were dropped, each apart. Other games' hosted_games changes, the
+ * watched channels' participant changes for another game, and participant changes on channels not
+ * watched are only counted.
  */
 export class FrameLog {
   private readonly game = new CappedList<GameFrame>(MAX_FRAME_EVENTS);
@@ -991,6 +1038,7 @@ export class FrameLog {
     unparsed: 0,
     updates: 0,
     otherHosted: 0,
+    otherGameParticipants: 0,
     otherParticipants: 0,
     closes: 0,
     errors: 0,
@@ -1029,8 +1077,9 @@ export class FrameLog {
         this.game.push({ ...event, t: this.now() });
         return;
       case "participant":
-        if (isWatched(event.channel)) this.game.push({ ...event, t: this.now() });
-        else this.totals.otherParticipants += 1;
+        if (!isWatched(event.channel)) this.totals.otherParticipants += 1;
+        else if (event.game === "other") this.totals.otherGameParticipants += 1;
+        else this.game.push({ ...event, t: this.now() });
         return;
     }
     if (event.kind === "close") this.totals.closes += 1;
@@ -1066,7 +1115,8 @@ export class FrameLog {
     for (const e of this.game.items.filter(inSpan)) {
       const atMs = e.t - origin;
       if (e.kind === "update") w.updates.push({ atMs, commit: e.commit, joined: e.joined });
-      else w.participants.push({ atMs, type: e.type });
+      else
+        w.participants.push({ atMs, type: e.type, game: e.game === "game" ? "game" : "unknown" });
     }
     for (const e of this.control.items.filter(inSpan)) {
       const atMs = e.t - origin;
@@ -1281,7 +1331,7 @@ export const VERDICTS = {
   "frame-while-offline": "frame on A while it was offline, not shown after it came back online",
   "frame-at-end": "frame on A only at the end of the wait",
   "frame-after-wait": "frame on A only after the wait ended",
-  "frames-not-kept": "DB changed, some of A's frames for the game were not kept",
+  "frames-not-kept": "DB changed, some of A's frames for the game or with no game id were not kept",
   "no-frame": "DB changed, no frame on A",
 } as const;
 export type Verdict = keyof typeof VERDICTS;
@@ -1427,7 +1477,8 @@ export function observerVerdict(
 /**
  * When the change first reached a tab in `w` at or after `fromMs` (ms after the step started), or
  * null: the UPDATE with the new joined count (any UPDATE when the DB's count is not known), or the
- * participant change.
+ * participant change of the change's type, for the game or with no game id (it may be for it: a
+ * DELETE's old_record can carry only the row's key). The window never holds one for another game.
  */
 function firstArrival(
   w: FrameWindow,
@@ -1741,9 +1792,14 @@ function formatWindow(w: FrameWindow): string {
   const updates = Array.isArray(w.updates) ? w.updates : [];
   const participants = Array.isArray(w.participants) ? w.participants : [];
   const ofType = (type: ParticipantType) => participants.filter((p) => p.type === type).length;
-  // Dropped events, each list apart: "N of the game's events not kept", "N channel events not kept",
+  const noGameId = participants.filter((p) => p.game === "unknown").length;
+  // Dropped events, each list apart: "N of the events for the game or with no game id not kept" (its
+  // UPDATEs and the participant changes that are or may be for it), "N channel events not kept",
   // each with " since the tab opened" when the tab can no longer tell which came in this window.
-  const dropped = (value: unknown, what: "of the game's events" | "channel events") => {
+  const dropped = (
+    value: unknown,
+    what: "of the events for the game or with no game id" | "channel events",
+  ) => {
     const n = wholeNumber(asRecord(value)?.count) ?? 0;
     const since = asRecord(value)?.sinceOpened === true ? " since the tab opened" : "";
     return n > 0 ? [`${count(n)} ${what} not kept${since}`] : [];
@@ -1753,8 +1809,10 @@ function formatWindow(w: FrameWindow): string {
       (updates.length
         ? ` [${updates.slice(0, LISTED).map(update).join(", ")}${more(LISTED, updates.length)}]`
         : ""),
-    `own participants channel changes INSERT ${count(ofType("INSERT"))}, DELETE ` +
-      `${count(ofType("DELETE"))}, UPDATE ${count(ofType("UPDATE"))}` +
+    `own participants channel changes for the game or with no game id INSERT ` +
+      `${count(ofType("INSERT"))}, DELETE ${count(ofType("DELETE"))}, UPDATE ` +
+      `${count(ofType("UPDATE"))}` +
+      (noGameId ? `, ${count(noGameId)} with no game id` : "") +
       (participants.length ? ` (first at ${offset(participants[0]!.atMs)})` : ""),
     `phx_close ${count(w.closes.all)} (hosted_games ${count(w.closes.hosted)})`,
     `phx_error ${count(w.errors.all)} (hosted_games ${count(w.errors.hosted)})`,
@@ -1763,7 +1821,7 @@ function formatWindow(w: FrameWindow): string {
       (w.system.length
         ? ` [${w.system.map(system).join(", ")}${more(w.system.length, w.systemCount)}]`
         : ""),
-    ...dropped(w.notKept, "of the game's events"),
+    ...dropped(w.notKept, "of the events for the game or with no game id"),
     ...dropped(w.controlNotKept, "channel events"),
   ].join("; ");
 }
@@ -1851,8 +1909,9 @@ function formatFrames(report: StepReport): string[] {
     lines.push(
       `  since the tab opened: ${count(t.frames)} frames (${count(t.binary)} binary, ` +
         `${count(t.unparsed)} unparsed), hosted_games UPDATE for the game ${count(t.updates)}` +
-        `${last}, other hosted_games changes ${count(t.otherHosted)}, participant changes on ` +
-        `other channels ${count(t.otherParticipants)}, phx_close ${count(t.closes)}, phx_error ` +
+        `${last}, other hosted_games changes ${count(t.otherHosted)}, own participants channel ` +
+        `changes for other games ${count(t.otherGameParticipants)}, participant changes on other ` +
+        `channels ${count(t.otherParticipants)}, phx_close ${count(t.closes)}, phx_error ` +
         `${count(t.errors)}, system ${count(t.system)}${sockets}`,
     );
     for (const channel of WATCHED_CHANNELS)

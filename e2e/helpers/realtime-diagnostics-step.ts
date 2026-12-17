@@ -262,9 +262,9 @@ export class StepRecorder {
 
   /**
    * One read of the latency probe, bounded on its own at `limitMs`: a read that has not answered by
-   * then is a timeout after `limitMs` when that is its own bound (PROBE_MS), and "cut" (sent, not
-   * answered within the bound the budget cut below that) otherwise; one that throws is "failed".
-   * Never rejects.
+   * then is a timeout after `limitMs` when that is its own bound (PROBE_MS), and "cut" (not answered,
+   * possibly not yet sent, within a bound the budget cut below PROBE_MS) otherwise; one that throws
+   * is "failed". Never rejects.
    */
   private probeRead(read: () => Promise<HttpRead<null>>, limitMs: number): Promise<ProbeRead> {
     const started = this.deps.now();

@@ -260,7 +260,8 @@ describe("a diagnosed step", () => {
     expect(text).not.toContain("(cut short)");
 
     // A probe read that throws is "failed", and slow too; a short budget bounds both reads by it,
-    // and a read it cuts short was sent but not answered within that cut bound, not a timeout.
+    // and a read it cuts short was not answered (possibly not yet sent) within that cut bound: not a
+    // timeout, but too little test time, even with the other read failed.
     const thrown = fakeStep({
       remainingMs: () => RESERVE + 1_200,
       probeGame: async () => {
@@ -276,6 +277,9 @@ describe("a diagnosed step", () => {
     expect(short.settled).toBe(true);
     expect(thrown.printed[0]).toContain(
       "latency probe: game row read failed (failed) after 0 ms; auth health not answered within its cut bound of 1200 ms (cut short by the time bound)",
+    );
+    expect(thrown.printed[0]).toContain(
+      "the latency probe was slow (over 2000 ms), timed out or failed; too little test time was left for the observers and the probe",
     );
     expect(thrown.printed[0]).not.toContain("skipped");
     expectClean(thrown.printed[0]!);

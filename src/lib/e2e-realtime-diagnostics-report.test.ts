@@ -127,6 +127,7 @@ function tabFrames(
       unparsed: 0,
       updates: 1,
       otherHosted: 12,
+      otherGameParticipants: 2,
       otherParticipants: 3,
       closes: 0,
       errors: 0,
@@ -175,15 +176,16 @@ function leaveReport(over: Partial<StepReport> = {}): StepReport {
   };
 }
 
-describe("classify", () => {
-  const fixed = (c: ReturnType<typeof classify>) => {
-    expect(Object.keys(VERDICTS)).toContain(c.verdict);
-    expect(Object.keys(CO_LEADS)).toContain(c.fits);
-    expect(OBSERVER_VERDICTS).toContain(c.observers);
-    for (const s of c.signals) expect(Object.keys(SIGNALS)).toContain(s);
-    return c;
-  };
+/** A classification, checked to hold only fixed values (VERDICTS, CO_LEADS and the rest). */
+const fixed = (c: ReturnType<typeof classify>) => {
+  expect(Object.keys(VERDICTS)).toContain(c.verdict);
+  expect(Object.keys(CO_LEADS)).toContain(c.fits);
+  expect(OBSERVER_VERDICTS).toContain(c.observers);
+  for (const s of c.signals) expect(Object.keys(SIGNALS)).toContain(s);
+  return c;
+};
 
+describe("classify", () => {
   it("DB changed, no frame on A, all observers stale: Realtime delivery", () => {
     const c = fixed(classify(leaveReport()));
     expect(c).toEqual({
@@ -468,7 +470,7 @@ describe("classify", () => {
       ],
       frames: [
         tabFrames("aProfile", {
-          participants: [{ atMs: 2_600, type: "DELETE" }],
+          participants: [{ atMs: 2_600, type: "DELETE", game: "unknown" }],
         }),
       ],
     });
@@ -492,6 +494,14 @@ describe("classify", () => {
       "postgres_changes",
       { data: { table: "game_participants", type: "DELETE" } },
     ]);
+    // A's own channel's changes for another game: counted only, never in the game's list.
+    const ownOther = JSON.stringify([
+      null,
+      null,
+      `realtime:game_participants:me:${UUID}`,
+      "postgres_changes",
+      { data: { table: "game_participants", type: "INSERT", record: { game_id: "g2" } } },
+    ]);
     const tab = (log: FrameLog): TabFrames => ({
       tab: "aDetail",
       during: log.window(0, 22_160, 0),
@@ -500,8 +510,8 @@ describe("classify", () => {
       channels: log.channels(22_160, 0),
       socketsOpen: null,
     });
-    // The game's UPDATE at +1500 ms, then 300 other changes (and as many roster changes) before
-    // the wait ends; A's header stays stale.
+    // The game's UPDATE at +1500 ms, then 300 other changes (and as many roster changes, and A's
+    // own changes for another game) before the wait ends; A's header stays stale.
     let t = 0;
     const busy = new FrameLog(GAME, () => t);
     t = 1_500;
@@ -510,6 +520,7 @@ describe("classify", () => {
       t = 1_600 + i * 10;
       busy.received(hosted(`g${i + 9}`, i));
       busy.received(roster);
+      busy.received(ownOther);
     }
     const kept = fixed(classify(leaveReport({ frames: [tab(busy)] })));
     expect(kept).toMatchObject({ verdict: "frame-header-unchanged", fits: "app" });
@@ -518,7 +529,7 @@ describe("classify", () => {
       "hosted_games UPDATE for the game 1 [+1500 ms commit unreadable joined 0]",
     );
     expect(text).toContain(
-      "other hosted_games changes 300, participant changes on other channels 300",
+      "other hosted_games changes 300, own participants channel changes for other games 300, participant changes on other channels 300",
     );
     expect(text).not.toContain("not kept");
     expectClean(text);
@@ -536,10 +547,10 @@ describe("classify", () => {
       fits: "undetermined",
     });
     expect(formatStepReport(lost)).toContain(
-      "verdict: DB changed, some of A's frames for the game were not kept",
+      "verdict: DB changed, some of A's frames for the game or with no game id were not kept",
     );
     expect(formatStepReport(lost)).toMatch(
-      /A's detail tab frames during the step \(times after the step started\): .*; system frames 0; 25 of the game's events not kept\n/,
+      /A's detail tab frames during the step \(times after the step started\): .*; system frames 0; 25 of the events for the game or with no game id not kept\n/,
     );
     // Caught up after the wait with none of its frames kept: undetermined, not late delivery.
     expect(classify({ ...lost, observers: leaveObservers(0, 0, 0) }).fits).toBe("undetermined");
@@ -577,7 +588,7 @@ describe("classify", () => {
       fits: "undetermined",
     });
     expect(formatStepReport(onlyOne)).toMatch(
-      /A's detail tab frames during the step \(times after the step started\): hosted_games UPDATE for the game 0; .*; system frames 0; 1 of the game's events not kept\n/,
+      /A's detail tab frames during the step \(times after the step started\): hosted_games UPDATE for the game 0; .*; system frames 0; 1 of the events for the game or with no game id not kept\n/,
     );
     // When the tab no longer knows when its oldest drops came, it says how many since it opened.
     expect(
@@ -586,7 +597,9 @@ describe("classify", () => {
           frames: [tabFrames("aDetail", { notKept: { count: 1_100, sinceOpened: true } })],
         }),
       ),
-    ).toContain("system frames 0; 1100 of the game's events not kept since the tab opened\n");
+    ).toContain(
+      "system frames 0; 1100 of the events for the game or with no game id not kept since the tab opened\n",
+    );
 
     // Over MAX_FRAME_EVENTS system frames on another channel during the step, and no frame for the
     // game: none of the game's events was dropped, so no frame is no frame, and the channels' own
@@ -609,7 +622,7 @@ describe("classify", () => {
     expect(loudText).toMatch(
       /A's detail tab frames during the step \(times after the step started\): .*; system frames 300 \[.*\]; 5 channel events not kept\n/,
     );
-    expect(loudText).not.toContain("of the game's events not kept");
+    expect(loudText).not.toContain("of the events for the game or with no game id not kept");
     expect(
       formatStepReport(
         leaveReport({
@@ -720,23 +733,19 @@ describe("classify", () => {
     expect(classify(leaveReport({ probe: "skipped" })).signals).toEqual(["no-time"]);
     // A probe that never put its answer together (the failure work was cut short) is a slow one.
     expect(classify(leaveReport({ probe: "unreadable" })).signals).toEqual(["probe-slow"]);
-    expect(
-      classify(
-        leaveReport({
-          probe: { game: { outcome: "timeout", ms: 3_000 }, auth: ok(null, 20) },
-        }),
-      ).signals,
-    ).toEqual(["probe-slow"]);
-    expect(
-      classify(
-        leaveReport({
-          probe: {
-            game: { outcome: "skipped", reason: "no backend configured" },
-            auth: { outcome: "skipped", reason: "no backend configured" },
-          },
-        }),
-      ).signals,
-    ).toEqual([]);
+    // Each read on its own: one that timed out is slow; one whose bound the budget cut below
+    // PROBE_MS, unanswered by then, is too little time (whichever read it is), never slow.
+    const cut = { outcome: "cut", ms: 1_500 } as const;
+    const unsent = { outcome: "skipped", reason: "no backend configured" } as const;
+    const probes: [StepReport["probe"], string[]][] = [
+      [{ game: { outcome: "timeout", ms: 3_000 }, auth: ok(null, 20) }, ["probe-slow"]],
+      [{ game: unsent, auth: unsent }, []],
+      [{ game: ok(null, 85), auth: cut }, ["no-time"]],
+      [{ game: cut, auth: ok(null, 40) }, ["no-time"]],
+      [{ game: cut, auth: cut }, ["no-time"]],
+    ];
+    for (const [probe, signals] of probes)
+      expect(classify(leaveReport({ probe })).signals, JSON.stringify(probe)).toEqual(signals);
   });
 
   it("reads a join the other way round", () => {
@@ -767,13 +776,6 @@ describe("classify", () => {
 });
 
 describe("classify: the end of the wait, the DB's count, and the reconnect's phases", () => {
-  const fixed = (c: ReturnType<typeof classify>) => {
-    expect(Object.keys(VERDICTS)).toContain(c.verdict);
-    expect(Object.keys(CO_LEADS)).toContain(c.fits);
-    expect(OBSERVER_VERDICTS).toContain(c.observers);
-    for (const sig of c.signals) expect(Object.keys(SIGNALS)).toContain(sig);
-    return c;
-  };
   const updateAt = (atMs: number, joined = 0): Partial<FrameWindow> => ({
     updates: [{ atMs, commit: "2026-12-17T01:45:23.000Z", joined }],
   });
@@ -1315,9 +1317,9 @@ describe("formatStepReport", () => {
       "  DB truth (B's session, about every 1000 ms from B's flip; times after the flip): 4 reads; joined: 2 HTTP 200, 1 timed out, 1 HTTP 503, median 80 ms, max 2500 ms; own row: 3 HTTP 200, 1 skipped (stopped), median 80 ms, max 80 ms",
       "    own row absent (as expected) from +1100 ms; joined 1 at +0 ms, then joined 0 at +1100 ms; last read at +5000 ms: joined HTTP 503 code PGRST003 in 30 ms, own row absent; A waited for joined 0, the DB's joined after the change: 0",
       "    reads that did not answer 2xx: joined at +2300 ms timed out after 2500 ms; joined at +5000 ms HTTP 503 code PGRST003 in 30 ms",
-      "  A's detail tab frames during the step (times after the step started): hosted_games UPDATE for the game 0; own participants channel changes INSERT 0, DELETE 0, UPDATE 0; phx_close 0 (hosted_games 0); phx_error 0 (hosted_games 0); error replies 0 (hosted_games 0); system frames 1 [+500 ms hosted_games postgres_changes error]",
-      "    after the wait ended: hosted_games UPDATE for the game 0; own participants channel changes INSERT 0, DELETE 0, UPDATE 0; phx_close 0 (hosted_games 0); phx_error 0 (hosted_games 0); error replies 0 (hosted_games 0); system frames 0",
-      "    since the tab opened: 40 frames (0 binary, 0 unparsed), hosted_games UPDATE for the game 1 (last commit 2026-12-17T01:45:20.123Z, joined 1), other hosted_games changes 12, participant changes on other channels 3, phx_close 0, phx_error 0, system 2; sockets open now: realtime socket, dev server socket",
+      "  A's detail tab frames during the step (times after the step started): hosted_games UPDATE for the game 0; own participants channel changes for the game or with no game id INSERT 0, DELETE 0, UPDATE 0; phx_close 0 (hosted_games 0); phx_error 0 (hosted_games 0); error replies 0 (hosted_games 0); system frames 1 [+500 ms hosted_games postgres_changes error]",
+      "    after the wait ended: hosted_games UPDATE for the game 0; own participants channel changes for the game or with no game id INSERT 0, DELETE 0, UPDATE 0; phx_close 0 (hosted_games 0); phx_error 0 (hosted_games 0); error replies 0 (hosted_games 0); system frames 0",
+      "    since the tab opened: 40 frames (0 binary, 0 unparsed), hosted_games UPDATE for the game 1 (last commit 2026-12-17T01:45:20.123Z, joined 1), other hosted_games changes 12, own participants channel changes for other games 2, participant changes on other channels 3, phx_close 0, phx_error 0, system 2; sockets open now: realtime socket, dev server socket",
       "    hosted_games channel until the wait ended (times after the step started): system frames postgres_changes ok 1, postgres_changes error 1; join replies ok 1; phx_close 0, phx_error 0, error replies 0; last system frame +500 ms postgres_changes error; last join reply -60000 ms ok; subscription not confirmed after its last error or close",
       "    own participants channel until the wait ended (times after the step started): system frames postgres_changes ok 1; join replies ok 1; phx_close 0, phx_error 0, error replies 0; last system frame -59900 ms postgres_changes ok; last join reply -60000 ms ok; no error or close",
       "  observers at failure: A's detail header 1 (expected 0, before 1, stale); A's feed card count 0 (expected 0, before 1, current); A's map spots left unreadable (expected 10, before 9, unreadable); A's profile link absent (expected absent, before present, current); B's detail header 0 (expected 0, before 1, current)",
@@ -1433,9 +1435,9 @@ describe("formatStepReport", () => {
                 joined: 1,
               })),
               participants: [
-                { atMs: 2_300, type: "DELETE" },
-                { atMs: 2_400, type: "DELETE" },
-                { atMs: 2_500, type: "INSERT" },
+                { atMs: 2_300, type: "DELETE", game: "unknown" },
+                { atMs: 2_400, type: "DELETE", game: "game" },
+                { atMs: 2_500, type: "INSERT", game: "game" },
               ],
             }),
             socketsOpen: [],
@@ -1456,12 +1458,12 @@ describe("formatStepReport", () => {
     );
     expect(limit).toContain("+5 ms commit 2026-12-17T01:45:20.123Z joined 1, …]");
     expect(limit).toContain(
-      "own participants channel changes INSERT 1, DELETE 2, UPDATE 0 (first at +2300 ms)",
+      "own participants channel changes for the game or with no game id INSERT 1, DELETE 2, UPDATE 0, 1 with no game id (first at +2300 ms)",
     );
     expect(limit).toContain("; sockets open now: none");
     expect(limit).toContain("the feed tab frames during the step");
     expect(limit).toMatch(
-      /hosted_games UPDATE for the game 1, other hosted_games changes 12, participant changes on other channels 3, phx_close 0, phx_error 0, system 2\n/,
+      /hosted_games UPDATE for the game 1, other hosted_games changes 12, own participants channel changes for other games 2, participant changes on other channels 3, phx_close 0, phx_error 0, system 2\n/,
     );
     expect(limit).toContain("verdict: write not visible in DB");
     expect(limit).toContain("evidence fits: B's write failed or stalled");

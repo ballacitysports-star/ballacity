@@ -15,12 +15,14 @@ import {
   answeredRead,
   channelFacts,
   channelKind,
+  classify,
   classifyFrame,
   codeText,
   count,
   expectedJoined,
   formatProbeRead,
   formatRead,
+  formatStepReport,
   guardLines,
   httpStatus,
   isRealtimeSocketUrl,
@@ -48,6 +50,7 @@ import {
   type FrameWindow,
   type HttpRead,
   type ObserverReading,
+  type StepReport,
   type WriteRecord,
 } from "../../e2e/helpers/realtime-diagnostics-core";
 
@@ -55,7 +58,8 @@ import {
  * Tests of the failure-only diagnostics of the realtime roster-count specs
  * (e2e/helpers/realtime-diagnostics-core.ts), part 1: what may be printed (counts, statuses,
  * codes, ms, ISO times and fixed words only), and how frames, B's writes and database reads are
- * reduced to those values. The report and its classification are in
+ * reduced to those values (for an own-channel participant change of another game, through to the
+ * classification: it is never the change reaching A). The report and its classification are in
  * e2e-realtime-diagnostics-report.test.ts, the step runner in e2e-realtime-diagnostics-step.test.ts,
  * and the specs and helpers read as source in e2e-realtime-diagnostics-source.test.ts.
  * No browser, no network, no Supabase project.
@@ -364,8 +368,8 @@ describe("printed values", () => {
       "skipped (other)",
     );
     expect(formatRead({ outcome: "weird" } as unknown as HttpRead<null>)).toBe("unreadable");
-    // A probe read: the same, or a read that was sent but not answered within the bound the budget
-    // cut, which is neither a skip nor a timeout.
+    // A probe read: the same, or a read not answered (possibly not yet sent) within a bound the
+    // budget cut below PROBE_MS, which is neither a skip nor a timeout.
     expect(formatProbeRead({ outcome: "cut", ms: 1_500 })).toBe(
       "not answered within its cut bound of 1500 ms (cut short by the time bound)",
     );
@@ -584,6 +588,7 @@ describe("frames", () => {
       kind: "participant",
       type: "DELETE",
       channel: "own participants",
+      game: "unknown",
     });
     const roster = frame(`realtime:game_participants:roster:${GAME}`, "postgres_changes", {
       data: { table: "game_participants", eventType: "INSERT", record: { user_id: UUID } },
@@ -592,6 +597,7 @@ describe("frames", () => {
       kind: "participant",
       type: "INSERT",
       channel: "roster participants",
+      game: "unknown",
     });
     const odd = frame("realtime:x", "postgres_changes", {
       data: { table: "game_participants", type: EMAIL },
@@ -600,6 +606,7 @@ describe("frames", () => {
       kind: "participant",
       type: "other",
       channel: "other",
+      game: "unknown",
     });
     expect(
       classifyFrame(frame("realtime:x", "postgres_changes", { data: { table: "posts" } }), GAME),
@@ -759,7 +766,7 @@ describe("frames", () => {
     const during = log.window(1_000, 20_000, 1_000);
     expect(during).toEqual<FrameWindow>({
       updates: [{ atMs: 500, commit: "2026-12-17T01:45:20.123Z", joined: 2 }],
-      participants: [{ atMs: 1_000, type: "INSERT" }],
+      participants: [{ atMs: 1_000, type: "INSERT", game: "unknown" }],
       closes: { hosted: 1, all: 1 },
       errors: { hosted: 0, all: 1 },
       replyErrors: { hosted: 1, all: 1 },
@@ -782,6 +789,7 @@ describe("frames", () => {
       unparsed: 1,
       updates: 3,
       otherHosted: 1,
+      otherGameParticipants: 0,
       otherParticipants: 0,
       closes: 1,
       errors: 1,
@@ -848,7 +856,7 @@ describe("frames", () => {
     }
     const kept = busy.window(0, Number.MAX_SAFE_INTEGER, 0);
     expect(kept.updates).toEqual([{ atMs: 1_000, commit, joined: 0 }]);
-    expect(kept.participants).toEqual([{ atMs: 1_000, type: "DELETE" }]);
+    expect(kept.participants).toEqual([{ atMs: 1_000, type: "DELETE", game: "unknown" }]);
     expect(kept.notKept).toEqual(exact(0));
     // The channels' closes, errors, replies and system frames have a list of their own, and its
     // drops are counted apart from the game's.
@@ -867,8 +875,140 @@ describe("frames", () => {
     expect(loud.systemCount).toBe(MAX_FRAME_EVENTS);
     expect(busy.totalsNow()).toMatchObject({
       otherHosted: MAX_FRAME_EVENTS * 2,
+      otherGameParticipants: 0,
       otherParticipants: MAX_FRAME_EVENTS * 2,
     });
+  });
+
+  it("keeps an own-channel participant change for the game or with no game id; one for another game is counted only, never the change reaching A", () => {
+    // The viewer's own game_participants channel carries their changes for every game.
+    const own = (type: string, data: object) =>
+      frame(`realtime:game_participants:me:${UUID}`, "postgres_changes", {
+        data: { table: "game_participants", type, ...data },
+      });
+    const gameOf = (type: string, data: object) => {
+      const e = classifyFrame(own(type, data), GAME);
+      return e.kind === "participant" ? e.game : e.kind;
+    };
+    expect(gameOf("INSERT", { record: { id: UUID, game_id: GAME, user_id: UUID } })).toBe("game");
+    expect(gameOf("INSERT", { record: { id: UUID, game_id: "g2", user_id: UUID } })).toBe("other");
+    // B's leave as Realtime sends it under RLS has only the row's key: it may be the game's.
+    expect(gameOf("DELETE", { record: {}, old_record: { id: UUID } })).toBe("unknown");
+    expect(gameOf("DELETE", { old_record: { id: UUID, game_id: GAME } })).toBe("game");
+    expect(gameOf("DELETE", { old_record: { id: UUID, game_id: "g2" } })).toBe("other");
+    // Either side naming the game is enough; a null game_id names none.
+    expect(gameOf("UPDATE", { record: { game_id: "g2" }, old_record: { game_id: GAME } })).toBe(
+      "game",
+    );
+    expect(gameOf("UPDATE", { record: { game_id: GAME }, old_record: { game_id: "g2" } })).toBe(
+      "game",
+    );
+    expect(gameOf("UPDATE", { record: { game_id: null }, old_record: null })).toBe("unknown");
+    // The game_id is only compared, never kept.
+    const kept = classifyFrame(own("INSERT", { record: { game_id: GAME, user_id: UUID } }), GAME);
+    expect(JSON.stringify(kept)).not.toMatch(/g1|3f2b8c1e/);
+
+    // In a tab's log the game's list keeps those for the game or with no game id. Those for another
+    // game are counted only, so a flood of them pushes nothing of the game's out.
+    const log = (...changes: [number, string][]) => {
+      let t = 0;
+      const l = new FrameLog(GAME, () => t);
+      for (const [at, text] of changes) {
+        t = at;
+        l.received(text);
+      }
+      return l;
+    };
+    // `n` of the same frame, one a ms from `from`.
+    const repeat = (n: number, from: number, text: string) =>
+      Array.from({ length: n }, (_, i): [number, string] => [from + i, text]);
+    const otherInsert = own("INSERT", { record: { game_id: "g2", user_id: UUID } });
+    const flood = log(
+      [1_000, update(GAME, 1)],
+      [1_000, own("INSERT", { record: { game_id: GAME } })],
+      [1_000, own("DELETE", { old_record: { id: UUID } })],
+      ...repeat(MAX_FRAME_EVENTS + 5, 2_000, otherInsert),
+    );
+    const w = flood.window(0, Number.MAX_SAFE_INTEGER, 0);
+    expect(w.updates).toHaveLength(1);
+    expect(w.participants).toEqual([
+      { atMs: 1_000, type: "INSERT", game: "game" },
+      { atMs: 1_000, type: "DELETE", game: "unknown" },
+    ]);
+    expect(w.notKept).toEqual({ count: 0, sinceOpened: false });
+    expect(flood.totalsNow()).toMatchObject({
+      otherGameParticipants: MAX_FRAME_EVENTS + 5,
+      otherParticipants: 0,
+    });
+
+    // What a failure makes of it, waiting on A's profile link (fed by that channel).
+    const ok = <T>(value: T): HttpRead<T> => ({ outcome: "ok", status: 200, ms: 80, value });
+    const failed = (change: "join" | "leave", l: FrameLog): StepReport => ({
+      spec: "join-cross-device-roster",
+      step: change,
+      change,
+      subject: "aProfile",
+      phase: null,
+      phaseMs: null,
+      flipMs: 200,
+      failedMs: 22_000,
+      db: {
+        ticks: [{ atMs: 0, joined: ok(1), row: ok(change === "join" ? "present" : "absent") }],
+        limitReached: false,
+      },
+      writes: { records: [], dropped: 0 },
+      frames: [
+        {
+          tab: "aProfile",
+          during: l.window(0, 22_000, 0),
+          after: l.window(22_001, 40_000, 0),
+          totals: l.totalsNow(),
+          channels: l.channels(22_000, 0),
+          socketsOpen: null,
+        },
+      ],
+      observers: [
+        {
+          key: "aProfile",
+          value: change === "leave",
+          before: change === "leave",
+          expected: change === "join",
+        },
+      ],
+      probe: { game: ok(null), auth: ok(null) },
+      budgetMs: 5_000,
+      collectedMs: 100,
+      cutShort: false,
+    });
+    // B's join, and A's own channel brought only an INSERT for another game: not a frame on A.
+    const other = failed("join", log([2_600, otherInsert]));
+    expect(classify(other)).toMatchObject({ verdict: "no-frame", fits: "delivery" });
+    const otherText = formatStepReport(other);
+    expect(otherText).toContain(
+      "frames during the step (times after the step started): hosted_games UPDATE for the game 0; own participants channel changes for the game or with no game id INSERT 0, DELETE 0, UPDATE 0;",
+    );
+    expect(otherText).toContain(", own participants channel changes for other games 1, ");
+    expectClean(otherText);
+    // The same INSERT for the game is.
+    const mine = failed("join", log([2_600, own("INSERT", { record: { game_id: GAME } })]));
+    expect(classify(mine)).toMatchObject({ verdict: "frame-view-unchanged", fits: "app" });
+    // B's leave as a DELETE with only the row's key still counts: it may be the game's.
+    const keyOnly = failed("leave", log([2_600, own("DELETE", { old_record: { id: UUID } })]));
+    expect(classify(keyOnly)).toMatchObject({ verdict: "frame-view-unchanged", fits: "app" });
+    const keyText = formatStepReport(keyOnly);
+    expect(keyText).toContain(
+      "own participants channel changes for the game or with no game id INSERT 0, DELETE 1, UPDATE 0, 1 with no game id (first at +2600 ms);",
+    );
+    expectClean(keyText);
+    // Only for a leave: in a join, a DELETE (of some row of A's) is not the change.
+    const joinKeyOnly = failed("join", log([2_600, own("DELETE", { old_record: { id: UUID } })]));
+    expect(classify(joinKeyOnly).verdict).toBe("no-frame");
+    // A DELETE naming another game does not, and the step's dropped events never count it.
+    const otherDelete = own("DELETE", { old_record: { id: UUID, game_id: "g2" } });
+    expect(classify(failed("leave", log([2_600, otherDelete]))).verdict).toBe("no-frame");
+    const otherFlood = failed("leave", log(...repeat(MAX_FRAME_EVENTS + 5, 1_000, otherDelete)));
+    expect(classify(otherFlood).verdict).toBe("no-frame");
+    expect(formatStepReport(otherFlood)).not.toContain("not kept");
   });
 });
 
