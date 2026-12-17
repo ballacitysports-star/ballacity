@@ -125,10 +125,12 @@ export const listHighlightFeed = createServerFn({ method: "GET" })
   )
   .handler(async ({ data }) => {
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-    const { eligibleFeedReelIds, optionalSupabaseUserId, quarantinedMediaPaths, signablePath } =
-      await import("@/lib/reel-visibility.server");
-
-    const { ownedMediaPathOrNull } = await import("@/lib/media-path-guard");
+    const {
+      eligibleFeedReelIds,
+      optionalSupabaseUserId,
+      quarantinedMediaPaths,
+      signableReelMedia,
+    } = await import("@/lib/reel-visibility.server");
 
     // Age-cohort gate lives in SQL: children and locked child accounts are
     // never returned, and 16-17 year olds only for signed-in viewers.
@@ -190,16 +192,12 @@ export const listHighlightFeed = createServerFn({ method: "GET" })
     const items: HighlightFeedItem[] = await Promise.all(
       page.map(async (r) => {
         // Only ever sign objects inside the reel owner's own folder, and never
-        // a path quarantined for child safety.
-        const owner = r.user_id as string;
-        const primaryPath = signablePath(
-          ownedMediaPathOrNull(owner, r.playback_path ?? r.video_path),
-          quarantined,
-        );
-        const originalPath = r.playback_path
-          ? signablePath(ownedMediaPathOrNull(owner, r.video_path), quarantined)
-          : null;
-        const thumbPath = signablePath(ownedMediaPathOrNull(owner, r.thumbnail_path), quarantined);
+        // a file of a reel held for child safety.
+        const {
+          primary: primaryPath,
+          original: originalPath,
+          thumb: thumbPath,
+        } = signableReelMedia(r, quarantined);
 
         const [video, original, thumb] = await Promise.all([
           primaryPath

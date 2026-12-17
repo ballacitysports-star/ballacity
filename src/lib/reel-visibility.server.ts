@@ -4,7 +4,11 @@
  */
 
 import { getRequest } from "@tanstack/react-start/server";
-import { createClient } from "@supabase/supabase-js";
+import { createClient, type SupabaseClient } from "@supabase/supabase-js";
+import type { Database } from "@/integrations/supabase/types";
+import { ownedMediaPathOrNull } from "@/lib/media-path-guard";
+import { reelMediaBase } from "@/lib/reel-media-paths";
+import { FEATURE_ERROR_MESSAGES } from "@/lib/user-error";
 
 /**
  * Best-effort caller identity for otherwise-public server functions.
@@ -74,8 +78,10 @@ export async function eligibleUserReelIds(
  *
  * RLS blocks quarantined objects for every signed-in reader, but service-role
  * code bypasses RLS, so every admin-side signing path must consult this first.
- * Fails closed: if the check itself errors, all candidate paths are treated as
- * quarantined and no URL is signed.
+ * A path counts as quarantined when it, or the original upload it is derived
+ * from (reelMediaBase), has a quarantine row: every media file of a held reel
+ * is covered by its quarantine. One query. Fails closed: if the check itself
+ * errors, all candidate paths are treated as quarantined and no URL is signed.
  */
 export async function quarantinedMediaPaths(
   admin: any,
@@ -83,17 +89,27 @@ export async function quarantinedMediaPaths(
 ): Promise<Set<string>> {
   const candidates = Array.from(new Set(paths.filter((p): p is string => !!p)));
   if (candidates.length === 0) return new Set();
+  return (await lookUpQuarantined(admin, candidates)) ?? new Set(candidates);
+}
+
+/** The quarantine check of quarantinedMediaPaths, or null when the check itself fails. */
+async function lookUpQuarantined(
+  admin: SupabaseClient<Database>,
+  candidates: string[],
+): Promise<Set<string> | null> {
+  const lookup = Array.from(new Set(candidates.flatMap((p) => [p, reelMediaBase(p)])));
   try {
     const { data, error } = await admin
       .from("image_moderation")
       .select("path")
       .eq("bucket", "highlight-videos")
       .eq("status", "quarantined")
-      .in("path", candidates);
-    if (error) throw new Error(error.message);
-    return new Set(((data ?? []) as any[]).map((r) => String(r.path)));
+      .in("path", lookup);
+    if (error) return null;
+    const held = new Set(((data ?? []) as any[]).map((r) => String(r.path)));
+    return new Set(candidates.filter((p) => held.has(p) || held.has(reelMediaBase(p))));
   } catch {
-    return new Set(candidates);
+    return null;
   }
 }
 
@@ -101,4 +117,82 @@ export async function quarantinedMediaPaths(
 export function signablePath(path: string | null, quarantined: Set<string>): string | null {
   if (!path) return null;
   return quarantined.has(path) ? null : path;
+}
+
+export type SignableReelMedia = {
+  /** The copy to play: the playback copy when there is one, else the original. */
+  primary: string | null;
+  /** The original upload, offered as a fallback only when a playback copy exists. */
+  original: string | null;
+  thumb: string | null;
+};
+
+/**
+ * The files of one reel that may be signed. `quarantined` must come from
+ * quarantinedMediaPaths over the reel's playback, video and thumbnail paths.
+ * A reel whose original upload is quarantined is held as a whole, so nothing
+ * of it is signed. Otherwise each file must be in the owner's folder and not
+ * quarantined itself.
+ */
+export function signableReelMedia(
+  row: {
+    user_id?: string | null;
+    video_path?: string | null;
+    playback_path?: string | null;
+    thumbnail_path?: string | null;
+  },
+  quarantined: Set<string>,
+): SignableReelMedia {
+  if (row.video_path && quarantined.has(row.video_path)) {
+    return { primary: null, original: null, thumb: null };
+  }
+  const owner = row.user_id ?? "";
+  return {
+    primary: signablePath(
+      ownedMediaPathOrNull(owner, row.playback_path ?? row.video_path),
+      quarantined,
+    ),
+    original: row.playback_path
+      ? signablePath(ownedMediaPathOrNull(owner, row.video_path), quarantined)
+      : null,
+    thumb: signablePath(ownedMediaPathOrNull(owner, row.thumbnail_path), quarantined),
+  };
+}
+
+/**
+ * Shown when a reel held by the safety check is asked to be shown again. A fixed sentence
+ * userErrorMessage passes on as it is, so it never reads as a retry that can't help.
+ */
+export const REEL_HELD_MESSAGE = FEATURE_ERROR_MESSAGES.reelCantBeShown;
+
+/** Shown when showing a reel again fails for a reason retrying can fix. */
+const REEL_SHOW_FAILED_MESSAGE = "Couldn't update this reel. Please try again.";
+
+/**
+ * A reel held for child safety (status 'blocked', or its original upload quarantined)
+ * stays hidden: showing it again is refused with `heldMessage`. Fails closed: a reel
+ * that can't be checked is refused too, with words that ask to try again. Hiding is
+ * always allowed, so callers check only when showing.
+ */
+export async function assertReelsCanBeShown(
+  context: { supabase: SupabaseClient<Database>; userId: string },
+  reelIds: string[],
+  heldMessage: string = REEL_HELD_MESSAGE,
+): Promise<void> {
+  const { data: rows, error } = await context.supabase
+    .from("highlight_reels")
+    .select("id,status,video_path")
+    .in("id", reelIds)
+    .eq("user_id", context.userId);
+  if (error) throw new Error(REEL_SHOW_FAILED_MESSAGE);
+  const reels = rows ?? [];
+  if (reels.some((r) => r.status === "blocked")) throw new Error(heldMessage);
+  const videos = Array.from(
+    new Set(reels.map((r) => r.video_path).filter((p): p is string => !!p)),
+  );
+  if (videos.length === 0) return;
+  const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+  const held = await lookUpQuarantined(supabaseAdmin, videos);
+  if (held === null) throw new Error(REEL_SHOW_FAILED_MESSAGE);
+  if (held.size > 0) throw new Error(heldMessage);
 }
