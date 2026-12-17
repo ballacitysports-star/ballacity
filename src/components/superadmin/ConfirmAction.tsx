@@ -48,22 +48,23 @@ export function ConfirmAction({
     setSeenResetKey(confirmWordResetKey);
     setTyped("");
   }
+  // Closed by anything (Cancel, Escape, or the caller after the action worked): the next opening starts empty, so the
+  // next action needs its word and reason typed again.
+  const [wasOpen, setWasOpen] = useState(open);
+  if (open !== wasOpen) {
+    setWasOpen(open);
+    if (!open) {
+      setReason("");
+      setTyped("");
+    }
+  }
 
   const ready =
     (!confirmWord || typed.trim().toUpperCase() === confirmWord.toUpperCase()) &&
     (!requireReason || reason.trim().length >= 3);
 
   return (
-    <Dialog
-      open={open}
-      onOpenChange={(v) => {
-        if (!v) {
-          setReason("");
-          setTyped("");
-        }
-        onOpenChange(v);
-      }}
-    >
+    <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-w-md">
         <DialogHeader>
           <DialogTitle>{title}</DialogTitle>

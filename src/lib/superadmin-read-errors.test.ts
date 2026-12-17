@@ -27,6 +27,8 @@ const h = vi.hoisted(() => ({
   getUserById: null as unknown,
   getUserByIdCalls: [] as string[],
   storageRows: [] as Row[],
+  /** reportServerFnError: what a handler that answers anyway reports. */
+  report: vi.fn(async (_failure: unknown, _route: string | null) => undefined),
 }));
 
 /** PostgREST's max-rows: the most rows one GET answers. */
@@ -62,6 +64,9 @@ vi.mock("@tanstack/react-start", () => ({
   },
 }));
 vi.mock("@/integrations/supabase/auth-middleware", () => ({ requireSupabaseAuth: {} }));
+vi.mock("@/lib/server-fn-report.server", () => ({
+  reportServerFnError: (failure: unknown, route: string | null) => h.report(failure, route),
+}));
 vi.mock("@/lib/reels-pipeline.server", () => ({ MAX_ATTEMPTS: 3, STUCK_AFTER_MS: 600_000 }));
 vi.mock("@/lib/image-moderation.server", () => ({
   imageObjectUrl: async (_admin: unknown, bucket: string, path: string) =>
@@ -223,6 +228,7 @@ beforeEach(() => {
   h.getUserById = { data: { user: null }, error: null };
   h.getUserByIdCalls = [];
   h.storageRows = [];
+  h.report.mockClear();
 });
 
 describe("countRows", () => {
@@ -363,6 +369,7 @@ describe("superadminListUsers", () => {
     });
     // Its own sign-in record, not a page of them.
     expect(h.getUserByIdCalls).toEqual([USER]);
+    expect(h.report).not.toHaveBeenCalled();
   });
 
   it("looks up the email of exactly the accounts on the page, however many sign-in records there are", async () => {
@@ -407,6 +414,9 @@ describe("superadminListUsers", () => {
       email: "alex@example.com",
       emailFailed: false,
     });
+    // The page still answers, so the failure is reported here, once, under this function.
+    expect(h.report).toHaveBeenCalledTimes(1);
+    expect(h.report).toHaveBeenCalledWith(failure, "/_serverFn/superadminListUsers");
   });
 
   it("flags a lookup that threw, or answered no record and no error", async () => {
@@ -423,6 +433,44 @@ describe("superadminListUsers", () => {
       [USER, null, true],
       [OTHER, null, true],
     ]);
+    // Two failed lookups, one report: the first.
+    expect(h.report).toHaveBeenCalledTimes(1);
+    expect(h.report.mock.calls[0]![0]).toBeInstanceOf(Error);
+    expect((h.report.mock.calls[0]![0] as Error).message).toBe("fetch failed");
+    expect(h.report.mock.calls[0]![1]).toBe("/_serverFn/superadminListUsers");
+  });
+
+  it("reports a lookup that answered no record and no error as a failure of auth.users", async () => {
+    h.tables.profiles = [{ id: USER, display_name: "Sam" }];
+    h.getUserById = { data: { user: null }, error: null };
+    const { users } = await call(superadminListUsers);
+    expect(users).toEqual([
+      { id: USER, display_name: "Sam", email: null, emailFailed: true, roles: ["superadmin"] },
+    ]);
+    expect(h.report).toHaveBeenCalledTimes(1);
+    expect(h.report).toHaveBeenCalledWith(
+      { table: "auth.users" },
+      "/_serverFn/superadminListUsers",
+    );
+    expect(isReportableServerFnError({ table: "auth.users" })).toBe(true);
+  });
+
+  it("answers the same when reporting a failed lookup fails", async () => {
+    h.getUserById = { data: { user: null }, error: { message: "upstream timeout", status: 503 } };
+    h.report.mockRejectedValueOnce(new Error("report failed"));
+    await expect(call(superadminListUsers)).resolves.toEqual({
+      total: 1,
+      users: [
+        {
+          id: USER,
+          display_name: "Sam",
+          email: null,
+          emailFailed: true,
+          roles: ["superadmin"],
+        },
+      ],
+    });
+    expect(h.report).toHaveBeenCalledTimes(1);
   });
 
   it("answers no email, unflagged, for an account whose sign-in record is gone", async () => {
@@ -431,6 +479,7 @@ describe("superadminListUsers", () => {
     expect(users).toEqual([
       { id: OTHER, display_name: "Alex", email: null, emailFailed: false, roles: [] },
     ]);
+    expect(h.report).not.toHaveBeenCalled();
   });
 
   it("returns no accounts for an empty table", async () => {

@@ -96,5 +96,11 @@ export const superadminListErrors = createServerFn({ method: "POST" })
       }
     }
     const reports = total ?? 0;
-    return { total: reports, capped: reports > list.length, groups: groupErrorRows(list) };
+    // `shown` is how many were grouped: ROW_CAP when there are more, fewer when rows went away between the pages.
+    return {
+      total: reports,
+      shown: list.length,
+      capped: reports > list.length,
+      groups: groupErrorRows(list),
+    };
   });

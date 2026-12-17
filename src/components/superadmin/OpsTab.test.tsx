@@ -284,6 +284,20 @@ describe("OpsTab broadcast", () => {
     );
     expect(broadcast).toHaveBeenCalledTimes(2);
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    // The next announcement's dialog starts clean: no partway words, no SEND and no reason left from the last one.
+    fireEvent.change(screen.getByPlaceholderText("Title"), {
+      target: { value: "Courts reopen Friday" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Send announcement" }));
+    const reopened = await screen.findByRole("dialog");
+    expect(within(reopened).queryByRole("alert")).toBeNull();
+    const [nextReason, nextWord] = within(reopened).getAllByRole("textbox") as HTMLInputElement[];
+    expect(nextWord!.value).toBe("");
+    expect(nextReason!.value).toBe("");
+    expect(
+      (within(reopened).getByRole("button", { name: "Confirm" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
   });
 
   it("drops the partway words when the dialog is closed, so a reopened dialog shows none", async () => {

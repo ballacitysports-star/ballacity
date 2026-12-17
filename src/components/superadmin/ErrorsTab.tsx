@@ -92,8 +92,9 @@ export function ErrorsTab() {
       ) : (
         <>
           <p className="text-xs text-muted-foreground">
-            {q.data.total} reports{q.data.capped ? " (showing the latest 2,000)" : ""}, grouped by
-            error. No personal data is stored.
+            {q.data.total} reports
+            {q.data.capped ? ` (showing the latest ${q.data.shown.toLocaleString("en-US")})` : ""},
+            grouped by error. No personal data is stored.
           </p>
           <ul className="space-y-2">
             {q.data.groups.map((g) => (

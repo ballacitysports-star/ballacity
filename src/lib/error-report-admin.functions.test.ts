@@ -207,6 +207,7 @@ describe("superadminListErrors past PostgREST's 1000-row cap (F14)", () => {
     const out = await list({ hours: 24 });
     expect(out.total).toBe(5000);
     expect(out.capped).toBe(true);
+    expect(out.shown).toBe(2000);
     expect(out.groups).toHaveLength(1);
     expect(out.groups[0].count).toBe(2000);
     expect(h.calls.filter((c) => c[0] === "range")).toHaveLength(2);
@@ -215,7 +216,7 @@ describe("superadminListErrors past PostgREST's 1000-row cap (F14)", () => {
   it("is not capped at exactly 2,000 reports", async () => {
     h.rows = reports(2000);
     const out = await list({ hours: 24 });
-    expect(out).toMatchObject({ total: 2000, capped: false });
+    expect(out).toMatchObject({ total: 2000, shown: 2000, capped: false });
     expect(out.groups[0].count).toBe(2000);
   });
 
@@ -239,7 +240,7 @@ describe("superadminListErrors past PostgREST's 1000-row cap (F14)", () => {
       h.pageAnswer[page] = (real) => ({ ...real, data: (real.data as unknown[]).slice(0, 600) });
     }
     const out = await list({ hours: 24 });
-    expect(out).toMatchObject({ total: 5000, capped: true });
+    expect(out).toMatchObject({ total: 5000, shown: 2000, capped: true });
     expect(out.groups[0].count).toBe(2000);
     expect(h.calls.filter((c) => c[0] === "range")).toEqual([
       ["range", 0, 999],
@@ -254,7 +255,8 @@ describe("superadminListErrors past PostgREST's 1000-row cap (F14)", () => {
     // Rows deleted between the pages (the daily purge) leave the second page empty.
     h.pageAnswer[1] = (real) => ({ ...real, data: [] });
     const out = await list({ hours: 24 });
-    expect(out).toMatchObject({ total: 1500, capped: true });
+    // Says how many it grouped, so the tab never claims the latest 2,000.
+    expect(out).toMatchObject({ total: 1500, shown: 1000, capped: true });
     expect(out.groups[0].count).toBe(1000);
     expect(h.calls.filter((c) => c[0] === "range")).toEqual([
       ["range", 0, 999],
@@ -275,7 +277,7 @@ describe("superadminListErrors past PostgREST's 1000-row cap (F14)", () => {
 
   it("answers no groups and a total of 0 when there are none", async () => {
     const out = await list({ hours: 1 });
-    expect(out).toEqual({ total: 0, capped: false, groups: [] });
+    expect(out).toEqual({ total: 0, shown: 0, capped: false, groups: [] });
   });
 
   it("throws fixed words, not the database's, when a page read fails", async () => {

@@ -45,7 +45,11 @@ export const superadminCheck = createServerFn({ method: "GET" })
     return { isSuperadmin: data === true, userId: context.userId };
   });
 
-/** profiles.account_type's values (profiles_account_type_check); it may also be null. */
+/**
+ * The profiles.account_type values counted by type: the four that profiles_account_type_check allows, plus "parent",
+ * which that constraint does not allow but the app still checks for (so it counts 0, and a 0 is left out). Anything
+ * else, null included, counts as "unset".
+ */
 const PROFILE_ACCOUNT_TYPES = ["player", "team", "trainer", "gym", "parent"] as const;
 
 export const superadminOverview = createServerFn({ method: "GET" })
@@ -122,7 +126,7 @@ export const superadminOverview = createServerFn({ method: "GET" })
           .limit(10),
       ]),
       // Counted per type, not tallied from every profile row, which stops at PostgREST's max-rows. No type, or one
-      // outside the check constraint, counts as "unset".
+      // not in PROFILE_ACCOUNT_TYPES, counts as "unset".
       countByValue(admin, "profiles", "account_type", PROFILE_ACCOUNT_TYPES, { rest: "unset" }),
     ]);
     for (const { error } of recent) throwIfFailed(error, "Couldn't load the overview stats.");
@@ -211,18 +215,38 @@ export const superadminListUsers = createServerFn({ method: "POST" })
 
     // The email of exactly the accounts on this page (at most `limit`), not of the first page of sign-in records. A
     // profile whose sign-in record is gone has no email; any other failed lookup is flagged, never "no email".
+    const lookupFailures: unknown[] = [];
     const emails = await Promise.all(
       ids.map(async (id: string) => {
         try {
           const { data: found, error: lookupError } = await admin.auth.admin.getUserById(id);
           if (isAuthUserNotFound(lookupError)) return { email: null, emailFailed: false };
-          if (lookupError || !found?.user) return { email: null, emailFailed: true };
+          if (lookupError || !found?.user) {
+            lookupFailures.push(lookupError ?? { table: "auth.users" });
+            return { email: null, emailFailed: true };
+          }
           return { email: (found.user.email as string | undefined) || null, emailFailed: false };
-        } catch {
+        } catch (e) {
+          lookupFailures.push(e);
           return { email: null, emailFailed: true };
         }
       }),
     );
+    // The page still answers, so the error middleware never sees a failed lookup: report the first one, once per call.
+    if (lookupFailures.length > 0) {
+      try {
+        const [{ reportServerFnError }, { serverFnRoute }] = await Promise.all([
+          import("@/lib/server-fn-report.server"),
+          import("@/lib/error-report-middleware"),
+        ]);
+        await reportServerFnError(
+          lookupFailures[0],
+          serverFnRoute({ name: "superadminListUsers" }),
+        );
+      } catch {
+        // Reporting never changes the answer.
+      }
+    }
 
     return {
       total: count,
