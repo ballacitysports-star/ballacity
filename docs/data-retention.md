@@ -62,6 +62,11 @@ if a column list were wrong.
 | Logs & audit | Diagnostics 90 days (daily purge); admin audit append-only | Diagnostics unlinked; audit untouched | Yes |
 | Payments | Financial record-keeping (~7 years, TBD) | Payout handles deleted; receipts kept | Yes |
 
+Uploaded pictures are first staged in the private `image-staging` bucket (G3b,
+`docs/privacy/g3b-image-staging.md`). Members cannot read a staged original back, their own included. A refused or
+published original is deleted at once; a flagged one is kept there, quarantined, for review and as possible
+child-safety evidence. Account deletion removes the member's staging folder with their other media.
+
 Only the diagnostics are purged automatically (below); nothing else in this table is. Account
 deletion is user-triggered via `deleteMyAccount` in `src/lib/account.functions.ts`; anything that
 legitimately survives it is listed above and shown to the member before they confirm.
