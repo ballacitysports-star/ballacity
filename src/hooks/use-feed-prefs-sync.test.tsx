@@ -20,6 +20,8 @@ type OutRead = {
 const reads: OutRead[] = [];
 /** Each row written with upsert, in order. */
 const upserts: Record<string, unknown>[] = [];
+/** Makes the next upsert throw, as a dropped connection does, instead of writing the row. */
+let throwOnNextUpsert = false;
 
 /** What useAuth publishes (the page's view of the account). */
 let authState: {
@@ -67,6 +69,10 @@ vi.mock("@/integrations/supabase/client", () => ({
           },
         }),
         upsert: async (row: Record<string, unknown>) => {
+          if (throwOnNextUpsert) {
+            throwOnNextUpsert = false;
+            throw new Error("network down");
+          }
           upserts.push(row);
           return { error: null };
         },
@@ -84,6 +90,7 @@ const {
   getFeedPrefsSnapshot,
   normalizeFeedPrefs,
   setFeedPrefs,
+  setFeedPrefsFor,
   useFeedPrefs,
 } = await import("@/lib/user-prefs-store");
 const { READ_RETRY_FIRST_MS, READ_TRY_FIRST_DEADLINE_MS } = await import("@/lib/read-retry");
@@ -143,6 +150,13 @@ async function withStorageRefusingOnce(run: () => unknown) {
   }
 }
 
+const PREFS_KEY = "openrun.feedPrefs.v1";
+/** Where an earlier build stored the owner, beside the copy. */
+const LEGACY_OWNER_KEY = "openrun.feedPrefs.owner.v1";
+/** The copy this browser stores, with the account it was last synced for. */
+const storedCopy = () =>
+  JSON.parse(window.localStorage.getItem(PREFS_KEY) ?? "null") as Record<string, unknown>;
+
 async function fail(read: OutRead | undefined) {
   await act(async () => {
     read!.fail("upstream request timeout");
@@ -165,8 +179,10 @@ beforeEach(() => {
   vi.useFakeTimers();
   reads.length = 0;
   upserts.length = 0;
+  throwOnNextUpsert = false;
   window.localStorage.clear();
-  setFeedPrefs(DEFAULT_PREFS);
+  // A copy never synced for any account.
+  setFeedPrefsFor(null, DEFAULT_PREFS);
   signIn("A");
 });
 afterEach(() => {
@@ -612,8 +628,9 @@ describe("useFeedPrefsSync: this browser's storage refuses the local write", () 
     await withStorageRefusingOnce(() => answer(reads[0], A_ROW));
 
     expect(local()).toEqual(A_PREFS);
-    // Nothing was stored for A, so the stored copy is not marked as A's.
-    expect(getFeedPrefsOwner()).toBeNull();
+    // This page's copy is A's; the stored copy, which nothing replaced, is still one never synced.
+    expect(getFeedPrefsOwner()).toBe("A");
+    expect(storedCopy()).toEqual({ ...DEFAULT_PREFS, syncedFor: null });
     await advance(5_000);
     expect(upserts).toEqual([]);
 
@@ -633,8 +650,9 @@ describe("useFeedPrefsSync: this browser's storage refuses the local write", () 
 
     expect(upserts.map((u) => u.user_id)).toEqual(["B"]);
     expect(local()).toEqual(normalizeFeedPrefs(DEFAULT_PREFS));
+    expect(getFeedPrefsOwner()).toBe("B");
     // The stored copy is still the previous account's, so it is still marked as that account's.
-    expect(getFeedPrefsOwner()).toBe("A");
+    expect(storedCopy()).toEqual({ ...A_PREFS, syncedFor: "A" });
   });
 
   it("keeps the change in memory for this page and shows it to every reader", async () => {
@@ -642,6 +660,134 @@ describe("useFeedPrefsSync: this browser's storage refuses the local write", () 
     await withStorageRefusingOnce(() => change({ sortBy: "soonest" }));
     expect(reader.result.current.sortBy).toBe("soonest");
     expect(local().sortBy).toBe("soonest");
+  });
+
+  it("gives the next account none of the previous account's copy after its answer write was refused", async () => {
+    const hook = await mount();
+    await withStorageRefusingOnce(() => answer(reads[0], A_ROW));
+    // A's later change is stored, with A's copy, as A's.
+    change({ sortBy: "nearest" });
+    await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
+    expect(storedCopy()).toEqual({ ...A_PREFS, sortBy: "nearest", syncedFor: "A" });
+    await switchAccount(hook, "B");
+    await answer(reads[1], null);
+    expect(upserts.map((u) => u.user_id)).toEqual(["A", "B"]);
+    expectDefaultsOnly(upserts[1]);
+  });
+
+  it("gives the next account on this page none of the previous account's copy when every write is refused", async () => {
+    const hook = await mount();
+    const refuse = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("Storage is full", "QuotaExceededError");
+    });
+    try {
+      await answer(reads[0], A_ROW);
+      expect(local()).toEqual(A_PREFS);
+      await switchAccount(hook, "B");
+      await answer(reads[1], null);
+    } finally {
+      refuse.mockRestore();
+    }
+    expect(upserts.map((u) => u.user_id)).toEqual(["B"]);
+    expectDefaultsOnly(upserts[0]);
+    expect(local()).toEqual(written(upserts[0]!));
+  });
+
+  it("keeps the owner with the stored copy when only the copy's own key can be written, over a page load", async () => {
+    const setItem = Storage.prototype.setItem;
+    const refuse = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (
+      this: Storage,
+      key: string,
+      value: string,
+    ) {
+      if (key !== PREFS_KEY) throw new DOMException("Storage is full", "QuotaExceededError");
+      setItem.call(this, key, value);
+    });
+    try {
+      await mount();
+      await answer(reads[0], A_ROW);
+      change({ sortBy: "nearest" });
+      await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
+      signIn("B");
+      await loadPageAgain();
+      await answer(reads[1], null);
+    } finally {
+      refuse.mockRestore();
+    }
+    expect(upserts.map((u) => u.user_id)).toEqual(["A", "B"]);
+    expectDefaultsOnly(upserts[1]);
+  });
+
+  it("gives a third account none of the copy of an account whose answer write was refused", async () => {
+    const hook = await aSyncsThenSignsOut();
+    signIn("B");
+    hook.rerender();
+    await advance(0);
+    const mine = { ...WEEKEND_VIEW, id: "b1", name: "Mine" };
+    await withStorageRefusingOnce(() => answer(reads[1], { ...B_ROW!, saved_views: [mine] }));
+    change({ sortBy: "soonest" });
+    await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
+    await switchAccount(hook, "C");
+    await answer(reads[2], null);
+    expect(upserts.map((u) => u.user_id)).toEqual(["B", "C"]);
+    expect(upserts[0]!.saved_views).toEqual([mine]);
+    expectDefaultsOnly(upserts[1]);
+  });
+
+  it("still records the answer and saves a later change when the copy and its owner are never stored", async () => {
+    await mount();
+    const refuse = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("Storage is full", "QuotaExceededError");
+    });
+    try {
+      await answer(reads[0], A_ROW);
+      change({ sortBy: "nearest" });
+      await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
+    } finally {
+      refuse.mockRestore();
+    }
+    expect(upserts.map((u) => [u.user_id, written(u).sortBy])).toEqual([["A", "nearest"]]);
+    // This page holds A's copy as A's; the stored copy is still the one never synced.
+    expect(getFeedPrefsOwner()).toBe("A");
+    expect(storedCopy()).toEqual({ ...DEFAULT_PREFS, syncedFor: null });
+  });
+
+  it("counts a stored copy whose owner cannot be read as another account's, shows it, and saves one row", async () => {
+    // Stored by an earlier build, which kept the owner under its own key.
+    window.localStorage.setItem(PREFS_KEY, JSON.stringify(A_PREFS));
+    const getItem = Storage.prototype.getItem;
+    const refuse = vi.spyOn(Storage.prototype, "getItem").mockImplementation(function (
+      this: Storage,
+      key: string,
+    ) {
+      if (key === LEGACY_OWNER_KEY)
+        throw new DOMException("Storage is unavailable", "SecurityError");
+      return getItem.call(this, key);
+    });
+    try {
+      const store = await loadPageAgain();
+      expect(normalizeFeedPrefs(store.getFeedPrefsSnapshot())).toEqual(A_PREFS);
+      await answer(reads[0], null);
+      await advance(5_000);
+    } finally {
+      refuse.mockRestore();
+    }
+    expect(upserts.map((u) => u.user_id)).toEqual(["A"]);
+    expectDefaultsOnly(upserts[0]);
+  });
+
+  it("raises no error when a save throws, and still saves a later change", async () => {
+    await mount();
+    await answer(reads[0], A_ROW);
+    throwOnNextUpsert = true;
+    change({ sortBy: "nearest" });
+    await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
+    expect(upserts).toEqual([]);
+    change({ maxDistanceMi: 5 });
+    await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
+    expect(upserts.map((u) => [written(u).sortBy, written(u).maxDistanceMi])).toEqual([
+      ["nearest", 5],
+    ]);
   });
 });
 
@@ -661,6 +807,36 @@ async function aSyncsThenSignsOut() {
   await advance(0);
   expect(local()).toEqual(A_PREFS);
   return hook;
+}
+
+/** The signed-in account signs out, then `id` signs in, on the same page. */
+async function switchAccount(hook: { rerender: () => void }, id: string) {
+  authState = { user: null, session: null, loading: false };
+  clientUserId = null;
+  hook.rerender();
+  await advance(0);
+  signIn(id);
+  hook.rerender();
+  await advance(0);
+}
+
+/** A page load: this page closes, and a new one loads the stored copy and its owner again, and mounts the sync. */
+async function loadPageAgain({ mountSync = true } = {}) {
+  cleanup();
+  vi.resetModules();
+  const store = await import("@/lib/user-prefs-store");
+  const sync = await import("@/hooks/use-feed-prefs-sync");
+  if (mountSync) {
+    renderHook(() => sync.useFeedPrefsSync());
+    await advance(0);
+  }
+  return store;
+}
+
+/** A first row with none of A's views or filters: the defaults. */
+function expectDefaultsOnly(row: Record<string, unknown> | undefined) {
+  expect(row!.saved_views).toEqual([]);
+  expect(written(row!)).toEqual(normalizeFeedPrefs(DEFAULT_PREFS));
 }
 
 describe("useFeedPrefsSync: an account with no saved row on a device another account used", () => {
@@ -760,14 +936,63 @@ describe("useFeedPrefsSync: an account with no saved row on a device another acc
     expect(written(upserts[0]!)).toEqual(A_PREFS);
   });
 
-  it("counts a copy with an empty owner as never synced, and adopts it", async () => {
-    setFeedPrefs({ ...DEFAULT_PREFS, savedViews: [WEEKEND_VIEW] } as Prefs);
-    window.localStorage.setItem("openrun.feedPrefs.owner.v1", "");
-    expect(getFeedPrefsOwner()).toBeNull();
-    await mount();
-    await answer(reads[0], null);
-    expect(upserts.map((u) => u.user_id)).toEqual(["A"]);
-    expect(upserts[0]!.saved_views).toEqual([WEEKEND_VIEW]);
+  it("loads a stored copy's owner with it: the copy is adopted only when never synced or this account's", async () => {
+    const cases: { owner?: unknown; earlierKey?: string; adopted: boolean }[] = [
+      { owner: "A", adopted: true },
+      { owner: "B", adopted: false },
+      { owner: null, adopted: true },
+      // Not an account id: counts as another account's.
+      { owner: 42, adopted: false },
+      { owner: "", adopted: false },
+      // Stored without the owner field: by an earlier build, with the owner under its own key, or before owners were
+      // recorded, which counts as never synced, as does an empty owner under that key.
+      { earlierKey: "B", adopted: false },
+      { earlierKey: "A", adopted: true },
+      { earlierKey: "", adopted: true },
+      { adopted: true },
+    ];
+    const results: boolean[] = [];
+    for (const { owner, earlierKey } of cases) {
+      window.localStorage.clear();
+      upserts.length = 0;
+      reads.length = 0;
+      const copy = { ...DEFAULT_PREFS, savedViews: [WEEKEND_VIEW] };
+      window.localStorage.setItem(
+        PREFS_KEY,
+        JSON.stringify(owner === undefined ? copy : { ...copy, syncedFor: owner }),
+      );
+      if (earlierKey !== undefined) window.localStorage.setItem(LEGACY_OWNER_KEY, earlierKey);
+      await loadPageAgain();
+      await answer(reads[0], null);
+      expect(upserts.map((u) => u.user_id)).toEqual(["A"]);
+      results.push((upserts[0]!.saved_views as unknown[]).length > 0);
+    }
+    expect(results).toEqual(cases.map((c) => c.adopted));
+  });
+
+  it("keeps the stored copy's owner for a change made before the page read the stored copy", async () => {
+    window.localStorage.setItem(PREFS_KEY, JSON.stringify({ ...A_PREFS, syncedFor: "A" }));
+    const store = await loadPageAgain({ mountSync: false });
+    store.setFeedPrefs({ ...A_PREFS, sortBy: "nearest" });
+    expect(store.getFeedPrefsOwner()).toBe("A");
+    expect(storedCopy()).toEqual({ ...A_PREFS, sortBy: "nearest", syncedFor: "A" });
+  });
+
+  it("gives the next account none of the copy this page holds when another tab stored that account's copy", async () => {
+    const { rerender } = await aSyncsThenSignsOut();
+    // Another tab signed B in first, and its read stored B's defaults as B's (an earlier build also marked them under
+    // its own key). This page still holds A's copy when it catches up with B's sign-in.
+    window.localStorage.setItem(PREFS_KEY, JSON.stringify({ ...DEFAULT_PREFS, syncedFor: "B" }));
+    window.localStorage.setItem(LEGACY_OWNER_KEY, "B");
+    signIn("B");
+    rerender();
+    await advance(0);
+    expect(local()).toEqual(A_PREFS);
+    await answer(reads[1], null);
+    expect(upserts.map((u) => u.user_id)).toEqual(["B"]);
+    expectDefaultsOnly(upserts[0]);
+    expect(local()).toEqual(written(upserts[0]!));
+    expect(storedCopy()).toEqual({ ...written(upserts[0]!), syncedFor: "B" });
   });
 
   it("does not save a view of the previous account's that the next account edited during its read", async () => {
@@ -842,9 +1067,8 @@ describe("useFeedPrefsSync: an account with a saved row on a device another acco
   });
 
   it("keeps the account's own views when the local copy is marked as another account's", async () => {
-    // The mark can be behind the stored copy, after this browser refused a write.
-    setFeedPrefs(A_PREFS);
-    window.localStorage.setItem("openrun.feedPrefs.owner.v1", "B");
+    // The copy holds views the account's own list has too.
+    setFeedPrefsFor("B", A_PREFS);
     await mount();
     await answer(reads[0], A_ROW);
     expect(local()).toEqual(A_PREFS);

@@ -186,9 +186,38 @@ export function normalizeFeedPrefs(raw: unknown): FeedPrefs {
 }
 
 // ---------- Generic JSON store ----------
-function makeStore<T>(key: string, fallback: T) {
+/**
+ * The field of a stored copy that names the account the copy was last synced for (null: never synced). It is stored in
+ * the same value as the copy, so one write stores both, and a refused write leaves the stored copy and its owner as
+ * they were, together. It is never part of the copy readers get, so it is never saved to an account.
+ */
+const OWNER_FIELD = "syncedFor";
+/** Where an earlier build kept the owner, under its own key: read only for a stored copy without the owner field. */
+const LEGACY_OWNER_KEY = "openrun.feedPrefs.owner.v1";
+/** The owner of a copy whose owner cannot be read. No account has this id, so the copy counts as another account's. */
+const UNKNOWN_OWNER = "unknown";
+
+/** The account a stored copy was last synced for, from its owner field, or from the earlier key for a copy without one. */
+function storedOwner(field: unknown): string | null {
+  if (field === null) return null;
+  if (typeof field === "string" && field) return field;
+  if (field !== undefined) return UNKNOWN_OWNER;
+  try {
+    return window.localStorage.getItem(LEGACY_OWNER_KEY) || null;
+  } catch {
+    return UNKNOWN_OWNER;
+  }
+}
+
+/**
+ * A copy kept in memory for the page and in this browser's storage, with the account it was last synced for. The page's
+ * copy and its owner are loaded together, change together, and are stored together; nothing else changes them (a
+ * change another tab stores is not picked up), so the owner always names the account of the copy this page holds.
+ */
+function makeStore<T extends object>(key: string, fallback: T) {
   const listeners = new Set<() => void>();
   let cache: T = fallback;
+  let owner: string | null = null;
   let loaded = false;
   let snap = JSON.stringify(fallback);
 
@@ -198,8 +227,10 @@ function makeStore<T>(key: string, fallback: T) {
     try {
       const raw = window.localStorage.getItem(key);
       if (raw) {
-        cache = { ...fallback, ...(JSON.parse(raw) as T) };
+        const { [OWNER_FIELD]: field, ...value } = JSON.parse(raw) as Record<string, unknown>;
+        cache = { ...fallback, ...(value as Partial<T>) };
         snap = JSON.stringify(cache);
+        owner = storedOwner(field);
       }
     } catch {
       cache = fallback;
@@ -213,14 +244,20 @@ function makeStore<T>(key: string, fallback: T) {
     listeners.add(cb);
     return () => listeners.delete(cb);
   }
-  /** Returns whether the copy was stored: storage can be full or unavailable, and then this page keeps it in memory. */
-  function set(next: T): boolean {
+  /**
+   * Sets the copy, as the given account's (null: never synced), or, with no account given, still as the account the
+   * copy it replaces was for. Returns whether the copy was stored: storage can be full or unavailable, and then this
+   * page keeps it, and its owner, in memory, while the stored copy keeps its own owner.
+   */
+  function set(next: T, nextOwner?: string | null): boolean {
+    load();
     cache = next;
     snap = JSON.stringify(next);
+    if (nextOwner !== undefined) owner = nextOwner;
     let stored = false;
     if (typeof window !== "undefined") {
       try {
-        window.localStorage.setItem(key, snap);
+        window.localStorage.setItem(key, JSON.stringify({ ...next, [OWNER_FIELD]: owner }));
         stored = true;
       } catch {
         // The change still reaches every reader on this page.
@@ -233,7 +270,11 @@ function makeStore<T>(key: string, fallback: T) {
     load();
     return cache;
   }
-  return { getSnapshot, subscribe, set, get };
+  function getOwner(): string | null {
+    load();
+    return owner;
+  }
+  return { getSnapshot, subscribe, set, get, getOwner };
 }
 
 const prefsStore = makeStore<FeedPrefs>(PREFS_KEY, DEFAULT_PREFS);
@@ -469,9 +510,21 @@ export function useDistanceUnit(): DistanceUnit {
   return detected;
 }
 
-/** Sets the feed preferences; returns whether this browser stored them, or only this page holds them. */
+/**
+ * Sets the feed preferences, which stay the copy of the account they were last synced for (`getFeedPrefsOwner`).
+ * Returns whether this browser stored them, or only this page holds them.
+ */
 export function setFeedPrefs(next: FeedPrefs): boolean {
   return prefsStore.set(next);
+}
+
+/**
+ * Sets the feed preferences as the copy last synced for the given account (null: a copy never synced). This page keeps
+ * that owner with the copy whatever this browser's storage does, and stores it in the same write as the copy. Returns
+ * whether this browser stored them.
+ */
+export function setFeedPrefsFor(userId: string | null, next: FeedPrefs): boolean {
+  return prefsStore.set(next, userId);
 }
 
 export function getFeedPrefsSnapshot(): FeedPrefs {
@@ -483,27 +536,11 @@ export function getFeedPrefsSnapshot(): FeedPrefs {
 }
 
 /**
- * The account this device's feed preferences were last synced for, kept beside them under its own key so the stored
- * preferences keep their shape. A copy stored before this key existed has none, which counts as never synced.
+ * The account this page's feed preferences were last synced for, or null when they never were. It is kept with the copy
+ * itself, so it always names the account of the copy this page holds, whatever this browser's storage refused and
+ * whatever other tabs stored. A copy stored before the owner was recorded has none, which counts as never synced; a
+ * copy whose recorded owner cannot be read counts as another account's.
  */
-const PREFS_OWNER_KEY = "openrun.feedPrefs.owner.v1";
-
-/** The account the local feed preferences were last synced for, or null when they never were. */
 export function getFeedPrefsOwner(): string | null {
-  if (typeof window === "undefined") return null;
-  try {
-    return window.localStorage.getItem(PREFS_OWNER_KEY) || null;
-  } catch {
-    return null;
-  }
-}
-
-/** Records that the local feed preferences are now the given account's. */
-export function setFeedPrefsOwner(userId: string) {
-  if (typeof window === "undefined") return;
-  try {
-    window.localStorage.setItem(PREFS_OWNER_KEY, userId);
-  } catch {
-    /* storage unavailable */
-  }
+  return prefsStore.getOwner();
 }

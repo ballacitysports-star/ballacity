@@ -9,8 +9,7 @@ import {
   getFeedPrefsOwner,
   getFeedPrefsSnapshot,
   normalizeFeedPrefs,
-  setFeedPrefs,
-  setFeedPrefsOwner,
+  setFeedPrefsFor,
   useFeedPrefs,
   type FeedPrefs,
   type FeedView,
@@ -183,8 +182,11 @@ async function saveWhileClientHolds(userId: string, prefsJson: string) {
  * In both, when the local copy was last synced for another account, a view of that account's that was edited or
  * applied here during the read is not taken, and neither is an active view that is not in the account's list
  * (`withoutOtherAccountsViews`).
+ * Whose copy the local one is (`getFeedPrefsOwner`) is taken with it when the read is sent: the store keeps the owner
+ * with the copy, in memory and in the same stored value, so a refused write or another tab never makes this page's copy
+ * look like this account's or like one never synced.
  * The answer is recorded, and a first row is saved, even when this browser's storage refuses the local write: the
- * store keeps the copy in memory for the page, and the stored copy keeps the owner it had.
+ * store keeps the copy, as this account's, in memory for the page, and the stored copy keeps the owner it had.
  * A field changed during the read keeps the value it was given here; the change is not replayed on top of the saved
  * value. A write that sets a value (the profile's sports, a `?sport=` link, a sort) ends the same as if it had come
  * just after the answer; a chip tapped during the read keeps the list it made from the local copy, without the saved
@@ -244,6 +246,8 @@ export function useFeedPrefsSync() {
     setAnsweredFor(null);
     if (!userId) return;
     const sent = getFeedPrefsSnapshot();
+    const owner = getFeedPrefsOwner();
+    const otherAccountsCopy = owner !== null && owner !== userId;
     return readUntilAnswered(
       async (signal) => {
         if (!(await getLiveAccessToken(userId))) throw new Error("No session for this account yet");
@@ -257,8 +261,6 @@ export function useFeedPrefsSync() {
       },
       (row) => {
         const now = getFeedPrefsSnapshot();
-        const owner = getFeedPrefsOwner();
-        const otherAccountsCopy = owner !== null && owner !== userId;
         if (!row) {
           // First device for this account. The local copy is adopted when it was never synced or was last synced for
           // this account. One last synced for another account on this device is not: this account starts from the
@@ -272,12 +274,9 @@ export function useFeedPrefsSync() {
             : normalizeFeedPrefs(now);
           // Stored as adopted, so a view stored without a creation time keeps the one stamped here and the next render
           // is not taken for a change.
-          const stored = setFeedPrefs(adopted);
+          setFeedPrefsFor(userId, adopted);
           const adoptedJson = JSON.stringify(adopted);
           lastSynced.current = adoptedJson;
-          // The owner names the account the stored copy is for: when this browser refused the copy, the stored one is
-          // still the one from before.
-          if (stored) setFeedPrefsOwner(userId);
           setAnsweredFor(userId);
           void save(userId, adoptedJson);
           return;
@@ -286,7 +285,7 @@ export function useFeedPrefsSync() {
         lastSynced.current = JSON.stringify(saved);
         const merged = mergeFirstRead(saved, sent, now);
         const next = otherAccountsCopy ? withoutOtherAccountsViews(merged, saved, sent) : merged;
-        if (setFeedPrefs(next)) setFeedPrefsOwner(userId);
+        setFeedPrefsFor(userId, next);
         setAnsweredFor(userId);
       },
     );
