@@ -13,10 +13,13 @@
  * navigated after the join.
  *
  * What a failure says. The path only (never a query or fragment), whether the app had booted and
- * when, the loading and empty states it showed (from a fixed list of the app's own texts), its
- * status labels and headings cut to 60 characters, a few facts about the surface, and the requests
- * still open, by a label (`module /src/routes/_tabs.feed.tsx`, `server fn getMyAgeStatus`,
- * `rest guardian_links`) and age. Never a query, fragment, token, header, body or the backend's host.
+ * when, the loading and empty states it showed, its status labels and headings (each only from a
+ * fixed list of the surfaces' own texts, counts keeping their digits; any other text is only
+ * counted), a few facts about the surface, and the requests still open, by a label
+ * (`module /src/routes/_tabs.feed.tsx`, `server fn getMyAgeStatus`, `rest guardian_links`) and age.
+ * No query, fragment, header, body or backend host. A token-shaped run of 16 or more characters is
+ * replaced, at the rates readsLikeName gives; a shorter one is not checked, so outside the link-token
+ * routes (TOKEN_ROUTES) it prints as it is.
  *
  * No Playwright import, so src/lib/e2e-surface-load.test.ts can test it in Node. The Playwright side
  * is ./surface-load.ts.
@@ -39,14 +42,18 @@ export const SURFACE_POLL_MS = 250;
 export const STALLED_REQUEST_MS = 2_000;
 
 /**
- * Everything in a cross-device spec but the observer's first loads: about 10 s of setup, up to 70 s
- * for the joining device's leave check (ensureNotJoined), 35 s for the join, one timed-out 20 s
- * realtime check and about 15 s for the other steps after the join, plus 30 s of slack for what
- * the helper may spend past the shared deadline (a 5 s ready check, a 5 s description and a 5 s
- * boot read) and for the 5 s description of the surfaces a failed check after the join adds, so
- * that the test's own failure, and not its timeout, is what a run reports.
+ * Everything in a cross-device spec but the observer's first loads, for its last check to fail with
+ * its own message rather than the test's timeout when every step before it ran to its limit. From
+ * the specs' and ./realtime-join.ts's timeouts: about 10 s of setup; 75 s for ensureNotJoined (a
+ * 30 s CTA wait, a 35 s leave, a 10 s roster poll); up to 20 s of baseline checks around the first
+ * loads (join-realtime-cross-views: a 15 s CTA check and a 5 s badge check); 10 s past the shared
+ * first-load deadline (a 5 s ready check, then a 5 s description or boot read); 35 s for the join
+ * (15 + 5 + 5 + 10 s); about 5 s for the checks after the join when they pass; 35 s for the leave
+ * (10 + 5 + 5 + 5 + 10 s); one failing 20 s check after the leave (the longest any spec uses);
+ * 5 s to describe the surfaces and 5 s for the finally's cleanup request. That is 220 s; 10 s more
+ * is slack.
  */
-export const CROSS_DEVICE_FIXED_STEPS_MS = 180_000;
+export const CROSS_DEVICE_FIXED_STEPS_MS = 230_000;
 
 /** The shared first-load budget for `surfaces` surfaces: two full tries each, at most SURFACES_BUDGET_MS. */
 export function surfacesBudgetMs(surfaces: number): number {
@@ -58,7 +65,7 @@ export function crossDeviceTestTimeoutMs(surfaces: number): number {
   return CROSS_DEVICE_FIXED_STEPS_MS + surfacesBudgetMs(surfaces);
 }
 
-/** join-cross-device-roster's timeout (330 s): its four surfaces. A normal pass still takes about 14 s. */
+/** join-cross-device-roster's timeout (380 s): its four surfaces. A normal pass still takes about 14 s. */
 export const ROSTER_TEST_TIMEOUT_MS = crossDeviceTestTimeoutMs(4);
 
 export const seconds = (ms: number) => `${(Math.max(0, ms) / 1000).toFixed(1)} s`;
@@ -76,19 +83,27 @@ const TOKEN_RUN = /[A-Za-z0-9_-]{16,}/g;
 /** One word of a name: `games`, `Status`, `getMyAgeStatus`, `v2`, `e2e`. */
 const NAME_WORD = /^(?:[A-Za-z][a-z]+(?:[A-Z][a-z]+)*\d{0,2}|[a-z]+\d[a-z]+|[a-z]\d{1,2})$/;
 
+/** 20 or more letters in a row: in a name, only words joined by camelCase humps (`getMyAgeStatus`). */
+const LONG_LETTERS = /[A-Za-z]{20,}/g;
+
 /**
  * Whether a run of 16 or more letters, digits, `-` and `_` reads like a name
  * (`game_participants`, `getOnboardingStatus`, `use-feed-prefs-sync`) rather than a token: words
- * joined by `-`, `_` or camelCase, at most two digits, at most one capital in four characters.
- * Random tokens almost never do: of 100,000 random tokens of each size, none of 18, 24 or 32 bytes
- * as base64url (24 to 43 characters; the app's invite and share tokens are 32 and 43) and none of
- * 16 or 32 bytes as hex read like a name, and about 1 in 1,000 of 12 bytes as base64url did.
+ * joined by `-`, `_` or camelCase, at most two digits, at most one capital in four characters, and
+ * no 20 letters in a row without a camelCase hump (a lowercase letter, then a capital).
+ *
+ * Not every token is caught. In two runs of 200,000 random tokens of each size, these read like a
+ * name and print: as base64url, 181 and 189 of 12 bytes (16 characters), 10 and 8 of 18 bytes,
+ * 1 and 0 of 24 bytes (the size of the app's family invites) and none of 32 bytes; as hex, 2 and 1
+ * of 8 bytes and none of 16 or 32 bytes; as lowercase letters only, almost all runs of 16 to 19
+ * and none of 20 or more. A run under 16 characters is not checked at all.
  */
 export function readsLikeName(run: string): boolean {
   return (
     run.split(/[-_]/).every((word) => NAME_WORD.test(word)) &&
     (run.match(/\d/g) ?? []).length <= 2 &&
-    (run.match(/[A-Z]/g) ?? []).length * 4 <= run.length
+    (run.match(/[A-Z]/g) ?? []).length * 4 <= run.length &&
+    [...run.matchAll(LONG_LETTERS)].every(([letters]) => /[a-z][A-Z]/.test(letters))
   );
 }
 
@@ -97,12 +112,49 @@ function hasTokenRun(text: string): boolean {
   return [...text.matchAll(TOKEN_RUN)].some(([run]) => !readsLikeName(run));
 }
 
+/** A Supabase project's host, with whatever is attached to it. */
+const SUPABASE_HOST = /\S*\.supabase\.(?:co|in)\b\S*/gi;
+
+/** The backend the run targets, as the specs configure it (surface-load.ts reads the same). */
+export function configuredBackend(): string | null {
+  const env = typeof process === "undefined" ? undefined : process.env;
+  return env?.VITE_SUPABASE_URL || env?.SUPABASE_URL || null;
+}
+
+/** The configured backend's host name, lowercase, or null. */
+function backendHostname(): string | null {
+  try {
+    const url = configuredBackend();
+    return url ? new URL(url).hostname.toLowerCase() || null : null;
+  } catch {
+    return null;
+  }
+}
+
+/** `text` with the configured backend's host, and whatever is attached to it, replaced. */
+function withoutBackendHost(text: string): string {
+  const backend = backendHostname();
+  if (backend === null) return text;
+  const escaped = backend.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return text.replace(new RegExp(`\\S*${escaped}\\S*`, "gi"), REDACTED);
+}
+
+/** Does `text` name a backend host: any Supabase project's, or the configured backend's? */
+function namesBackendHost(text: string): boolean {
+  const backend = backendHostname();
+  return (
+    /\.supabase\.(?:co|in)\b/i.test(text) ||
+    (backend !== null && text.toLowerCase().includes(backend))
+  );
+}
+
 /**
  * One path segment, or REDACTED. Letters, digits and `_ . $ -` only (`$` for the router's file
  * names, `games.$gameId.index.tsx`; never `%`), at most 64 characters, and nothing shaped like a
- * token: no `eyJ` (a JWT), no UUID, no word like "apikey", and no run of 16 or more letters,
- * digits, `-` and `_` that does not read like a name (readsLikeName), so a base64url or hex token
- * is caught whether or not a `-` or `_` breaks it up.
+ * token or a backend host: no `eyJ` (a JWT), no UUID, no word like "apikey", no Supabase or
+ * configured backend host, and no run of 16 or more letters, digits, `-` and `_` that does not read
+ * like a name (readsLikeName), so a base64url or hex token of 16 or more characters is caught, at
+ * the rates readsLikeName gives, whether or not a `-` or `_` breaks it up.
  */
 export function safeSegment(segment: string | undefined): string {
   if (
@@ -111,6 +163,7 @@ export function safeSegment(segment: string | undefined): string {
     segment.includes("eyJ") ||
     UUID.test(segment) ||
     SECRET_WORD.test(segment) ||
+    namesBackendHost(segment) ||
     hasTokenRun(segment)
   )
     return REDACTED;
@@ -413,23 +466,139 @@ export const LOADER_TEXTS: ReadonlyArray<readonly [RegExp, string]> = [
 /** One pattern for the page to pick candidate texts with; each is printed only through LOADER_TEXTS. */
 export const LOADER_SOURCE = LOADER_TEXTS.map(([re]) => `(?:${re.source})`).join("|");
 
-/** What LOADER_TEXTS prints for `text`, or null when it is not one of them. */
-export function canonicalLoader(text: string): string | null {
+/** A fixed text of the app and what is printed for it; `$1`, `$2` stand for the text's counts. */
+export type FixedText = readonly [RegExp, string];
+
+/**
+ * The h1 and h2 headings of the four surfaces (the feed, its map view, the game page and the
+ * profile) and of the screens drawn in their place, as [what the page shows, what is printed]. A
+ * count keeps its digits ("Roster (3/10)"); a search is not printed ("2 results for the search").
+ * Any other heading, such as a game's title or a person's name, is only counted.
+ */
+export const HEADING_TEXTS: readonly FixedText[] = [
+  // The feed and its map view (src/routes/_tabs.feed.tsx and the sections it draws).
+  [/^Pickup games$/, "Pickup games"],
+  [/^Finished games$/, "Finished games"],
+  [/^1 result for "/, "1 result for the search"],
+  [/^(\d+) results for "/, "$1 results for the search"],
+  [/^Needs you now$/, "Needs you now"],
+  [/^Your kids' next games$/, "Your kids' next games"],
+  [/^Coming up$/, "Coming up"],
+  [/^Tryouts & clinics$/, "Tryouts & clinics"],
+  [/^Posts$/, "Posts"],
+  // The game page (src/routes/games.$gameId.index.tsx and src/components/game-detail).
+  [/^Game not found$/, "Game not found"],
+  [/^Roster \((\d+)\/(\d+)\)/, "Roster ($1/$2)"],
+  [/^Roster · (\d+) \/ (\d+)$/, "Roster · $1 / $2"],
+  [/^Pickup requests · (\d+) pending$/, "Pickup requests · $1 pending"],
+  [/^Awaiting payment · (\d+)$/, "Awaiting payment · $1"],
+  [/^About the game$/, "About the game"],
+  [/^Discussion$/, "Discussion"],
+  [/^Positions needed$/, "Positions needed"],
+  [/^Payment settings$/, "Payment settings"],
+  [/^Invite players$/, "Invite players"],
+  [/^This game is for BallaCity members$/, "This game is for BallaCity members"],
+  // The profile (src/routes/_tabs.profile.tsx and the sections it draws).
+  [/^Sign in to view your profile$/, "Sign in to view your profile"],
+  [/^Pending approvals$/, "Pending approvals"],
+  [/^Hosting$/, "Hosting"],
+  [/^Pickup$/, "Pickup"],
+  [/^Hosted$/, "Hosted"],
+  [/^Joined$/, "Joined"],
+  [/^Sports$/, "Sports"],
+  [/^Highlight reels$/, "Highlight reels"],
+  [/^My waitlist$/, "My waitlist"],
+  [/^Family$/, "Family"],
+  [/^Tryouts, camps & sessions$/, "Tryouts, camps & sessions"],
+  [/^Reviews$/, "Reviews"],
+  [/^Skill rating$/, "Skill rating"],
+  // What is drawn in a surface's place (src/routes/__root.tsx, the error screens and the gates).
+  [/^404$/, "404"],
+  [/^Page not found$/, "Page not found"],
+  [/^Something went wrong$/, "Something went wrong"],
+  [/^BallaCity was updated$/, "BallaCity was updated"],
+  [/^We'll be right back$/, "We'll be right back"],
+  [/^Your date of birth$/, "Your date of birth"],
+  [/^Where do you want to start\?$/, "Where do you want to start?"],
+];
+
+/**
+ * The `role="status"` labels of the four surfaces, as HEADING_TEXTS. Any other status, such as a
+ * toast's text, is only counted.
+ */
+export const STATUS_TEXTS: readonly FixedText[] = [
+  [/^Loading…$/, "Loading…"],
+  [/^Loading avatar$/, "Loading avatar"],
+  [/^Taking you back to where you were…/, "Taking you back to where you were…"],
+  [/^Couldn't load this game yet\./, "Couldn't load this game yet"],
+  // The spots pill (src/components/SpotsPill.tsx): its label, or what it shows.
+  [/^1 spot left$/, "1 spot left"],
+  [/^(\d+) spots left$/, "$1 spots left"],
+  [/^Only 1 spot left — filling fast$/, "Only 1 spot left — filling fast"],
+  [/^Only (\d+) spots left — filling fast$/, "Only $1 spots left — filling fast"],
+  [/^Game is full — no spots remaining$/, "Game is full — no spots remaining"],
+  [/^Full$/, "Full"],
+  [/^1 spot$/, "1 spot"],
+  [/^(\d+) spots$/, "$1 spots"],
+  // The feed's notice when it shows its saved copy (src/routes/_tabs.feed.tsx).
+  [
+    /^You're offline\. Showing the games saved on this device\./,
+    "You're offline. Showing the games saved on this device.",
+  ],
+  [
+    /^Couldn't refresh games\. Showing what's saved\./,
+    "Couldn't refresh games. Showing what's saved.",
+  ],
+  // The game page's banners, by their first words (src/routes/games.$gameId.index.tsx).
+  [/^Cancelled(?![a-z])/, "Cancelled"],
+  [/^Ended(?![a-z])/, "Ended"],
+  [/^Invite expired/, "Invite expired"],
+  [/^You're invited to this game/, "You're invited to this game"],
+  [/^Your status/, "Your status"],
+];
+
+/**
+ * What `list` prints for `text`, or null when it is none of them. Only the list's own words are
+ * printed: `$1`, `$2` take the text's digits, and anything but digits stays out.
+ */
+export function fixedText(text: string, list: readonly FixedText[]): string | null {
   const flat = text.replace(/\s+/g, " ").trim();
-  for (const [re, label] of LOADER_TEXTS) if (re.test(flat)) return label;
+  for (const [re, label] of list) {
+    const m = re.exec(flat);
+    if (!m) continue;
+    return label.replace(/\$(\d)/g, (_, i: string) => {
+      const count = m[Number(i)];
+      return count !== undefined && /^\d{1,6}$/.test(count) ? count : "N";
+    });
+  }
   return null;
 }
 
+/** What LOADER_TEXTS prints for `text`, or null when it is not one of them. */
+export function canonicalLoader(text: string): string | null {
+  return fixedText(text, LOADER_TEXTS);
+}
+
 /**
- * Text read off the page, made safe to print: control characters out, one line, URLs, e-mail
- * addresses, JWTs, UUIDs, `key=value` pairs and runs that read like a token (readsLikeName)
- * replaced, at most `max` characters.
+ * How much of a heading, status or fact readSurface and feedFacts take off the page: enough that a
+ * token is whole when cleanText or a fixed list sees it, which cuts only afterwards.
+ */
+export const PAGE_TEXT_MAX = 400;
+
+/**
+ * Text read off the page, made safe to print: control characters out, one line, URLs, backend
+ * hosts (any Supabase project's and the configured backend's), e-mail addresses, JWTs, UUIDs,
+ * `key=value` pairs and runs that read like a token (readsLikeName) replaced, then cut to at most
+ * `max` characters.
  */
 export function cleanText(text: string, max = 60): string {
-  const flat = text
-    // eslint-disable-next-line no-control-regex
-    .replace(/[\u0000-\u001f\u007f-\u009f]/g, " ")
-    .replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, REDACTED)
+  const flat = withoutBackendHost(
+    text
+      // eslint-disable-next-line no-control-regex
+      .replace(/[\u0000-\u001f\u007f-\u009f]/g, " ")
+      .replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, REDACTED)
+      .replace(SUPABASE_HOST, REDACTED),
+  )
     .replace(/\S+@\S+/g, REDACTED)
     .replace(/eyJ[\w-]*(?:\.[\w-]*)*/g, REDACTED)
     .replace(new RegExp(UUID.source, "gi"), REDACTED)
@@ -455,12 +624,12 @@ export type SurfaceState = {
   /** When the app set its boot flag, in ms since the navigation started. */
   bootedMs?: number | null;
   sinceNavigationMs?: number;
-  /** The `role="status"` elements' labels. */
+  /** The `role="status"` elements' labels, printed only through STATUS_TEXTS. */
   statuses?: string[];
   /** Texts that may be one of LOADER_TEXTS. */
   loaders?: string[];
   spinners?: number;
-  /** The h1 and h2 texts. */
+  /** The h1 and h2 texts, printed only through HEADING_TEXTS. */
   headings?: string[];
   facts?: SurfaceFacts;
 };
@@ -481,15 +650,26 @@ function factValue(value: unknown): string | null {
   return null;
 }
 
-function uniqueTexts(values: unknown, limit: number): string[] {
+/**
+ * `values` through `list` (fixedText), each printed once and at most `limit` of them ("+N more");
+ * a text that is none of them is never printed, only counted ("+N other").
+ */
+function fixedTexts(values: unknown, list: readonly FixedText[], limit: number): string[] {
   if (!Array.isArray(values)) return [];
-  const out: string[] = [];
+  const shown: string[] = [];
+  const other = new Set<string>();
   for (const v of values) {
     if (typeof v !== "string") continue;
-    const t = cleanText(v);
-    if (t && !out.includes(t)) out.push(t);
+    const flat = v.replace(/\s+/g, " ").trim();
+    if (!flat) continue;
+    const label = fixedText(flat, list);
+    if (label === null) other.add(flat);
+    else if (!shown.includes(label)) shown.push(label);
   }
-  return out.length > limit ? [...out.slice(0, limit), `+${out.length - limit} more`] : out;
+  const out =
+    shown.length > limit ? [...shown.slice(0, limit), `+${shown.length - limit} more`] : shown;
+  if (other.size > 0) out.push(`+${other.size} other`);
+  return out;
 }
 
 /** Why a page could not be read, as one of a few fixed phrases (an error's text is never printed). */
@@ -523,10 +703,10 @@ export function formatSurfaceState(state: SurfaceState): string {
   parts.push(
     `showing ${loaders.length ? loaders.map((l) => JSON.stringify(l)).join(", ") : "no loader"}`,
   );
-  const statuses = uniqueTexts(state.statuses, 6);
+  const statuses = fixedTexts(state.statuses, STATUS_TEXTS, 6);
   if (statuses.length) parts.push(`status ${JSON.stringify(statuses)}`);
   if (typeof state.spinners === "number") parts.push(`spinners ${state.spinners}`);
-  const headings = uniqueTexts(state.headings, 4);
+  const headings = fixedTexts(state.headings, HEADING_TEXTS, 4);
   parts.push(`headings ${JSON.stringify(headings)}`);
   const facts = Object.entries(state.facts ?? {})
     .filter(([k]) => FACT_KEY.test(k))
@@ -613,10 +793,12 @@ export class SurfaceNotReadyError extends Error {
  * execution context was destroyed, a frame was detached, a navigation got in the way) or a wait in
  * the check ran out of time. Anything else is a fault to report as it is, not a slow load, and is
  * thrown: the target closed, a strict-mode violation (the check matched more than one element), a
- * TypeError in the check.
+ * TypeError or any other error that is not Playwright's plain Error or TimeoutError, whatever its
+ * message says.
  */
 export function readyErrorMeansNotReady(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
+  if (error.name !== "Error" && error.name !== "TimeoutError") return false;
   if (/has been closed|was closed|Target closed|strict mode violation/i.test(error.message))
     return false;
   if (error.name === "TimeoutError") return true;

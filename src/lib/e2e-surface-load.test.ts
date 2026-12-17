@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
+  HEADING_TEXTS,
   REDACTED,
   ROSTER_TEST_TIMEOUT_MS,
   RequestLedger,
@@ -16,9 +17,11 @@ import {
   cleanText,
   crossDeviceTestTimeoutMs,
   formatFirstLoads,
+  fixedText,
   formatSurfaceState,
   runSurfaceLoad,
   surfacesBudgetMs,
+  type FixedText,
   type OpenRequest,
   type SurfaceMiss,
   type SurfaceState,
@@ -76,17 +79,19 @@ describe("RequestLedger", () => {
 
   it("keeps only net::ERR_* codes and statuses of 400 or more", () => {
     const { ledger } = clocked();
-    const keys = [{}, {}, {}, {}, {}];
+    const keys = [{}, {}, {}, {}, {}, {}];
     keys.forEach((k, i) => ledger.start(k, info(`rest t${i}`)));
     ledger.finish(keys[0], 200);
     ledger.finish(keys[1], 503);
     ledger.fail(keys[2], `net::ERR_CONNECTION_RESET at ${BACKEND}/rest/v1/x?apikey=secret`);
     ledger.fail(keys[3], `Request failed: token=${JWT}`);
     ledger.finish(keys[4], 304);
+    ledger.finish(keys[5], 400);
     expect(ledger.failures()).toEqual([
       { label: "rest t1", outcome: "HTTP 503" },
       { label: "rest t2", outcome: "net::ERR_CONNECTION_RESET" },
       { label: "rest t3", outcome: "failed" },
+      { label: "rest t5", outcome: "HTTP 400" },
     ]);
     const summary = ledger.summary();
     expect(summary).not.toContain("apikey");
@@ -161,14 +166,41 @@ describe("formatSurfaceState", () => {
     expect(text).toBe("path /profile; booted no; showing no loader; headings []");
   });
 
-  it("cuts strings to 60 characters and takes control characters out", () => {
-    const long = `Friday\u0007 Night\nRun ${"and more ".repeat(12)}`;
-    const text = formatSurfaceState({ headings: [long], statuses: [long] });
+  it("never prints a game's title as a heading or a status, only counts it", () => {
+    const title = `Friday\u0007 Night\nRun ${"and more ".repeat(12)}`;
+    const text = formatSurfaceState({ headings: [title], statuses: [title] });
     expect([...text].some((c) => c.charCodeAt(0) < 0x20)).toBe(false);
-    const heading = JSON.parse(text.split("headings ")[1]!) as string[];
-    expect(heading[0]!.length).toBe(60);
-    expect(heading[0]!.startsWith("Friday Night Run and more")).toBe(true);
-    expect(heading[0]!.endsWith("…")).toBe(true);
+    expect(text).not.toMatch(/Friday|Night|and more/);
+    expect(text).toBe('showing no loader; status ["+1 other"]; headings ["+1 other"]');
+  });
+
+  it("prints headings and statuses only from the surfaces' fixed texts, counts keeping their digits", () => {
+    const text = formatSurfaceState({
+      headings: [
+        "Jordan Smith's Friday Night Run",
+        "Roster (3/10)7 spots",
+        "Pickup",
+        '2 results for "Friday Night Run"',
+        "Jordan's games",
+        "Jordan Smith's Friday Night Run",
+      ],
+      statuses: ["Jordan joined", "7 spots left", "Loading…", "Only 2 spots left — filling fast"],
+    });
+    expect(text).toContain(
+      'status ["7 spots left","Loading…","Only 2 spots left — filling fast","+1 other"]',
+    );
+    expect(text).toContain(
+      'headings ["Roster (3/10)","Pickup","2 results for the search","+2 other"]',
+    );
+    expect(text).not.toMatch(/Jordan|Friday/);
+  });
+
+  it("fills a fixed text's counts with digits only", () => {
+    expect(fixedText("Roster (12/20)", HEADING_TEXTS)).toBe("Roster (12/20)");
+    expect(fixedText("A game's title", HEADING_TEXTS)).toBeNull();
+    const loose: FixedText[] = [[/^Hi (\w+)$/, "Hi $1"]];
+    expect(fixedText("Hi Jordan", loose)).toBe("Hi N");
+    expect(fixedText("Hi 42", loose)).toBe("Hi 42");
   });
 
   it("removes duplicate statuses", () => {
@@ -271,6 +303,10 @@ describe("attemptBudget", () => {
     expect(attemptBudget(130_000, 150_000, 30_000, 15_000)).toBe(20_000);
   });
 
+  it("gives a try exactly the minimum when that is what is left", () => {
+    expect(attemptBudget(135_000, 150_000, 30_000, 15_000)).toBe(15_000);
+  });
+
   it("returns null below the minimum, or with no time left", () => {
     expect(attemptBudget(140_000, 150_000, 30_000, 15_000)).toBeNull();
     expect(attemptBudget(150_000, 150_000, 30_000, 1)).toBeNull();
@@ -283,23 +319,101 @@ describe("budgets", () => {
     expect(SURFACE_ATTEMPT_MS).toBe(30_000);
     expect(SURFACE_MIN_RELOAD_MS).toBe(15_000);
     expect(SURFACES_BUDGET_MS).toBe(150_000);
-    expect(ROSTER_TEST_TIMEOUT_MS).toBe(330_000);
+    expect(ROSTER_TEST_TIMEOUT_MS).toBe(380_000);
   });
 
   it("give each spec two full tries per surface, at most the shared budget", () => {
     expect(surfacesBudgetMs(1)).toBe(60_000);
     expect(surfacesBudgetMs(2)).toBe(120_000);
     expect(surfacesBudgetMs(4)).toBe(SURFACES_BUDGET_MS);
-    expect(crossDeviceTestTimeoutMs(1)).toBe(240_000);
-    expect(crossDeviceTestTimeoutMs(2)).toBe(300_000);
+    expect(crossDeviceTestTimeoutMs(1)).toBe(290_000);
+    expect(crossDeviceTestTimeoutMs(2)).toBe(350_000);
     expect(crossDeviceTestTimeoutMs(4)).toBe(ROSTER_TEST_TIMEOUT_MS);
   });
 
-  it("leave room past the first loads' worst case for the steps after them and their reads", () => {
-    // Setup 10 s, ensureNotJoined 70 s, the first loads' budget and up to 15 s of reads past it,
-    // the join 35 s, a timed-out 20 s check, and 5 s to describe the surfaces in the failure.
-    const worstCase = 10_000 + 70_000 + SURFACES_BUDGET_MS + 15_000 + 35_000 + 20_000 + 5_000;
-    expect(ROSTER_TEST_TIMEOUT_MS - worstCase).toBeGreaterThanOrEqual(20_000);
+  /** Each spec's surfaces, its baseline checks around the first loads, and its checks after the leave. */
+  const SPEC_MODEL = [
+    {
+      spec: "e2e/join-cross-device-roster.spec.ts",
+      timeout: "ROSTER_TEST_TIMEOUT_MS",
+      surfaces: 4,
+      baseline: 0,
+      failingCheck: 20_000,
+    },
+    {
+      spec: "e2e/join-realtime-cross-views.spec.ts",
+      timeout: "crossDeviceTestTimeoutMs(2)",
+      surfaces: 2,
+      baseline: 20_000,
+      failingCheck: 15_000,
+    },
+    {
+      spec: "e2e/join-cross-device-discover-spots.spec.ts",
+      timeout: "crossDeviceTestTimeoutMs(1)",
+      surfaces: 1,
+      baseline: 0,
+      failingCheck: 20_000,
+    },
+  ];
+  /** The default expect timeout, for a check that names none. */
+  const EXPECT_DEFAULT_MS = 5_000;
+  /** The sum of the `N_000` timeouts written in `text`. */
+  const written = (text: string) =>
+    [...text.matchAll(/\b(\d+)_000\b/g)].reduce((sum, [, n]) => sum + Number(n) * 1_000, 0);
+
+  it("take the join, the leave and ensureNotJoined from realtime-join.ts's own timeouts", () => {
+    const source = readFileSync("e2e/helpers/realtime-join.ts", "utf8");
+    const body = (name: string) => {
+      const start = source.indexOf(`export async function ${name}(`);
+      return source.slice(start, source.indexOf("\n}\n", start));
+    };
+    // 15 + 5 + 5 + 10 s.
+    expect(written(body("joinFreeRun"))).toBe(35_000);
+    // 10 + 5 + 5 + 10 s, and the late-cancel check at the default expect timeout.
+    expect(written(body("leaveFreeRun")) + EXPECT_DEFAULT_MS).toBe(35_000);
+    // A 30 s CTA wait and a 10 s roster poll around a leave.
+    expect(written(body("ensureNotJoined")) + 35_000).toBe(75_000);
+  });
+
+  it("let a check that fails after the leave end with its own message, not the test's timeout", () => {
+    // Every step at its limit: setup 10 s, ensureNotJoined 75 s, the spec's baseline checks, the
+    // first loads' budget and 10 s past it, the join 35 s, the checks after the join passing in
+    // 5 s, the leave 35 s, one failing check after the leave, 5 s to describe the surfaces and
+    // the finally's 5 s cleanup request.
+    for (const { spec, timeout, surfaces, baseline, failingCheck } of SPEC_MODEL) {
+      const source = readFileSync(spec, "utf8");
+      expect(source, spec).toContain(`test.setTimeout(${timeout});`);
+      const beforeJoin = source.slice(
+        source.indexOf("await ensureNotJoined("),
+        source.indexOf("afterJoin.arm();"),
+      );
+      expect(
+        written(beforeJoin) +
+          EXPECT_DEFAULT_MS * (beforeJoin.match(/\.toHaveCount\(0\);/g) ?? []).length,
+        spec,
+      ).toBe(baseline);
+      const afterLeave = source.slice(
+        source.indexOf("await leaveFreeRun("),
+        source.indexOf("} catch (e) {"),
+      );
+      const checks = [...afterLeave.matchAll(/timeout: (\d+)_000/g)].map(
+        ([, n]) => Number(n) * 1_000,
+      );
+      expect(Math.max(...checks), spec).toBe(failingCheck);
+      const worstCase =
+        10_000 +
+        75_000 +
+        baseline +
+        surfacesBudgetMs(surfaces) +
+        10_000 +
+        35_000 +
+        5_000 +
+        35_000 +
+        failingCheck +
+        5_000 +
+        5_000;
+      expect(crossDeviceTestTimeoutMs(surfaces) - worstCase, spec).toBeGreaterThanOrEqual(10_000);
+    }
   });
 });
 
@@ -653,15 +767,24 @@ describe("the specs that use it", () => {
       const after = source.slice(armed, source.indexOf("} catch (e) {", armed));
       expect(before, spec).toContain("openSurface(");
       expect(after, spec).not.toMatch(/openSurface\(|\.goto\(|\.reload\(/);
+      // The tripwire is armed right before the join, so a navigation the join sets off is seen.
+      expect(source.slice(armed).split("\n")[1]!.trim(), spec).toMatch(
+        /^await joinFreeRun\(\w+\);$/,
+      );
       // The tripwire is checked before the leave and again at the end.
       expect(after.match(/afterJoin\.navigations\(\)/g), spec).toHaveLength(2);
       expect(after.indexOf("afterJoin.navigations()"), spec).toBeLessThan(
         after.indexOf("leaveFreeRun("),
       );
-      // A failed check after the join also says whether a tab navigated.
-      expect(source.slice(source.indexOf("} catch (e) {", armed)), spec).toContain(
-        "afterJoin.summary()",
+      // A failed check after the join also says whether a tab navigated, and the catch throws the
+      // original error, with that added to it, rather than one of its own.
+      const catchBlock = source.slice(
+        source.indexOf("} catch (e) {", armed),
+        source.indexOf("} finally {", armed),
       );
+      expect(catchBlock, spec).toContain("afterJoin.summary()");
+      expect(catchBlock.trimEnd().split("\n").pop()!.trim(), spec).toBe("throw e;");
+      expect(catchBlock, spec).not.toContain("new Error(");
       expect(source, spec).toMatch(/test\.setTimeout\(/);
     }
   });

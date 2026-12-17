@@ -1,10 +1,12 @@
 import { readFileSync, readdirSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  PAGE_TEXT_MAX,
   REDACTED,
   TOKEN_ROUTES,
   cleanText,
   describeRequest,
+  formatSurfaceState,
   readsLikeName,
   readyErrorMeansNotReady,
   requestLabel,
@@ -140,6 +142,7 @@ describe("requestLabel", () => {
       "cdn.onesignal.com",
     );
     expect(label("https://user:pass@api.example.com/x?apikey=1")).toBe("api.example.com");
+    expect(label(`https://${REF}.example.com/x`)).toBe(REDACTED);
   });
 
   it("names the dev server's own socket without its token", () => {
@@ -262,12 +265,25 @@ describe("token shapes", () => {
 
   it("a run with more than two digits, one capital in four, or a word that is not a word is not", () => {
     expect(readsLikeName("games_v1_v2_v3_v4")).toBe(false);
+    expect(readsLikeName("abc1def_ghijklmn12")).toBe(false);
     expect(readsLikeName("AbCdEfGhIjKlMnOp")).toBe(false);
+    expect(readsLikeName("abCdeFghIjkLmnOp")).toBe(false);
     expect(readsLikeName("abcdefgHIJklmnopqrstuvw")).toBe(false);
     expect(readsLikeName(INVITE)).toBe(false);
     expect(readsLikeName(SHARE)).toBe(false);
     expect(readsLikeName(HEX64)).toBe(false);
     expect(safeSegment("a1b2c3d4e5f6a7b8")).toBe(REDACTED);
+    expect(safeSegment("password-reset-flow")).toBe(REDACTED);
+  });
+
+  it("20 or more letters in a row without a camelCase hump is a token, however it is cased", () => {
+    expect(readsLikeName(REF)).toBe(false);
+    expect(readsLikeName("Qwertyuiopasdfghjklzx")).toBe(false);
+    expect(readsLikeName(`x-${REF}`)).toBe(false);
+    expect(readsLikeName("getMyOrganizationMembership")).toBe(true);
+    expect(safeSegment(REF)).toBe(REDACTED);
+    expect(safePath(`/x/${REF}`)).toBe(`/x/${REDACTED}`);
+    expect(cleanText(`code ${REF}.`)).toBe(`code ${REDACTED}.`);
   });
 
   it("redacts random base64url and hex tokens of 18 bytes or more, broken up by - and _ or not", () => {
@@ -344,6 +360,18 @@ describe("token shapes", () => {
     expect(hidden).toEqual([]);
   });
 
+  it("takes enough of a page's text that a token is whole when it is cleaned", () => {
+    // A link and a share-token shape: cut in the page at PAGE_TEXT_MAX, cleaned and cut after that.
+    const read = `https://openrun.app/${"a".repeat(44)} ${SHARE}`.slice(0, PAGE_TEXT_MAX);
+    expect(cleanText(read)).toBe(`${REDACTED} ${REDACTED}`);
+    const fact = formatSurfaceState({ facts: { "mine filter": read } });
+    expect(fact).toBe(`showing no loader; headings []; facts: mine filter ${REDACTED} ${REDACTED}`);
+    // readSurface and feedFacts take their texts with PAGE_TEXT_MAX, not a cap of their own.
+    const adapter = readFileSync("e2e/helpers/surface-load.ts", "utf8");
+    expect(adapter.match(/\.slice\(0, max\)/g)).toHaveLength(3);
+    expect(adapter.match(/max: PAGE_TEXT_MAX/g)).toHaveLength(2);
+  });
+
   it("cleanText replaces a token, and keeps long words", () => {
     expect(cleanText(`Your link: openrun.app/family/join/${INVITE}`, 400)).toBe(
       `Your link: openrun.app/family/join/${REDACTED}`,
@@ -352,6 +380,37 @@ describe("token shapes", () => {
     expect(cleanText("Responsibilities of a host_organization")).toBe(
       "Responsibilities of a host_organization",
     );
+  });
+});
+
+describe("backend hosts", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("any Supabase project's host is replaced, bare or in a path segment", () => {
+    expect(cleanText(`could not reach ${REF}.supabase.co`)).toBe(`could not reach ${REDACTED}`);
+    expect(cleanText(`from ${REF}.supabase.in/rest/v1/x, then`)).toBe(`from ${REDACTED} then`);
+    expect(safeSegment(`${REF}.supabase.co`)).toBe(REDACTED);
+    expect(safeSegment("project.supabase.co")).toBe(REDACTED);
+    expect(safePath(`/x/project.supabase.in`)).toBe(`/x/${REDACTED}`);
+  });
+
+  it("the configured backend's host is replaced too", () => {
+    vi.stubEnv("VITE_SUPABASE_URL", "");
+    vi.stubEnv("SUPABASE_URL", "https://api.backend-host.example:8443");
+    expect(cleanText("down: api.backend-host.example:8443/rest")).toBe(`down: ${REDACTED}`);
+    expect(safeSegment("api.backend-host.example")).toBe(REDACTED);
+    vi.stubEnv("VITE_SUPABASE_URL", "http://127.0.0.1:54321");
+    expect(cleanText("could not reach 127.0.0.1:54321")).toBe(`could not reach ${REDACTED}`);
+    expect(safeSegment("127.0.0.1")).toBe(REDACTED);
+  });
+
+  it("with no backend configured, a plain text is kept", () => {
+    vi.stubEnv("VITE_SUPABASE_URL", "");
+    vi.stubEnv("SUPABASE_URL", "");
+    expect(cleanText("could not reach the server")).toBe("could not reach the server");
+    expect(safeSegment("api.example.com")).toBe("api.example.com");
   });
 });
 
@@ -393,5 +452,18 @@ describe("readyErrorMeansNotReady", () => {
     ).toBe(false);
     expect(readyErrorMeansNotReady(new TypeError("Cannot read properties of null"))).toBe(false);
     expect(readyErrorMeansNotReady("navigating")).toBe(false);
+  });
+
+  it("a fault in the check is thrown even when its message mentions a navigation", () => {
+    expect(
+      readyErrorMeansNotReady(
+        new TypeError("Cannot read properties of undefined (reading 'navigate')"),
+      ),
+    ).toBe(false);
+    expect(readyErrorMeansNotReady(new ReferenceError("navigation is not defined"))).toBe(false);
+    expect(readyErrorMeansNotReady(error("Frame was detached", "SurfaceNotReadyError"))).toBe(
+      false,
+    );
+    expect(readyErrorMeansNotReady(error("Timeout 5000ms exceeded.", "RangeError"))).toBe(false);
   });
 });

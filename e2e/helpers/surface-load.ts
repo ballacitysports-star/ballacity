@@ -9,8 +9,10 @@
 import { errors, test, type Page, type Request } from "@playwright/test";
 import {
   LOADER_SOURCE,
+  PAGE_TEXT_MAX,
   RequestLedger,
   SurfaceNotReadyError,
+  configuredBackend,
   describeRequest,
   formatFirstLoads,
   formatSurfaceState,
@@ -29,7 +31,7 @@ import {
 export function surfaceOrigins(): Origins {
   return {
     app: process.env.E2E_BASE_URL ?? "http://localhost:8080",
-    backend: process.env.VITE_SUPABASE_URL ?? process.env.SUPABASE_URL ?? null,
+    backend: configuredBackend(),
   };
 }
 
@@ -147,9 +149,12 @@ export async function describeSurface(page: Page, facts?: FactsReader): Promise<
   return within(readSurface(page, facts), READ_MS, { unreadable: "the read timed out" });
 }
 
+/** readSurface's arguments: the loader pattern, and how much of a text to take (PAGE_TEXT_MAX). */
+const READ_ARGS = { source: LOADER_SOURCE, max: PAGE_TEXT_MAX };
+
 async function readSurface(page: Page, facts?: FactsReader): Promise<SurfaceState> {
   try {
-    const shown = await page.evaluate((source) => {
+    const shown = await page.evaluate(({ source, max }) => {
       const w = window as unknown as Record<string, unknown>;
       const loader = new RegExp(source);
       const text = (el: Element) => (el.textContent ?? "").replace(/\s+/g, " ").trim();
@@ -167,16 +172,16 @@ async function readSurface(page: Page, facts?: FactsReader): Promise<SurfaceStat
         sinceNavigationMs: performance.now(),
         loaders: loaders.slice(0, 20),
         statuses: Array.from(document.querySelectorAll('[role="status"]'))
-          .map((s) => (s.getAttribute("aria-label") || text(s)).slice(0, 80))
+          .map((s) => (s.getAttribute("aria-label") || text(s)).slice(0, max))
           .filter((s) => s.length > 0)
           .slice(0, 20),
         spinners: document.querySelectorAll(".animate-spin").length,
         headings: Array.from(document.querySelectorAll("h1, h2"))
-          .map((h) => text(h).slice(0, 80))
+          .map((h) => text(h).slice(0, max))
           .filter((h) => h.length > 0)
           .slice(0, 8),
       };
-    }, LOADER_SOURCE);
+    }, READ_ARGS);
     let read: SurfaceFacts = {};
     if (facts) {
       try {
@@ -187,7 +192,9 @@ async function readSurface(page: Page, facts?: FactsReader): Promise<SurfaceStat
     }
     return { ...shown, facts: read };
   } catch (e) {
-    return page.isClosed() ? { closed: true } : { unreadable: (e as Error).message ?? "" };
+    return page.isClosed()
+      ? { closed: true }
+      : { unreadable: e instanceof Error ? String(e.message) : "" };
   }
 }
 
@@ -197,7 +204,8 @@ async function readSurface(page: Page, facts?: FactsReader): Promise<SurfaceStat
  * links the page has.
  */
 export function feedFacts(page: Page, gameId: string): Promise<SurfaceFacts> {
-  return page.evaluate((id) => {
+  const args = { id: gameId, max: PAGE_TEXT_MAX };
+  return page.evaluate(({ id, max }) => {
     const read = (key: string): unknown => {
       try {
         return JSON.parse(window.localStorage.getItem(key) ?? "null");
@@ -211,7 +219,7 @@ export function feedFacts(page: Page, gameId: string): Promise<SurfaceFacts> {
     const sports = Array.isArray(prefs.preferredSports)
       ? prefs.preferredSports.filter((s): s is string => typeof s === "string").slice(0, 8)
       : [];
-    const filter = (v: unknown) => (typeof v === "string" ? v.slice(0, 12) : "all");
+    const filter = (v: unknown) => (typeof v === "string" ? v.slice(0, max) : "all");
     return {
       "saved games": saved.length,
       "saved copy holds the game": saved.some((g) => g && g.id === id),
@@ -223,7 +231,7 @@ export function feedFacts(page: Page, gameId: string): Promise<SurfaceFacts> {
       "game links": document.querySelectorAll('a[href^="/games/"]').length,
       "links to the game": document.querySelectorAll(`a[href="/games/${id}"]`).length,
     };
-  }, gameId);
+  }, args);
 }
 
 /**
