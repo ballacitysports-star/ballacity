@@ -31,7 +31,20 @@ import {
   type ParentRequestRow,
 } from "@/lib/child-safety.functions";
 
-/** The signed-in member's cohort, consent state and guardian controls. */
+/**
+ * What a feature check answers after the status read failed with no earlier answer held: not allowed, in the server's
+ * own sentence, never the "allowed" it answers before the first read.
+ */
+const STATUS_CHECK_FAILED: FeatureDecision = {
+  allowed: false,
+  level: "blocked",
+  reason: "Could not check your account status. Please try again.",
+};
+
+/**
+ * The signed-in member's cohort, consent state and guardian controls. After a failed read with no earlier answer,
+ * `status` is null and `can` refuses every feature; a failed refresh keeps the last answer.
+ */
 export function useMyChildStatus() {
   const { user } = useAuth();
   const fetch = useServerFn(getMyChildStatus);
@@ -65,7 +78,11 @@ export function useMyChildStatus() {
     consentBlocked: subject ? isConsentBlocked(subject, policy) : false,
     /** Ask the policy engine whether a feature is available to this member. */
     can: (feature: FeatureKey): FeatureDecision =>
-      subject ? can(feature, subject, policy) : { allowed: true, level: "allowed", reason: null },
+      subject
+        ? can(feature, subject, policy)
+        : query.isError
+          ? STATUS_CHECK_FAILED
+          : { allowed: true, level: "allowed", reason: null },
   };
 }
 

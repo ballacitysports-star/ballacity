@@ -152,11 +152,47 @@ describe("payment reminder to unpaid players", () => {
     expect(env.toast.success).not.toHaveBeenCalled();
     expect(env.toast.warning).not.toHaveBeenCalled();
   });
+
+  /** Opens the reminder editor, writes `text` and sends it. */
+  function sendEdited(text: string) {
+    fireEvent.click(screen.getByRole("button", { name: "Edit message" }));
+    const box = screen.getByLabelText("Announcement to unpaid players") as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: text } });
+    fireEvent.click(screen.getByRole("button", { name: "Send to 3 unpaid" }));
+    return box;
+  }
+
+  it("closes the edited reminder once it went", async () => {
+    answer([]);
+    show(true);
+    sendEdited("Fee is due at the gym");
+    await waitFor(() => expect(env.toast.success).toHaveBeenCalledWith("Reminded 3 players."));
+    expect(env.notify).toHaveBeenCalledWith({
+      data: expect.objectContaining({ user_id: "a", body: "Fee is due at the gym" }),
+    });
+    expect(screen.queryByLabelText("Announcement to unpaid players")).toBeNull();
+    expect(screen.getByRole("button", { name: "Remind 3 unpaid" })).toBeTruthy();
+  });
+
+  it("keeps the edited reminder open, with its text, when none went", async () => {
+    answer(["a", "b", "c"]);
+    show(true);
+    sendEdited("Fee is due at the gym");
+    await waitFor(() =>
+      expect(env.toast.error).toHaveBeenCalledWith("Couldn't send the reminder. Please try again."),
+    );
+    const box = screen.getByLabelText("Announcement to unpaid players") as HTMLTextAreaElement;
+    expect(box.value).toBe("Fee is due at the gym");
+    expect(
+      (screen.getByRole("button", { name: "Send to 3 unpaid" }) as HTMLButtonElement).disabled,
+    ).toBe(false);
+    expect(screen.queryByRole("button", { name: "Remind 3 unpaid" })).toBeNull();
+  });
 });
 
 /**
- * The sheet sends through sendEach, which notification-guard.test.ts's call-site scan does not see, and it is the only
- * sender of "game_broadcast". What it sends is checked here instead.
+ * The sheet sends through sendEach, and it is the only sender of "game_broadcast". notification-guard.test.ts's
+ * call-site scan reads its two notice literals; what it actually sends is checked here, rendered.
  */
 describe("what the sheet sends", () => {
   it("every notice passes the guard createNotificationForUser applies for another member", async () => {

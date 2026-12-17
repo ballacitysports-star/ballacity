@@ -1,5 +1,5 @@
 import { readFileSync, readdirSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { join, relative, sep } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   CLIENT_NOTIFICATION_TYPES,
@@ -108,9 +108,30 @@ describe("guardNotificationForOther", () => {
   });
 });
 
-/** Every createNotification call in the app, as { file, type expression, link expression }. */
+type CallSite = {
+  file: string;
+  /** "call": a createNotification({ … }) call; "notice": a literal built for createNotificationForUser. */
+  via: "call" | "notice";
+  type: string;
+  link: string | null;
+};
+
+const SRC = join(__dirname, "..");
+
+/**
+ * Every notification the app's own code builds, as { file, type expression, link expression }: each
+ * createNotification({ … }) call, and, in a file that imports @/lib/notifications.functions, each object literal that
+ * starts with user_id and carries type and link (the notices GameDayActionSheet sends through sendEach to
+ * createNotificationForUser).
+ */
 function callSites() {
-  const out: { file: string; type: string; link: string | null }[] = [];
+  const out: CallSite[] = [];
+  const add = (file: string, via: CallSite["via"], body: string) => {
+    const obj = `${body}\n`;
+    const type = /\btype:\s*([^\n]+?),?\n/.exec(obj)?.[1] ?? "";
+    const link = /\blink:\s*([^\n]+?),?\n/.exec(obj)?.[1] ?? null;
+    out.push({ file, via, type, link });
+  };
   const walk = (dir: string) => {
     for (const name of readdirSync(dir)) {
       const p = join(dir, name);
@@ -118,15 +139,20 @@ function callSites() {
       else if (/\.(ts|tsx)$/.test(name) && !/\.test\.tsx?$/.test(name)) {
         const src = readFileSync(p, "utf8");
         for (const m of src.matchAll(/createNotification\(\{([\s\S]*?)\n\s*\}\)/g)) {
-          const obj = `${m[1]}\n`;
-          const type = /\btype:\s*([^\n]+?),?\n/.exec(obj)?.[1] ?? "";
-          const link = /\blink:\s*([^\n]+?),?\n/.exec(obj)?.[1] ?? null;
-          out.push({ file: p, type, link });
+          add(p, "call", m[1]);
+        }
+        if (!/["']@\/lib\/notifications\.functions["']/.test(src)) continue;
+        // A literal over several lines whose first key is user_id; a type (`user_id: string;`) does not match.
+        for (const m of src.matchAll(/\{\n(\s*user_id:[^\n]*,\n[\s\S]*?)\n\s*\}/g)) {
+          // Already read above as a createNotification call.
+          if (src.slice(0, m.index).endsWith("createNotification(")) continue;
+          if (!/\btype:/.test(m[1]) || !/\blink:/.test(m[1])) continue;
+          add(p, "notice", m[1]);
         }
       }
     }
   };
-  walk(join(__dirname, ".."));
+  walk(SRC);
   return out;
 }
 
@@ -137,7 +163,18 @@ describe("the app's call sites stay inside the guard", () => {
     [...expr.replace(/[!=]==\s*"[^"]*"/g, "").matchAll(/"([a-z_]+)"/g)].map((m) => m[1]);
 
   it("finds the call sites", () => {
-    expect(sites.length).toBeGreaterThanOrEqual(20);
+    expect(sites.filter((s) => s.via === "call").length).toBeGreaterThanOrEqual(20);
+  });
+
+  it("finds the notices built for createNotificationForUser: the game-day sheet's two", () => {
+    expect(
+      sites
+        .filter((s) => s.via === "notice")
+        .map((s) => [relative(SRC, s.file).split(sep).join("/"), s.type, s.link]),
+    ).toEqual([
+      ["components/games/GameDayActionSheet.tsx", '"game_broadcast"', "`/games/${gameId}`"],
+      ["components/games/GameDayActionSheet.tsx", '"payment_reminder"', "`/games/${gameId}/pay`"],
+    ]);
   });
 
   it("every type a call site sends is allowed", () => {
@@ -153,9 +190,14 @@ describe("the app's call sites stay inside the guard", () => {
   it("every link a call site sends is an allowed in-app path", () => {
     for (const s of sites) {
       expect(s.link, `${s.file}: no link`).not.toBeNull();
-      for (const m of s.link!.matchAll(/`([^`]*)`/g)) {
-        const sample = m[1].replace(/\$\{[^}]+\}/g, "x1");
-        expect(appPathOf(sample), `${s.file}: ${m[1]}`).not.toBeNull();
+      // Template literals and quoted strings alike.
+      const paths = [...s.link!.matchAll(/`([^`]*)`|"([^"]*)"|'([^']*)'/g)].map(
+        (m) => m[1] ?? m[2] ?? m[3],
+      );
+      expect(paths.length, `${s.file}: ${s.link}`).toBeGreaterThan(0);
+      for (const p of paths) {
+        const sample = p.replace(/\$\{[^}]+\}/g, "x1");
+        expect(appPathOf(sample), `${s.file}: ${p}`).not.toBeNull();
       }
     }
   });

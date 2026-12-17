@@ -261,6 +261,17 @@ describe("flushQueue", () => {
     expect(send).toHaveBeenCalledTimes(1);
   });
 
+  it("a failed 'not configured' write is unsettled, and the row is never sent", async () => {
+    const rows = [row()];
+    const d = deps(rows, { configured: false }, (p) => p.status === "failed");
+    const s = await flushQueue(d.deps);
+
+    expect(d.send).not.toHaveBeenCalled();
+    expect(rows[0]).toMatchObject({ status: "queued", attempts: 1 });
+    expect(s).toMatchObject({ processed: 1, failed: 1, sent: 0, unsettled: 1 });
+    expect(d.admin.log.map((l) => l.error)).toEqual(["not_configured"]);
+  });
+
   it("a status write that throws is unsettled too, and the rows after it are still handled", async () => {
     const rows = [row(), row({ id: "n2", user_id: "kid2" }), row({ id: "n3", user_id: "kid3" })];
     const gateFor = vi.fn(async (userId: string): Promise<Gate> =>

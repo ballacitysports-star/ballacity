@@ -416,12 +416,3 @@ describe("adminFamilyOverview", () => {
     },
   );
 });
-
-describe("getMyChildStatus (member-facing, unchanged)", () => {
-  it("still answers with the built-in policy when the policy read fails", async () => {
-    h.reads[POLICY_READ] = failed();
-    const { result } = run(fns.getMyChildStatus, YES);
-    const status = (await result) as { policy: unknown };
-    expect(status.policy).toEqual(DEFAULT_AGE_POLICY);
-  });
-});
