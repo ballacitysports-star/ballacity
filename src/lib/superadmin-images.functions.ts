@@ -322,16 +322,34 @@ export const superadminReviewImage = createServerFn({ method: "POST" })
 
       const { error: delErr } = await admin.storage.from(bucket).remove([path]);
       if (delErr) {
-        // Staging: the decision is taken back, so the upload is listed as it was and the reviewer can retry from it.
-        // If that fails too, the upload stays marked as removed (Reopen, then Remove, deletes it). Elsewhere nothing
-        // has been recorded yet, as on main.
-        if (undoStagingDecision) {
+        // Elsewhere nothing has been recorded yet, as on main.
+        if (!undoStagingDecision) throw new Error(delErr.message);
+        // Staging: an error does not prove the file is still there (the delete may have gone through and its answer
+        // been lost), so it is looked up again. Gone: the delete is done, and the removal goes on as if it had
+        // succeeded. Still there: the decision is taken back, so the upload is listed as it was and the reviewer can
+        // retry from it; if that fails too, the upload stays marked as removed (Reopen, then Remove, deletes it).
+        // Cannot tell: the decision is kept, never taken back over a file that may be gone.
+        const stillThere = await findObject().then(
+          (obj) => !!obj,
+          (e: unknown) => {
+            console.error(
+              "[superadminReviewImage] could not look the file up after a failed delete",
+              e instanceof Error ? e.message : e,
+            );
+            return null;
+          },
+        );
+        if (stillThere === null) throw errorInsteadOf(delErr, STAGING_REMOVED_NOT_DELETED);
+        if (stillThere) {
           const undone = await undoStagingDecision();
           if (undone === "undone") throw errorInsteadOf(delErr, STAGING_NOT_DELETED);
           if (undone === "changed") throw errorInsteadOf(delErr, STAGING_CHANGED);
           throw errorInsteadOf(delErr, STAGING_REMOVED_NOT_DELETED);
         }
-        throw new Error(delErr.message);
+        console.error(
+          "[superadminReviewImage] the delete reported an error, but the file is gone",
+          delErr.message,
+        );
       }
       if (isStaging) removedRefs = await clearImageReferences(admin, bucket, path);
 

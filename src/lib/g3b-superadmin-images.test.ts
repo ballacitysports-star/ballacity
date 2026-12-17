@@ -57,8 +57,8 @@ const db = vi.hoisted(() => ({
   audits: [] as Record<string, unknown>[],
   /** Storage removals from this bucket fail. */
   failRemoveIn: null as string | null,
-  /** Runs when a Storage removal is asked for (to simulate a change made while it is in flight). */
-  onRemove: null as null | (() => void),
+  /** Runs when a Storage removal is asked for (to simulate a change made while it is in flight); awaited. */
+  onRemove: null as null | (() => void | Promise<void>),
   /** Updates and deletes on image_moderation fail. */
   failModerationWrites: false,
 }));
@@ -130,7 +130,8 @@ const fakeAdmin = {
       }
       db.ops.push("write");
       db.upserts.push(row);
-      db.moderation.push(row as (typeof db.moderation)[number]);
+      // A copy, as a real insert stores: a later write to the row does not change the caller's object.
+      db.moderation.push({ ...row } as (typeof db.moderation)[number]);
       return { error: null };
     },
     update: (row: Row) =>
@@ -155,7 +156,7 @@ const fakeAdmin = {
     from: (bucket: string) => ({
       remove: async (paths: string[]) => {
         db.ops.push("remove");
-        db.onRemove?.();
+        await db.onRemove?.();
         if (db.failRemoveIn === bucket) return { data: null, error: { message: "storage busy" } };
         db.removed.push(...paths.map((p) => `${bucket}/${p}`));
         return { error: null };
@@ -747,6 +748,211 @@ describe("a reviewer and an upload being processed (G3b staging)", () => {
     ).rejects.toThrow(FEATURE_ERROR_MESSAGES.imageReviewGone);
     expect(db.moderation).toEqual([theirs]);
     expect(db.audits).toEqual([]);
+  });
+
+  /** Storage as it is: the held file is listed until it is deleted. Each ask is recorded in db.ops as "look". */
+  const liveListing = (lookupFailsAfterRemove = false) => ({
+    userId: ADMIN_USER,
+    supabase: {
+      rpc: vi.fn(async () => {
+        db.ops.push("look");
+        if (lookupFailsAfterRemove && db.ops.includes("remove")) {
+          return { data: null, error: { message: "gateway timeout" } };
+        }
+        const rows = db.removed.includes(`image-staging/${held}`)
+          ? []
+          : [{ bucket_id: "image-staging", name: held, owner: UPLOADER }];
+        return {
+          data: rows.map((r) => ({ ...r, total: rows.length, status: "pending" })),
+          error: null,
+        };
+      }),
+    },
+  });
+  /** A delete that goes through but whose answer is an error (a lost or late response). */
+  const deleteThatErrors = () => {
+    db.failRemoveIn = "image-staging";
+    db.onRemove = () => {
+      db.removed.push(`image-staging/${held}`);
+    };
+  };
+  const staleClaim = () => ({
+    bucket: "image-staging",
+    path: held,
+    owner_id: UPLOADER,
+    status: "pending",
+    reason: "Publishing upload",
+    updated_at: minutesAgo(16),
+  });
+  const afterRemove = () => db.ops.slice(db.ops.indexOf("remove"));
+
+  it("a staging delete that reports an error but did delete the file: the removal stands, the uploader is suspended and it is audited", async () => {
+    for (const start of [[decided()], [], [staleClaim()]]) {
+      db.moderation = start.map((r) => ({ ...r }));
+      db.ops.length = 0;
+      db.removed.length = 0;
+      db.profileUpdates.length = 0;
+      db.audits.length = 0;
+      deleteThatErrors();
+      await expect(removeHeld(liveListing())).resolves.toMatchObject({
+        ok: true,
+        status: "removed",
+        suspendedOwner: true,
+      });
+      // Looked up again, found gone: nothing is taken back.
+      expect(afterRemove()).toEqual(["remove", "look"]);
+      expect(db.moderation).toEqual([
+        expect.objectContaining({ path: held, status: "removed", reviewed_by: ADMIN_USER }),
+      ]);
+      expect(db.removed).toEqual([`image-staging/${held}`]);
+      expect(db.profileUpdates).toEqual([
+        expect.objectContaining({
+          id: UPLOADER,
+          row: expect.objectContaining({ suspended_at: expect.any(String) }),
+        }),
+      ]);
+      expect(db.audits).toEqual([
+        expect.objectContaining({
+          action: "image_remove",
+          after: { status: "removed", removedRefs: 0, suspendedOwner: true },
+        }),
+      ]);
+    }
+  });
+
+  it("a staging delete that reports an error is looked up again: a file still there means the decision is taken back", async () => {
+    for (const start of [[decided()], []]) {
+      db.moderation = start.map((r) => ({ ...r }));
+      db.ops.length = 0;
+      db.failRemoveIn = "image-staging";
+      const err = await removeHeld(liveListing());
+      expect((err as Error).message).toBe(FEATURE_ERROR_MESSAGES.imageReviewNotDeleted);
+      // The lookup comes after the delete, and only then is the decision taken back.
+      expect(afterRemove()).toEqual(["remove", "look", start.length ? "write" : "delete"]);
+      expect(db.moderation).toEqual(start);
+      expect(db.removed).toEqual([]);
+      expect(db.profileUpdates).toEqual([]);
+      expect(db.audits).toEqual([]);
+    }
+  });
+
+  it("a staging delete that reports an error, whose file then cannot be looked up, keeps the decision and says how to delete it from Removed", async () => {
+    for (const start of [[decided()], []]) {
+      db.moderation = start.map((r) => ({ ...r }));
+      db.ops.length = 0;
+      db.removed.length = 0;
+      deleteThatErrors();
+      const err = await removeHeld(liveListing(true));
+      expect((err as Error).message).toBe(FEATURE_ERROR_MESSAGES.imageReviewRemovedNotDeleted);
+      expect(userErrorMessage(err, "That action failed.")).toBe(
+        FEATURE_ERROR_MESSAGES.imageReviewRemovedNotDeleted,
+      );
+      // Cannot tell whether the file is gone, so the decision is not taken back (it may be over a deleted file).
+      expect(afterRemove()).toEqual(["remove", "look"]);
+      expect(db.moderation).toEqual([
+        expect.objectContaining({ path: held, status: "removed", reviewed_by: ADMIN_USER }),
+      ]);
+      expect(db.profileUpdates).toEqual([]);
+      expect(db.audits).toEqual([]);
+    }
+  });
+
+  const T1 = "2026-12-17T10:00:00.000Z";
+  const T2 = "2026-12-17T10:00:01.000Z";
+  /**
+   * Two calls on one held upload. This call (Remove, no reason, by ADMIN_USER at T1) starts first; the second starts
+   * while this call's delete is in flight and records its own decision over this call's row. This call's delete then
+   * fails with the file still there, so it takes its decision back; a second Remove's delete waits until this call
+   * has finished, then goes through. The clock is pinned, so each call's review time is known.
+   */
+  const twoCalls = async (second: {
+    action: string;
+    reason?: string;
+    userId?: string;
+    at: string;
+  }) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date(T1));
+      let secondCall: Promise<unknown> = Promise.resolve();
+      let secondAtDelete!: () => void;
+      const secondDeleting = new Promise<void>((r) => (secondAtDelete = r));
+      let letSecondDelete!: () => void;
+      const secondMayDelete = new Promise<void>((r) => (letSecondDelete = r));
+      let removes = 0;
+      db.onRemove = async () => {
+        removes += 1;
+        if (removes === 1) {
+          vi.setSystemTime(new Date(second.at));
+          secondCall = (superadminReviewImage as unknown as Run)({
+            data: {
+              bucket: "image-staging",
+              path: held,
+              action: second.action,
+              reason: second.reason,
+              suspendOwner: second.action === "remove",
+            },
+            context: { ...ctx(), userId: second.userId ?? ADMIN_USER },
+          }).catch((e: unknown) => e);
+          await Promise.race([secondDeleting, secondCall]);
+          db.failRemoveIn = "image-staging";
+        } else {
+          secondAtDelete();
+          await secondMayDelete;
+          db.failRemoveIn = null;
+        }
+      };
+      const first = await removeHeld();
+      letSecondDelete();
+      return { first, second: await secondCall };
+    } finally {
+      vi.useRealTimers();
+    }
+  };
+  /** Both starts: this call updates a decided row (its take-back writes it back) or inserts one (it deletes it). */
+  const takeBackLeavesTheSecondRow = async (
+    second: Parameters<typeof twoCalls>[0],
+    secondRow: Record<string, unknown>,
+  ) => {
+    for (const start of [[decided()], []]) {
+      db.moderation = start.map((r) => ({ ...r }));
+      db.removed.length = 0;
+      db.audits.length = 0;
+      const { first, second: res } = await twoCalls(second);
+      expect((first as Error).message).toBe(FEATURE_ERROR_MESSAGES.imageReviewChanged);
+      expect(res).toMatchObject({ ok: true, status: secondRow.status });
+      expect(db.moderation).toEqual([expect.objectContaining({ path: held, ...secondRow })]);
+      expect(db.removed).toEqual(second.action === "remove" ? [`image-staging/${held}`] : []);
+      expect(db.audits).toHaveLength(1);
+    }
+  };
+
+  it("the same reviewer pressing Remove in two tabs: the first call's take-back leaves the second call's row, which differs only in review time", async () => {
+    await takeBackLeavesTheSecondRow(
+      { action: "remove", at: T2 },
+      { status: "removed", reason: null, reviewed_by: ADMIN_USER, reviewed_at: T2 },
+    );
+  });
+
+  it("a take-back leaves another reviewer's row that differs from this call's only in reviewer", async () => {
+    await takeBackLeavesTheSecondRow(
+      { action: "remove", userId: OTHER_REVIEWER, at: T1 },
+      { status: "removed", reason: null, reviewed_by: OTHER_REVIEWER, reviewed_at: T1 },
+    );
+  });
+
+  it("a take-back leaves a row that differs from this call's only in reason", async () => {
+    await takeBackLeavesTheSecondRow(
+      { action: "remove", reason: "spam", at: T1 },
+      { status: "removed", reason: "spam", reviewed_by: ADMIN_USER, reviewed_at: T1 },
+    );
+  });
+
+  it("a take-back leaves a row that differs from this call's only in status", async () => {
+    await takeBackLeavesTheSecondRow(
+      { action: "keep", at: T1 },
+      { status: "kept", reason: null, reviewed_by: ADMIN_USER, reviewed_at: T1 },
+    );
   });
 });
 

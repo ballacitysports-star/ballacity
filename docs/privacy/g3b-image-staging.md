@@ -95,14 +95,27 @@ bucket is unused. The exposure window closes only when all three later steps are
    says so instead of recording a decision; a decision inserted for a file that has no row is checked again after the
    insert, and taken back if the file has gone meanwhile (the take-back deletes only the row exactly as this call
    wrote it, so another reviewer's row is left alone). So exactly one side decides each file. If deleting a staged
-   file fails after the decision was recorded, the decision is taken back: a row the call inserted is deleted, and a
-   row it updated is written back to what was read (status, reason, reviewer, review and quarantine times), again only
-   while the row is still exactly what the call wrote. The upload is then listed as before and the tool says nothing
-   was changed, so Remove can simply be pressed again. (The database's touch trigger refreshes the row's last update,
-   so if the row read was a claim left behind, the written-back claim reads as live again and the retry waits out
-   `STALE_CLAIM_MS`.) If another reviewer rewrote the row meanwhile, their row stands and the tool says the upload
-   changed. If the take-back fails too, the upload stays marked as removed with its file still there, and the tool
-   says so: it is listed under Removed, where the tool offers only Reopen, so Reopen and then Remove deletes it.
+   file reports an error after the decision was recorded, that does not prove the file is still there (the delete
+   may have gone through and its answer been lost), so the file is looked up again:
+   - Gone: the delete is done. The removal goes on as if it had succeeded: the decision stands, the uploader is
+     suspended if that was asked for, the removal is audited and the tool reports it done.
+   - Still there: the decision is taken back. A row the call inserted is deleted, and a row it updated is written back
+     to what was read (status, reason, reviewer, review and quarantine times), again only while the row is still
+     exactly what the call wrote (status, reason, reviewer and review time all match; the same reviewer pressing
+     Remove twice, in two tabs, writes rows that differ only in review time, so one call's take-back never undoes the
+     other's decision). The upload is then listed as before and the tool says nothing was changed, so Remove can
+     simply be pressed again. (The database's touch trigger refreshes the row's last update, so if the row read was a
+     claim left behind, the written-back claim reads as live again and the retry waits out `STALE_CLAIM_MS`.) If
+     another reviewer rewrote the row meanwhile, their row stands and the tool says the upload changed. If the
+     take-back fails too, the upload stays marked as removed with its file still there, and the tool says so: it is
+     listed under Removed, where the tool offers only Reopen, so Reopen and then Remove deletes it.
+   - The lookup fails: the decision is kept, never taken back over a file that may already be gone, and the tool
+     says the upload is marked as removed but its file could not be deleted (Reopen, then Remove). If the file was in
+     fact deleted, that Reopen says the upload was already processed, and the row stays `removed` with no file; the
+     uploader is not suspended and the removal is not audited, so the reviewer suspends them from the Users tab.
+   Residual: a delete that reports an error and only goes through after the lookup found the file is taken back over
+   a file that then disappears, leaving the row as it was read (a `pending` or decided row with no file, counted in
+   the Images totals but never listed), as with an upload that commits late (below).
    Staging references are cleared only once the file is deleted (a staged file is never referenced). In the destination
    buckets the decision is recorded after the file is deleted, as on `main`, so a failed delete leaves the moderation
    row as it was and the reviewer can retry.
