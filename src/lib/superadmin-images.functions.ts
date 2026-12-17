@@ -2,8 +2,64 @@ import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import { assertSuperadmin, getAdmin, writeAudit, throwIfFailed } from "@/lib/superadmin.server";
-import { IMAGE_BUCKET_KEYS } from "@/lib/image-moderation";
+import { REVIEW_BUCKET_KEYS } from "@/lib/image-moderation";
 import { errorInsteadOf } from "@/lib/error-report";
+import { IMAGE_STAGING_BUCKET, isLiveClaim } from "@/lib/image-staging";
+import { FEATURE_ERROR_MESSAGES } from "@/lib/user-error";
+
+// Vetted sentences, so the Images tool shows them as they are (userErrorMessage passes only vetted text through).
+const STAGING_BUSY = FEATURE_ERROR_MESSAGES.imageReviewBusy;
+const STAGING_CHANGED = FEATURE_ERROR_MESSAGES.imageReviewChanged;
+const STAGING_GONE = FEATURE_ERROR_MESSAGES.imageReviewGone;
+
+/**
+ * A reviewer's decision on a held original in staging (G3b). The row may belong to a promotion in progress, so it is a
+ * compare-and-swap: a live claim is never written over (the promotion owns it), and the row must still be what was
+ * read. A claim untouched for STALE_CLAIM_MS was abandoned and may be decided. The staged file must still exist once
+ * the row is read: a promotion that finished deletes the file and then its row, so a missing row with a missing file
+ * means the picture was published (or refused) and there is nothing here left to decide. Together with promotion's own
+ * conditional writes, exactly one side decides what happens to the file.
+ */
+async function writeStagingDecision(
+  admin: Awaited<ReturnType<typeof getAdmin>>,
+  stillStaged: () => Promise<boolean>,
+  row: {
+    bucket: string;
+    path: string;
+    owner_id: string | null;
+    status: string;
+    reason: string | null;
+    reviewed_by: string | null;
+    reviewed_at: string | null;
+    quarantined_at: string | null;
+  },
+) {
+  const { data: cur, error } = await admin
+    .from("image_moderation")
+    .select("status, reason, updated_at")
+    .eq("bucket", row.bucket)
+    .eq("path", row.path)
+    .maybeSingle();
+  if (error) throw new Error("Could not read the image's review state");
+  if (isLiveClaim(cur, Date.now())) throw new Error(STAGING_BUSY);
+  if (!(await stillStaged())) throw new Error(STAGING_GONE);
+  if (!cur) {
+    const { error: insErr } = await admin.from("image_moderation").insert(row);
+    if (insErr) throw new Error(insErr.code === "23505" ? STAGING_CHANGED : insErr.message);
+    return;
+  }
+  let q = admin
+    .from("image_moderation")
+    .update(row)
+    .eq("bucket", row.bucket)
+    .eq("path", row.path)
+    .eq("status", cur.status)
+    .eq("updated_at", cur.updated_at);
+  q = cur.reason == null ? q.is("reason", null) : q.eq("reason", cur.reason);
+  const { data: hit, error: upErr } = await q.select("path");
+  if (upErr) throw new Error(upErr.message);
+  if (!hit || hit.length !== 1) throw new Error(STAGING_CHANGED);
+}
 
 export const superadminListImages = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
@@ -28,11 +84,12 @@ export const superadminListImages = createServerFn({ method: "POST" })
   .handler(async ({ context, data }) => {
     await assertSuperadmin(context);
     const admin = await getAdmin();
-    const { imageObjectUrl } = await import("@/lib/image-moderation.server");
+    const { imageObjectUrl, uploaderIds } = await import("@/lib/image-moderation.server");
 
-    const allowed = new Set<string>(IMAGE_BUCKET_KEYS);
+    // G3b: staging (held and flagged originals, never published) is listed alongside the destinations.
+    const allowed = new Set<string>(REVIEW_BUCKET_KEYS);
     const requested = (data.buckets ?? []).filter((b) => allowed.has(b));
-    const buckets = requested.length ? requested : IMAGE_BUCKET_KEYS;
+    const buckets = requested.length ? requested : REVIEW_BUCKET_KEYS;
 
     const { data: rows, error } = await context.supabase.rpc("admin_list_storage_objects", {
       _buckets: buckets,
@@ -46,7 +103,13 @@ export const superadminListImages = createServerFn({ method: "POST" })
     const list = (rows ?? []) as any[];
     const total = list.length > 0 ? Number(list[0].total ?? list.length) : 0;
 
-    const ownerIds = Array.from(new Set(list.map((r) => r.owner).filter(Boolean))) as string[];
+    // G3b: a picture the server published has no Storage owner; its moderation row names the uploader.
+    const uploaders = await uploaderIds(
+      admin,
+      list.map((r) => ({ bucket: r.bucket_id, path: r.name, storageOwner: r.owner ?? null })),
+    );
+    const uploaderOf = (r: any) => uploaders.get(`${r.bucket_id}/${r.name}`) ?? null;
+    const ownerIds = Array.from(new Set(list.map(uploaderOf).filter(Boolean))) as string[];
     const { data: owners, error: ownersError } = ownerIds.length
       ? await admin
           .from("profiles")
@@ -67,8 +130,8 @@ export const superadminListImages = createServerFn({ method: "POST" })
         status: (r.status as string) ?? "pending",
         reason: (r.reason as string) ?? null,
         reviewedAt: (r.reviewed_at as string) ?? null,
-        ownerId: (r.owner as string) ?? null,
-        owner: r.owner ? (ownerMap.get(r.owner) ?? null) : null,
+        ownerId: uploaderOf(r),
+        owner: uploaderOf(r) ? (ownerMap.get(uploaderOf(r)) ?? null) : null,
       })),
     );
 
@@ -98,35 +161,84 @@ export const superadminReviewImage = createServerFn({ method: "POST" })
   .handler(async ({ context, data }) => {
     await assertSuperadmin(context);
     const admin = await getAdmin();
-    const { clearImageReferences } = await import("@/lib/image-moderation.server");
+    const { clearImageReferences, uploaderIds } = await import("@/lib/image-moderation.server");
 
-    if (!IMAGE_BUCKET_KEYS.includes(data.bucket as any)) {
+    if (!(REVIEW_BUCKET_KEYS as string[]).includes(data.bucket)) {
       throw new Error("Unsupported bucket");
     }
     const { bucket, path, action } = data;
     const reason = data.reason?.trim() || null;
 
-    let ownerId: string | null = null;
     let removedRefs = 0;
     let suspendedOwner = false;
+    let suspendFailed = false;
+    let uploaderNotFound = false;
+
+    // The RPC matches ILIKE '%search%' (newest first), so escape the wildcards and look past near-misses for the exact
+    // name. Every row the RPC returns names its bucket and object; a row without them cannot be told from the match.
+    const lookUp = async () => {
+      const { data: objRows, error } = await context.supabase.rpc("admin_list_storage_objects", {
+        _buckets: [bucket],
+        _search: path.replace(/[\\%_]/g, (c) => `\\${c}`),
+        _status: "all",
+        _limit: 200,
+        _offset: 0,
+      });
+      const obj = ((objRows as any[]) ?? []).find(
+        (r) => (r.bucket_id ?? bucket) === bucket && (r.name ?? path) === path,
+      );
+      return { obj, error };
+    };
+    const findObject = async () => {
+      const { obj, error } = await lookUp();
+      if (error) throw new Error("Could not look up the image");
+      return obj;
+    };
+    const first = await lookUp();
+    if (first.error) {
+      // Asked to suspend the uploader but can't tell who it is: stop before anything is cleared or removed.
+      if (action === "remove" && data.suspendOwner) {
+        throw errorInsteadOf(first.error, "Couldn't look up the uploader. Nothing was removed.");
+      }
+      // G3b: a held upload is decided only once it is known to be still in staging.
+      if (bucket === IMAGE_STAGING_BUCKET) throw new Error("Could not look up the image");
+    }
+    // The uploader, kept on the moderation row whatever the action. A picture the server published (G3b) has no Storage
+    // owner, so the row's owner_id is the fallback; writing null over it would lose the only record of who sent it.
+    const ownerId =
+      (await uploaderIds(admin, [{ bucket, path, storageOwner: first.obj?.owner ?? null }])).get(
+        `${bucket}/${path}`,
+      ) ?? null;
+
+    const status =
+      action === "remove"
+        ? "removed"
+        : action === "keep"
+          ? "kept"
+          : action === "quarantine"
+            ? "quarantined"
+            : "pending";
+    const decision = {
+      bucket,
+      path,
+      owner_id: ownerId,
+      status,
+      reason,
+      reviewed_by: action === "reopen" ? null : context.userId,
+      reviewed_at: action === "reopen" ? null : new Date().toISOString(),
+      quarantined_at: action === "quarantine" ? new Date().toISOString() : null,
+    };
+    // The decision is recorded before the file is touched, so an upload being processed sees it and stops.
+    if (bucket === IMAGE_STAGING_BUCKET) {
+      await writeStagingDecision(admin, async () => !!(await findObject()), decision);
+    } else {
+      const { error: upErr } = await admin
+        .from("image_moderation")
+        .upsert(decision, { onConflict: "bucket,path" });
+      if (upErr) throw new Error(upErr.message);
+    }
 
     if (action === "remove") {
-      const { data: objRows, error: ownerError } = await context.supabase.rpc(
-        "admin_list_storage_objects",
-        {
-          _buckets: [bucket],
-          _search: path,
-          _status: "all",
-          _limit: 1,
-          _offset: 0,
-        },
-      );
-      // Asked to suspend the uploader but can't tell who it is: stop before anything is cleared or removed.
-      if (ownerError && data.suspendOwner) {
-        throw errorInsteadOf(ownerError, "Couldn't look up the uploader. Nothing was removed.");
-      }
-      ownerId = ((objRows as any[]) ?? [])[0]?.owner ?? null;
-
       removedRefs = await clearImageReferences(admin, bucket, path);
 
       const { error: delErr } = await admin.storage.from(bucket).remove([path]);
@@ -143,32 +255,13 @@ export const superadminReviewImage = createServerFn({ method: "POST" })
           })
           .eq("id", ownerId)
           .select("id");
-        suspendedOwner = !suspendError && (suspended?.length ?? 0) > 0;
+        suspendedOwner = !suspendError && suspended?.length === 1;
+        suspendFailed = !suspendedOwner;
+      } else if (data.suspendOwner) {
+        // Say so rather than report a suspension that did not happen (the picture is removed either way).
+        uploaderNotFound = true;
       }
     }
-
-    const status =
-      action === "remove"
-        ? "removed"
-        : action === "keep"
-          ? "kept"
-          : action === "quarantine"
-            ? "quarantined"
-            : "pending";
-    const { error: upErr } = await admin.from("image_moderation").upsert(
-      {
-        bucket,
-        path,
-        owner_id: ownerId,
-        status,
-        reason,
-        reviewed_by: action === "reopen" ? null : context.userId,
-        reviewed_at: action === "reopen" ? null : new Date().toISOString(),
-        quarantined_at: action === "quarantine" ? new Date().toISOString() : null,
-      },
-      { onConflict: "bucket,path" },
-    );
-    if (upErr) throw new Error(upErr.message);
 
     await writeAudit(admin, context.userId, {
       action: `image_${action}`,
@@ -179,7 +272,15 @@ export const superadminReviewImage = createServerFn({ method: "POST" })
       after: { status, removedRefs, suspendedOwner },
     });
 
-    return { ok: true, status, removedRefs, suspendedOwner };
+    // Why a suspension that was asked for did not happen: no uploader is recorded, or suspending them failed.
+    return {
+      ok: true,
+      status,
+      removedRefs,
+      suspendedOwner,
+      ...(uploaderNotFound ? { uploaderNotFound } : {}),
+      ...(suspendFailed ? { suspendFailed } : {}),
+    };
   });
 
 export const superadminImageStats = createServerFn({ method: "GET" })

@@ -83,14 +83,16 @@ export type PromotionResult = {
   height: number | null;
 };
 
-// @@PLACEHOLDER-67@@
-// @@PLACEHOLDER-68@@
-// @@PLACEHOLDER-69@@
-// @@PLACEHOLDER-70@@
-// @@PLACEHOLDER-71@@
-// @@PLACEHOLDER-72@@
+/** Up to this size the clean bytes reach the scanner inline (a data URL); above it, through a short signed URL. */
+const INLINE_SCAN_LIMIT = 4 * 1024 * 1024;
+
+/** The cleaned copy is not the same picture (type, size, readability or stillness changed): nothing is published. */
+export const PROCESSING_REFUSAL =
+  "This image could not be processed. Please try a different photo.";
+
 /**
- * @@PLACEHOLDER-74@@
+ * Claims. Before it reads a staged file, promoteStagedImage inserts an `image_moderation` row for it (pending,
+ * PROMOTION_CLAIM_REASON)
  * (never upserted) on the table's (bucket, path) key, so exactly one call wins it; every other call made while the
  * claim or a decision row exists is refused without reading the file (once a published file's row is deleted, a later
  * call finds no staged copy to read). Just before publishing, the winner moves its claim to

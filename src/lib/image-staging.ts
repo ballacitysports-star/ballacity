@@ -16,13 +16,13 @@ export function stagingPathFor(userId: string, id: string, ext: string): string 
   return `${userId}/${id}.${ext}`;
 }
 
-// @@PLACEHOLDER@@
-// @@PLACEHOLDER@@
-// @@PLACEHOLDER@@
-// @@PLACEHOLDER@@
-// @@PLACEHOLDER@@
-// @@PLACEHOLDER@@
-// @@PLACEHOLDER@@
+/**
+ * The app_settings key of the F06 switch (migration 20261211100000). While it reads `{"closed": false}`, members may
+ * still upload straight into the image buckets (older clients do). Closing it is a release step with its own approval,
+ * never a settings toggle: superadminSetSetting refuses this key, and re-opening needs a reviewed migration.
+ */
+export const IMAGE_DIRECT_UPLOADS_KEY = "image_direct_uploads";
+
 /** A path that is exactly `{userId}/{file}` with a plain file name (no traversal, no nesting of other folders). */
 export function isOwnStagingPath(userId: string, path: string): boolean {
   if (!path.startsWith(`${userId}/`)) return false;

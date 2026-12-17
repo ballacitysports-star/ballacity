@@ -453,8 +453,10 @@ describe("the uploader lookup", () => {
     const r = (await (superadminReviewImage as unknown as Run)({
       data: { bucket: "avatars", path: "legacy/x.jpg", action: "remove", suspendOwner: true },
       context: listing([{ bucket_id: "avatars", name: "legacy/x.jpg", owner: null }]),
-    })) as { uploaderNotFound: boolean; suspendFailed: boolean };
-    expect(r).toMatchObject({ uploaderNotFound: true, suspendFailed: false });
+    })) as { uploaderNotFound?: boolean; suspendFailed?: boolean };
+    // main's contract: the flags are present only when they are true.
+    expect(r).toMatchObject({ uploaderNotFound: true, suspendedOwner: false });
+    expect(r.suspendFailed).toBeFalsy();
     expect(db.profileUpdates).toEqual([]);
   });
 
@@ -463,21 +465,32 @@ describe("the uploader lookup", () => {
     const r = (await (superadminReviewImage as unknown as Run)({
       data: { bucket: "avatars", path: PROMOTED, action: "remove", suspendOwner: true },
       context: listing([{ bucket_id: "avatars", name: PROMOTED, owner: null }]),
-    })) as { uploaderNotFound: boolean; suspendFailed: boolean };
-    expect(r).toMatchObject({ uploaderNotFound: false, suspendFailed: true });
+    })) as { uploaderNotFound?: boolean; suspendFailed?: boolean };
+    expect(r).toMatchObject({ suspendFailed: true, suspendedOwner: false });
+    expect(r.uploaderNotFound).toBeFalsy();
   });
 
   it("a failed lookup stops the action", async () => {
+    const broken = {
+      userId: ADMIN_USER,
+      supabase: { rpc: vi.fn(async () => ({ data: null, error: { message: "timeout" } })) },
+    };
+    // A held upload in staging is decided only once it is known to be there.
     await expect(
       (superadminReviewImage as unknown as Run)({
-        data: { bucket: "avatars", path: PROMOTED, action: "remove" },
-        context: {
-          userId: ADMIN_USER,
-          supabase: { rpc: vi.fn(async () => ({ data: null, error: { message: "timeout" } })) },
-        },
+        data: { bucket: "image-staging", path: `${UPLOADER}/held.jpg`, action: "remove" },
+        context: broken,
       }),
     ).rejects.toThrow("Could not look up the image");
+    // A removal that also suspends the uploader stops before anything is removed (main's wording).
+    await expect(
+      (superadminReviewImage as unknown as Run)({
+        data: { bucket: "avatars", path: PROMOTED, action: "remove", suspendOwner: true },
+        context: broken,
+      }),
+    ).rejects.toThrow("Couldn't look up the uploader. Nothing was removed.");
     expect(db.removed).toEqual([]);
+    expect(db.upserts).toEqual([]);
   });
 });
 
@@ -500,7 +513,11 @@ describe("staging is covered by account deletion and the retention notice", () =
     expect(MEDIA_BUCKETS).toContain("image-staging");
   });
 
-  // @@PLACEHOLDER retention-notice test@@
+  it("the retention notice names staging among the media removed at account deletion", () => {
+    const media = RETENTION_RULES.find((r) => r.category === "media");
+    expect(media?.sources).toContain("image-staging");
+    expect(media?.survivesDeletion).toBe(false);
+  });
 });
 
 describe("what the reviewer sees and what the audit says", () => {
