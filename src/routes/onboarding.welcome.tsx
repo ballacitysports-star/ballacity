@@ -10,8 +10,7 @@ import { useMyBirthdayLock } from "@/lib/birthday-lock";
 import { useIsGuardianAccount } from "@/components/child/GuardianProfileCard";
 import { useAccountType, type AccountType } from "@/lib/account-type";
 import {
-  getFeedPrefsSnapshot,
-  setFeedPrefs,
+  setFeedPrefsWhileClientHolds,
   setProfileOverrides,
   useMyProfileState,
   useDistanceUnit,
@@ -132,13 +131,19 @@ function OnboardingWelcomePage() {
 
   // Parents never see the athlete setup — send them to add their child.
   const sendGuardianAway = guardian.isGuardian && (!type || type === "player");
+  // Only the athlete setup waits on the guardian check: a team, trainer or gym setup never needs its answer, and an
+  // account type that did not load shows the page below either way.
+  const playerSetup = type === "player";
+  // A guardian check that failed (or ran past its deadline) is not a "no": it must not open the athlete setup for a
+  // parent either.
+  const guardianUnknown = guardian.isError && playerSetup;
   useEffect(() => {
     if (sendGuardianAway) {
       nav({ to: "/players/add", search: { from: "onboarding" } as never, replace: true });
     }
   }, [sendGuardianAway, nav]);
 
-  if (authLoading || typeLoading || guardian.loading || sendGuardianAway) {
+  if (authLoading || typeLoading || (playerSetup && guardian.loading) || sendGuardianAway) {
     return (
       <div className="grid min-h-dvh place-items-center bg-background">
         <LoadingState label="Loading your account…" />
@@ -146,15 +151,22 @@ function OnboardingWelcomePage() {
     );
   }
   // The lookup finished without an answer (offline, or the request failed): say
-  // so and offer a way on, instead of leaving a blank page.
-  if (!type) {
+  // so and offer a way on, instead of leaving a blank page. The same when the
+  // guardian check failed for a player setup.
+  if (!type || guardianUnknown) {
     return (
       <OnboardingShell
         title="We couldn't load your account"
         description="Check your connection and try again. Nothing you entered has been lost."
       >
         <div className="space-y-2">
-          <PrimaryCTA type="button" onClick={refetchType}>
+          <PrimaryCTA
+            type="button"
+            onClick={() => {
+              if (!type) refetchType();
+              if (guardian.isError) guardian.refetch();
+            }}
+          >
             Try again
           </PrimaryCTA>
           <button
@@ -456,15 +468,27 @@ function OnboardingWizard({ type }: { type: AccountType }) {
         /* ignore */
       }
 
-      const current = getFeedPrefsSnapshot();
-      setFeedPrefs({
+      // This screen does not run the feed's sync. These sports and this radius go into the feed's copy only while the
+      // browser client still holds the account this save was made for: a save that resumes after a sign-out or an
+      // account switch leaves the copy and its owner as they are, and the rest of the save goes on as before. When the
+      // client holds it, the copy is first claimed for this account: a copy never synced becomes this account's, and
+      // one last synced for another account becomes one whose owner cannot be read. So a no-row first read sent after
+      // this adopts these sports and this radius only when it is this account's and the copy was never synced or
+      // already this account's. A first read of this account's that is out when this lands, and was sent on another
+      // account's copy or on one whose owner cannot be read, keeps none of them: the account gets its row exactly, or
+      // the defaults when it has none (src/hooks/use-feed-prefs-sync.ts).
+      await setFeedPrefsWhileClientHolds(user.id, (current) => ({
         ...current,
+        // A stored sports value that is not a list counts as none, so it is never spread into letters.
         preferredSports: Array.from(
-          new Set([...sports.map((s) => s.name), ...current.preferredSports]),
+          new Set([
+            ...sports.map((s) => s.name),
+            ...(Array.isArray(current.preferredSports) ? current.preferredSports : []),
+          ]),
         ),
         // `maxDistanceMi` is always stored in miles; `radius` is kilometers.
         maxDistanceMi: radiusMi,
-      });
+      }));
 
       await queryClient.invalidateQueries({
         predicate: (q) => {

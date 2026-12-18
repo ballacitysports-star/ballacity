@@ -13,6 +13,8 @@
  *   * A failed settings lookup holds the row; it never sends a minor a push on a
  *     guess.
  *   * Failures retry with a growing delay, up to MAX_ATTEMPTS, then stop.
+ *   * Every status write is checked. One that fails (a sent row's after one
+ *     retry) is counted as unsettled, and the route answers 500 so it is filed.
  *   * The result reports how many rows are overdue, so a monitor can alert when
  *     the scheduler has stopped.
  */
@@ -63,6 +65,11 @@ export type FlushSummary = {
   skipped: number;
   /** Rows still queued more than an hour past their delivery time. */
   overdue: number;
+  /**
+   * Rows whose status write failed (a sent row's after one retry), also counted under what was done with them. They
+   * stay queued and a later run takes them again, so a sent one can be sent twice.
+   */
+  unsettled: number;
 };
 
 export function backoffMs(attempts: number): number {
@@ -82,6 +89,7 @@ export async function flushQueue(deps: FlushDeps): Promise<FlushSummary> {
     failed: 0,
     skipped: 0,
     overdue: 0,
+    unsettled: 0,
   };
 
   const { data: rows, error } = await admin
@@ -127,8 +135,21 @@ export async function flushQueue(deps: FlushDeps): Promise<FlushSummary> {
     }
     const attempts = before + 1;
 
-    const settle = (patch: Record<string, unknown>) =>
-      admin.from("scheduled_notifications").update(patch).eq("id", row.id);
+    // Whether the row's status write went through. A failed one is never taken as done.
+    const write = async (patch: Record<string, unknown>): Promise<boolean> => {
+      try {
+        const { error } = await admin
+          .from("scheduled_notifications")
+          .update(patch)
+          .eq("id", row.id);
+        return !error;
+      } catch {
+        return false;
+      }
+    };
+    const settle = async (patch: Record<string, unknown>) => {
+      if (!(await write(patch))) summary.unsettled += 1;
+    };
 
     // The guardian's settings as they are now, not as they were when queued.
     let gate: Gate | null = null;
@@ -184,11 +205,13 @@ export async function flushQueue(deps: FlushDeps): Promise<FlushSummary> {
       result = { ok: false, error: String(e).slice(0, 300) };
     }
     if (result.ok) {
-      await settle({
+      // The push has gone: the write is tried twice, and the row is never sent again in this run.
+      const sent = {
         status: "sent",
         sent_at: nowIso,
         last_error: result.recipients === 0 ? "no_subscribers" : null,
-      });
+      };
+      if (!(await write(sent)) && !(await write(sent))) summary.unsettled += 1;
       await log(
         row,
         result.recipients === 0 ? "skipped" : "sent",

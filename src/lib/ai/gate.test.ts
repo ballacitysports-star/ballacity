@@ -22,6 +22,7 @@ import {
   type AiConfig,
 } from "./config";
 import { AGE_COHORTS } from "@/lib/child-policy";
+import { failureBehind } from "@/lib/error-report";
 import { DEFAULT_MONETIZATION_CONFIG } from "@/lib/monetization/config";
 
 const FAKE_KEY = "lov_supersecretkey_1234567890";
@@ -122,6 +123,7 @@ vi.mock("@/integrations/supabase/client.server", () => ({ supabaseAdmin: {} }));
 vi.mock("@/lib/audit-log.server", () => ({ logAdminAction: vi.fn(async () => {}) }));
 
 const { assertAiAllowed, resolveAiTier } = await import("./gate.server");
+const { loadClipLimits } = await import("./upload-limits.server");
 const { moderateAiText, checkReelFrameSafety, isCsamCategory } =
   await import("./moderation.server");
 
@@ -451,5 +453,117 @@ describe("AI tier follows the monetization switch", () => {
         "u1",
       ),
     ).toBe("premium");
+  });
+});
+
+describe("a failed subscriptions read is never a tier", () => {
+  const TRY_AGAIN = "Couldn't load this account's AI settings. Please try again.";
+  const TIMEOUT = { message: "canceling statement due to statement timeout", code: "57014" };
+
+  /** Answers the subscriptions read with `answer`, as supabase-js resolves it. */
+  function adminAnswering(answer: unknown) {
+    return { from: () => ({ select: () => ({ eq: async () => answer }) }) };
+  }
+  /** A subscriptions read that throws instead of answering. */
+  function adminThrowing(error: unknown) {
+    return {
+      from: () => ({
+        select: () => ({
+          eq: async () => {
+            throw error;
+          },
+        }),
+      }),
+    };
+  }
+
+  it("a read that throws fails, to be tried again: not free", async () => {
+    const down = new Error("fetch failed");
+    const err = await resolveAiTier(adminThrowing(down), "u1").catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toBe(TRY_AGAIN);
+    // The server-function reporter files the real failure behind the words.
+    expect(failureBehind(err)).toBe(down);
+  });
+
+  it("a read that answers an error fails, to be tried again: not free", async () => {
+    const err = await resolveAiTier(adminAnswering({ data: null, error: TIMEOUT }), "u1").catch(
+      (e: unknown) => e,
+    );
+    expect((err as Error).message).toBe(TRY_AGAIN);
+    expect(failureBehind(err)).toBe(TIMEOUT);
+    // An error wins over any rows that came with it.
+    await expect(resolveAiTier(adminAnswering({ data: [], error: TIMEOUT }), "u1")).rejects.toThrow(
+      TRY_AGAIN,
+    );
+  });
+
+  it("a read that answers no list fails, to be tried again: not free", async () => {
+    await expect(resolveAiTier(adminAnswering({ data: null, error: null }), "u1")).rejects.toThrow(
+      TRY_AGAIN,
+    );
+  });
+
+  it("an answer with no rows is the free tier", async () => {
+    expect(await resolveAiTier(adminAnswering({ data: [], error: null }), "u1")).toBe("free");
+  });
+
+  it("paid rows give their paid tier", async () => {
+    const tierOf = (price_id: string) =>
+      resolveAiTier(
+        adminAnswering({ data: [{ status: "active", price_id, tier: null }], error: null }),
+        "u1",
+      );
+    expect(await tierOf("ai_highlight_reel_monthly")).toBe("premium");
+    expect(await tierOf("host_subscription_monthly")).toBe("premium");
+    expect(await tierOf("team_plan_monthly")).toBe("team");
+    expect(await tierOf("org_plan_monthly")).toBe("gym");
+    expect(await tierOf("facility_plan_monthly")).toBe("gym");
+  });
+
+  it("while BallaCity is free, subscriptions are not read, so a failing read changes nothing", async () => {
+    monetizationConfig = {
+      ...DEFAULT_MONETIZATION_CONFIG,
+      access: { ...DEFAULT_MONETIZATION_CONFIG.access, platformFreeMode: true },
+    };
+    expect(await resolveAiTier(adminThrowing(new Error("fetch failed")), "u1")).toBe("gym");
+    expect(await resolveAiTier(adminAnswering({ data: null, error: TIMEOUT }), "u1")).toBe("gym");
+  });
+
+  it("the gate fails the call to be tried again and reserves no quota", async () => {
+    const admin = makeAdmin({});
+    const from = admin.from;
+    admin.from = (table: string) =>
+      table === "subscriptions"
+        ? { select: () => ({ eq: async () => ({ data: null, error: TIMEOUT }) }) }
+        : from(table);
+    expect(await codeOf(assertAiAllowed({ admin, userId: "u1" }, "reel_pipeline"))).toBe(
+      `OTHER:${TRY_AGAIN}`,
+    );
+    expect(admin.calls).not.toContain("ai_reserve_quota");
+  });
+
+  it("clip limits are not loaded from a failed read; no rows is free, paid rows their tier", async () => {
+    config.limits.free.maxVideoSeconds = 60;
+    config.limits.premium.maxVideoSeconds = 300;
+    await expect(
+      loadClipLimits(adminAnswering({ data: null, error: TIMEOUT }), "u1"),
+    ).rejects.toThrow(TRY_AGAIN);
+    await expect(loadClipLimits(adminThrowing(new Error("fetch failed")), "u1")).rejects.toThrow(
+      TRY_AGAIN,
+    );
+    expect(await loadClipLimits(adminAnswering({ data: [], error: null }), "u1")).toMatchObject({
+      tier: "free",
+      maxVideoSeconds: 60,
+    });
+    expect(
+      await loadClipLimits(
+        adminAnswering({
+          data: [{ status: "active", price_id: "ai_highlight_reel_monthly", tier: null }],
+          error: null,
+        }),
+        "u1",
+      ),
+    ).toMatchObject({ tier: "premium", maxVideoSeconds: 300 });
   });
 });

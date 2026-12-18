@@ -1,18 +1,19 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
 const listSettings = vi.fn();
 const listQueues = vi.fn();
 const setSetting = vi.fn();
 const sendTestPush = vi.fn();
+const broadcast = vi.fn();
 
 vi.mock("@tanstack/react-start", () => ({ useServerFn: (fn: unknown) => fn }));
 vi.mock("@/lib/superadmin.functions", () => ({
   superadminListSettings: (a: unknown) => listSettings(a),
   superadminSetSetting: (a: unknown) => setSetting(a),
-  superadminBroadcast: vi.fn(),
+  superadminBroadcast: (a: unknown) => broadcast(a),
   superadminListQueues: (a: unknown) => listQueues(a),
 }));
 vi.mock("@/lib/push.functions", () => ({ sendTestPushToSelf: (a: unknown) => sendTestPush(a) }));
@@ -47,6 +48,7 @@ beforeEach(() => {
   listQueues.mockReset();
   setSetting.mockReset();
   sendTestPush.mockReset();
+  broadcast.mockReset();
   vi.mocked(toast.success).mockReset();
   vi.mocked(toast.error).mockReset();
   listSettings.mockResolvedValue(settingsAnswer());
@@ -280,5 +282,124 @@ describe("Push delivery test (finding F15)", () => {
     await waitFor(() =>
       expect(toast.success).toHaveBeenCalledWith("Push delivered to 1 device(s)"),
     );
+  });
+});
+
+/**
+ * Send announcement. An announcement that went out partway (the recipients are sent in chunks) says how many got it,
+ * in the server's words, since a resend reaches them again; any other failure says it couldn't send, never the
+ * database's text.
+ */
+describe("OpsTab broadcast", () => {
+  async function sendAnnouncement() {
+    const qc = renderTab();
+    const invalidate = vi.spyOn(qc, "invalidateQueries");
+    fireEvent.change(await screen.findByPlaceholderText("Title"), {
+      target: { value: "Gym closed Monday" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Send announcement" }));
+    const dialog = await screen.findByRole("dialog");
+    const [reason, word] = within(dialog).getAllByRole("textbox");
+    fireEvent.change(reason, { target: { value: "Facility notice" } });
+    fireEvent.change(word, { target: { value: "SEND" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Confirm" }));
+    return { invalidate };
+  }
+
+  it("says how many got it when sending failed partway, and reloads the audit log", async () => {
+    broadcast.mockRejectedValue(new Error("Sent to 1,000 of 2,400 accounts, then sending failed."));
+    const { invalidate } = await sendAnnouncement();
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith(
+        "Sent to 1,000 of 2,400 accounts, then sending failed.",
+      ),
+    );
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["superadmin-audit"] });
+    expect(broadcast).toHaveBeenCalledWith({
+      data: {
+        title: "Gym closed Monday",
+        body: undefined,
+        link: undefined,
+        audience: "all",
+        reason: "Facility notice",
+      },
+    });
+  });
+
+  it("says it couldn't send, never the database's words, on any other failure", async () => {
+    broadcast.mockRejectedValue(new Error("canceling statement due to statement timeout"));
+    const { invalidate } = await sendAnnouncement();
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith("Couldn't send the announcement."),
+    );
+    expect(invalidate).not.toHaveBeenCalledWith({ queryKey: ["superadmin-audit"] });
+  });
+
+  it("asks for SEND again after sending failed partway, keeping the reason and the server's words on screen", async () => {
+    const PARTWAY = "Sent to 1,000 of 2,400 accounts, then sending failed.";
+    broadcast
+      .mockRejectedValueOnce(new Error(PARTWAY))
+      .mockResolvedValueOnce({ ok: true, sent: 2400 });
+    await sendAnnouncement();
+    const dialog = await screen.findByRole("dialog");
+    await waitFor(() => {
+      expect(within(dialog).getByRole("alert").textContent).toBe(PARTWAY);
+      expect(within(dialog).getByRole("button", { name: "Confirm" })).toBeTruthy();
+    });
+    const [reason, word] = within(dialog).getAllByRole("textbox") as HTMLInputElement[];
+    const confirm = within(dialog).getByRole("button", { name: "Confirm" }) as HTMLButtonElement;
+    expect(word!.value).toBe("");
+    expect(reason!.value).toBe("Facility notice");
+    expect(confirm.disabled).toBe(true);
+    expect(within(dialog).getByTestId("confirm-hint").textContent).toBe("Type SEND to continue.");
+    fireEvent.click(confirm);
+    expect(broadcast).toHaveBeenCalledTimes(1);
+
+    fireEvent.change(word!, { target: { value: "SEND" } });
+    expect(confirm.disabled).toBe(false);
+    fireEvent.click(confirm);
+    await waitFor(() =>
+      expect(toast.success).toHaveBeenCalledWith("Announcement sent to 2400 accounts"),
+    );
+    expect(broadcast).toHaveBeenCalledTimes(2);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    // The next announcement's dialog starts clean: no partway words, no SEND and no reason left from the last one.
+    fireEvent.change(screen.getByPlaceholderText("Title"), {
+      target: { value: "Courts reopen Friday" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Send announcement" }));
+    const reopened = await screen.findByRole("dialog");
+    expect(within(reopened).queryByRole("alert")).toBeNull();
+    const [nextReason, nextWord] = within(reopened).getAllByRole("textbox") as HTMLInputElement[];
+    expect(nextWord!.value).toBe("");
+    expect(nextReason!.value).toBe("");
+    expect(
+      (within(reopened).getByRole("button", { name: "Confirm" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+  });
+
+  it("drops the partway words when the dialog is closed, so a reopened dialog shows none", async () => {
+    broadcast.mockRejectedValueOnce(
+      new Error("Sent to 1,000 of 2,400 accounts, then sending failed."),
+    );
+    await sendAnnouncement();
+    const dialog = await screen.findByRole("dialog");
+    await waitFor(() => expect(within(dialog).getByRole("alert")).toBeTruthy());
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: "Send announcement" }));
+    const reopened = await screen.findByRole("dialog");
+    expect(within(reopened).queryByRole("alert")).toBeNull();
+  });
+
+  it("says how many it went to when it went out", async () => {
+    broadcast.mockResolvedValue({ ok: true, sent: 2400 });
+    await sendAnnouncement();
+    await waitFor(() =>
+      expect(toast.success).toHaveBeenCalledWith("Announcement sent to 2400 accounts"),
+    );
+    expect(toast.error).not.toHaveBeenCalled();
   });
 });

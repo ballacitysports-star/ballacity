@@ -4,6 +4,12 @@
  * strip read as nothing waiting. Each read now throws fixed words for the browser and keeps the database error for
  * error-report-middleware (errorInsteadOf). An empty table still answers [] or 0.
  *
+ * Nothing is silently cut either: a GET here answers at most 1000 rows, as PostgREST's max-rows does, so a stat
+ * tallied from one read of every row would come out short. The Overview's profile types are HEAD counts per type, the
+ * Users tab looks up the email of exactly the accounts on its page (not the first page of sign-in records), and a
+ * failed lookup there is flagged, never "no email". Live listings' searches and owner names fail as errors, not as
+ * "No listings match." and "Unknown".
+ *
  * These run the real server functions against a small in-memory database that can fail a chosen read.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -14,10 +20,27 @@ type Failure = { message: string; code?: string; status?: number; name?: string 
 const h = vi.hoisted(() => ({
   tables: {} as Record<string, Row[]>,
   failing: [] as Array<{ when: (r: Read) => boolean; error: Failure }>,
+  /** GET reads that answer their rows with no count and no error. */
+  countless: [] as Array<(r: Read) => boolean>,
   listUsers: null as unknown,
+  /** getUserById's answer: the same for every id, or by id. */
   getUserById: null as unknown,
+  getUserByIdCalls: [] as string[],
   storageRows: [] as Row[],
+  /** reportServerFnError: what a handler that answers anyway reports. */
+  report: vi.fn(async (_failure: unknown, _route: string | null) => undefined),
 }));
+
+/** PostgREST's max-rows: the most rows one GET answers. */
+const MAX_ROWS = 1000;
+
+/** countByValue's `or` for the other values, `col.is.null,col.not.in.(a,b)`; null for any other `or`. */
+function restFilter(expr: string): ((r: Row) => boolean) | null {
+  const m = /^(\w+)\.is\.null,\1\.not\.in\.\(([^)]*)\)$/.exec(expr);
+  if (!m) return null;
+  const values = m[2].split(",");
+  return (r) => r[m[1]] == null || !values.includes(String(r[m[1]]));
+}
 
 vi.mock("@tanstack/react-start", () => ({
   // error-report-middleware is imported for its classifier only.
@@ -41,6 +64,9 @@ vi.mock("@tanstack/react-start", () => ({
   },
 }));
 vi.mock("@/integrations/supabase/auth-middleware", () => ({ requireSupabaseAuth: {} }));
+vi.mock("@/lib/server-fn-report.server", () => ({
+  reportServerFnError: (failure: unknown, route: string | null) => h.report(failure, route),
+}));
 vi.mock("@/lib/reels-pipeline.server", () => ({ MAX_ATTEMPTS: 3, STUCK_AFTER_MS: 600_000 }));
 vi.mock("@/lib/image-moderation.server", async (importOriginal) => ({
   // G3b: the listing names a picture's uploader from its moderation row when Storage records no owner (the real one).
@@ -61,7 +87,9 @@ vi.mock("@/integrations/supabase/client.server", () => {
       if (failed && read.head) return { data: null, count: null, error: null, status: 204 };
       if (failed) return { data: null, count: null, error: failed.error, status: 404 };
       const rows = (h.tables[table] ?? []).filter((r) => filters.every((f) => f(r)));
-      return { data: rows, count: rows.length, error: null };
+      if (read.head) return { data: null, count: rows.length, error: null, status: 200 };
+      const count = h.countless.some((when) => when(read)) ? null : rows.length;
+      return { data: rows.slice(0, MAX_ROWS), count, error: null, status: 200 };
     };
     const op = (name: string, c: string) => {
       read.ops.push(`${name}:${c}`);
@@ -93,7 +121,12 @@ vi.mock("@/integrations/supabase/client.server", () => {
       gte: (c: string) => op("gte", c),
       lt: (c: string) => op("lt", c),
       contains: (c: string) => op("contains", c),
-      or: () => q,
+      or(expr: string) {
+        // Only countByValue's form filters here; any other `or` (a search) is not applied.
+        const rest = restFilter(expr);
+        if (rest) filters.push(rest);
+        return op("or", expr);
+      },
       order: () => q,
       limit: () => q,
       range: () => q,
@@ -113,7 +146,10 @@ vi.mock("@/integrations/supabase/client.server", () => {
       auth: {
         admin: {
           listUsers: async () => h.listUsers,
-          getUserById: async () => h.getUserById,
+          getUserById: async (id: string) => {
+            h.getUserByIdCalls.push(id);
+            return typeof h.getUserById === "function" ? h.getUserById(id) : h.getUserById;
+          },
         },
       },
     },
@@ -136,6 +172,7 @@ import {
 import { superadminAttention } from "./superadmin-attention.functions";
 import { superadminReelsWorkerStatus } from "./superadmin-reels.functions";
 import { superadminImageStats, superadminListImages } from "./superadmin-images.functions";
+import { superadminListListings } from "./superadmin-listings.functions";
 
 const USER = "11111111-1111-4111-8111-111111111111";
 const OTHER = "33333333-3333-4333-8333-333333333333";
@@ -188,9 +225,12 @@ async function expectCountError(run: Promise<unknown>, table: string) {
 beforeEach(() => {
   h.tables = {};
   h.failing = [];
+  h.countless = [];
   h.listUsers = { data: { users: [] }, error: null };
   h.getUserById = { data: { user: null }, error: null };
+  h.getUserByIdCalls = [];
   h.storageRows = [];
+  h.report.mockClear();
 });
 
 describe("countRows", () => {
@@ -293,7 +333,10 @@ describe("superadminListUsers", () => {
   beforeEach(() => {
     h.tables.profiles = [{ id: USER, display_name: "Sam" }];
     h.tables.user_roles = [{ user_id: USER, role: "superadmin" }];
-    h.listUsers = { data: { users: [{ id: USER, email: "sam@example.com" }] }, error: null };
+    h.getUserById = (id: string) =>
+      id === USER
+        ? { data: { user: { id: USER, email: "sam@example.com" } }, error: null }
+        : { data: { user: null }, error: { status: 404, code: "user_not_found" } };
   });
 
   it("rejects when profiles can't be read", async () => {
@@ -306,17 +349,139 @@ describe("superadminListUsers", () => {
     await expectReadError(call(superadminListUsers), "Couldn't load accounts.", failure);
   });
 
-  it("rejects when the sign-in records can't be listed", async () => {
-    const failure = { name: "AuthRetryableFetchError", message: "upstream timeout", status: 503 };
-    h.listUsers = { data: { users: [] }, error: failure };
-    await expectReadError(call(superadminListUsers), "Couldn't load accounts.", failure);
+  it("rejects when the read comes back with no count, instead of showing 0 accounts", async () => {
+    h.countless.push((r) => r.table === "profiles");
+    const err = await rejectionOf(call(superadminListUsers));
+    expect((err as Error).message).toBe("Couldn't load accounts.");
+    expect(failureBehind(err)).toEqual({ table: "profiles", status: 200 });
   });
 
   it("returns each account with its roles and email", async () => {
     await expect(call(superadminListUsers)).resolves.toEqual({
       total: 1,
-      users: [{ id: USER, display_name: "Sam", email: "sam@example.com", roles: ["superadmin"] }],
+      users: [
+        {
+          id: USER,
+          display_name: "Sam",
+          email: "sam@example.com",
+          emailFailed: false,
+          roles: ["superadmin"],
+        },
+      ],
     });
+    // Its own sign-in record, not a page of them.
+    expect(h.getUserByIdCalls).toEqual([USER]);
+    expect(h.report).not.toHaveBeenCalled();
+  });
+
+  it("looks up the email of exactly the accounts on the page, however many sign-in records there are", async () => {
+    // 250 accounts: the page shown is the last 25, all past the first 200 sign-in records.
+    const ids = Array.from(
+      { length: 250 },
+      (_, i) => `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`,
+    );
+    const page = ids.slice(225);
+    h.tables.profiles = page.map((id, i) => ({ id, display_name: `Member ${225 + i}` }));
+    h.tables.user_roles = [];
+    h.listUsers = {
+      data: { users: ids.slice(0, 200).map((id) => ({ id, email: `${id}@first-page.test` })) },
+      error: null,
+    };
+    h.getUserById = (id: string) => ({
+      data: { user: { id, email: `${id}@example.test` } },
+      error: null,
+    });
+    const result = await call(superadminListUsers, { offset: 225, limit: 25 });
+    expect(h.getUserByIdCalls).toEqual(page);
+    expect(result.users.map((u: Row) => u.email)).toEqual(page.map((id) => `${id}@example.test`));
+    expect(result.users.every((u: Row) => u.emailFailed === false)).toBe(true);
+  });
+
+  it.each([
+    ["a 503", { name: "AuthRetryableFetchError", message: "upstream timeout", status: 503 }],
+    ["a 500", { name: "AuthApiError", message: "Database error loading user", status: 500 }],
+    ["a gateway 404", { name: "AuthApiError", message: "no Route matched", status: 404 }],
+  ])("flags a lookup that failed with %s, never answering no email", async (_label, failure) => {
+    h.tables.profiles = [
+      { id: USER, display_name: "Sam" },
+      { id: OTHER, display_name: "Alex" },
+    ];
+    h.getUserById = (id: string) =>
+      id === USER
+        ? { data: { user: null }, error: failure }
+        : { data: { user: { id: OTHER, email: "alex@example.com" } }, error: null };
+    const { users } = await call(superadminListUsers);
+    expect(users.find((u: Row) => u.id === USER)).toMatchObject({ email: null, emailFailed: true });
+    expect(users.find((u: Row) => u.id === OTHER)).toMatchObject({
+      email: "alex@example.com",
+      emailFailed: false,
+    });
+    // The page still answers, so the failure is reported here, once, under this function.
+    expect(h.report).toHaveBeenCalledTimes(1);
+    expect(h.report).toHaveBeenCalledWith(failure, "/_serverFn/superadminListUsers");
+  });
+
+  it("flags a lookup that threw, or answered no record and no error", async () => {
+    h.tables.profiles = [
+      { id: USER, display_name: "Sam" },
+      { id: OTHER, display_name: "Alex" },
+    ];
+    h.getUserById = (id: string) => {
+      if (id === USER) throw new Error("fetch failed");
+      return { data: { user: null }, error: null };
+    };
+    const { users } = await call(superadminListUsers);
+    expect(users.map((u: Row) => [u.id, u.email, u.emailFailed])).toEqual([
+      [USER, null, true],
+      [OTHER, null, true],
+    ]);
+    // Two failed lookups, one report: the first.
+    expect(h.report).toHaveBeenCalledTimes(1);
+    expect(h.report.mock.calls[0]![0]).toBeInstanceOf(Error);
+    expect((h.report.mock.calls[0]![0] as Error).message).toBe("fetch failed");
+    expect(h.report.mock.calls[0]![1]).toBe("/_serverFn/superadminListUsers");
+  });
+
+  it("reports a lookup that answered no record and no error as a failure of auth.users", async () => {
+    h.tables.profiles = [{ id: USER, display_name: "Sam" }];
+    h.getUserById = { data: { user: null }, error: null };
+    const { users } = await call(superadminListUsers);
+    expect(users).toEqual([
+      { id: USER, display_name: "Sam", email: null, emailFailed: true, roles: ["superadmin"] },
+    ]);
+    expect(h.report).toHaveBeenCalledTimes(1);
+    expect(h.report).toHaveBeenCalledWith(
+      { table: "auth.users" },
+      "/_serverFn/superadminListUsers",
+    );
+    expect(isReportableServerFnError({ table: "auth.users" })).toBe(true);
+  });
+
+  it("answers the same when reporting a failed lookup fails", async () => {
+    h.getUserById = { data: { user: null }, error: { message: "upstream timeout", status: 503 } };
+    h.report.mockRejectedValueOnce(new Error("report failed"));
+    await expect(call(superadminListUsers)).resolves.toEqual({
+      total: 1,
+      users: [
+        {
+          id: USER,
+          display_name: "Sam",
+          email: null,
+          emailFailed: true,
+          roles: ["superadmin"],
+        },
+      ],
+    });
+    expect(h.report).toHaveBeenCalledTimes(1);
+  });
+
+  it("answers no email, unflagged, for an account whose sign-in record is gone", async () => {
+    h.tables.profiles = [{ id: OTHER, display_name: "Alex" }];
+    const { users } = await call(superadminListUsers);
+    expect(users).toEqual([
+      { id: OTHER, display_name: "Alex", email: null, emailFailed: false, roles: [] },
+    ]);
+    expect(h.report).not.toHaveBeenCalled();
   });
 
   it("returns no accounts for an empty table", async () => {
@@ -426,7 +591,6 @@ describe("superadminOverview", () => {
   );
 
   it.each([
-    ["profiles", (r: Read) => r.cols === "account_type"],
     ["auth_signin_events", () => true],
     ["location_denial_events", () => true],
     ["admin_audit_log", () => true],
@@ -439,6 +603,33 @@ describe("superadminOverview", () => {
     const result = await call(superadminOverview);
     expect(Object.values(result.counts).every((n) => n === 0)).toBe(true);
     expect(result).toMatchObject({ byType: {}, signins: [], denials: [], recentAudit: [] });
+  });
+
+  it("counts the profile types past PostgREST's 1000-row cap, with no type as unset", async () => {
+    h.tables.profiles = [
+      ...Array.from({ length: 1500 }, () => ({ account_type: "player" })),
+      ...Array.from({ length: 1100 }, () => ({ account_type: "parent" })),
+      ...Array.from({ length: 3 }, () => ({ account_type: "team" })),
+      ...Array.from({ length: 2 }, () => ({ account_type: null })),
+    ];
+    const result = await call(superadminOverview);
+    expect(result.byType).toEqual({ player: 1500, parent: 1100, team: 3, unset: 2 });
+    expect(result.counts.users).toBe(2605);
+    const sum = Object.values(result.byType).reduce((a: number, b) => a + (b as number), 0);
+    expect(sum).toBe(result.counts.users);
+  });
+
+  it.each(["player", "team", "trainer", "gym", "parent"])(
+    "rejects when the %s profile count comes back with no count, instead of leaving it out",
+    async (type) => {
+      failRead("profiles", (r) => r.head && r.eqs.account_type === type);
+      await expectCountError(call(superadminOverview), "profiles");
+    },
+  );
+
+  it("rejects when the unset profile count comes back with no count", async () => {
+    failRead("profiles", (r) => r.head && r.ops.some((o) => o.startsWith("or:account_type")));
+    await expectCountError(call(superadminOverview), "profiles");
   });
 });
 
@@ -602,5 +793,58 @@ describe("superadminListImages owner lookup", () => {
     const { total, images } = await call(superadminListImages);
     expect(total).toBe(1);
     expect(images[0].owner).toMatchObject({ id: USER, display_name: "Sam" });
+  });
+});
+
+describe("superadminListListings", () => {
+  const list = (data: Record<string, unknown> = {}) =>
+    call(superadminListListings, { section: "games", ...data });
+
+  beforeEach(() => {
+    h.tables.hosted_games = [{ id: "g1", title: "Sunday run", host_id: USER }];
+    h.tables.profiles = [{ id: USER, display_name: "Sam", username: "sam" }];
+    h.tables.teams = [{ id: "t1", name: "Hoopers" }];
+  });
+
+  it("names each listing's owner", async () => {
+    const { total, rows } = await list({ search: "sam" });
+    expect(total).toBe(1);
+    expect(rows[0]).toMatchObject({ id: "g1", owner_name: "Sam" });
+  });
+
+  it("rejects when the host name lookup fails, instead of searching the text only", async () => {
+    const failure = failRead("profiles", (r) => r.cols === "id");
+    await expectReadError(list({ search: "sam" }), "Couldn't load listings.", failure);
+  });
+
+  it("rejects when the team name lookup fails, instead of searching the text only", async () => {
+    const failure = failRead("teams");
+    await expectReadError(
+      list({ section: "tryouts", search: "hoopers" }),
+      "Couldn't load listings.",
+      failure,
+    );
+  });
+
+  it("rejects when the owners' names can't be read, instead of showing Unknown", async () => {
+    const failure = failRead("profiles", (r) => r.cols === "id, display_name, username");
+    await expectReadError(list(), "Couldn't load listings.", failure);
+  });
+
+  it("rejects when the listings can't be read, with no database text", async () => {
+    const failure = failRead("hosted_games");
+    await expectReadError(list(), "Couldn't load listings.", failure);
+  });
+
+  it("rejects when the read comes back with no count, instead of a total of 0", async () => {
+    h.countless.push((r) => r.table === "hosted_games");
+    const err = await rejectionOf(list());
+    expect((err as Error).message).toBe("Couldn't load listings.");
+    expect(failureBehind(err)).toEqual({ table: "hosted_games", status: 200 });
+  });
+
+  it("answers no listings for an empty table", async () => {
+    h.tables.hosted_games = [];
+    await expect(list({ search: "sam" })).resolves.toEqual({ total: 0, rows: [] });
   });
 });

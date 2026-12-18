@@ -27,6 +27,10 @@ const server = {
   deleteGate: null as Promise<void> | null,
   // When set, a leave's DELETE fails with it.
   deleteError: null as { message: string } | null,
+  // When set, a leave's DELETE rejects with it (the request never answered).
+  deleteThrow: null as Error | null,
+  // The game of each leave's DELETE, in the order they were sent.
+  deletes: [] as string[],
 };
 
 const toastError = vi.fn();
@@ -55,7 +59,9 @@ function table() {
     delete: () => ({
       eq: (_column: string, gameId: string) => ({
         eq: async () => {
+          server.deletes.push(gameId);
           if (server.deleteGate) await server.deleteGate;
+          if (server.deleteThrow) throw server.deleteThrow;
           if (server.deleteError) return { error: server.deleteError };
           server.roster = server.roster.filter((g) => g !== gameId);
           return { error: null };
@@ -131,6 +137,8 @@ beforeEach(() => {
   server.rosterReads = [];
   server.deleteGate = null;
   server.deleteError = null;
+  server.deleteThrow = null;
+  server.deletes = [];
   realtime.handlers = [];
   realtime.authListener = null;
   realtime.opened = [];
@@ -446,7 +454,7 @@ describe("catching up when the roster channel joins", () => {
     await joinedStatus("SUBSCRIBED");
     expect(server.rosterReads.length).toBe(readsBefore + 1);
     act(() => realtime.handlers[0]!({ eventType: "DELETE", old: { id: "row-g1" }, new: {} }));
-    act(() => store.leaveGame("g2"));
+    act(() => void store.leaveGame("g2").catch(() => {}));
     expect(result.current).toEqual([]);
     // The read answers with both rows still there.
     await act(async () => {
@@ -625,7 +633,7 @@ describe("leaving while a roster read is out", () => {
     const { store, result, read } = await mounted(["g1"]);
     let releaseDelete!: () => void;
     server.deleteGate = new Promise<void>((r) => (releaseDelete = r));
-    act(() => store.leaveGame("g1"));
+    act(() => void store.leaveGame("g1").catch(() => {}));
     expect(result.current).toEqual([]);
     // The read is served while the row is still there.
     await read();
@@ -643,7 +651,7 @@ describe("leaving while a roster read is out", () => {
     const { store, result, read } = await mounted(["g1"]);
     let releaseDelete!: () => void;
     server.deleteGate = new Promise<void>((r) => (releaseDelete = r));
-    act(() => store.leaveGame("g1"));
+    act(() => void store.leaveGame("g1").catch(() => {}));
     // The read sees the row, then is slow to answer.
     let releaseRead!: () => void;
     server.rosterGate = new Promise<void>((r) => (releaseRead = r));
@@ -663,14 +671,143 @@ describe("leaving while a roster read is out", () => {
     expect(result.current).toEqual([]);
   });
 
+  it.each([
+    ["refused", () => (server.deleteError = { message: "trigger raised" })],
+    ["never answered", () => (server.deleteThrow = new TypeError("Failed to fetch"))],
+  ])("puts the game back here when the DELETE is %s", async (_l, fail) => {
+    const { store, result } = await mounted(["g1"]);
+    fail();
+    let left!: Promise<void>;
+    act(() => {
+      left = store.leaveGame("g1");
+      left.catch(() => {});
+    });
+    expect(result.current).toEqual([]);
+    await flush();
+    await waitFor(() => expect(result.current).toEqual(["g1"]));
+    expect(server.roster).toEqual(["g1"]);
+  });
+
   it("lets a later read show the game again when the leave failed", async () => {
     // On the roster (the server put them there) but not in this browser's list yet.
     const { store, result, read } = await mounted([]);
     server.roster = ["g1"];
     server.deleteError = { message: "network down" };
-    act(() => store.leaveGame("g1"));
+    act(() => void store.leaveGame("g1").catch(() => {}));
     await flush();
     await read();
     await waitFor(() => expect(result.current).toEqual(["g1"]));
+  });
+});
+
+/**
+ * leaveGame's promise is the outcome of its one roster delete. The game page, the Leave/Withdraw dialog and the profile
+ * page's Withdraw wait for it before they say "You left the game." or tell the host "Their spot is open again.", and
+ * send no delete of their own.
+ */
+describe("leaveGame's outcome", () => {
+  async function mounted(roster: string[]) {
+    server.roster = roster;
+    const store = await loadStore();
+    const { result } = renderHook(() => store.useJoinedGameIds());
+    await waitFor(() => expect(result.current).toEqual([...roster].sort()));
+    return { store, result };
+  }
+
+  const flush = () => act(async () => new Promise<void>((r) => setTimeout(r, 0)));
+
+  /** Start a leave, keeping its promise and when it settled. */
+  function leave(store: Awaited<ReturnType<typeof loadStore>>, id: string) {
+    const state = { settled: null as null | "resolved" | "rejected", error: undefined as unknown };
+    let left!: Promise<void>;
+    act(() => {
+      left = store.leaveGame(id);
+    });
+    const done = left.then(
+      () => {
+        state.settled = "resolved";
+      },
+      (e: unknown) => {
+        state.settled = "rejected";
+        state.error = e;
+      },
+    );
+    return { state, done };
+  }
+
+  it("resolves only once the delete has answered without an error, and sends one delete", async () => {
+    const { store, result } = await mounted(["g1"]);
+    let releaseDelete!: () => void;
+    server.deleteGate = new Promise<void>((r) => (releaseDelete = r));
+    const { state, done } = leave(store, "g1");
+    expect(result.current).toEqual([]);
+    await flush();
+    // The delete has not answered yet: nothing may be told that the spot is free.
+    expect(state.settled).toBeNull();
+    await act(async () => {
+      releaseDelete();
+      await done;
+    });
+    expect(state.settled).toBe("resolved");
+    expect(server.deletes).toEqual(["g1"]);
+    expect(server.roster).toEqual([]);
+    expect(store.isJoined("g1")).toBe(false);
+  });
+
+  it.each([
+    ["refused", () => (server.deleteError = { message: "trigger raised" })],
+    ["never answered", () => (server.deleteThrow = new TypeError("Failed to fetch"))],
+  ])(
+    "rejects with the delete's error when the delete is %s, with the game already put back here",
+    async (_l, fail) => {
+      const { store } = await mounted(["g1"]);
+      const expected = fail();
+      const { state, done } = leave(store, "g1");
+      let joinedWhenSettled: boolean | null = null;
+      await act(async () => {
+        await done.then(() => {
+          joinedWhenSettled = store.isJoined("g1");
+        });
+      });
+      expect(state.settled).toBe("rejected");
+      expect(state.error).toBe(expected);
+      // A caller that puts its own page back on the rejection finds the store already put back.
+      expect(joinedWhenSettled).toBe(true);
+      expect(server.deletes).toEqual(["g1"]);
+      expect(server.roster).toEqual(["g1"]);
+    },
+  );
+
+  it.each([
+    ["refused", () => (server.deleteError = { message: "trigger raised" })],
+    ["never answered", () => (server.deleteThrow = new TypeError("Failed to fetch"))],
+  ])("does not add a game this device did not list when the delete is %s", async (_l, fail) => {
+    // The putting back undoes this device's own removal only: a game it never listed was not taken away here.
+    const { store, result } = await mounted(["g1"]);
+    const expected = fail();
+    const { state, done } = leave(store, "g2");
+    await act(async () => {
+      await done;
+    });
+    expect(state.settled).toBe("rejected");
+    expect(state.error).toBe(expected);
+    expect(server.deletes).toEqual(["g2"]);
+    expect(store.isJoined("g2")).toBe(false);
+    expect(result.current).toEqual(["g1"]);
+  });
+
+  it("rejects, and sends no delete, when nobody is signed in", async () => {
+    const { store } = await mounted(["g1"]);
+    server.userId = null;
+    const { state, done } = leave(store, "g1");
+    await act(async () => {
+      await done;
+    });
+    expect(state.settled).toBe("rejected");
+    expect(state.error).toBeInstanceOf(Error);
+    expect((state.error as Error).message).toBe("AUTH_REQUIRED");
+    expect(server.deletes).toEqual([]);
+    // Nothing is put back on this device for a viewer with no session (its saved list is not per account).
+    expect(store.isJoined("g1")).toBe(false);
   });
 });

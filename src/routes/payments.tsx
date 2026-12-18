@@ -16,10 +16,12 @@ import {
 } from "lucide-react";
 import { UserAvatar } from "@/components/UserAvatar";
 import { UnpaidPlayersPanel } from "@/components/payments/UnpaidPlayersPanel";
+import { ErrorState } from "@/components/ui/error-state";
 import { toast } from "sonner";
-import { errorText, paymentSubmissionErrorMessage, userErrorMessage } from "@/lib/user-error";
+import { errorText, userErrorMessage } from "@/lib/user-error";
 import { useAuth } from "@/hooks/use-auth";
 import { readUntilAnswered } from "@/lib/read-retry";
+import { claimNewestRead, newReadOrder } from "@/lib/read-order";
 import {
   PAYMENT_TYPES,
   paymentTypeMeta,
@@ -32,11 +34,14 @@ import {
   updatePaymentMethod,
   deletePaymentMethod,
   listHostSubmissions,
-  reviewSubmission,
+  saveReviewerNote,
   getSignedProofUrl,
   listHostJoinRequests,
   reviewJoinRequest,
 } from "@/lib/payments";
+import { reviewPaymentAction } from "@/lib/payments.functions";
+import { PAID_NOT_PLACED_MESSAGE } from "@/lib/payments-policy";
+import { paymentReviewErrorMessage } from "@/lib/payment-review-messages";
 import { LegalNotice } from "@/components/LegalNotice";
 import { GAMES } from "@/lib/sample-data";
 import { formatGameWhen } from "@/lib/format";
@@ -217,16 +222,19 @@ function MethodsPanel() {
   // try cannot put back the list from before.
   const stopFirstRead = useRef<() => void>(() => {});
 
-  const refresh = () =>
+  // `quiet`: the read after a failed change, whose own message already told the host something went wrong.
+  const refresh = (quiet = false) =>
     listMyPaymentMethods()
       .then((m) => {
         stopFirstRead.current();
         setMethods(m);
         setMethodsRead("read");
       })
-      .catch((e) =>
-        toast.error(userErrorMessage(e, "Couldn't load your payment methods. Please try again.")),
-      );
+      .catch((e) => {
+        if (!quiet) {
+          toast.error(userErrorMessage(e, "Couldn't load your payment methods. Please try again."));
+        }
+      });
   useEffect(() => {
     const stop = readUntilAnswered(
       () => listMyPaymentMethods(),
@@ -262,12 +270,27 @@ function MethodsPanel() {
           key={m.id}
           method={m}
           onUpdate={async (patch) => {
-            await updatePaymentMethod(m.id, patch);
+            try {
+              await updatePaymentMethod(m.id, patch);
+            } catch (e) {
+              toast.error(paymentMethodErrorMessage(e));
+              // Read the list again: a change that matched no row may be a method removed elsewhere, which should
+              // leave the screen rather than fail on every tap.
+              refresh(true);
+              return;
+            }
             refresh();
           }}
           onDelete={async () => {
             if (confirm("Delete this payment method?")) {
-              await deletePaymentMethod(m.id);
+              try {
+                await deletePaymentMethod(m.id);
+              } catch (e) {
+                toast.error(paymentMethodErrorMessage(e));
+                // As above: a method already removed elsewhere leaves the screen once the list is read again.
+                refresh(true);
+                return;
+              }
               refresh();
             }
           }}
@@ -484,19 +507,48 @@ function VerifyPanel() {
       search: (p: any) => ({ ...p, verify: v === "pending" ? "" : v }),
       replace: true,
     });
-  const [subs, setSubs] = useState<PaymentSubmission[]>([]);
+  // The list and the filter it was read for: until a read for this filter answers, the panel says it is loading (or
+  // offers Try again), never "No pending submissions." and never the previous filter's rows.
+  const [subs, setSubs] = useState<{ filter: typeof filter; list: PaymentSubmission[] } | null>(
+    null,
+  );
+  const [failedFor, setFailedFor] = useState<typeof filter | null>(null);
   const [pendingCount, setPendingCount] = useState(0);
+  const reads = useRef(newReadOrder());
+  const countReads = useRef(newReadOrder());
+  // The filter on screen now. A refresh asked for by an earlier render (a review that answers after a filter switch)
+  // reads this one, so the newest read is always for the list on screen.
+  const onScreen = useRef(filter);
+  onScreen.current = filter;
   const refresh = () => {
-    listHostSubmissions(filter)
-      .then(setSubs)
-      .catch((e) => toast.error(userErrorMessage(e, "Couldn't load payments. Please try again.")));
+    const forFilter = onScreen.current;
+    const readNo = ++reads.current.sent;
+    // A new read is loading until it answers, whatever an earlier read for this filter did.
+    setFailedFor(null);
+    listHostSubmissions(forFilter)
+      .then((list) => {
+        if (!claimNewestRead(reads.current, readNo)) return;
+        setSubs({ filter: forFilter, list });
+        setFailedFor((f) => (f === forFilter ? null : f));
+      })
+      .catch((e) => {
+        // Only the latest read says the list failed, with no toast from an older one; a failed refresh keeps the
+        // list on screen.
+        if (readNo !== reads.current.sent) return;
+        setFailedFor(forFilter);
+        toast.error(userErrorMessage(e, "Couldn't load payments. Please try again."));
+      });
+    const countNo = ++countReads.current.sent;
     listHostSubmissions("pending")
-      .then((p) => setPendingCount(p.length))
+      .then((p) => {
+        if (claimNewestRead(countReads.current, countNo)) setPendingCount(p.length);
+      })
       .catch(() => {});
   };
   useEffect(() => {
     refresh();
   }, [filter]);
+  const shown = subs?.filter === filter ? subs.list : null;
 
   return (
     <div className="space-y-3">
@@ -526,12 +578,27 @@ function VerifyPanel() {
           </button>
         ))}
       </div>
-      {subs.length === 0 && (
-        <div className="rounded-2xl border border-dashed border-border bg-surface/40 p-6 text-center text-sm text-muted-foreground">
-          No {filter} submissions.
-        </div>
+      {shown === null ? (
+        failedFor === filter ? (
+          <ErrorState
+            className="rounded-2xl px-4 py-5"
+            title="Couldn't load payments."
+            description="It's usually temporary — try again in a moment."
+            onRetry={() => refresh()}
+          />
+        ) : (
+          <p className="p-4 text-sm text-muted-foreground" role="status">
+            Loading payments…
+          </p>
+        )
+      ) : (
+        shown.length === 0 && (
+          <div className="rounded-2xl border border-dashed border-border bg-surface/40 p-6 text-center text-sm text-muted-foreground">
+            No {filter} submissions.
+          </div>
+        )
       )}
-      {subs.map((s) => (
+      {shown?.map((s) => (
         <SubmissionCard key={s.id} sub={s} onReviewed={refresh} />
       ))}
     </div>
@@ -573,31 +640,60 @@ function SubmissionCard({ sub, onReviewed }: { sub: PaymentSubmission; onReviewe
     setBusy(true);
     try {
       const trimmed = note.trim();
-      await reviewSubmission(sub.id, status, trimmed || undefined);
-      toast.success(status === "verified" ? "Payment approved" : "Payment rejected");
-      if (status === "verified") {
+      // The checked path, as on the game page: the claim on this card and its expected status, and a roster place
+      // for a verified payment.
+      const res = await reviewPaymentAction({
+        data: {
+          gameId: sub.game_id,
+          playerId: sub.player_id,
+          next: status,
+          expectedFrom: sub.status,
+          expectedId: sub.id,
+        },
+      });
+      const notPlaced = status === "verified" && res.placed === false;
+      if (!res.changed) toast.info("Already up to date.");
+      else if (notPlaced) toast.warning(PAID_NOT_PLACED_MESSAGE);
+      else toast.success(status === "verified" ? "Payment approved" : "Payment rejected");
+      // Keep the host's note on the claim the server reviewed: the player's payment card shows it.
+      if (res.changed && trimmed) {
+        await saveReviewerNote(res.submission.id, trimmed).catch(() =>
+          toast.error("Couldn't save your note."),
+        );
+      }
+      // Only a change is news to the player. A verified payment without a place: the server already told them, so
+      // no "see you there"; "on the roster" only when the server placed them, and never "all set" when it could not
+      // tell (null).
+      if (res.changed && !notPlaced) {
         const { createNotification } = await import("@/lib/notifications");
-        void createNotification({
-          user_id: sub.player_id,
-          type: "payment_verified",
-          title: `Payment verified for ${game?.title ?? "your game"}`,
-          body: trimmed || "You're on the roster. See you there!",
-          link: `/games/${sub.game_id}`,
-        }).catch(() => {});
-      } else {
-        const { createNotification } = await import("@/lib/notifications");
-        void createNotification({
-          user_id: sub.player_id,
-          type: "payment_rejected",
-          title: `Payment rejected for ${game?.title ?? "your game"}`,
-          body: trimmed || "The host was not able to verify your payment.",
-          link: `/games/${sub.game_id}/pay`,
-        }).catch(() => {});
+        if (status === "verified") {
+          void createNotification({
+            user_id: sub.player_id,
+            type: "payment_verified",
+            title: `Payment verified for ${game?.title ?? "your game"}`,
+            body:
+              trimmed ||
+              (res.placed === true
+                ? "You're on the roster. See you there!"
+                : "The host confirmed your payment. Check the game page for your spot on the roster."),
+            link: `/games/${sub.game_id}`,
+          }).catch(() => {});
+        } else {
+          void createNotification({
+            user_id: sub.player_id,
+            type: "payment_rejected",
+            title: `Payment rejected for ${game?.title ?? "your game"}`,
+            body: trimmed || "The host was not able to verify your payment.",
+            link: `/games/${sub.game_id}/pay`,
+          }).catch(() => {});
+        }
       }
       setNote("");
       onReviewed();
-    } catch (e: any) {
-      toast.error(paymentSubmissionErrorMessage(e));
+    } catch (e: unknown) {
+      toast.error(paymentReviewErrorMessage(e));
+      // A refusal usually means the claim changed meanwhile: read the list again.
+      onReviewed();
     } finally {
       setBusy(false);
     }
@@ -744,16 +840,32 @@ function RequestsPanel() {
       search: (p: any) => ({ ...p, requests: v === "pending" ? "" : v }),
       replace: true,
     });
-  const [reqs, setReqs] = useState<JoinRequest[]>([]);
-  const refresh = () =>
-    listHostJoinRequests(filter)
-      .then(setReqs)
-      .catch((e) =>
-        toast.error(userErrorMessage(e, "Couldn't load join requests. Please try again.")),
-      );
+  // As in VerifyPanel: no "No pending requests." and no other filter's rows until a read for this filter answers.
+  const [reqs, setReqs] = useState<{ filter: typeof filter; list: JoinRequest[] } | null>(null);
+  const [failedFor, setFailedFor] = useState<typeof filter | null>(null);
+  const reads = useRef(newReadOrder());
+  const onScreen = useRef(filter);
+  onScreen.current = filter;
+  const refresh = () => {
+    const forFilter = onScreen.current;
+    const readNo = ++reads.current.sent;
+    setFailedFor(null);
+    return listHostJoinRequests(forFilter)
+      .then((list) => {
+        if (!claimNewestRead(reads.current, readNo)) return;
+        setReqs({ filter: forFilter, list });
+        setFailedFor((f) => (f === forFilter ? null : f));
+      })
+      .catch((e) => {
+        if (readNo !== reads.current.sent) return;
+        setFailedFor(forFilter);
+        toast.error(userErrorMessage(e, "Couldn't load join requests. Please try again."));
+      });
+  };
   useEffect(() => {
     refresh();
   }, [filter]);
+  const shown = reqs?.filter === filter ? reqs.list : null;
 
   const review = async (id: string, status: "approved" | "rejected") => {
     try {
@@ -782,12 +894,27 @@ function RequestsPanel() {
           </button>
         ))}
       </div>
-      {reqs.length === 0 && (
-        <div className="rounded-2xl border border-dashed border-border bg-surface/40 p-6 text-center text-sm text-muted-foreground">
-          No {filter} requests.
-        </div>
+      {shown === null ? (
+        failedFor === filter ? (
+          <ErrorState
+            className="rounded-2xl px-4 py-5"
+            title="Couldn't load join requests."
+            description="It's usually temporary — try again in a moment."
+            onRetry={() => void refresh()}
+          />
+        ) : (
+          <p className="p-4 text-sm text-muted-foreground" role="status">
+            Loading requests…
+          </p>
+        )
+      ) : (
+        shown.length === 0 && (
+          <div className="rounded-2xl border border-dashed border-border bg-surface/40 p-6 text-center text-sm text-muted-foreground">
+            No {filter} requests.
+          </div>
+        )
       )}
-      {reqs.map((r) => {
+      {shown?.map((r) => {
         const game = GAMES.find((g) => g.id === r.game_id);
         return (
           <div key={r.id} className="rounded-2xl border border-border bg-surface p-4 space-y-3">

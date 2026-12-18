@@ -4,9 +4,11 @@ import { BellRing, CheckCircle2 } from "lucide-react";
 import { toast } from "sonner";
 import { supabase } from "@/integrations/supabase/client";
 import { withManagedProfileNames } from "@/lib/managed-profile-names";
-import { createNotification } from "@/lib/notifications";
+import { createNotificationForUser } from "@/lib/notifications.functions";
 import { UserAvatar } from "@/components/UserAvatar";
+import { ErrorState } from "@/components/ui/error-state";
 import { formatGameWhen } from "@/lib/format";
+import { errorInsteadOf } from "@/lib/error-report";
 
 type Row = {
   gameId: string;
@@ -21,19 +23,25 @@ type Row = {
   }[];
 };
 
+const LOAD_FAILED = "Couldn't load unpaid players.";
+
 /** Host view: every player on the host's paid, active games who isn't verified paid yet. */
 export function UnpaidPlayersPanel() {
+  // null until every read has answered. A failed read is never "Everyone's paid up", and a failed payments read would
+  // list players who have paid as unpaid (and "Remind all" would tell them so).
   const [rows, setRows] = useState<Row[] | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
   const [busy, setBusy] = useState<string | null>(null);
 
   useEffect(() => {
     let alive = true;
     (async () => {
-      const { data: u } = await supabase.auth.getUser();
-      if (!u.user) return setRows([]);
+      const { data: u, error: userErr } = await supabase.auth.getUser();
+      if (userErr || !u.user) throw errorInsteadOf(userErr ?? "no signed-in user", LOAD_FAILED);
       const me = u.user.id;
       const since = new Date(Date.now() - 14 * 864e5).toISOString().slice(0, 10);
-      const { data: games } = await supabase
+      const { data: games, error: gamesErr } = await supabase
         .from("hosted_games")
         .select("id, title, date, price, cancelled_at")
         .eq("host_id", me)
@@ -41,10 +49,11 @@ export function UnpaidPlayersPanel() {
         .is("cancelled_at", null)
         .gte("date", since)
         .order("date", { ascending: true });
+      if (gamesErr) throw errorInsteadOf(gamesErr, LOAD_FAILED);
       const list = games ?? [];
       if (!list.length) return alive && setRows([]);
       const ids = list.map((g) => g.id);
-      const [{ data: partRows }, { data: subs }, { data: approved }] = await Promise.all([
+      const [partsRead, subsRead, approvedRead] = await Promise.all([
         supabase.from("game_participants").select("game_id, user_id").in("game_id", ids),
         supabase
           .from("payment_submissions")
@@ -58,6 +67,9 @@ export function UnpaidPlayersPanel() {
           .eq("status", "approved")
           .in("game_id", ids),
       ]);
+      const failure = partsRead.error ?? subsRead.error ?? approvedRead.error;
+      if (failure) throw errorInsteadOf(failure, LOAD_FAILED);
+      const [partRows, subs, approved] = [partsRead.data, subsRead.data, approvedRead.data];
       const seen = new Set((partRows ?? []).map((p) => `${p.game_id}:${p.user_id}`));
       const parts = [
         ...(partRows ?? []),
@@ -74,12 +86,13 @@ export function UnpaidPlayersPanel() {
         (p) => p.user_id !== me && status.get(`${p.game_id}:${p.user_id}`) !== "verified",
       );
       const uids = [...new Set(owed.map((p) => p.user_id))];
-      const { data: read } = uids.length
+      const { data: read, error: readErr } = uids.length
         ? await supabase
             .from("profiles")
             .select("id, display_name, username, avatar_url")
             .in("id", uids)
-        : { data: [] as any[] };
+        : { data: [] as any[], error: null };
+      if (readErr) throw errorInsteadOf(readErr, LOAD_FAILED);
       // A block or suspension hides the row; the host still needs the name.
       const profs = uids.length ? await withManagedProfileNames(supabase, uids, read) : [];
       const pm = new Map((profs ?? []).map((p: any) => [p.id, p]));
@@ -105,30 +118,51 @@ export function UnpaidPlayersPanel() {
             }),
         }))
         .filter((r) => r.players.length > 0);
-      if (alive) setRows(out);
-    })().catch(() => alive && setRows([]));
+      if (alive) {
+        setRows(out);
+        setFailed(false);
+      }
+    })().catch((e) => {
+      console.warn("[unpaid] load failed", e);
+      if (alive) setFailed(true);
+    });
     return () => {
       alive = false;
     };
-  }, []);
+  }, [attempt]);
 
   const remind = async (r: Row, playerIds: string[]) => {
     setBusy(r.gameId + playerIds.join());
     try {
-      await Promise.all(
+      // Each reminder on its own, so the toast says how many went. createNotification never throws (it logs and
+      // returns), so it would say every reminder went even when none did.
+      const results = await Promise.allSettled(
         playerIds.map((id) =>
-          createNotification({
-            user_id: id,
-            type: "payment_reminder",
-            title: `Payment reminder · ${r.title}`.slice(0, 200),
-            body: `Your $${r.price} fee for this game is still unpaid. Tap to pay the host.`,
-            link: `/games/${r.gameId}/pay`,
+          createNotificationForUser({
+            data: {
+              user_id: id,
+              type: "payment_reminder",
+              title: `Payment reminder · ${r.title}`.slice(0, 200),
+              body: `Your $${r.price} fee for this game is still unpaid. Tap to pay the host.`,
+              link: `/games/${r.gameId}/pay`,
+            },
           }),
         ),
       );
-      toast.success(
-        `Reminder sent to ${playerIds.length} player${playerIds.length === 1 ? "" : "s"}.`,
-      );
+      const failures = results.filter((x): x is PromiseRejectedResult => x.status === "rejected");
+      for (const f of failures) console.warn("[unpaid] reminder failed", f.reason);
+      const sent = results.length - failures.length;
+      if (sent === playerIds.length) {
+        toast.success(
+          `Reminder sent to ${playerIds.length} player${playerIds.length === 1 ? "" : "s"}.`,
+        );
+      } else if (sent === 0) {
+        toast.error(
+          playerIds.length === 1 ? "Couldn't send reminder." : "Couldn't send reminders.",
+        );
+      } else {
+        toast.warning(`Reminder sent to ${sent} of ${playerIds.length} players.`);
+      }
     } catch {
       toast.error("Couldn't send reminders.");
     } finally {
@@ -136,7 +170,20 @@ export function UnpaidPlayersPanel() {
     }
   };
 
-  if (rows === null) return <div className="p-4 text-sm text-muted-foreground">Loading…</div>;
+  if (rows === null)
+    return failed ? (
+      <ErrorState
+        className="rounded-2xl px-4 py-5"
+        title={LOAD_FAILED}
+        description="It's usually temporary — try again in a moment."
+        onRetry={() => {
+          setFailed(false);
+          setAttempt((n) => n + 1);
+        }}
+      />
+    ) : (
+      <div className="p-4 text-sm text-muted-foreground">Loading…</div>
+    );
   if (rows.length === 0)
     return (
       <div className="rounded-2xl border border-border bg-surface p-6 text-center">

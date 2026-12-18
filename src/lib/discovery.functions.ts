@@ -116,6 +116,10 @@ export const superadminDiscoveryStep = createServerFn({ method: "POST" })
   .handler(async ({ context, data }) => {
     await assertSuperadmin(context);
     const admin = await getAdmin();
+    // The AI gate reads the caller's tier only once a page has been fetched and taken off the run. Read it here
+    // first, so a failed read throws before the step takes the run's lock or uses up any page.
+    const { resolveAiTier } = await import("@/lib/ai/gate.server");
+    await resolveAiTier(admin, context.userId);
     const { stepRun } = await import("@/lib/discovery/engine.server");
     const deps = await realDeps(admin, context.userId);
     return stepRun(admin, deps, { runId: data.runId, userId: context.userId });
