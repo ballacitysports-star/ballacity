@@ -28,8 +28,9 @@ import { HomeAvailabilityPanel } from "./HomeAvailabilityPanel";
 import { MaintenancePanel } from "./MaintenancePanel";
 import { sendTestPushToSelf } from "@/lib/push.functions";
 import { PushOptInButton } from "./PushOptInButton";
-import { errorCode, userErrorMessage } from "@/lib/user-error";
+import { errorCode, errorText, userErrorMessage } from "@/lib/user-error";
 import { notEnforcedNote } from "@/lib/not-enforced-settings";
+import { broadcastFailedPartwayText } from "@/lib/announcement-broadcast";
 import { IMAGE_DIRECT_UPLOADS_KEY } from "@/lib/image-staging";
 
 /** Staff screen: the readable sentence, with the error code (when there is one) for support. */
@@ -89,6 +90,9 @@ export function OpsTab() {
   const [link, setLink] = useState("");
   const [audience, setAudience] = useState<"all" | "player" | "team" | "trainer" | "gym">("all");
   const [confirmBroadcast, setConfirmBroadcast] = useState(false);
+  // The server's words after a send that failed partway, kept in the dialog; each one asks for SEND to be typed again.
+  const [sentPartway, setSentPartway] = useState<string | null>(null);
+  const [sentPartwayCount, setSentPartwayCount] = useState(0);
 
   const save = useMutation({
     mutationFn: async (fn: () => Promise<unknown>) => fn(),
@@ -114,12 +118,23 @@ export function OpsTab() {
     onSuccess: (r: any) => {
       toast.success(`Announcement sent to ${r.sent} accounts`);
       setConfirmBroadcast(false);
+      setSentPartway(null);
       setTitle("");
       setBody("");
       setLink("");
       qc.invalidateQueries({ queryKey: ["superadmin-audit"] });
     },
-    onError: (e: unknown) => toast.error(staffErrorMessage(e, "Couldn't send the announcement.")),
+    onError: (e: unknown) => {
+      // Sent partway: the server's words say how many got it (a resend reaches them again), and it audited that.
+      const partway = broadcastFailedPartwayText(errorText(e));
+      if (partway) {
+        qc.invalidateQueries({ queryKey: ["superadmin-audit"] });
+        // One more click would resend to everyone, those already sent to included: SEND must be typed again.
+        setSentPartway(partway);
+        setSentPartwayCount((n) => n + 1);
+      }
+      toast.error(partway ?? staffErrorMessage(e, "Couldn't send the announcement."));
+    },
   });
 
   return (
@@ -317,12 +332,17 @@ export function OpsTab() {
 
       <ConfirmAction
         open={confirmBroadcast}
-        onOpenChange={setConfirmBroadcast}
+        onOpenChange={(open) => {
+          setConfirmBroadcast(open);
+          if (!open) setSentPartway(null);
+        }}
         title="Send announcement"
         description={`This creates a notification for every ${audience === "all" ? "active account" : `${audience} account`}.`}
         confirmWord="SEND"
         pending={send.isPending}
         onConfirm={(reason) => send.mutate(reason)}
+        notice={sentPartway}
+        confirmWordResetKey={sentPartwayCount}
       />
     </div>
   );

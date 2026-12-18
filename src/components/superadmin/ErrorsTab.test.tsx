@@ -14,9 +14,10 @@ vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: (m: string) => toas
 import { ErrorsTab } from "./ErrorsTab";
 
 const KEY = ["superadmin-errors", 168, false];
-const empty = { total: 0, capped: false, groups: [] };
+const empty = { total: 0, shown: 0, capped: false, groups: [] };
 const grouped = () => ({
   total: 3,
+  shown: 3,
   capped: false,
   groups: [
     {
@@ -103,6 +104,32 @@ describe("ErrorsTab views (P0-8)", () => {
     expect(
       screen.getByText(/\/_serverFn\/doThing · server · server_fn · 1 signed in/),
     ).toBeTruthy();
+  });
+
+  const summary = async () =>
+    (await screen.findByText(/grouped by error\. No personal data is stored\./)).textContent;
+
+  it("says how many reports it grouped, with nothing extra when it grouped them all", async () => {
+    list.mockResolvedValue(grouped());
+    renderTab();
+    expect(await summary()).toBe("3 reports, grouped by error. No personal data is stored.");
+  });
+
+  it("says it shows the latest 2,000 when it grouped 2,000 of a larger total", async () => {
+    list.mockResolvedValue({ ...grouped(), total: 5000, shown: 2000, capped: true });
+    renderTab();
+    expect(await summary()).toBe(
+      "5000 reports (showing the latest 2,000), grouped by error. No personal data is stored.",
+    );
+  });
+
+  it("says how many it really grouped when reports went away while it read them", async () => {
+    list.mockResolvedValue({ ...grouped(), total: 1500, shown: 1000, capped: true });
+    renderTab();
+    expect(await summary()).toBe(
+      "1500 reports (showing the latest 1,000), grouped by error. No personal data is stored.",
+    );
+    expect(document.body.textContent).not.toContain("2,000");
   });
 });
 

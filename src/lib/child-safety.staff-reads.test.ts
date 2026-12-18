@@ -10,6 +10,10 @@
  * throws fixed words with the failure behind it, never database text, and an update that changed no row is refused,
  * never answered ok. These run the real server functions with the database faked. A server function is its handler
  * here.
+ *
+ * The age group, consent and invite stats were tallied from one read of every row, which PostgREST cuts at its max-rows
+ * (1000 by default), so past that they undercounted with nothing to say so. Each is now a HEAD count per value; a failed
+ * count, or one that comes back with no number, fails the overview, never a 0.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { failureBehind } from "@/lib/error-report";
@@ -20,30 +24,72 @@ const USER = "44444444-4444-4444-8444-444444444444";
 const REQUEST = "55555555-5555-4555-8555-555555555555";
 
 type Read = { data: unknown; error: unknown; status?: number };
+type Row = Record<string, unknown>;
 
 const h = vi.hoisted(() => ({
   /** Each read's answer, by `table(columns)`; a read with none answers no rows. */
   reads: {} as Record<string, Read>,
-  /** The service-role reads made, by `table(columns)`. */
+  /** The rows a HEAD count counts, by table. */
+  rows: {} as Record<string, Row[]>,
+  /**
+   * HEAD counts that fail, by `table#column=value` (`table#column=rest` for countByValue's other values): an error, or
+   * "missing" for no count and no error, as postgrest-js answers a HEAD 404.
+   */
+  countFails: {} as Record<string, unknown>,
+  /** The service-role reads made, by `table(columns)` or `table#column=value`. */
   adminAsked: [] as string[],
   /** The service-role writes made. */
   updates: [] as Record<string, unknown>[],
 }));
 
-/** A PostgREST query that answers its `table(columns)` read once awaited, whatever filters it was given. */
+/** countByValue's `or` for the other values: `col.is.null,col.not.in.(a,b)`. */
+function restFilter(expr: string): { column: string; test: (r: Row) => boolean } {
+  const m = /^(\w+)\.is\.null,\1\.not\.in\.\(([^)]*)\)$/.exec(expr);
+  if (!m) throw new Error(`unexpected or filter ${expr}`);
+  const values = m[2].split(",");
+  return { column: m[1], test: (r) => r[m[1]] == null || !values.includes(String(r[m[1]])) };
+}
+
+/**
+ * A PostgREST query that answers its `table(columns)` read once awaited, whatever filters it was given; a HEAD count
+ * counts the rows of h.rows that its eq and or filters match.
+ */
 function query(table: string, asked: string[]) {
   let columns = "";
-  const answer = (): Read => {
+  let head = false;
+  let counted = "";
+  const filters: ((r: Row) => boolean)[] = [];
+  const answer = () => {
+    if (head) {
+      const name = `${table}#${counted}`;
+      asked.push(name);
+      const fail = h.countFails[name];
+      if (fail === "missing") return { data: null, count: null, error: null, status: 204 };
+      if (fail) return { data: null, count: null, error: fail, status: 500 };
+      const n = (h.rows[table] ?? []).filter((r) => filters.every((f) => f(r))).length;
+      return { data: null, count: n, error: null, status: 200 };
+    }
     const name = `${table}(${columns})`;
     asked.push(name);
     return h.reads[name] ?? { data: table === "app_settings" ? null : [], error: null };
   };
   const q: Record<string, unknown> = {};
-  q.select = (c: string) => {
+  q.select = (c: string, opts?: { head?: boolean }) => {
     columns = c;
+    head = opts?.head === true;
     return q;
   };
-  q.eq = () => q;
+  q.eq = (c: string, v: unknown) => {
+    counted = `${c}=${String(v)}`;
+    filters.push((r) => r[c] === v);
+    return q;
+  };
+  q.or = (expr: string) => {
+    const rest = restFilter(expr);
+    counted = `${rest.column}=rest`;
+    filters.push(rest.test);
+    return q;
+  };
   q.in = () => q;
   q.order = () => q;
   q.limit = () => q;
@@ -53,7 +99,7 @@ function query(table: string, asked: string[]) {
     return q;
   };
   q.maybeSingle = async () => answer();
-  q.then = (resolve: (r: Read) => unknown, reject: (e: unknown) => unknown) =>
+  q.then = (resolve: (r: unknown) => unknown, reject: (e: unknown) => unknown) =>
     Promise.resolve().then(answer).then(resolve, reject);
   return q;
 }
@@ -134,16 +180,26 @@ const QUEUES_FAILED = "Couldn't load the child-safety queues. Please try again."
 const FAMILY_FAILED = "Couldn't load the family links. Please try again.";
 
 const OVERVIEW_READS = {
-  cohorts: "profiles(age_cohort)",
-  consents: "parental_consents(status)",
   ageReviews: "profiles(id, display_name, age_cohort)",
   requests: "parent_requests(id, kind, status, child_user_id, created_at, details)",
 };
 const POLICY_READ = "app_settings(value)";
+/** The HEAD counts behind the overview's age group and consent stats. */
+const OVERVIEW_COUNTS = [
+  "profiles#age_cohort=child_under_13",
+  "profiles#age_cohort=teen_13_15",
+  "profiles#age_cohort=teen_16_17",
+  "profiles#age_cohort=adult",
+  "profiles#age_cohort=rest",
+  "parental_consents#status=required",
+  "parental_consents#status=pending",
+  "parental_consents#status=approved",
+  "parental_consents#status=revoked",
+  "parental_consents#status=expired",
+];
 const FAMILY_READS = {
   links:
     "guardian_links(id, parent_user_id, child_user_id, relationship, status, verified_at, created_at)",
-  invites: "minor_invites(status)",
   people: "profiles(id, display_name, age_cohort)",
   consents: "parental_consents(child_user_id, status)",
 };
@@ -158,8 +214,22 @@ const GUARDED = [
   },
 ] as const;
 
+/** The HEAD counts behind the family invitations stat. */
+const INVITE_COUNTS = [
+  "minor_invites#status=pending",
+  "minor_invites#status=redeemed",
+  "minor_invites#status=revoked",
+  "minor_invites#status=rest",
+];
+
+/** `n` rows with `column` set to `value`. */
+const many = (n: number, column: string, value: unknown): Row[] =>
+  Array.from({ length: n }, () => ({ [column]: value }));
+
 beforeEach(() => {
   h.reads = {};
+  h.rows = {};
+  h.countFails = {};
   h.adminAsked.length = 0;
   h.updates.length = 0;
 });
@@ -290,11 +360,12 @@ describe("resolveAgeReview", () => {
 
 describe("childSafetyOverview", () => {
   it("answers with the tallies, the queues and the stored policy for a moderator", async () => {
-    h.reads[OVERVIEW_READS.cohorts] = {
-      data: [{ age_cohort: "adult" }, { age_cohort: "teen_13_15" }, { age_cohort: "adult" }],
-      error: null,
-    };
-    h.reads[OVERVIEW_READS.consents] = { data: [{ status: "pending" }], error: null };
+    h.rows.profiles = [
+      { age_cohort: "adult" },
+      { age_cohort: "teen_13_15" },
+      { age_cohort: "adult" },
+    ];
+    h.rows.parental_consents = [{ status: "pending" }];
     h.reads[OVERVIEW_READS.ageReviews] = {
       data: [{ id: "u1", display_name: "Sam", age_cohort: "teen_13_15" }],
       error: null,
@@ -337,6 +408,59 @@ describe("childSafetyOverview", () => {
     expect(ownAsked).toEqual([POLICY_READ]);
   });
 
+  it("counts past PostgREST's 1000-row cap: a HEAD count per value, never a read of every row", async () => {
+    h.rows.profiles = [
+      ...many(1500, "age_cohort", "adult"),
+      ...many(700, "age_cohort", "teen_13_15"),
+      ...many(1200, "age_cohort", "child_under_13"),
+      ...many(2, "age_cohort", "unknown"),
+      // Not one of the cohorts: counted as unknown, as parseCohort reads it.
+      ...many(1, "age_cohort", "toddler"),
+    ];
+    h.rows.parental_consents = [
+      ...many(1100, "status", "approved"),
+      ...many(1300, "status", "pending"),
+      ...many(4, "status", "expired"),
+    ];
+    const { result } = run(fns.childSafetyOverview, YES);
+    const overview = (await result) as Record<string, unknown>;
+    expect(overview.cohortCounts).toEqual({
+      adult: 1500,
+      teen_13_15: 700,
+      child_under_13: 1200,
+      unknown: 3,
+    });
+    expect(overview.consentCounts).toEqual({ approved: 1100, pending: 1300, expired: 4 });
+    expect([...h.adminAsked].sort()).toEqual(
+      [...OVERVIEW_COUNTS, OVERVIEW_READS.ageReviews, OVERVIEW_READS.requests].sort(),
+    );
+  });
+
+  it.each(OVERVIEW_COUNTS)(
+    "throws a failure, not a 0, when the %s count fails",
+    async (counted) => {
+      const countError = { message: "" };
+      h.countFails[counted] = countError;
+      const { result } = run(fns.childSafetyOverview, YES);
+      const err = await rejection(result);
+      expect(err.message).toBe(QUEUES_FAILED);
+      expect(isChildSafetyRefusal(err)).toBe(false);
+      expect(failureBehind(err)).toBe(countError);
+    },
+  );
+
+  it.each(OVERVIEW_COUNTS)(
+    "throws a failure, not a 0, when the %s count comes back with no number",
+    async (counted) => {
+      h.countFails[counted] = "missing";
+      const { result } = run(fns.childSafetyOverview, YES);
+      const err = await rejection(result);
+      expect(err.message).toBe(QUEUES_FAILED);
+      expect(isChildSafetyRefusal(err)).toBe(false);
+      expect(failureBehind(err)).toEqual({ table: counted.split("#")[0], status: 204 });
+    },
+  );
+
   it("answers with the built-in policy only when no policy is stored", async () => {
     const { result } = run(fns.childSafetyOverview, YES);
     const overview = (await result) as Record<string, unknown>;
@@ -375,7 +499,7 @@ describe("adminFamilyOverview", () => {
   });
 
   it("answers with each family, its names, cohort and consent for a moderator", async () => {
-    h.reads[FAMILY_READS.invites] = { data: [{ status: "pending" }], error: null };
+    h.rows.minor_invites = [{ status: "pending" }];
     h.reads[FAMILY_READS.people] = {
       data: [
         { id: "p1", display_name: "Pat", age_cohort: "adult" },
@@ -401,6 +525,45 @@ describe("adminFamilyOverview", () => {
       consentStatus: "pending",
     });
   });
+
+  it("counts the invitations past PostgREST's 1000-row cap, and leaves out a status with none", async () => {
+    h.rows.minor_invites = [
+      ...many(1800, "status", "redeemed"),
+      ...many(1001, "status", "pending"),
+    ];
+    const { result } = run(fns.adminFamilyOverview, YES);
+    const overview = (await result) as { inviteCounts: unknown };
+    expect(overview.inviteCounts).toEqual({ redeemed: 1800, pending: 1001 });
+    expect(h.adminAsked).not.toContain("minor_invites(status)");
+  });
+
+  it("answers no invitation counts when there are none", async () => {
+    const { result } = run(fns.adminFamilyOverview, YES);
+    const overview = (await result) as { inviteCounts: unknown };
+    expect(overview.inviteCounts).toEqual({});
+  });
+
+  it.each(INVITE_COUNTS)("throws a failure, not a 0, when the %s count fails", async (counted) => {
+    const countError = timeout();
+    h.countFails[counted] = countError;
+    const { result } = run(fns.adminFamilyOverview, YES);
+    const err = await rejection(result);
+    expect(err.message).toBe(FAMILY_FAILED);
+    expect(err.message).not.toContain("canceling statement");
+    expect(isChildSafetyRefusal(err)).toBe(false);
+    expect(failureBehind(err)).toBe(countError);
+  });
+
+  it.each(INVITE_COUNTS)(
+    "throws a failure, not a 0, when the %s count comes back with no number",
+    async (counted) => {
+      h.countFails[counted] = "missing";
+      const { result } = run(fns.adminFamilyOverview, YES);
+      const err = await rejection(result);
+      expect(err.message).toBe(FAMILY_FAILED);
+      expect(failureBehind(err)).toEqual({ table: "minor_invites", status: 204 });
+    },
+  );
 
   it.each(Object.entries(FAMILY_READS))(
     "throws a failure, not missing families or consent, when the %s read fails",
