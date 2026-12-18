@@ -1,15 +1,29 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { authorizeWorker, unauthorizedResponse } from "@/lib/worker-auth.server";
 import { REELS_WORKER, reportingWorkerFailures } from "@/lib/worker-failure-report.server";
+import { failureBehind } from "@/lib/error-report";
+import { TIER_READ_FAILED } from "@/lib/ai/gate.server";
 import {
   BATCH_SIZE,
   MAX_ATTEMPTS,
   REEL_WORK_COLUMNS,
   STUCK_AFTER_MS,
+  isClipLimitsReadFailure,
   processReel,
   rejectIfOverClipLimits,
   type Reel,
 } from "@/lib/reels-pipeline.server";
+
+/**
+ * Logs a reel whose clip limits couldn't be read: the database code and the failure's error name (or its type when
+ * it is not an Error), never its text, like the other per-reel lines.
+ */
+function logClipLimitsReadFailure(error: unknown) {
+  const failure = failureBehind(error);
+  const code = (failure as { code?: unknown } | null | undefined)?.code;
+  const name = failure instanceof Error ? failure.name : typeof failure;
+  console.error("[reels/process] reading a reel's clip limits failed", code, name);
+}
 
 export const Route = createFileRoute("/api/public/reels/process")({
   server: {
@@ -69,7 +83,16 @@ export const Route = createFileRoute("/api/public/reels/process")({
             failures.add("ai_gate_check_failed");
             skipped += 1;
             // The clip-length backstop only checks a reel with 0 attempts, so it runs before waiting uses one.
-            if (await rejectIfOverClipLimits(supabaseAdmin, r)) continue;
+            // A new reel whose clip limits can't be read does not wait: waiting would take it past the backstop
+            // unchecked. It is left as it is, using no attempt, for a later run.
+            try {
+              if (await rejectIfOverClipLimits(supabaseAdmin, r)) continue;
+            } catch (e) {
+              if (!isClipLimitsReadFailure(e)) throw e;
+              logClipLimitsReadFailure(e);
+              failures.add("clip_limits_read_failed");
+              continue;
+            }
             const lastAttempt = r.attempts + 1 >= MAX_ATTEMPTS;
             const { error: waitErr } = await supabaseAdmin
               .from("highlight_reels")
@@ -78,7 +101,7 @@ export const Route = createFileRoute("/api/public/reels/process")({
                   ? {
                       attempts: r.attempts + 1,
                       status: "failed",
-                      error_message: "Couldn't load this account's AI settings. Please try again.",
+                      error_message: TIER_READ_FAILED,
                       failed_at: new Date().toISOString(),
                       processing_started_at: null,
                     }
@@ -115,7 +138,16 @@ export const Route = createFileRoute("/api/public/reels/process")({
             }
             continue;
           }
-          results.push(await processReel(r, supabaseAdmin, apiKey));
+          try {
+            results.push(await processReel(r, supabaseAdmin, apiKey));
+          } catch (e) {
+            // A new reel whose clip limits can't be read is left as it is (processReel threw before claiming it),
+            // and the run goes on to the next reel. Any other throw still ends the run.
+            if (!isClipLimitsReadFailure(e)) throw e;
+            logClipLimitsReadFailure(e);
+            failures.add("clip_limits_read_failed");
+            skipped += 1;
+          }
         }
 
         const body = { processed: results.length, skipped, results };

@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 
@@ -18,13 +19,25 @@ const db = vi.hoisted(() => ({
   opened: [] as { name: string; options: unknown }[],
   status: undefined as StatusHandler | undefined,
   inserts: [] as ((p: { new: unknown }) => void)[],
+  uid: "u1" as string | null,
+  // Every delete answers this, and records its filters.
+  deleteAnswer: { error: null } as { error: unknown },
+  deletes: [] as [string, unknown][][],
 }));
 
 vi.mock("@/integrations/supabase/client", () => {
   const query = () => {
     const q: Record<string, unknown> = {};
-    for (const m of ["select", "eq", "order"]) q[m] = () => q;
+    let deleting = false;
+    const filters: [string, unknown][] = [];
+    for (const m of ["select", "order"]) q[m] = () => q;
+    q.eq = (k: string, v: unknown) => (filters.push([k, v]), q);
+    q.delete = () => ((deleting = true), q);
     q.then = (resolve: (v: unknown) => unknown, reject: (e: unknown) => unknown) => {
+      if (deleting) {
+        db.deletes.push(filters);
+        return Promise.resolve({ data: null, ...db.deleteAnswer }).then(resolve, reject);
+      }
       db.loads += 1;
       const n = db.loads;
       return Promise.resolve(db.answer ? db.answer(n) : [])
@@ -53,9 +66,9 @@ vi.mock("@/integrations/supabase/client", () => {
     },
   };
 });
-vi.mock("@/lib/current-user-id", () => ({ getCurrentUserId: async () => "u1" }));
+vi.mock("@/lib/current-user-id", () => ({ getCurrentUserId: async () => db.uid }));
 
-import { useGameWaitlist } from "./waitlist-store";
+import { leaveWaitlist, useGameWaitlist } from "./waitlist-store";
 
 const row = (id: string) => ({
   id,
@@ -74,6 +87,9 @@ afterEach(() => {
   db.opened = [];
   db.status = undefined;
   db.inserts = [];
+  db.uid = "u1";
+  db.deleteAnswer = { error: null };
+  db.deletes = [];
 });
 
 describe("useGameWaitlist realtime catch-up", () => {
@@ -138,4 +154,60 @@ describe("useGameWaitlist realtime catch-up", () => {
     await act(async () => db.inserts.forEach((h) => h({ new: row("c") })));
     expect(result.current.entries.map((e) => e.id)).toEqual(["a", "c"]);
   });
+});
+
+describe("leaveWaitlist", () => {
+  it("deletes the signed-in member's own entry for that position", async () => {
+    await expect(leaveWaitlist("g1", "PG")).resolves.toBeUndefined();
+    expect(db.deletes).toEqual([
+      [
+        ["game_id", "g1"],
+        ["position", "PG"],
+        ["user_id", "u1"],
+      ],
+    ]);
+  });
+
+  it("throws the delete's error, so the page never says Removed", async () => {
+    const failure = {
+      message: "permission denied for table game_position_waitlist",
+      code: "42501",
+    };
+    db.deleteAnswer = { error: failure };
+    await expect(leaveWaitlist("g1", "PG")).rejects.toBe(failure);
+  });
+
+  it("throws, and deletes nothing, with no session", async () => {
+    db.uid = null;
+    await expect(leaveWaitlist("g1", "PG")).rejects.toThrow("AUTH_REQUIRED");
+    expect(db.deletes).toEqual([]);
+  });
+});
+
+/** The game page is too large to render here; its two Leave waitlist handlers are read from source. */
+describe("the game page's Leave waitlist buttons", () => {
+  const page = readFileSync("src/routes/games.$gameId.index.tsx", "utf8");
+  const cases = [
+    ["await leaveWaitlist(game.id, name);", "toast(`Removed from the ${name} waitlist.`);"],
+    [
+      "await Promise.all(mine.map((w) => leaveWaitlist(game.id, w.position)));",
+      '"Removed from all waitlists for this game."',
+    ],
+  ] as const;
+
+  for (const [call, removed] of cases) {
+    it(`says Removed only after the delete answered, and the error toast when it throws: ${call}`, () => {
+      const at = page.indexOf(call);
+      expect(at).toBeGreaterThan(-1);
+      const caught = page.indexOf("} catch (e: any) {", at);
+      const said = page.indexOf(removed, at);
+      expect(said).toBeGreaterThan(at);
+      expect(said).toBeLessThan(caught);
+      expect(page.slice(page.lastIndexOf("try {", at), at)).not.toContain("toast");
+      const handler = page.slice(caught, page.indexOf("}}", caught));
+      expect(handler).toContain("toast.error(");
+      expect(handler).toContain("Couldn't leave the waitlist. Please try again.");
+      expect(handler).not.toContain("Removed");
+    });
+  }
 });

@@ -7,6 +7,7 @@ import { toast } from "sonner";
 import { useQueryClient } from "@tanstack/react-query";
 import { withRequireAuth } from "@/components/RequireAuth";
 import { BackHeader } from "@/components/layout/BackHeader";
+import { ErrorState } from "@/components/ui/error-state";
 import { pageHead } from "@/lib/seo";
 import { useAuth } from "@/hooks/use-auth";
 import { useParentMode } from "@/hooks/use-parent-mode";
@@ -46,7 +47,12 @@ export const Route = createFileRoute("/availability")({
  */
 function AvailabilityPage() {
   const { user } = useAuth();
-  const { isParentMode, loading: parentLoading } = useParentMode();
+  const {
+    isParentMode,
+    loading: parentLoading,
+    isError: parentUnknown,
+    refetch: askParentModeAgain,
+  } = useParentMode();
   const search = Route.useSearch();
   const navigate = useNavigate({ from: "/availability" });
   const qc = useQueryClient();
@@ -62,15 +68,23 @@ function AvailabilityPage() {
   // Arriving to post (back from "Complete my profile", or Home's "More options"): open it once if the check passes.
   // The flag is cleared either way, so a member who still can't post sees the explanation below and never loops.
   // Never in parent mode, and not before we know whether it is parent mode: the page redirects to /feed then, and
-  // clearing the flag here would race that redirect.
+  // clearing the flag here would race that redirect. Nor when parent mode is not known (parentUnknown).
   useEffect(() => {
-    if (!search.compose || gate.loading || parentLoading || isParentMode) return;
+    if (!search.compose || gate.loading || parentLoading || parentUnknown || isParentMode) return;
     const which = search.compose;
     void navigate({ search: { compose: "" }, replace: true });
     if (!gate.canPost) return;
     if (which === "more") setFormOpen(true);
     else setQuickOpen(true);
-  }, [search.compose, gate.loading, gate.canPost, parentLoading, isParentMode, navigate]);
+  }, [
+    search.compose,
+    gate.loading,
+    gate.canPost,
+    parentLoading,
+    parentUnknown,
+    isParentMode,
+    navigate,
+  ]);
 
   useEffect(() => {
     if (!recheckGate || gate.loading) return;
@@ -86,6 +100,23 @@ function AvailabilityPage() {
         <main className="page-shell-narrow py-4" aria-busy="true">
           <p className="sr-only">Loading…</p>
           <div className="h-12 animate-pulse rounded-2xl bg-surface" aria-hidden />
+        </main>
+      </div>
+    );
+  }
+  // The guardian check failed, or it said yes and the active profile is not known: whether this is Parent Mode is not
+  // known, so neither this page (a parent would see the athlete's page) nor the redirect (a player would be sent away).
+  // Try again asks again.
+  if (parentUnknown) {
+    return (
+      <div className="min-h-dvh bg-background pb-24">
+        <BackHeader title="My availability & invitations" fallbackTo="/feed" />
+        <main className="page-shell-narrow py-4">
+          <ErrorState
+            title="Couldn't load this page."
+            description="It's usually temporary — try again in a moment."
+            onRetry={askParentModeAgain}
+          />
         </main>
       </div>
     );

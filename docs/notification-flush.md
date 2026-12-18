@@ -163,9 +163,14 @@ For each queued row that is due (up to 50 per call), oldest first:
   "retrying": 0,
   "failed": 0,
   "skipped": 0,
-  "overdue": 0
+  "overdue": 0,
+  "unsettled": 0
 }
 ```
+
+`unsettled` counts rows whose status write failed (a sent row's is tried twice). They stay
+queued and a later call takes them again, so a sent one can be pushed twice. Any of them makes
+the call answer `500` with these counts and the error `settle_failed`.
 
 Alert when `overdue` is above 0 on consecutive calls (queued rows more than an
 hour past due: the scheduler or the provider is down), when `failed` rises, or

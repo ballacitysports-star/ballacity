@@ -98,8 +98,8 @@ describe("useGameJoinPolicy", () => {
       starts.push(t);
     }
     const pauses = starts.map((s, i) => s - (i === 0 ? 0 : starts[i - 1]!));
-    expect(pauses).toEqual([1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000, 30_000, 30_000]);
-    expect(JOIN_POLICY_MAX_RETRY_MS).toBe(30_000);
+    expect(pauses).toEqual([1_000, 2_000, 4_000, 8_000, 8_000, 8_000, 8_000, 8_000, 8_000]);
+    expect(JOIN_POLICY_MAX_RETRY_MS).toBe(8_000);
   });
 
   it("starts another try alongside one that has not answered by its deadline, and takes the first answer", async () => {

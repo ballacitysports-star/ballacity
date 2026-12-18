@@ -17,72 +17,46 @@
  * so the risk gate does not depend on whether this account has acknowledged `g1`
  * in the backend the run targets.
  */
-import { expect, type Locator, type Page } from "@playwright/test";
+import { errors, expect, type Locator, type Page } from "@playwright/test";
+import {
+  answeredRead,
+  parseRowBody,
+  requestError,
+  rosterReadFailure,
+  type HttpRead,
+  type RowValue,
+} from "./realtime-diagnostics-core";
+import { describeGamePageState, ledgerSummaryFor } from "./surface-load";
+import { formatGamePage } from "./surface-load-core";
 
 /**
  * The sticky CTA's labels (src/routes/games.$gameId.index.tsx), for describeGamePage. The CTA is a button, except
  * the paid one ("Pay Host", "Payment pending · View status", "Payment rejected · Pay again"), which is a link.
+ * This only picks the buttons and links to look at; what is printed of them is CTA_TEXTS's (./surface-load-core.ts).
  */
 const CTA_LABEL =
   /^(Join Game|You're in|Request|Join Waitlist|Signup closed|Parent approval|Checking|Pay Host|Cancelled|Confirmed|Game ended|In progress|Payment|Waiting for your parent|Ask)/i;
 
 /**
- * What the game page shows, for a failure message: the path, the first heading
- * (the game's title, or whatever stands in its place, such as a gate drawn in
- * place of the page), the CTA-like buttons' and links' labels (marked when they sit inside
- * aria-hidden content, which role locators skip, as when a modal dialog is
- * open), the open dialogs' titles, the status regions' labels (the loaders:
- * "Loading…", "Loading game…", "Couldn't load this game yet. Trying again…")
- * and the start of the page's text, which also names the loaders and gates that
- * have no status role ("Loading your account…", the account-type picker, the
- * signed-out preview). App copy and fixture names only. Never throws: a page
- * that is gone says so.
+ * What the game page shows, for a failure message, each text only from a fixed
+ * list of the app's own (./surface-load-core.ts formatGamePage): the path,
+ * whether the app had booted, the loaders and gates it showed ("Loading game…",
+ * "Loading your account…", the account-type picker, the signed-out preview),
+ * its status labels and its h1 and h2 headings, the sticky CTA's labels (marked
+ * when they sit inside aria-hidden content, which role locators skip, as when a
+ * modal dialog is open) and the open dialogs' titles. Any other text, such as
+ * the game's title, is only counted. Never throws: a page that is gone, or that
+ * could not be read, says so.
  */
 export async function describeGamePage(page: Page): Promise<string> {
-  try {
-    if (page.isClosed()) return "(the page is closed)";
-    const shown = await page.evaluate((source) => {
-      const label = new RegExp(source, "i");
-      const text = (el: Element) => (el.textContent ?? "").replace(/\s+/g, " ").trim();
-      const buttons = Array.from(document.querySelectorAll("button, a[href]"))
-        .map((b) => ({ t: text(b), hidden: !!b.closest('[aria-hidden="true"]') }))
-        .filter((b) => label.test(b.t))
-        .map((b) => (b.hidden ? `${b.t} (aria-hidden)` : b.t));
-      const dialogs = Array.from(
-        document.querySelectorAll('[role="dialog"], [role="alertdialog"]'),
-      ).map((d) => text(d.querySelector("h1, h2, h3") ?? d).slice(0, 80));
-      const statuses = Array.from(
-        new Set(
-          Array.from(document.querySelectorAll('[role="status"]'))
-            .map((s) => (s.getAttribute("aria-label") || text(s)).trim().slice(0, 80))
-            .filter((s) => s.length > 0),
-        ),
-      );
-      const h1 = document.querySelector("h1");
-      return {
-        path: location.pathname,
-        heading: h1 ? text(h1).slice(0, 80) : null,
-        buttons,
-        dialogs,
-        statuses,
-        body: (document.body?.innerText ?? "").replace(/\s+/g, " ").trim().slice(0, 160),
-      };
-    }, CTA_LABEL.source);
-    return (
-      `path ${shown.path}; heading ${JSON.stringify(shown.heading)}; ` +
-      `CTA ${JSON.stringify(shown.buttons)}; ` +
-      `dialogs ${JSON.stringify(shown.dialogs)}; ` +
-      `status ${JSON.stringify(shown.statuses)}; ` +
-      `text ${JSON.stringify(shown.body)}`
-    );
-  } catch (e) {
-    return `(could not read the page: ${(e as Error).message.split("\n")[0]})`;
-  }
+  return formatGamePage(await describeGamePageState(page, CTA_LABEL.source));
 }
 
 /**
  * Wait for `locator` to be visible; on failure, add what the page showed instead
- * (describeGamePage) to the error, so a CI log says which state the page was in.
+ * (describeGamePage) to the error, so a CI log says which state the page was in,
+ * and, when the spec follows the page's requests (surface-load.ts trackRequests),
+ * which of them were still open, by label and age.
  */
 export async function expectCtaVisible(
   page: Page,
@@ -93,8 +67,11 @@ export async function expectCtaVisible(
   try {
     await expect(locator, message).toBeVisible({ timeout });
   } catch (e) {
-    if (e instanceof Error)
+    if (e instanceof Error) {
       e.message += `\n\nThe game page showed: ${await describeGamePage(page)}`;
+      const requests = ledgerSummaryFor(page);
+      if (requests) e.message += `\nIts requests: ${requests}`;
+    }
     throw e;
   }
 }
@@ -154,9 +131,9 @@ export async function leaveFreeRun(page: Page): Promise<void> {
   await expectCtaVisible(page, joinCta(page), 10_000);
 }
 
-/** The signed-in session the page holds (supabase-js keeps it in localStorage). */
-async function pageSession(page: Page): Promise<{ accessToken: string; userId: string }> {
-  const session = await page.evaluate(() => {
+/** The signed-in session the page holds (supabase-js keeps it in localStorage), or null. */
+function sessionInPage(page: Page): Promise<{ accessToken: string; userId: string } | null> {
+  return page.evaluate(() => {
     for (let i = 0; i < window.localStorage.length; i++) {
       const key = window.localStorage.key(i);
       if (!key || !/^sb-.+-auth-token$/.test(key)) continue;
@@ -171,9 +148,31 @@ async function pageSession(page: Page): Promise<{ accessToken: string; userId: s
     }
     return null;
   });
+}
+
+/** The signed-in session the page holds (supabase-js keeps it in localStorage). */
+async function pageSession(page: Page): Promise<{ accessToken: string; userId: string }> {
+  const session = await sessionInPage(page);
   expect(session, "the page should hold a signed-in Supabase session").not.toBeNull();
   return session!;
 }
+
+/**
+ * The page's session for the failure diagnostics (./realtime-diagnostics.ts), which must never
+ * throw: null when the page holds none or cannot be read.
+ */
+export async function readPageSession(
+  page: Page,
+): Promise<{ accessToken: string; userId: string } | null> {
+  try {
+    return await sessionInPage(page);
+  } catch {
+    return null;
+  }
+}
+
+/** Playwright's own default for an API request (30 s), made explicit so the roster read is bounded. */
+const ROSTER_READ_MS = 30_000;
 
 /** Is this page's user on the game's roster, according to the database? */
 async function onRosterInDb(page: Page, gameId: string): Promise<boolean> {
@@ -181,13 +180,32 @@ async function onRosterInDb(page: Page, gameId: string): Promise<boolean> {
   const key = process.env.VITE_SUPABASE_PUBLISHABLE_KEY ?? process.env.SUPABASE_PUBLISHABLE_KEY;
   expect(base && key, "SUPABASE_URL and the publishable key are needed").toBeTruthy();
   const { accessToken, userId } = await pageSession(page);
-  const res = await page.request.get(
-    `${base}/rest/v1/game_participants?select=id&game_id=eq.${encodeURIComponent(gameId)}` +
-      `&user_id=eq.${userId}`,
-    { headers: { apikey: key!, authorization: `Bearer ${accessToken}` } },
-  );
-  expect(res.ok(), `roster read failed: ${res.status()} ${await res.text()}`).toBe(true);
-  return ((await res.json()) as unknown[]).length > 0;
+  // A failure names only fixed text (rosterReadFailure: the status and PostgREST code, an
+  // unreadable body, a timeout or a network error word). The body can name the user, and a
+  // request's error message carries Playwright's call log (the URL with the user's id, the apikey
+  // and the session token); CI logs are public. The body is parsed in memory, never printed.
+  const started = Date.now();
+  let read: HttpRead<RowValue>;
+  try {
+    const res = await page.request.get(
+      `${base}/rest/v1/game_participants?select=id&game_id=eq.${encodeURIComponent(gameId)}` +
+        `&user_id=eq.${userId}`,
+      {
+        headers: { apikey: key!, authorization: `Bearer ${accessToken}` },
+        timeout: ROSTER_READ_MS,
+      },
+    );
+    const body = await res.text().catch(() => "");
+    read = answeredRead(res.status(), res.ok(), body, Date.now() - started, parseRowBody);
+  } catch (e) {
+    read = requestError(
+      e instanceof Error ? e.message : "",
+      e instanceof errors.TimeoutError,
+      Date.now() - started,
+    );
+  }
+  expect(rosterReadFailure(read), "the roster read should answer").toBeNull();
+  return read.outcome === "ok" && read.value === "present";
 }
 
 /**

@@ -6,18 +6,22 @@
  * every stored setting. The controls now wait for an answer: "Loading…" until then (offline
  * included), an error with "Try again" on a failed read, and nothing written. Rows that do not need
  * the privacy read (Followers and requests, AI & Video Privacy, the profile photo control) show
- * either way. Rendered with the real hook (src/lib/privacy.ts) over a faked table.
+ * either way. Each control saves only its own column, and after a save the page shows what the
+ * database stored. Rendered with the real hook (src/lib/privacy.ts) over a faked table.
  */
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider, onlineManager } from "@tanstack/react-query";
 
 type Answer = { data: unknown; error: unknown };
 const db = vi.hoisted(() => ({
   read: { data: null, error: null } as Answer,
   reads: 0,
+  /** While set, reads wait for it: an answer that has not come back yet. */
+  hold: null as Promise<void> | null,
   upserts: [] as Record<string, unknown>[],
+  upsertOptions: [] as unknown[],
 }));
 
 vi.mock("@tanstack/react-router", () => ({
@@ -58,10 +62,13 @@ vi.mock("@/integrations/supabase/client", () => ({
         eq: () => q,
         maybeSingle: async () => {
           db.reads += 1;
-          return db.read;
+          const answer = db.read;
+          if (db.hold) await db.hold;
+          return answer;
         },
-        upsert: async (row: Record<string, unknown>) => {
+        upsert: async (row: Record<string, unknown>, options: unknown) => {
           db.upserts.push(row);
+          db.upsertOptions.push(options);
           return { error: null };
         },
       };
@@ -110,7 +117,9 @@ const controls = () => [...screen.queryAllByRole("switch"), ...screen.queryAllBy
 beforeEach(() => {
   db.read = { data: STORED, error: null };
   db.reads = 0;
+  db.hold = null;
   db.upserts = [];
+  db.upsertOptions = [];
   vi.mocked(toast.success).mockClear();
   vi.mocked(toast.error).mockClear();
 });
@@ -161,15 +170,120 @@ describe.each([
     expect(db.upserts).toEqual([]);
   });
 
-  it("shows the stored settings and saves a change onto them", async () => {
+  it("while the read has not answered, shows no control and no error; then the stored settings", async () => {
+    let answer = () => {};
+    db.hold = new Promise<void>((r) => (answer = r));
+    renderPage(Page);
+    await waitFor(() => expect(db.reads).toBe(1));
+    await settle();
+    expect(screen.getByText("Loading…")).toBeTruthy();
+    expect(screen.queryByRole("switch", { name: aiSwitch })).toBeNull();
+    expect(screen.queryByText(title)).toBeNull();
+    await act(async () => answer());
+    const ai = await screen.findByRole("switch", { name: aiSwitch });
+    expect(ai.getAttribute("aria-checked")).toBe("false");
+    expect(db.upserts).toEqual([]);
+  });
+
+  it("shows the stored settings and saves a change as that column only", async () => {
     renderPage(Page);
     const ai = await screen.findByRole("switch", { name: aiSwitch });
     expect(ai.getAttribute("aria-checked")).toBe("false");
     fireEvent.click(ai);
     await waitFor(() => expect(toast.success).toHaveBeenCalledWith(saved));
-    expect(db.upserts).toHaveLength(1);
-    expect(db.upserts[0]).toMatchObject({ ...STORED, ai_processing: true });
+    expect(db.upserts).toEqual([{ user_id: "u1", ai_processing: true }]);
+    expect(db.upsertOptions).toEqual([{ onConflict: "user_id" }]);
     expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it("after a save, reads again and shows what the database stored", async () => {
+    // The database keeps AI analysis off (a minor whose guardian has not allowed it).
+    renderPage(Page);
+    const ai = await screen.findByRole("switch", { name: aiSwitch });
+    fireEvent.click(ai);
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith(saved));
+    await waitFor(() => expect(db.reads).toBe(2));
+    await waitFor(() =>
+      expect(screen.getByRole("switch", { name: aiSwitch }).getAttribute("aria-checked")).toBe(
+        "false",
+      ),
+    );
+    expect(db.upserts).toEqual([{ user_id: "u1", ai_processing: true }]);
+  });
+
+  it("a saved change the read after it could not confirm is not shown: the error with Try again, then what the database stored", async () => {
+    renderPage(Page);
+    const ai = await screen.findByRole("switch", { name: aiSwitch });
+    // The database keeps AI analysis off (a minor whose guardian has not allowed it), and the
+    // read after the save fails: the switch must not stay on as if that were stored.
+    db.read = { data: null, error: RAW };
+    fireEvent.click(ai);
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith(saved));
+    expect(await screen.findByText(title)).toBeTruthy();
+    expect(screen.queryByRole("switch", { name: aiSwitch })).toBeNull();
+    expect(db.reads).toBe(2);
+    db.read = { data: STORED, error: null };
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    const after = await screen.findByRole("switch", { name: aiSwitch });
+    expect(after.getAttribute("aria-checked")).toBe("false");
+    expect(screen.queryByText(title)).toBeNull();
+    expect(db.upserts).toEqual([{ user_id: "u1", ai_processing: true }]);
+  });
+});
+
+describe("/account/privacy: each control saves only its own column", () => {
+  const switches: Array<[string, Record<string, unknown>]> = [
+    ["Show sports and skill levels", { show_sports: false }],
+    ["Show games played", { show_games_played: false }],
+    ["Show online status", { show_online_status: false }],
+    ["Private account", { require_follow_approval: true }],
+    ["Hosts you've played with can invite you again", { allow_regular_invites: false }],
+    ["Marketing communications", { marketing_emails: true }],
+    ["AI video processing", { ai_processing: true }],
+  ];
+  it.each(switches)("%s", async (name, change) => {
+    renderPage(PrivacyPage);
+    fireEvent.click(await screen.findByRole("switch", { name }));
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith("Privacy settings saved"));
+    expect(db.upserts).toEqual([{ user_id: "u1", ...change }]);
+  });
+
+  const choices: Array<[string, string, Record<string, unknown>]> = [
+    ["Profile visibility", "Signed-in members", { profile_visibility: "members" }],
+    ["Location precision", "City only", { location_precision: "city" }],
+    ["Who can message you", "Shared games or chats", { allow_messages: "shared" }],
+    ["Who can invite you to games", "No one", { allow_invites: "nobody" }],
+  ];
+  it.each(choices)("%s: %s", async (group, option, change) => {
+    renderPage(PrivacyPage);
+    const radios = await screen.findByRole("radiogroup", { name: group });
+    fireEvent.click(within(radios).getByText(option));
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith("Privacy settings saved"));
+    expect(db.upserts).toEqual([{ user_id: "u1", ...change }]);
+  });
+});
+
+describe("/account/ai-privacy: each switch saves only its own column", () => {
+  it.each([
+    ["AI analysis of my clips", { ai_processing: true }],
+    ["Allow my uploaded videos to be used to improve/train AI", { ai_training_opt_in: true }],
+  ])("%s", async (name, change) => {
+    renderPage(AiPage);
+    fireEvent.click(await screen.findByRole("switch", { name }));
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith("AI preferences saved"));
+    expect(db.upserts).toEqual([{ user_id: "u1", ...change }]);
+  });
+
+  it("shows no AI preference after a failed read, only the error with Try again", async () => {
+    db.read = { data: null, error: RAW };
+    renderPage(AiPage);
+    await screen.findByText("Couldn't load your AI preferences.");
+    expect(screen.queryAllByRole("switch")).toEqual([]);
+    expect(screen.queryByText("AI analysis of my clips")).toBeNull();
+    expect(
+      screen.queryByText("Allow my uploaded videos to be used to improve/train AI"),
+    ).toBeNull();
+    expect(screen.getByRole("button", { name: "Try again" })).toBeTruthy();
   });
 });
 
@@ -210,6 +324,21 @@ describe("/account/privacy: rows that do not need the privacy read", () => {
     expect(screen.queryByText("Who can see your profile")).toBeNull();
     expect(screen.queryByText("Private account")).toBeNull();
     expect(screen.queryByText("AI video & highlight processing")).toBeNull();
+    // No value that was never read: none of the privacy choices is on screen at all.
+    for (const text of [
+      "Only me",
+      "Approximate area",
+      "City only",
+      "Shared games or chats",
+      "No one",
+      "Show sports & skill levels",
+      "Show games played",
+      "Show online status",
+      "Marketing communications",
+      "Hosts you've played with can invite you again",
+    ]) {
+      expect(screen.queryByText(text)).toBeNull();
+    }
   };
 
   it("show when the privacy read failed, and the privacy controls stay hidden", async () => {
