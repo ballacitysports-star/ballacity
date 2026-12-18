@@ -56,6 +56,7 @@ export const processMyReels = createServerFn({ method: "POST" })
     const { data: rows, error } = await q;
     if (error) throw new Error(error.message);
 
+    const { resolveAiTier } = await import("@/lib/ai/gate.server");
     const results = [];
     for (const reel of (rows ?? []) as any[]) {
       // Both before opening an AI job, so a refused or overlapping run never
@@ -64,6 +65,9 @@ export const processMyReels = createServerFn({ method: "POST" })
         results.push({ id: reel.id, status: "rejected" });
         continue;
       }
+      // The AI gate reads the member's tier only after the claim. Read it just before, so a failed read throws (with
+      // the failure behind it) before this reel uses an attempt or loses its error message.
+      await resolveAiTier(supabaseAdmin, context.userId);
       // Claim so an overlapping request never runs the pipeline twice.
       if (!(await claimReel(supabaseAdmin, reel))) continue;
       results.push(
