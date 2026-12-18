@@ -76,8 +76,8 @@ export const sendTestPushToSelf = createServerFn({ method: "POST" })
 
     const headers = { "Content-Type": "application/json", Authorization: `Key ${restKey}` };
 
-    // 1. Identity check — is this Supabase user linked as a OneSignal external_id?
-    let linked = false;
+    // 1. Identity check — is this Supabase user linked as a OneSignal external_id? null: the lookup failed.
+    let linked: boolean | null = false;
     let subscriptions: PushSubscriptionSummary[] = [];
     let identityError: string | null = null;
     try {
@@ -88,6 +88,8 @@ export const sendTestPushToSelf = createServerFn({ method: "POST" })
       if (res.ok) {
         const user: any = await res.json().catch(() => null);
         linked = Boolean(user);
+        // A 200 whose body could not be read says nothing either way.
+        if (!user) identityError = "identity_parse_failed";
         subscriptions = Array.isArray(user?.subscriptions)
           ? user.subscriptions
               .filter((s: any) => String(s?.type ?? "").toLowerCase() !== "email")
@@ -107,6 +109,8 @@ export const sendTestPushToSelf = createServerFn({ method: "POST" })
       identityError = "identity_fetch_failed";
       console.warn("[push] identity lookup failed", e);
     }
+    // A failed lookup is not a "not linked".
+    if (identityError) linked = null;
 
     // 2. Send the sample push.
     const title = data.title ?? "Test alert from BallaCity";
@@ -150,7 +154,7 @@ export const sendTestPushToSelf = createServerFn({ method: "POST" })
     try {
       const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
       const status = sendError ? "failed" : recipients === 0 ? "skipped" : "sent";
-      const { data: row } = await supabaseAdmin
+      const { data: row, error: logErr } = await supabaseAdmin
         .from("notification_delivery_log" as any)
         .insert({
           user_id: context.userId,
@@ -162,9 +166,10 @@ export const sendTestPushToSelf = createServerFn({ method: "POST" })
         } as any)
         .select("status, created_at")
         .maybeSingle();
-      delivery = row
-        ? { status: (row as any).status, at: (row as any).created_at }
-        : { status, at: new Date().toISOString() };
+      // Only a row the log returned counts as recorded; otherwise the panel says "not recorded".
+      if (logErr) console.warn("[push] test delivery log failed", logErr.message);
+      delivery =
+        !logErr && row ? { status: (row as any).status, at: (row as any).created_at } : null;
     } catch (e) {
       console.warn("[push] test delivery log failed", e);
     }

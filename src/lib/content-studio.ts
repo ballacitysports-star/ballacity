@@ -337,7 +337,9 @@ export type PublishErrorCode =
   | "CONTENT_BLOCKED"
   | "GRAPH_ERROR"
   | "NETWORK_ERROR"
-  | "NOT_CONFIGURED";
+  | "NOT_CONFIGURED"
+  // The server could not read the destination Page's connection or token, so nothing was sent to Facebook.
+  | "READ_FAILED";
 
 /** Maps a Graph API error to a code the studio can explain and act on. */
 export function classifyGraphError(
@@ -369,4 +371,5 @@ export const PUBLISH_ERROR_MESSAGES: Record<PublishErrorCode, string> = {
   NETWORK_ERROR:
     "Facebook could not be reached, so nothing was confirmed as posted. Check the Page before retrying.",
   NOT_CONFIGURED: "Publishing is not set up: the Meta app credentials are missing on the server.",
+  READ_FAILED: "Couldn't load the Page connection.",
 };
