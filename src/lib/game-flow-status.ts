@@ -87,6 +87,64 @@ export const FLOW_META: Record<PlayerFlowStatus, FlowStepMeta> = {
   },
 };
 
+/**
+ * FLOW_META.payment_verified for a player whose verified payment did not (or not yet) give them a place: the roster
+ * read of the same answer found no row for them. The server can verify a payment and still not place the player (game
+ * full, ended or closed, a host's block, a failed placement), and a host can remove a paid player. Wording only: the
+ * status stays payment_verified, so no action, gate, tone, icon or data attribute follows it.
+ */
+const VERIFIED_NOT_PLACED: FlowStepMeta = {
+  label: "Paid · Not on the roster",
+  short: "Paid",
+  tone: "success",
+  description: "Payment verified. You're not on the roster.",
+};
+
+/** FLOW_META.payment_verified when the roster place is not known: it claims neither a place nor its absence. */
+const VERIFIED_PLACE_UNKNOWN: FlowStepMeta = {
+  label: "Paid",
+  short: "Paid",
+  tone: "success",
+  description: "Payment verified.",
+};
+
+/**
+ * The words for `status`. A verified payment says "You're In!" only when the answer that saw it also found the player
+ * on the roster (`onRoster` true); false says they are not on it, and null or undefined (not known) claims neither.
+ * Every other status keeps its FLOW_META entry, the same object, whatever `onRoster` is.
+ */
+export function flowMeta(
+  status: PlayerFlowStatus,
+  onRoster: boolean | null | undefined,
+): FlowStepMeta {
+  if (status !== "payment_verified" || onRoster === true) return FLOW_META[status];
+  return onRoster === false ? VERIFIED_NOT_PLACED : VERIFIED_PLACE_UNKNOWN;
+}
+
+/** The one-line status for a verified payment (the game page's paid status strip, the pay page's indicator). */
+export function verifiedStatusLine(onRoster: boolean | null | undefined): string {
+  if (onRoster === true) return "You're in! Payment confirmed";
+  if (onRoster === false) return "Payment confirmed · Not on the roster";
+  return "Payment confirmed";
+}
+
+/** The game page's paid approval banner for a verified payment. */
+export function verifiedBannerCopy(onRoster: boolean | null | undefined): {
+  title: string;
+  body: string;
+} {
+  if (onRoster === true) {
+    return { title: "You're in! Payment confirmed", body: "You're all set. See you at the game!" };
+  }
+  if (onRoster === false) {
+    return {
+      title: "Payment confirmed · Not on the roster",
+      body: "You don't have a spot on the roster.",
+    };
+  }
+  return { title: "Payment confirmed", body: "Your payment for this game is confirmed." };
+}
+
 export const FLOW_STEPS: PlayerFlowStatus[] = [
   "requested",
   "approved",
@@ -291,7 +349,12 @@ function nextViewer(prev: Viewer, id: string | null | undefined, failed: boolean
  */
 type FlowRead = {
   key: string;
-  answer: { status: PlayerFlowStatus; settings: GamePaymentSettings | null } | null;
+  /** `onRoster`: the same answer's roster read found the viewer's game_participants row. */
+  answer: {
+    status: PlayerFlowStatus;
+    settings: GamePaymentSettings | null;
+    onRoster: boolean;
+  } | null;
   failed: boolean;
 };
 
@@ -322,6 +385,12 @@ type FlowRead = {
  * FLOW_READ_RETRY_DELAYS_MS in turn. After the last, the failure and the last answer stay until a realtime change,
  * SUBSCRIBED, refreshMyFlowStatus, the tab being shown again or (after the session check's failure, once per run of
  * failures) auth reporting the session working sends a read.
+ *
+ * `onRoster` is whether the answer that set `status` found the viewer's game_participants row: the same read, so the
+ * two never disagree, and a failed read keeps both. It is null exactly when there is no answer for this game and
+ * viewer (then `status` is "none"): a failed roster read is never taken as "not on the roster". `meta` is
+ * flowMeta(status, onRoster): a verified payment says "You're In!" only for a player on the roster. Wording only:
+ * nothing else follows it.
  */
 export function useMyFlowStatus(gameId: string | undefined): {
   status: PlayerFlowStatus;
@@ -329,6 +398,7 @@ export function useMyFlowStatus(gameId: string | undefined): {
   meta: FlowStepMeta;
   settings: GamePaymentSettings | null;
   readFailed: boolean;
+  onRoster: boolean | null;
 } {
   const [viewer, setViewer] = useState<Viewer>({ id: undefined, failed: false, epoch: 0 });
   const [read, setRead] = useState<FlowRead | null>(null);
@@ -454,7 +524,11 @@ export function useMyFlowStatus(gameId: string | undefined): {
       inputs.rowIds.forEach((id) => knownRowIds.add(id));
       setRead({
         key: readKey,
-        answer: { status: computePlayerFlowStatus(inputs), settings: inputs.settings },
+        answer: {
+          status: computePlayerFlowStatus(inputs),
+          settings: inputs.settings,
+          onRoster: inputs.isJoined,
+        },
         failed: failureOutstanding(),
       });
       if (!failureOutstanding()) {
@@ -566,12 +640,14 @@ export function useMyFlowStatus(gameId: string | undefined): {
   // answer: nothing is loading.
   const current = key !== null && read?.key === key ? read : null;
   const status = current?.answer?.status ?? "none";
+  const onRoster = current?.answer ? current.answer.onRoster : null;
   const settled = !readable || userId === null;
   return {
     status,
     loading: settled ? false : !current?.answer,
-    meta: FLOW_META[status],
+    meta: flowMeta(status, onRoster),
     settings: current?.answer?.settings ?? null,
     readFailed: settled ? false : userId === undefined ? viewer.failed : !!current?.failed,
+    onRoster,
   };
 }

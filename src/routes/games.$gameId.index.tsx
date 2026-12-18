@@ -132,7 +132,7 @@ import {
   usePaymentHoldSweep,
 } from "@/lib/payment-hold";
 import { shouldTriggerLeaveBranch } from "@/lib/leave-branch";
-import { refreshMyFlowStatus, useMyFlowStatus } from "@/lib/game-flow-status";
+import { refreshMyFlowStatus, useMyFlowStatus, verifiedStatusLine } from "@/lib/game-flow-status";
 import { PlayerFlowPill } from "@/components/PlayerFlowPill";
 import { LeaveFlowButton } from "@/components/LeaveFlowButton";
 import { useHasActiveGuardian } from "@/lib/use-has-guardian";
@@ -451,7 +451,13 @@ function GameDetail() {
   const [positionRosterOpen, _setPositionRosterOpen] = useState(urlModal === "positions");
   const [reviewsOpen, _setReviewsOpen] = useState(urlModal === "reviews");
   const [activeTab, _setActiveTab] = useState<"overview" | "payments">(urlTab ?? "overview");
-  const { status: myFlowStatus, settings: flowSettings } = useMyFlowStatus(gameId);
+  // `flowOnRoster`: whether the answer behind myFlowStatus found the viewer on the roster. Wording only: a verified
+  // payment says "You're in" only when it is true.
+  const {
+    status: myFlowStatus,
+    settings: flowSettings,
+    onRoster: flowOnRoster,
+  } = useMyFlowStatus(gameId);
 
   // Deep-link writers: mirror UI state into the URL so refresh/share re-opens
   // the same tab or modal. Only one modal can be encoded at a time.
@@ -1970,7 +1976,13 @@ function GameDetail() {
           {isHost ? (
             <HostPaymentsPanel gameId={game.id} gameTitle={game.title} settings={settings} />
           ) : (
-            <PlayerPaymentsPanel gameId={game.id} settings={settings} />
+            <PlayerPaymentsPanel
+              gameId={game.id}
+              settings={settings}
+              // The place counts only when the flow status's own answer saw the verified payment too; a removed
+              // player, or a status that has not caught up, gets the wording that claims neither.
+              onRoster={viewerFlowStatus === "payment_verified" ? flowOnRoster : null}
+            />
           )}
         </div>
       )}
@@ -2101,7 +2113,7 @@ function GameDetail() {
             <span className="font-bold uppercase tracking-wider text-muted-foreground">
               Your status
             </span>
-            <PlayerFlowPill status={viewerFlowStatus} />
+            <PlayerFlowPill status={viewerFlowStatus} onRoster={flowOnRoster} />
           </div>
         )}
 
@@ -2124,6 +2136,7 @@ function GameDetail() {
           isPaid={isPaid}
           isPaymentVerified={isPaymentVerified}
           myFlowStatus={viewerFlowStatus}
+          onRoster={flowOnRoster}
           myHoldLabel={myHoldLabel}
           myReq={myReq}
           myWait={myWait}
@@ -2166,7 +2179,7 @@ function GameDetail() {
                 text: "Payment declined by host · Resubmit proof or message host",
                 tone: "bad",
               },
-              payment_verified: { text: "You're in! Payment confirmed", tone: "ok" },
+              payment_verified: { text: verifiedStatusLine(flowOnRoster), tone: "ok" },
               confirmed: { text: "You're in! Payment confirmed", tone: "ok" },
             };
             const entry = stripCopy[viewerFlowStatus];

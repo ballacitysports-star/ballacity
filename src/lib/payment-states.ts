@@ -84,7 +84,9 @@ export const PAYMENT_STATE_META: Record<PaymentState, StateMeta> = {
   },
   confirmed: {
     label: "Confirmed by host",
-    playerHint: "The host confirmed your payment. You're all set.",
+    // About the payment only: a confirmed payment does not always come with a roster place (the pay page's flow pill
+    // and indicator say where the player stands).
+    playerHint: "The host confirmed your payment.",
     hostHint: "You confirmed you received this payment.",
     tone: "success",
   },

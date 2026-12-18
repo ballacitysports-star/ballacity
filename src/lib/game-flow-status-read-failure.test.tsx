@@ -3,18 +3,27 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, renderHook } from "@testing-library/react";
 
 // A stand-in for the realtime client, as in game-flow-status-realtime.test.tsx: it keeps the status handler passed to
-// subscribe, so a test can play SUBSCRIBED.
+// subscribe, so a test can play SUBSCRIBED, and each postgres_changes listener with its filter, by table, so a test can
+// play a row change.
 const realtime = vi.hoisted(() => {
+  type Listener = { filter: Record<string, unknown>; handler: (payload: unknown) => void };
   type Chan = {
     topic: string;
     on: unknown;
     subscribe: unknown;
     status?: (status: string, err?: Error) => void;
+    changes: Map<string, Listener[]>;
   };
   const channels = new Map<string, Chan>();
   const channel = (topic: string): Chan => {
-    const c: Chan = { topic, on: null, subscribe: null };
-    c.on = () => c;
+    const c: Chan = { topic, on: null, subscribe: null, changes: new Map() };
+    c.on = (type: string, filter: Record<string, unknown>, handler: (payload: unknown) => void) => {
+      if (type === "postgres_changes") {
+        const table = String(filter.table);
+        c.changes.set(table, [...(c.changes.get(table) ?? []), { filter, handler }]);
+      }
+      return c;
+    };
     c.subscribe = (cb?: (status: string, err?: Error) => void) => {
       c.status = cb;
       return c;
@@ -196,6 +205,29 @@ async function subscribed() {
 
 async function refresh() {
   act(() => refreshMyFlowStatus(GAME));
+  await wait();
+}
+
+// Plays a row change to the only channel's postgres_changes listeners for `table`, as realtime-js hands it over.
+async function rowChange(
+  table: string,
+  eventType: "INSERT" | "UPDATE" | "DELETE",
+  row: Record<string, unknown>,
+) {
+  const listeners = onlyChannel().changes.get(table) ?? [];
+  const payload = {
+    schema: "public",
+    table,
+    commit_timestamp: "2026-12-18T12:00:00Z",
+    eventType,
+    // supabase-js hands a DELETE an empty `new`, and an INSERT an empty `old`.
+    new: eventType === "DELETE" ? {} : row,
+    old: eventType === "DELETE" ? row : {},
+    errors: null,
+  };
+  act(() => {
+    for (const l of listeners) l.handler(payload);
+  });
   await wait();
 }
 
@@ -1230,5 +1262,171 @@ describe("useMyFlowStatus does not retry for a hook that has moved on", () => {
     await wait(RETRY_DELAYS[0]);
     expect(sent()).toBe(5);
     expect(result.current.readFailed).toBe(false);
+  });
+});
+
+// The roster place (`onRoster`) comes from the same answer as the status: a verified payment says "You're In!" only
+// when that answer found the player on the roster, a failed read never turns the place into "not on the roster", and a
+// failed read after an answer keeps the place with the status.
+describe("useMyFlowStatus's roster place", () => {
+  const paidVerified = (participants: unknown): Rows => ({
+    settings: paidQueue,
+    request: approved,
+    submissions: verified,
+    participants,
+  });
+
+  it("a verified payer on the roster: payment_verified, onRoster true, You're In!", async () => {
+    reads.rows = () => paidVerified(onRoster);
+    const { result } = await mount();
+    expect(result.current.status).toBe("payment_verified");
+    expect(result.current.onRoster).toBe(true);
+    expect(result.current.meta).toBe(FLOW_META.payment_verified);
+    expect(result.current.meta.label).toBe("You're In!");
+  });
+
+  it("a verified payer not on the roster: still payment_verified, onRoster false, never You're In", async () => {
+    reads.rows = () => paidVerified(offRoster);
+    const { result } = await mount();
+    expect(result.current.status).toBe("payment_verified");
+    expect(result.current.onRoster).toBe(false);
+    expect(result.current.meta.label).toBe("Paid · Not on the roster");
+    expect(`${result.current.meta.label} ${result.current.meta.description}`).not.toMatch(
+      /you're in|spot is confirmed/i,
+    );
+    expect(result.current.meta.short).toBe("Paid");
+  });
+
+  it("is null while the first read is out, and follows the answer once it lands", async () => {
+    const [held, release] = holdUntilReleased();
+    reads.rows = () => paidVerified(onRoster);
+    reads.hold = (s, n) => (s === "participants" && n === 1 ? held : null);
+    const { result } = renderHook(() => useMyFlowStatus(GAME));
+    expect(result.current.onRoster).toBeNull();
+    await wait();
+    expect(result.current.status).toBe("none");
+    expect(result.current.onRoster).toBeNull();
+    release();
+    await wait();
+    expect(result.current.status).toBe("payment_verified");
+    expect(result.current.onRoster).toBe(true);
+  });
+
+  it("a participants read failing before any answer leaves it null, not false", async () => {
+    reads.rows = () => paidVerified(offRoster);
+    reads.failing = (s, n) => s === "participants" && n === 1;
+    const { result } = await mount();
+    expect(result.current.status).toBe("none");
+    expect(result.current.onRoster).toBeNull();
+    expect(result.current.readFailed).toBe(true);
+  });
+
+  it.each([true, false])(
+    "after an answer (on the roster: %s), a failed participants read keeps the place with the status",
+    async (placed) => {
+      reads.rows = () => paidVerified(placed ? onRoster : offRoster);
+      const { result } = await mount();
+      expect(result.current.onRoster).toBe(placed);
+      // Every roster read from now on fails (an error answer, then a throw): none of them is "not on the roster".
+      reads.failing = (s, n) => s === "participants" && n >= 2;
+      await refresh();
+      expect(result.current.readFailed).toBe(true);
+      expect(result.current.status).toBe("payment_verified");
+      expect(result.current.onRoster).toBe(placed);
+      reads.participantsThrow = true;
+      await subscribed();
+      expect(result.current.readFailed).toBe(true);
+      expect(result.current.onRoster).toBe(placed);
+    },
+  );
+
+  it("a later answer that finds the player placed moves it to true (the place lands after the verify)", async () => {
+    reads.rows = (n) => paidVerified(n === 1 ? offRoster : onRoster);
+    const { result } = await mount();
+    expect(result.current.onRoster).toBe(false);
+    await refresh();
+    expect(result.current.status).toBe("payment_verified");
+    expect(result.current.onRoster).toBe(true);
+    expect(result.current.meta).toBe(FLOW_META.payment_verified);
+  });
+
+  // The place can land after the verify (the server places the player once the payment is in), and a host can remove a
+  // paid player: only the game_participants change tells the hook to read again. These play that change and nothing
+  // else (no refreshMyFlowStatus, no SUBSCRIBED), so they fail if the listener is gone or the change is ignored.
+  it("listens for the viewer's own game_participants rows, every event", async () => {
+    reads.rows = () => paidVerified(offRoster);
+    await mount();
+    const listeners = onlyChannel().changes.get("game_participants") ?? [];
+    expect(listeners.map((l) => l.filter)).toStrictEqual([
+      { event: "*", schema: "public", table: "game_participants", filter: "user_id=eq.user-1" },
+    ]);
+  });
+
+  it("the roster's INSERT after a verified-not-placed answer reads again: You're In!", async () => {
+    reads.rows = (n) => paidVerified(n === 1 ? offRoster : onRoster);
+    const { result } = await mount();
+    expect(result.current.status).toBe("payment_verified");
+    expect(result.current.onRoster).toBe(false);
+    expect(result.current.meta.label).toBe("Paid · Not on the roster");
+    await rowChange("game_participants", "INSERT", {
+      id: "part-1",
+      game_id: GAME,
+      user_id: "user-1",
+    });
+    expect(sent()).toBe(2);
+    expect(result.current.status).toBe("payment_verified");
+    expect(result.current.onRoster).toBe(true);
+    expect(result.current.meta).toBe(FLOW_META.payment_verified);
+    expect(result.current.meta.label).toBe("You're In!");
+  });
+
+  it("the roster's DELETE (a host removed a placed verified payer) reads again: not on the roster", async () => {
+    reads.rows = (n) => paidVerified(n === 1 ? onRoster : offRoster);
+    const { result } = await mount();
+    expect(result.current.onRoster).toBe(true);
+    expect(result.current.meta.label).toBe("You're In!");
+    // A DELETE carries only the row's id; the hook knows it from the answer that found the player placed.
+    await rowChange("game_participants", "DELETE", { id: "part-1" });
+    expect(sent()).toBe(2);
+    expect(result.current.status).toBe("payment_verified");
+    expect(result.current.onRoster).toBe(false);
+    expect(result.current.meta.label).toBe("Paid · Not on the roster");
+  });
+
+  it("a roster change for another game reads nothing", async () => {
+    reads.rows = (n) => paidVerified(n === 1 ? offRoster : onRoster);
+    const { result } = await mount();
+    await rowChange("game_participants", "INSERT", {
+      id: "part-9",
+      game_id: OTHER_GAME,
+      user_id: "user-1",
+    });
+    expect(sent()).toBe(1);
+    expect(result.current.onRoster).toBe(false);
+  });
+
+  it("a new game shows no place from the previous one while its first read is out", async () => {
+    reads.rows = () => paidVerified(onRoster);
+    const { result, rerender } = await mount();
+    expect(result.current.onRoster).toBe(true);
+    reads.hold = () => new Promise<void>(() => {});
+    rerender({ id: OTHER_GAME });
+    expect(result.current.status).toBe("none");
+    expect(result.current.onRoster).toBeNull();
+    await wait();
+    expect(result.current.onRoster).toBeNull();
+  });
+
+  it("a free open game on the roster stays confirmed, with its FLOW_META entry", async () => {
+    reads.rows = () => ({
+      settings: freeOpen,
+      request: null,
+      submissions: [],
+      participants: onRoster,
+    });
+    const { result } = await mount();
+    expect(result.current.status).toBe("confirmed");
+    expect(result.current.onRoster).toBe(true);
+    expect(result.current.meta).toBe(FLOW_META.confirmed);
   });
 });
