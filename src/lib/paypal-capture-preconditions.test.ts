@@ -5,7 +5,7 @@
  * validate, then run. The fake database keeps paypal_orders and payment_submissions in memory and applies an update
  * only to rows that still match its filters, as PostgREST does, so two requests for one order can race.
  */
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   CAPTURE_DECLINED_MESSAGE,
   CAPTURE_IN_PROGRESS_MESSAGE,
@@ -27,6 +27,7 @@ import {
   paymentPolicyMessageOf,
 } from "./payments-policy";
 import { PayPalCaptureRefused } from "./paypal.server";
+import { failureBehind } from "./error-report";
 
 const PLAYER = "11111111-1111-4111-8111-111111111111";
 const HOST = "22222222-2222-4222-8222-222222222222";
@@ -61,6 +62,17 @@ const h = vi.hoisted(() => ({
   playerRpcs: [] as { name: string; args: unknown }[],
   adminRpcs: [] as string[],
   fee: 10,
+  /** The game's listed price, when it differs from the payee's entry_fee (`fee`). */
+  price: null as null | number,
+  /** Reads of the quote that fail: "game_payee_id" or a table name. */
+  quoteFails: [] as string[],
+  /** Reads of the quote that answer with no row: "game_payee_id" or a table name. */
+  quoteNoRow: [] as string[],
+  /** What addPaidPlayerToRoster answers (or throws, for "throw"). */
+  rosterResult: { added: true } as Record<string, unknown> | "throw",
+  /** get_game_host_paypal, asked with the publishable key. */
+  hostPaypal: { data: null as unknown, error: null as unknown },
+  hostPaypalCalls: 0,
   orders: new Map<string, Row>(),
   submissions: [] as Row[],
   insertError: {} as Record<string, { message: string; code?: string } | undefined>,
@@ -109,13 +121,17 @@ vi.mock("@tanstack/react-start", () => ({
 vi.mock("@/integrations/supabase/auth-middleware", () => ({ requireSupabaseAuth: {} }));
 
 vi.mock("@/integrations/supabase/client.server", () => {
-  const single = (data: unknown) => {
+  const failure = { code: "57014", message: "canceling statement due to statement timeout" };
+  const single = (table: string, data: unknown) => {
     const q = {
       select: () => q,
       eq: () => q,
       order: () => q,
       limit: () => q,
-      maybeSingle: async () => ({ data, error: null }),
+      maybeSingle: async () =>
+        h.quoteFails.includes(table)
+          ? { data: null, error: failure }
+          : { data: h.quoteNoRow.includes(table) ? null : data, error: null },
     };
     return q;
   };
@@ -184,13 +200,16 @@ vi.mock("@/integrations/supabase/client.server", () => {
     supabaseAdmin: {
       rpc: async (name: string) => {
         h.adminRpcs.push(name);
-        return name === "game_payee_id" ? { data: HOST, error: null } : { data: null, error: null };
+        if (name !== "game_payee_id") return { data: null, error: null };
+        if (h.quoteFails.includes(name)) return { data: null, error: failure };
+        return { data: h.quoteNoRow.includes(name) ? null : HOST, error: null };
       },
       from: (table: string) => {
         if (table === "hosted_games")
-          return single({ title: "Friday run", price: h.fee, host_id: HOST });
-        if (table === "game_payment_settings") return single({ entry_fee: h.fee });
-        if (table === "host_paypal_accounts") return single({ merchant_id: "HOSTMERCHANT1" });
+          return single(table, { title: "Friday run", price: h.price ?? h.fee, host_id: HOST });
+        if (table === "game_payment_settings") return single(table, { entry_fee: h.fee });
+        if (table === "host_paypal_accounts")
+          return single(table, { merchant_id: "HOSTMERCHANT1" });
         const rows = () =>
           table === "paypal_orders"
             ? [...h.orders.values()]
@@ -257,9 +276,20 @@ vi.mock("@/lib/paypal.server", async () => {
 
 vi.mock("./roster-on-payment.server", () => ({
   addPaidPlayerToRoster: async (_game: string, player: string) => {
-    h.rostered.push(player);
-    return { added: true };
+    if (h.rosterResult === "throw") throw new TypeError("fetch failed");
+    if (h.rosterResult.added === true) h.rostered.push(player);
+    return h.rosterResult;
   },
+}));
+
+vi.mock("@supabase/supabase-js", () => ({
+  createClient: () => ({
+    rpc: async (name: string) => {
+      if (name !== "get_game_host_paypal") throw new Error(`unexpected rpc ${name}`);
+      h.hostPaypalCalls += 1;
+      return h.hostPaypal;
+    },
+  }),
 }));
 
 vi.mock("@/lib/error-report.server", () => ({
@@ -302,7 +332,8 @@ function playerClient() {
   };
 }
 
-const { createGamePayPalOrder, captureGamePayPalOrder } = await import("./paypal.functions");
+const { createGamePayPalOrder, captureGamePayPalOrder, getPayPalCheckoutConfig } =
+  await import("./paypal.functions");
 type Call<T> = (arg: { data: T; context: unknown }) => Promise<unknown>;
 const createOrderFn = createGamePayPalOrder as unknown as Call<{ gameId: string }>;
 const captureFn = captureGamePayPalOrder as unknown as Call<{ orderId: string }>;
@@ -333,6 +364,12 @@ beforeEach(() => {
   h.playerRpcs = [];
   h.adminRpcs = [];
   h.fee = 10;
+  h.price = null;
+  h.quoteFails = [];
+  h.quoteNoRow = [];
+  h.rosterResult = { added: true };
+  h.hostPaypal = { data: null, error: null };
+  h.hostPaypalCalls = 0;
   h.orders = new Map();
   seedOrder();
   h.submissions = [];
@@ -1151,6 +1188,144 @@ describe("PayPal's own error text stays on the server (review)", () => {
     expect((error as Error).message).toBe(PAYMENT_CHECK_FAILED_MESSAGE);
     expect(h.paypal.captured).toBe(0);
     expect(order().status).toBe("created");
+  });
+});
+
+describe("starting a PayPal checkout when a read of the price fails (a failed read is not an answer)", () => {
+  it.each(["game_payee_id", "hosted_games", "game_payment_settings", "host_paypal_accounts"])(
+    "%s cannot be read: the player is told the check failed, and PayPal is asked for nothing",
+    async (read) => {
+      h.orders.clear();
+      h.quoteFails = [read];
+      const error = await start().catch((e: unknown) => e);
+      expect((error as Error).message).toBe(PAYMENT_CHECK_FAILED_MESSAGE);
+      expect(paymentPolicyMessageOf(error)).toBe(PAYMENT_CHECK_FAILED_MESSAGE);
+      // The error reporter files the database's failure; the player only gets the words.
+      expect(failureBehind(error)).toMatchObject({ code: "57014" });
+      expect(h.paypal.created).toBe(0);
+      expect(h.orders.size).toBe(0);
+    },
+  );
+
+  it("a settings read that fails is never priced at the game's listed price", async () => {
+    h.orders.clear();
+    h.price = 25;
+    h.quoteFails = ["game_payment_settings"];
+    await expect(start()).rejects.toThrow(PAYMENT_CHECK_FAILED_MESSAGE);
+    expect(h.paypal.createInputs).toEqual([]);
+  });
+
+  it("control: the payee's entry fee wins over the listed price; with no settings row the listed price is charged", async () => {
+    h.orders.clear();
+    h.price = 25;
+    await start();
+    expect(h.paypal.createInputs[0]).toMatchObject({ amountCents: 1000 });
+    expect(order().amount_cents).toBe(1000);
+    h.orders.clear();
+    h.quoteNoRow = ["game_payment_settings"];
+    await start();
+    expect(h.paypal.createInputs[1]).toMatchObject({ amountCents: 2500 });
+    expect(order().amount_cents).toBe(2500);
+  });
+
+  it.each([
+    ["no game", "hosted_games", "Game not found."],
+    ["no payee", "game_payee_id", "Game not found."],
+    ["no PayPal account", "host_paypal_accounts", "This host hasn't connected PayPal checkout."],
+  ])("control: a real answer of %s is said as before", async (_label, read, message) => {
+    h.orders.clear();
+    h.quoteNoRow = [read];
+    await expect(start()).rejects.toThrow(message);
+    expect(h.paypal.created).toBe(0);
+  });
+});
+
+describe("a read of the price that fails at capture is handled as before (nothing retries a held order)", () => {
+  it.each(["game_payee_id", "hosted_games", "game_payment_settings", "host_paypal_accounts"])(
+    "%s cannot be read before any capture: the order is failed, nothing is captured",
+    async (read) => {
+      h.price = 25;
+      h.quoteFails = [read];
+      await expect(capture()).rejects.toThrow(PAYPAL_MISMATCH_MESSAGE);
+      expect(h.paypal.captured).toBe(0);
+      expect(h.paypal.refunded).toEqual([]);
+      expect(order().status).toBe("failed");
+    },
+  );
+
+  it("a capture an earlier attempt made, with the game unreadable: refunded as a mismatch, nothing recorded", async () => {
+    h.getOrder = async () => details("COMPLETED", "CAPTURE-LATE");
+    h.quoteFails = ["hosted_games"];
+    await expect(capture()).rejects.toThrow(PAYMENT_REFUNDED_MESSAGE);
+    expect(h.paypal.refunded).toEqual(["CAPTURE-LATE"]);
+    expect(h.submissions).toEqual([]);
+    expect(h.reports.some((m) => /PAYPAL_CAPTURED_UNRECORDED_CAPTURE_MISMATCH/.test(m))).toBe(true);
+  });
+});
+
+describe("the roster place after a PayPal capture", () => {
+  it("a check that failed before placing is not known (null), never 'the host will confirm your spot' (false)", async () => {
+    h.rosterResult = { added: false, reason: "check_failed" };
+    await expect(capture()).resolves.toEqual({ ok: true, already: false, rostered: null });
+    // The payment itself is recorded and kept: nothing is refunded over the place.
+    expect(h.submissions).toHaveLength(1);
+    expect(order().status).toBe("captured");
+    expect(h.paypal.refunded).toEqual([]);
+  });
+
+  it("a placement that throws is not known (null) either, and is reported", async () => {
+    h.rosterResult = "throw";
+    await expect(capture()).resolves.toEqual({ ok: true, already: false, rostered: null });
+    expect(h.reports.some((m) => /PAYPAL_ROSTER_PLACEMENT_FAILED/.test(m))).toBe(true);
+    expect(h.submissions).toHaveLength(1);
+  });
+
+  it("control: a real refusal is false, a place already held is true", async () => {
+    h.rosterResult = { added: false, reason: "approval_required", noticeSent: true };
+    await expect(capture()).resolves.toEqual({ ok: true, already: false, rostered: false });
+    seedOrder();
+    h.submissions = [];
+    h.rosterResult = { added: false, reason: "already_on_roster" };
+    await expect(capture()).resolves.toEqual({ ok: true, already: false, rostered: true });
+  });
+});
+
+describe("the PayPal button's config (getPayPalCheckoutConfig)", () => {
+  const configFn = getPayPalCheckoutConfig as unknown as Call<{ gameId: string }>;
+  const ask = () => configFn({ data: { gameId: "g1" }, context: {} });
+
+  beforeEach(() => {
+    vi.stubEnv("PAYPAL_CLIENT_ID", "client-1");
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("a lookup that fails is an error with the check-failed words, never 'this host has no PayPal'", async () => {
+    const failure = {
+      code: "PGRST000",
+      message: "Database connection error. Retrying the connection.",
+    };
+    h.hostPaypal = { data: null, error: failure };
+    const error = await ask().catch((e: unknown) => e);
+    expect((error as Error).message).toBe(PAYMENT_CHECK_FAILED_MESSAGE);
+    expect(failureBehind(error)).toBe(failure);
+  });
+
+  it("control: a host with no PayPal account answers no merchant", async () => {
+    h.hostPaypal = { data: [], error: null };
+    await expect(ask()).resolves.toEqual({ clientId: "client-1", merchantId: null });
+  });
+
+  it("control: a host with a PayPal account answers its merchant id", async () => {
+    h.hostPaypal = { data: [{ merchant_id: "HOSTMERCHANT1" }], error: null };
+    await expect(ask()).resolves.toEqual({ clientId: "client-1", merchantId: "HOSTMERCHANT1" });
+  });
+
+  it("control: with PayPal not configured on the server it answers so without asking", async () => {
+    vi.stubEnv("PAYPAL_CLIENT_ID", "");
+    await expect(ask()).resolves.toEqual({ clientId: null, merchantId: null });
+    expect(h.hostPaypalCalls).toBe(0);
   });
 });
 

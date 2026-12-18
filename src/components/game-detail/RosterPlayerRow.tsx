@@ -251,9 +251,12 @@ export function RosterPlayerRow({
             next === "verified"
               ? `Payment verified for ${gameTitle}`
               : `Payment rejected for ${gameTitle}`,
+          // "All set" only when the server says the player holds the place; null means it could not tell.
           body:
             next === "verified"
-              ? "The host confirmed your payment. You're all set."
+              ? res.placed === true
+                ? "The host confirmed your payment. You're all set."
+                : "The host confirmed your payment. Check the game page for your spot on the roster."
               : "The host couldn't verify your payment. Please resubmit.",
           link: `/games/${req.game_id}`,
         });

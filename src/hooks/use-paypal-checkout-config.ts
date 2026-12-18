@@ -17,6 +17,8 @@ export type PayPalCheckoutConfigState = {
   config: PayPalCheckoutConfig | null;
   /** True once the lookup answered, failed or ran past its deadline. */
   settled: boolean;
+  /** True when the lookup failed or ran past its deadline without an answer (a late answer clears it). */
+  failed: boolean;
 };
 
 /**
@@ -29,7 +31,8 @@ export type PayPalCheckoutConfigState = {
  * a host who only takes PayPal, that would tell the player the host hasn't set
  * up payment and to arrange it directly. So the page waits on `settled` only
  * when there is nothing else to show. A late answer after the deadline still
- * shows the PayPal button.
+ * shows the PayPal button. A lookup that failed, or has not answered by its
+ * deadline, is `failed`: not "no PayPal" either.
  *
  * `retryKey` re-runs the lookup (the screen's Retry button).
  */
@@ -41,23 +44,32 @@ export function usePayPalCheckoutConfig(
 ): PayPalCheckoutConfigState {
   const [config, setConfig] = useState<PayPalCheckoutConfig | null>(null);
   const [settled, setSettled] = useState(false);
+  const [failed, setFailed] = useState(false);
 
   useEffect(() => {
     setConfig(null);
     setSettled(!gameId);
+    setFailed(false);
     if (!gameId) return;
     let cancelled = false;
     const deadline = setTimeout(() => {
-      if (!cancelled) setSettled(true);
+      if (cancelled) return;
+      setSettled(true);
+      setFailed(true);
     }, deadlineMs);
     fetchConfig(gameId)
       .then((cfg) => {
-        if (!cancelled && cfg.clientId && cfg.merchantId) {
+        clearTimeout(deadline);
+        if (cancelled) return;
+        setFailed(false);
+        if (cfg.clientId && cfg.merchantId) {
           setConfig({ clientId: cfg.clientId, merchantId: cfg.merchantId });
         }
       })
       .catch(() => {
-        /* PayPal not configured — one-tap buttons remain */
+        // Not "PayPal not set up": the server could not say.
+        clearTimeout(deadline);
+        if (!cancelled) setFailed(true);
       })
       .finally(() => {
         if (!cancelled) setSettled(true);
@@ -70,18 +82,21 @@ export function usePayPalCheckoutConfig(
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [gameId, retryKey, deadlineMs]);
 
-  return { config, settled };
+  return { config, settled, failed };
 }
 
 /**
  * What the pay screen shows once its own reads are done: the payment options, the "host hasn't set up payment"
  * empty state, or still "Loading payment options…". With no other method to offer it waits for PayPal to settle,
- * so a PayPal-only host's players are never told to arrange payment directly just because PayPal was slow.
+ * so a PayPal-only host's players are never told to arrange payment directly just because PayPal was slow. A PayPal
+ * lookup that failed or ran past its deadline is "failed" (the page's "Couldn't reach the payment service." and
+ * Retry): only an answer is "empty".
  */
 export function payOptionsView(input: {
   hasOtherMethods: boolean;
   paypal: PayPalCheckoutConfigState;
-}): "options" | "empty" | "loading" {
+}): "options" | "empty" | "loading" | "failed" {
   if (input.hasOtherMethods || input.paypal.config) return "options";
+  if (input.paypal.failed) return "failed";
   return input.paypal.settled ? "empty" : "loading";
 }
