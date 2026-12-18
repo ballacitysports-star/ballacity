@@ -52,6 +52,8 @@ export const FIRST_LOAD_STATES: ReadonlyArray<readonly [RegExp, FirstLoadStateKi
   [/^Setting up your account…$/, "loading", "Setting up your account…"],
   [/^This is taking longer than expected\./, "loading", "taking longer than expected"],
   [/^Loading…$/, "loading", "Loading…"],
+  // /onboarding/child while it reads the account's status (src/routes/onboarding.child.tsx).
+  [/^Checking your account…$/, "loading", "Checking your account…"],
   // Gates: the onboarding steps drawn in the page's place, the legal re-acceptance and maintenance
   // screens, the parental-consent banner, and the toast /superadmin shows before sending a member home.
   [/^Your date of birth$/, "gate", "age gate"],
@@ -62,7 +64,8 @@ export const FIRST_LOAD_STATES: ReadonlyArray<readonly [RegExp, FirstLoadStateKi
   [/^A parent or guardian turned this account off\./, "gate", "consent turned off banner"],
   [/^Superadmin access required$/, "gate", "Superadmin access required"],
   // Error states: the boot watchdog's panel, the route and app error screens, a failed staff access
-  // check and the Monetization tab's failed settings read.
+  // check, the Monetization tab's failed settings read, /profile's failed guardian check
+  // (ProfileGuardianGate) and /onboarding/child's failed status read.
   [/^We could not finish loading$/, "error", "We could not finish loading"],
   [/^This page didn't load$/, "error", "This page didn't load"],
   [/^Something went wrong$/, "error", "Something went wrong"],
@@ -70,6 +73,8 @@ export const FIRST_LOAD_STATES: ReadonlyArray<readonly [RegExp, FirstLoadStateKi
   [/^Page not found$/, "error", "Page not found"],
   [/^We couldn't verify your access right now\.$/, "error", "access check failed"],
   [/^Couldn't load the monetization settings\.$/, "error", "monetization settings did not load"],
+  [/^Couldn't load your profile\.$/, "error", "profile guardian check failed"],
+  [/^Couldn't check your account\.$/, "error", "account status check failed"],
 ];
 
 /** The paths a failure prints as they are; any other is "another path". */

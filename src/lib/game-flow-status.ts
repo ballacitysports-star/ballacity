@@ -159,9 +159,10 @@ class SessionCheckError extends Error {}
 
 /**
  * Throws a SessionCheckError unless the stored session is `userId`'s. A session that cannot be read (an access token
- * that has expired and whose refresh failed) does not make the reads below fail: the two in payments.ts find no viewer
- * and answer "no request" and "no payments", and supabase-js sends the other two with the anonymous key, which
- * row-level security answers with no rows. Read as an answer, that would show "not joined" to a player who is in.
+ * that has expired and whose refresh failed) does not make every read below fail: getMyJoinRequest finds no viewer and
+ * answers "no request" (listMySubmissionsForGame throws instead), and supabase-js sends the other two with the
+ * anonymous key, which row-level security answers with no rows. Read as an answer, that would show "not joined" to a
+ * player who is in.
  */
 async function assertSessionIs(userId: string): Promise<void> {
   const { data, error } = await supabase.auth.getSession().catch((cause: unknown) => {
