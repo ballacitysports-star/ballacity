@@ -18,71 +18,37 @@
  * in the backend the run targets.
  */
 import { expect, type Locator, type Page } from "@playwright/test";
+import { describeGamePageState, ledgerSummaryFor } from "./surface-load";
+import { formatGamePage } from "./surface-load-core";
 
 /**
  * The sticky CTA's labels (src/routes/games.$gameId.index.tsx), for describeGamePage. The CTA is a button, except
  * the paid one ("Pay Host", "Payment pending · View status", "Payment rejected · Pay again"), which is a link.
+ * This only picks the buttons and links to look at; what is printed of them is CTA_TEXTS's (./surface-load-core.ts).
  */
 const CTA_LABEL =
   /^(Join Game|You're in|Request|Join Waitlist|Signup closed|Parent approval|Checking|Pay Host|Cancelled|Confirmed|Game ended|In progress|Payment|Waiting for your parent|Ask)/i;
 
 /**
- * What the game page shows, for a failure message: the path, the first heading
- * (the game's title, or whatever stands in its place, such as a gate drawn in
- * place of the page), the CTA-like buttons' and links' labels (marked when they sit inside
- * aria-hidden content, which role locators skip, as when a modal dialog is
- * open), the open dialogs' titles, the status regions' labels (the loaders:
- * "Loading…", "Loading game…", "Couldn't load this game yet. Trying again…")
- * and the start of the page's text, which also names the loaders and gates that
- * have no status role ("Loading your account…", the account-type picker, the
- * signed-out preview). App copy and fixture names only. Never throws: a page
- * that is gone says so.
+ * What the game page shows, for a failure message, each text only from a fixed
+ * list of the app's own (./surface-load-core.ts formatGamePage): the path,
+ * whether the app had booted, the loaders and gates it showed ("Loading game…",
+ * "Loading your account…", the account-type picker, the signed-out preview),
+ * its status labels and its h1 and h2 headings, the sticky CTA's labels (marked
+ * when they sit inside aria-hidden content, which role locators skip, as when a
+ * modal dialog is open) and the open dialogs' titles. Any other text, such as
+ * the game's title, is only counted. Never throws: a page that is gone, or that
+ * could not be read, says so.
  */
 export async function describeGamePage(page: Page): Promise<string> {
-  try {
-    if (page.isClosed()) return "(the page is closed)";
-    const shown = await page.evaluate((source) => {
-      const label = new RegExp(source, "i");
-      const text = (el: Element) => (el.textContent ?? "").replace(/\s+/g, " ").trim();
-      const buttons = Array.from(document.querySelectorAll("button, a[href]"))
-        .map((b) => ({ t: text(b), hidden: !!b.closest('[aria-hidden="true"]') }))
-        .filter((b) => label.test(b.t))
-        .map((b) => (b.hidden ? `${b.t} (aria-hidden)` : b.t));
-      const dialogs = Array.from(
-        document.querySelectorAll('[role="dialog"], [role="alertdialog"]'),
-      ).map((d) => text(d.querySelector("h1, h2, h3") ?? d).slice(0, 80));
-      const statuses = Array.from(
-        new Set(
-          Array.from(document.querySelectorAll('[role="status"]'))
-            .map((s) => (s.getAttribute("aria-label") || text(s)).trim().slice(0, 80))
-            .filter((s) => s.length > 0),
-        ),
-      );
-      const h1 = document.querySelector("h1");
-      return {
-        path: location.pathname,
-        heading: h1 ? text(h1).slice(0, 80) : null,
-        buttons,
-        dialogs,
-        statuses,
-        body: (document.body?.innerText ?? "").replace(/\s+/g, " ").trim().slice(0, 160),
-      };
-    }, CTA_LABEL.source);
-    return (
-      `path ${shown.path}; heading ${JSON.stringify(shown.heading)}; ` +
-      `CTA ${JSON.stringify(shown.buttons)}; ` +
-      `dialogs ${JSON.stringify(shown.dialogs)}; ` +
-      `status ${JSON.stringify(shown.statuses)}; ` +
-      `text ${JSON.stringify(shown.body)}`
-    );
-  } catch (e) {
-    return `(could not read the page: ${(e as Error).message.split("\n")[0]})`;
-  }
+  return formatGamePage(await describeGamePageState(page, CTA_LABEL.source));
 }
 
 /**
  * Wait for `locator` to be visible; on failure, add what the page showed instead
- * (describeGamePage) to the error, so a CI log says which state the page was in.
+ * (describeGamePage) to the error, so a CI log says which state the page was in,
+ * and, when the spec follows the page's requests (surface-load.ts trackRequests),
+ * which of them were still open, by label and age.
  */
 export async function expectCtaVisible(
   page: Page,
@@ -93,8 +59,11 @@ export async function expectCtaVisible(
   try {
     await expect(locator, message).toBeVisible({ timeout });
   } catch (e) {
-    if (e instanceof Error)
+    if (e instanceof Error) {
       e.message += `\n\nThe game page showed: ${await describeGamePage(page)}`;
+      const requests = ledgerSummaryFor(page);
+      if (requests) e.message += `\nIts requests: ${requests}`;
+    }
     throw e;
   }
 }

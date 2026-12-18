@@ -14,6 +14,16 @@ import {
   readCardJoinedCount,
   readMapSpotsLeft,
 } from "./helpers/realtime-counters";
+import { ROSTER_TEST_TIMEOUT_MS, SURFACES_BUDGET_MS } from "./helpers/surface-load-core";
+import {
+  FirstLoadLog,
+  describeSurfaces,
+  feedFacts,
+  openSurface,
+  profileFacts,
+  trackRequests,
+  watchNavigations,
+} from "./helpers/surface-load";
 
 /**
  * E2E: when a participant joins from another device, the roster list and
@@ -78,6 +88,9 @@ async function readSpotsFromDetail(page: Page): Promise<string | null> {
 test("another device joining updates roster + counters on feed, map, detail, profile", async ({
   browser,
 }) => {
+  // Device A's four first loads share SURFACES_BUDGET_MS (see below); a normal pass still takes ~14 s.
+  test.setTimeout(ROSTER_TEST_TIMEOUT_MS);
+
   // --- Device A: passive observer with four surfaces open ---
   const deviceA = await browser.newContext();
   const bootA = await deviceA.newPage();
@@ -87,12 +100,16 @@ test("another device joining updates roster + counters on feed, map, detail, pro
   const aDetail = await deviceA.newPage();
 
   await answerSessionChecks(aDetail);
+  await trackRequests(aDetail, { name: "detail" });
   const aFeed = await deviceA.newPage();
   await answerSessionChecks(aFeed);
+  await trackRequests(aFeed, { name: "feed" });
   const aMap = await deviceA.newPage();
   await answerSessionChecks(aMap);
+  await trackRequests(aMap, { name: "map" });
   const aProfile = await deviceA.newPage();
   await answerSessionChecks(aProfile);
+  await trackRequests(aProfile, { name: "profile" });
 
   // --- Device B: joiner ---
   const deviceB = await browser.newContext();
@@ -102,6 +119,17 @@ test("another device joining updates roster + counters on feed, map, detail, pro
   const bDetail = await deviceB.newPage();
   await answerSessionChecks(bDetail);
   await stubRiskAcknowledged(bDetail);
+  await trackRequests(bDetail, { name: "Device B detail" });
+
+  // After the join, what changes on Device A has to arrive over realtime: none of its tabs may
+  // reload or navigate from then on.
+  const afterJoin = watchNavigations({
+    detail: aDetail,
+    feed: aFeed,
+    map: aMap,
+    profile: aProfile,
+  });
+  const firstLoads = new FirstLoadLog();
 
   try {
     // Device B starts un-joined: if a prior run left this account on the
@@ -117,41 +145,73 @@ test("another device joining updates roster + counters on feed, map, detail, pro
 
     // Open Device A's surfaces one at a time, each until it shows the game.
     //
-    // They used to be opened together and then given 15 s each. Every surface is
-    // a cold boot of the app on the dev server (about 550 module requests and ten
-    // server-function calls, then the sign-in, age and account-type checks), and
-    // four booting at once in one browser share its six connections to the dev
-    // server and the server's single thread: each takes two to three times as
-    // long as it does alone, the game page longest. On CI (main, run 1332) the
-    // game page had not drawn its roster after 15 s; the sandbox's request log
-    // for that window shows every request answered in milliseconds, but Device
-    // A's tabs sending their first auth checks 2 to 7 s after loading and the
-    // game page never asking for its roster at all. In turn, each surface has its
-    // budget to itself, and all four are still open before the join, so what
-    // changes on them afterwards still arrives over realtime.
-    await aDetail.goto(`/games/${GAME_ID}`, { waitUntil: "domcontentloaded" });
-    await expect(aDetail.getByText(/Roster \(\d+\/\d+\)/).first()).toBeVisible({
-      timeout: 15_000,
+    // Opened together, four boots shared the browser's six connections to the dev
+    // server and its single thread (on CI, main run 1332, the game page had not
+    // drawn its roster after 15 s while the sandbox answered in milliseconds), so
+    // they open in turn. Each is still a cold boot of the dev app, about 550
+    // module requests with the HTTP cache off (page.route turns it off), and in a
+    // slow CI window one boot can take several times its usual 2 s: a fixed 15 or
+    // 20 s per surface then failed with nothing but "never rendered" (runs 1462,
+    // 1586, 1599), while everything after the join ran at its usual speed.
+    //
+    // So the four share SURFACES_BUDGET_MS, each try gets up to 30 s, and a
+    // surface is reloaded at most once, and only when the app had not booted or
+    // was still waiting on a request; a page that settled without the game fails
+    // at once. A failure says what the page showed and which requests were open
+    // (helpers/surface-load-core.ts). All four are open before the join, and none
+    // is reloaded or navigated after it, so what changes on them afterwards still
+    // arrives over realtime.
+    const deadline = Date.now() + SURFACES_BUDGET_MS;
+    await openSurface(aDetail, {
+      name: "Device A's game page roster",
+      short: "detail",
+      url: `/games/${GAME_ID}`,
+      deadline,
+      log: firstLoads,
+      ready: () =>
+        aDetail
+          .getByText(/Roster \(\d+\/\d+\)/)
+          .first()
+          .isVisible(),
     });
-    await aFeed.goto(`/feed?q=${encodeURIComponent(title!)}`, { waitUntil: "domcontentloaded" });
-    await expect
-      .poll(async () => readCardJoinedCount(aFeed, GAME_ID), {
-        timeout: 15_000,
-        message: "feed card counter for the game never rendered on Device A",
-      })
-      .not.toBeNull();
-    await aMap.goto(mapViewUrlFor(title!), { waitUntil: "domcontentloaded" });
-    await expect(mapSpotsPill(aMap, GAME_ID)).toBeVisible({ timeout: 20_000 });
+    await openSurface(aFeed, {
+      name: "Device A's feed card counter for the game",
+      short: "feed",
+      url: `/feed?q=${encodeURIComponent(title!)}`,
+      deadline,
+      log: firstLoads,
+      facts: (page) => feedFacts(page, GAME_ID),
+      ready: async () => (await readCardJoinedCount(aFeed, GAME_ID)) !== null,
+    });
+    await openSurface(aMap, {
+      name: "Device A's map spots pill for the game",
+      short: "map",
+      url: mapViewUrlFor(title!),
+      deadline,
+      log: firstLoads,
+      facts: (page) => feedFacts(page, GAME_ID),
+      ready: async () =>
+        (await mapSpotsPill(aMap, GAME_ID).isVisible()) &&
+        (await readMapSpotsLeft(aMap, GAME_ID)) !== null,
+    });
     // The profile has drawn its lists before the join, so the game appearing
     // there afterwards is the realtime update, not its first load.
-    await aProfile.goto("/profile", { waitUntil: "domcontentloaded" });
-    await expect(profileGamesHeading(aProfile)).toBeVisible({ timeout: 15_000 });
+    await openSurface(aProfile, {
+      name: "Device A's profile games heading",
+      short: "profile",
+      url: "/profile",
+      deadline,
+      log: firstLoads,
+      facts: profileFacts,
+      ready: () => profileGamesHeading(aProfile).isVisible(),
+    });
     const beforeRoster = await readSpotsFromDetail(aDetail);
     const beforeFeed = (await readCardJoinedCount(aFeed, GAME_ID))!;
     const beforeMap = await readMapSpotsLeft(aMap, GAME_ID);
     expect(beforeMap, "map card should show a spots count").not.toBeNull();
 
     // Device B joins (through the "Join this game?" confirmation) and flips locally.
+    afterJoin.arm();
     await joinFreeRun(bDetail);
 
     // --- Realtime propagation to Device A ---
@@ -186,6 +246,11 @@ test("another device joining updates roster + counters on feed, map, detail, pro
       timeout: 20_000,
     });
 
+    expect(
+      afterJoin.navigations(),
+      "no Device A surface may reload or navigate after the join",
+    ).toEqual([]);
+
     // --- Reverse: leave from B and confirm Device A tears back down ---
     await leaveFreeRun(bDetail);
 
@@ -195,7 +260,23 @@ test("another device joining updates roster + counters on feed, map, detail, pro
         message: "detail roster header did not revert after leave on Device A",
       })
       .toBe(beforeRoster);
+    expect(
+      afterJoin.navigations(),
+      "no Device A surface may reload or navigate after the join",
+    ).toEqual([]);
+  } catch (e) {
+    // A check after the join failed: add what each Device A surface showed and its requests
+    // (whether its realtime socket was open among them), and whether any of its tabs navigated.
+    if (afterJoin.armed && e instanceof Error)
+      e.message += `\n\nDevice A's surfaces:\n${await describeSurfaces({
+        detail: { page: aDetail },
+        feed: { page: aFeed, facts: (page) => feedFacts(page, GAME_ID) },
+        map: { page: aMap, facts: (page) => feedFacts(page, GAME_ID) },
+        profile: { page: aProfile, facts: profileFacts },
+      })}\n${afterJoin.summary()}`;
+    throw e;
   } finally {
+    firstLoads.print();
     await leaveIfJoinedViaApi(bDetail);
     await deviceA.close();
     await deviceB.close();
