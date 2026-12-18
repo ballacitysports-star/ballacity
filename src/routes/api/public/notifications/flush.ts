@@ -12,8 +12,9 @@ import {
  * Called by a scheduler (pg_cron or any external scheduler) with the shared
  * worker secret. The work is in `notification-flush.server`, which claims each
  * row, checks the guardian's settings again, and retries with backoff. The
- * response is a count summary, including how many rows are overdue. A 500 is also filed in the
- * superadmin error view as "flush-held-notifications: <error>" (P2-7a,
+ * response is a count summary, including how many rows are overdue. A run that could not write a
+ * row's status (`unsettled`) answers 500 with its counts and the error "settle_failed". A 500 is
+ * also filed in the superadmin error view as "flush-held-notifications: <error>" (P2-7a,
  * src/lib/worker-failure-report.server.ts).
  */
 function json(body: unknown, status = 200) {
@@ -65,6 +66,10 @@ export const Route = createFileRoute("/api/public/notifications/flush")({
               return { ok: true, recipients };
             },
           });
+          // A row left queued after it was handled (a sent one can go again next run): filed, not ok.
+          if (summary.unsettled > 0) {
+            return json({ ok: false, ...summary, error: "settle_failed" }, 500);
+          }
           return json({ ok: true, ...summary });
         } catch (e) {
           return json({ error: e instanceof Error ? e.message : "flush failed" }, 500);

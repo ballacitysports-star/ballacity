@@ -1,9 +1,17 @@
 import { useEffect, useMemo, useState } from "react";
-import { CheckCircle2, Circle, DollarSign, Megaphone, UserCheck, UserX, ChevronDown } from "lucide-react";
+import {
+  CheckCircle2,
+  Circle,
+  DollarSign,
+  Megaphone,
+  UserCheck,
+  UserX,
+  ChevronDown,
+} from "lucide-react";
 import { toast } from "sonner";
 import type { LiveParticipant } from "@/lib/game-roster";
 import { listHostSubmissions, type PaymentSubmission } from "@/lib/payments";
-import { createNotification } from "@/lib/notifications";
+import { createNotificationForUser } from "@/lib/notifications.functions";
 
 type Props = {
   gameId: string;
@@ -24,6 +32,16 @@ type Props = {
 };
 
 const MAX_BROADCAST = 280;
+
+type Notice = { user_id: string; type: string; title: string; body: string; link: string };
+
+/** Sends one notice per player and counts the ones that went: a refused or failed insert is not sent. */
+async function sendEach(notices: Notice[]): Promise<number> {
+  const results = await Promise.allSettled(
+    notices.map((n) => createNotificationForUser({ data: n })),
+  );
+  return results.filter((r) => r.status === "fulfilled").length;
+}
 
 /** Host-only sticky game-day checklist: check-in, unpaid players, roster broadcast. */
 export function GameDayActionSheet({
@@ -91,18 +109,23 @@ export function GameDayActionSheet({
     if (!text || players.length === 0) return;
     setSending(true);
     try {
-      await Promise.all(
-        players.map((p) =>
-          createNotification({
-            user_id: p.userId,
-            type: "game_broadcast",
-            title: `Host update · ${gameTitle}`.slice(0, 200),
-            body: text,
-            link: `/games/${gameId}`,
-          }),
-        ),
+      const total = players.length;
+      const sent = await sendEach(
+        players.map((p) => ({
+          user_id: p.userId,
+          type: "game_broadcast",
+          title: `Host update · ${gameTitle}`.slice(0, 200),
+          body: text,
+          link: `/games/${gameId}`,
+        })),
       );
-      toast.success(`Sent to ${players.length} player${players.length === 1 ? "" : "s"}.`);
+      // None went: the message stays for another try.
+      if (sent === 0) {
+        toast.error("Couldn't send your update. Please try again.");
+        return;
+      }
+      if (sent < total) toast.warning(`Sent to ${sent} of ${total} players.`);
+      else toast.success(`Sent to ${total} player${total === 1 ? "" : "s"}.`);
       setMsg("");
     } finally {
       setSending(false);
@@ -114,18 +137,22 @@ export function GameDayActionSheet({
     if (!text || owingIds.length === 0) return;
     setSendingUnpaid(true);
     try {
-      await Promise.all(
-        owingIds.map((id) =>
-          createNotification({
-            user_id: id,
-            type: "payment_reminder",
-            title: `Payment reminder · ${gameTitle}`.slice(0, 200),
-            body: text,
-            link: `/games/${gameId}/pay`,
-          }),
-        ),
+      const total = owingIds.length;
+      const sent = await sendEach(
+        owingIds.map((id) => ({
+          user_id: id,
+          type: "payment_reminder",
+          title: `Payment reminder · ${gameTitle}`.slice(0, 200),
+          body: text,
+          link: `/games/${gameId}/pay`,
+        })),
       );
-      toast.success(`Reminded ${owingIds.length} player${owingIds.length === 1 ? "" : "s"}.`);
+      if (sent === 0) {
+        toast.error("Couldn't send the reminder. Please try again.");
+        return;
+      }
+      if (sent < total) toast.warning(`Reminded ${sent} of ${total} players.`);
+      else toast.success(`Reminded ${total} player${total === 1 ? "" : "s"}.`);
       setUnpaidMsg(null);
     } finally {
       setSendingUnpaid(false);
@@ -134,7 +161,11 @@ export function GameDayActionSheet({
 
   const Step = ({ done, label, detail }: { done: boolean; label: string; detail: string }) => (
     <div className="flex items-center gap-2 text-xs">
-      {done ? <CheckCircle2 className="h-4 w-4 text-lime" /> : <Circle className="h-4 w-4 text-muted-foreground" />}
+      {done ? (
+        <CheckCircle2 className="h-4 w-4 text-lime" />
+      ) : (
+        <Circle className="h-4 w-4 text-muted-foreground" />
+      )}
       <span className="font-semibold">{label}</span>
       <span className="ml-auto text-muted-foreground">{detail}</span>
     </div>
@@ -155,7 +186,9 @@ export function GameDayActionSheet({
         <span className="text-[11px] text-muted-foreground">
           {checkedIn}/{players.length} checked in{isPaid ? ` · ${unpaid.length} unpaid` : ""}
         </span>
-        <ChevronDown className={`ml-auto h-4 w-4 transition-transform ${open ? "rotate-180" : ""}`} />
+        <ChevronDown
+          className={`ml-auto h-4 w-4 transition-transform ${open ? "rotate-180" : ""}`}
+        />
       </button>
 
       {open && (
@@ -167,7 +200,11 @@ export function GameDayActionSheet({
               detail={started ? `${checkedIn}/${players.length}` : "Opens at kickoff"}
             />
             {isPaid && (
-              <Step done={unpaid.length === 0} label="Collect payments" detail={`${unpaid.length} unpaid`} />
+              <Step
+                done={unpaid.length === 0}
+                label="Collect payments"
+                detail={`${unpaid.length} unpaid`}
+              />
             )}
           </div>
 
@@ -177,7 +214,9 @@ export function GameDayActionSheet({
                 const st = payStatus.get(p.userId);
                 return (
                   <div key={p.userId} className="flex items-center gap-2">
-                    <span className="min-w-0 flex-1 truncate text-xs font-semibold">{p.displayName}</span>
+                    <span className="min-w-0 flex-1 truncate text-xs font-semibold">
+                      {p.displayName}
+                    </span>
                     {isPaid && st !== "verified" && (
                       <span className="rounded-full bg-coral/10 px-2 py-0.5 text-[10px] font-bold text-coral">
                         {st === "pending" ? "Proof to review" : "Unpaid"}
@@ -190,7 +229,9 @@ export function GameDayActionSheet({
                       disabled={!started || busyId === p.userId}
                       onClick={() => onMarkAttendance(p.userId, true)}
                       className={`rounded-full border p-1.5 disabled:opacity-40 ${
-                        p.attended === true ? "border-lime/40 bg-lime/10 text-lime" : "border-border text-muted-foreground"
+                        p.attended === true
+                          ? "border-lime/40 bg-lime/10 text-lime"
+                          : "border-border text-muted-foreground"
                       }`}
                     >
                       <UserCheck className="h-3.5 w-3.5" />
@@ -202,7 +243,9 @@ export function GameDayActionSheet({
                       disabled={!started || busyId === p.userId}
                       onClick={() => onMarkAttendance(p.userId, false)}
                       className={`rounded-full border p-1.5 disabled:opacity-40 ${
-                        p.attended === false ? "border-coral/40 bg-coral/10 text-coral" : "border-border text-muted-foreground"
+                        p.attended === false
+                          ? "border-coral/40 bg-coral/10 text-coral"
+                          : "border-border text-muted-foreground"
                       }`}
                     >
                       <UserX className="h-3.5 w-3.5" />
@@ -279,7 +322,8 @@ export function GameDayActionSheet({
               onClick={() => void broadcast()}
               className="flex w-full items-center justify-center gap-1.5 rounded-xl bg-lime-gradient py-2 text-xs font-bold text-primary-foreground disabled:opacity-50"
             >
-              <Megaphone className="h-3.5 w-3.5" /> Send to {players.length} player{players.length === 1 ? "" : "s"}
+              <Megaphone className="h-3.5 w-3.5" /> Send to {players.length} player
+              {players.length === 1 ? "" : "s"}
             </button>
           </div>
         </div>

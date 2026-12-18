@@ -44,7 +44,10 @@ const CONSENT_TOKEN_TTL_HOURS = 72;
 
 /** What a guardian reads when the approval link could not be looked up: the link may still be good. */
 const CONSENT_LINK_CHECK_FAILED = "Couldn't check this link right now. Please try again.";
-/** What a guardian reads when the adult check could not be made: the age checks' own sentence. */
+/**
+ * What a guardian reads when the adult check could not be made, and a member when their own status could not be read:
+ * the age checks' own sentence.
+ */
 const ACCOUNT_STATUS_CHECK_FAILED = "Could not check your account status. Please try again.";
 /** What staff read when a child-safety queue read failed: not an empty queue. */
 const CHILD_SAFETY_QUEUES_FAILED = "Couldn't load the child-safety queues. Please try again.";
@@ -96,12 +99,14 @@ function toConsentView(row: ConsentRow | null): ConsentRecordView | null {
   };
 }
 
+/** The member's own policy read: a failed read throws; the defaults are only for no stored row. */
 async function loadPolicy(supabase: { from: (t: string) => any }): Promise<AgePolicyConfig> {
-  const { data } = await supabase
+  const { data, error } = await supabase
     .from("app_settings")
     .select("value")
     .eq("key", "age_policy")
     .maybeSingle();
+  if (error) throw errorInsteadOf(error, ACCOUNT_STATUS_CHECK_FAILED);
   return data ? parseAgePolicy((data as { value: unknown }).value) : DEFAULT_AGE_POLICY;
 }
 
@@ -129,20 +134,26 @@ export const getMyChildStatus = createServerFn({ method: "GET" })
     // SECURITY DEFINER `my_child_context` RPC. Reading them through a plain
     // select silently yielded "unknown", which made the consent gate fail
     // open and let an unapproved child browse the app.
-    const [{ data: ctx, error: ctxError }, { data: consent }, { data: controls }, policy] =
-      await Promise.all([
-        supabase.rpc("my_child_context"),
-        supabase
-          .from("parental_consents")
-          .select(
-            "status, method, parent_email, requested_at, approved_at, revoked_at, reverify_at",
-          )
-          .eq("child_user_id", userId)
-          .maybeSingle(),
-        supabase.from("child_controls").select("*").eq("child_user_id", userId).maybeSingle(),
-        loadPolicy(supabase),
-      ]);
-    if (ctxError) throw new Error("Could not check your account status. Please try again.");
+    // A failed read is not an answer: no consent read as "nothing asked yet" (the screen would offer a new request,
+    // which replaces the link the parent already has), no controls or policy read as the defaults.
+    const [
+      { data: ctx, error: ctxError },
+      { data: consent, error: consentError },
+      { data: controls, error: controlsError },
+      policy,
+    ] = await Promise.all([
+      supabase.rpc("my_child_context"),
+      supabase
+        .from("parental_consents")
+        .select("status, method, parent_email, requested_at, approved_at, revoked_at, reverify_at")
+        .eq("child_user_id", userId)
+        .maybeSingle(),
+      supabase.from("child_controls").select("*").eq("child_user_id", userId).maybeSingle(),
+      loadPolicy(supabase),
+    ]);
+    if (ctxError) throw errorInsteadOf(ctxError, ACCOUNT_STATUS_CHECK_FAILED);
+    if (consentError) throw errorInsteadOf(consentError, ACCOUNT_STATUS_CHECK_FAILED);
+    if (controlsError) throw errorInsteadOf(controlsError, ACCOUNT_STATUS_CHECK_FAILED);
 
     const row = (Array.isArray(ctx) ? ctx[0] : ctx) as
       | {

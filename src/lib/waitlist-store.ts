@@ -151,15 +151,21 @@ export async function joinWaitlist(gameId: string, position: string): Promise<vo
   if (error && error.code !== "23505") throw error;
 }
 
+/**
+ * Takes the signed-in member off one position's waitlist. Throws when there is no session or the delete fails, so
+ * the caller never says "Removed". RLS lets a member delete their own rows, so no row matched means they were not on
+ * it: already removed.
+ */
 export async function leaveWaitlist(gameId: string, position: string): Promise<void> {
   const uid = await getCurrentUserId();
-  if (!uid) return;
-  await supabase
+  if (!uid) throw new Error("AUTH_REQUIRED");
+  const { error } = await supabase
     .from("game_position_waitlist")
     .delete()
     .eq("game_id", gameId)
     .eq("position", position)
     .eq("user_id", uid);
+  if (error) throw error;
 }
 
 /** Host action: approve or decline a waitlist entry as slots free up. */
