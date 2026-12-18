@@ -10,6 +10,8 @@ import {
   adoptSavedStaffAvatars,
   staffPhotoReplacedMessage,
   staffPhotosReplacedByInitials,
+  storedStaffAvatars,
+  withStoredStaffAvatars,
 } from "./staff-avatar-sync";
 
 const heic = `data:image/heic;base64,${btoa("ftypheic GPS")}`;
@@ -111,6 +113,22 @@ describe("adoptSavedStaffAvatars", () => {
     }
     const second = adoptSavedStaffAvatars(first, first, cleanStaffAvatars(first));
     expect(second).toBe(first);
+  });
+});
+
+describe("stored avatars for a save that starts before the screen has taken them in", () => {
+  it("are what the server stored in place of what was sent, by the member as sent", () => {
+    const sent = [ana, bo];
+    const stored = storedStaffAvatars(sent, cleanStaffAvatars(sent));
+    expect([...stored.values()]).toEqual(["AD"]);
+    // The list still on screen sends the initials, not the photo again, so nothing more is replaced or reported.
+    const next = withStoredStaffAvatars(sent, stored);
+    expect(next).toEqual([{ ...ana, avatar: "AD" }, bo]);
+    expect(staffPhotosReplacedByInitials(next, cleanStaffAvatars(next))).toBe(0);
+    // Nothing stored differently, or lists that do not line up: nothing to take in.
+    expect(storedStaffAvatars([bo], [bo]).size).toBe(0);
+    expect(storedStaffAvatars(sent, [{ ...ana, avatar: "AD" }]).size).toBe(0);
+    expect(withStoredStaffAvatars(sent, new Map())).toBe(sent);
   });
 });
 
