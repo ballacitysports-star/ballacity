@@ -1,11 +1,16 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- an in-memory Supabase stub */
 import { describe, expect, it } from "vitest";
-import { guardianNeedsForGame } from "./join-guardian.server";
+import { failureBehind } from "./error-report";
+import { GUARDIAN_NEEDS_FAILED, guardianNeedsForGame } from "./join-guardian.server";
 import { hostBadge, joinWait, playerWaitCopy } from "./join-guardian-status";
 
 function fakeAdmin(
   tables: Record<string, any[]>,
   inForce?: (children: string[]) => { child_user_id: string }[],
+  // A table whose read fails with this error (PostgREST's shape: no data).
+  failing: Record<string, { message: string }> = {},
+  // A table whose read answers no rows array and no error.
+  noRows: string[] = [],
 ) {
   return {
     ...(inForce
@@ -13,12 +18,20 @@ function fakeAdmin(
       : {}),
     from(table: string) {
       let rows = [...(tables[table] ?? [])];
+      const error = failing[table];
       const q: any = {
         select: () => q,
         eq: (k: string, v: unknown) => ((rows = rows.filter((r) => r[k] === v)), q),
         in: (k: string, v: unknown[]) => ((rows = rows.filter((r) => v.includes(r[k]))), q),
-        maybeSingle: async () => ({ data: rows[0] ?? null }),
-        then: (res: (v: unknown) => unknown) => res({ data: rows }),
+        maybeSingle: async () => (error ? { data: null, error } : { data: rows[0] ?? null }),
+        then: (res: (v: unknown) => unknown) =>
+          res(
+            error
+              ? { data: null, error }
+              : noRows.includes(table)
+                ? { data: null, error: null }
+                : { data: rows },
+          ),
       };
       return q;
     },
@@ -94,6 +107,65 @@ describe("guardianNeedsForGame", () => {
     await expect(
       guardianNeedsForGame(fakeAdmin(world()) as any, { gameId: "nope", callerId: "host" }),
     ).rejects.toThrow("Only the host");
+  });
+});
+
+describe("guardianNeedsForGame when a read fails", () => {
+  const host = { gameId: "g1", callerId: "host" };
+
+  it.each([["hosted_games"], ["join_requests"], ["guardian_links"]])(
+    "throws fixed words when the %s read fails, never 'not the host' or 'no guardian needed'",
+    async (table) => {
+      const failure = { message: `relation "${table}" timed out` };
+      const err = await guardianNeedsForGame(
+        fakeAdmin(world(), undefined, { [table]: failure }) as any,
+        host,
+      ).then(
+        () => null,
+        (e: unknown) => e,
+      );
+      expect(err).toBeInstanceOf(Error);
+      expect((err as Error).message).toBe(GUARDIAN_NEEDS_FAILED);
+      expect((err as Error).message).not.toMatch(/Only the host|timed out/);
+      // The reporter keeps the failure behind the words.
+      expect(failureBehind(err)).toEqual(failure);
+    },
+  );
+
+  it.each([["join_requests"], ["guardian_links"]])(
+    "throws fixed words when the %s read answers no rows and no error, never 'no guardian needed'",
+    async (table) => {
+      await expect(
+        guardianNeedsForGame(fakeAdmin(world(), undefined, {}, [table]) as any, host),
+      ).rejects.toThrow(GUARDIAN_NEEDS_FAILED);
+    },
+  );
+
+  it("throws when both the rule and the table fallback fail, rather than mark every request as needing no guardian", async () => {
+    const admin = {
+      ...fakeAdmin(world(), undefined, { guardian_links: { message: "timeout" } }),
+      rpc: async () => ({ data: null, error: { message: "function missing" } }),
+    };
+    await expect(guardianNeedsForGame(admin as any, host)).rejects.toThrow(GUARDIAN_NEEDS_FAILED);
+  });
+
+  it("still says 'Only the host can see this' to a caller who is not the host, and for a game that is not there", async () => {
+    await expect(
+      guardianNeedsForGame(fakeAdmin(world()) as any, { gameId: "g1", callerId: "kid" }),
+    ).rejects.toThrow("Only the host can see this");
+    await expect(
+      guardianNeedsForGame(fakeAdmin(world()) as any, { gameId: "nope", callerId: "host" }),
+    ).rejects.toThrow("Only the host can see this");
+  });
+
+  it("answers no requests as none, without reading the links", async () => {
+    const out = await guardianNeedsForGame(
+      fakeAdmin({ ...world(), join_requests: [] }, undefined, {
+        guardian_links: { message: "not read" },
+      }) as any,
+      host,
+    );
+    expect(out).toEqual([]);
   });
 });
 

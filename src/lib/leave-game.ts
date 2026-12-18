@@ -61,11 +61,12 @@ export async function notifyHostOfLeave(gameId: string, fallbackTitle: string) {
 /**
  * Give up an approved spot: clear any pending payment proof, release the
  * approval, drop the local joined flag and tell the host. Used wherever a
- * player can withdraw so every path does the same thing.
+ * player can withdraw so every path does the same thing. Rejects, and the host
+ * hears nothing, when the roster row's delete is refused or never answers.
  */
 export async function withdrawFromGame(gameId: string, gameTitle: string) {
   await clearPendingSubmissions(gameId);
   await withdrawMyApprovedJoinRequest(gameId);
-  leaveGame(gameId);
+  await leaveGame(gameId);
   void notifyHostOfLeave(gameId, gameTitle);
 }
