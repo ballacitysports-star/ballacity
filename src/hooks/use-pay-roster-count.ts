@@ -14,7 +14,8 @@ import { useWaitDeadline } from "@/hooks/use-wait-deadline";
  * (ROSTER_COUNT_DEADLINE_MS); past that a count still unknown is 'error', the "We couldn't check…" card with Retry. A
  * count that comes later is used, and a count lost later (a full read that left the game out) is read and waited for
  * again. `retry` reads the row again with a new wait, and the store too while it reports its load failed (also while
- * the store's own re-load after its pause is out, so that Retry sends a second full read beside it: retryHostedGames).
+ * a load past its deadline, or the store's own retry after a failure, is still out, so that Retry sends a second full
+ * read beside it: retryHostedGames).
  */
 export function usePayRosterCount(input: {
   gameId: string;
