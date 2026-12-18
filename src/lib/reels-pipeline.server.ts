@@ -1012,7 +1012,9 @@ export async function processReel(
       .from("highlight_reels")
       .update({
         status: "completed",
-        hidden_at: screening.hiddenAt,
+        // Sets a hide only, never lifts one: a reel already hidden (by staff, a guardian,
+        // its owner or an earlier safety check) stays hidden after it is processed again.
+        ...(screening.hiddenAt ? { hidden_at: screening.hiddenAt } : {}),
         processing_step: "completed",
         step_progress: progress,
 
