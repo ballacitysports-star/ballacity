@@ -12,9 +12,9 @@ import { failureBehind } from "@/lib/error-report";
 
 /**
  * processMyReels (the reels tab's resume, and its sweep once per visit) when the member's subscriptions can't be
- * read. The tier is read before any reel is claimed: a failed read throws the try-again error, with the failed read
- * behind it for the server-function reporter, and no reel is claimed, so none uses an attempt or loses its error
- * message. With the read working, each reel is claimed and run inside the AI gate as before. The server function,
+ * read. The tier is read just before each reel is claimed: a failed read throws the try-again error, with the failed
+ * read behind it for the server-function reporter, and the reel is not claimed, so it uses no attempt and keeps its
+ * error message. With the read working, each reel is claimed and run inside the AI gate as before. The server function,
  * the gate, the tier lookup, the claim and the clip-length backstop are the real ones; the settings rows are stood
  * in (billing on), the database is the in-memory stand-in, and the pipeline run itself is stood in.
  */
@@ -207,6 +207,25 @@ describe("processMyReels when the subscriptions read fails", () => {
     expect((err as Error).message).toBe(TRY_AGAIN);
     expect(failureBehind(err)).toBe(down);
     allUntouched();
+  });
+
+  it("a read that fails partway through a sweep stops it before the next reel is claimed", async () => {
+    const db = setup([underWay(), failedOnce()]);
+    // The first reel runs while the read works; the read fails from then on.
+    h.run.mockImplementation(async (reel: Row) => {
+      db.fail = failSubscriptionsRead;
+      return { id: reel.id, status: "completed" };
+    });
+    await expect(call()).rejects.toThrow(TRY_AGAIN);
+    expect(h.run).toHaveBeenCalledTimes(1);
+    expect(reelRow("r1")).toMatchObject({ status: "processing", attempts: 2 });
+    // The second reel keeps its attempts and its message.
+    expect(reelRow("r2")).toMatchObject({
+      status: "failed",
+      attempts: 1,
+      processing_started_at: null,
+      error_message: EARLIER_FAILURE,
+    });
   });
 
   it("calls during the outage never use up a reel's attempts; once the read works it is claimed and run", async () => {
