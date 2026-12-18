@@ -1,5 +1,5 @@
 import { useCallback } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/hooks/use-auth";
 
@@ -127,23 +127,47 @@ const QUERY_KEY = ["privacy-preferences"] as const;
 /** What a failed privacy read or a refused save is thrown as: words, never the database's text. */
 const PRIVACY_NOT_LOADED = "Couldn't load your privacy settings. Please try again.";
 
+/** What a change with no signed-in account is refused with. */
+const SIGN_IN_TO_CHANGE = "Sign in to change privacy settings";
+
 /**
  * The read's answer: whose settings these are and what is stored. A member with no row yet has
- * never saved one, so the defaults are their settings; that is an answer too.
+ * never saved one, so the defaults are their settings; that is an answer too. `unconfirmed` marks
+ * an answer that a save may have changed since it was read (a save that was stored, or that got
+ * no answer): the database may hold something else (its triggers, or the change itself), so if
+ * the read after the save fails it is not shown as stored.
  */
-type PrivacyAnswer = { userId: string; prefs: PrivacyPreferences };
+type PrivacyAnswer = { userId: string; prefs: PrivacyPreferences; unconfirmed?: true };
+
+/**
+ * Save errors that carry no PostgREST or Postgres code: no answer came back (a network failure,
+ * an abort, a gateway's own error page). The write may still have been stored, so the screen
+ * treats the settings as unconfirmed until a read answers.
+ */
+const unansweredSaves = new WeakSet<object>();
 
 /**
  * Reads and updates the signed-in user's privacy preferences.
  *
  * `prefs` is undefined until the read answers (offline included) and stays undefined when it
- * fails: a failed read is never shown or saved as the defaults. `update` writes only onto the
- * stored answer and refuses without one.
+ * fails: a failed read is never shown as the defaults. `loaded` says whether settings from this
+ * account's own read are shown, `isError` whether the latest read failed and the settings have
+ * not been updated in the cache since (a failed refresh keeps the earlier answer), and `refetch`
+ * reads again.
+ *
+ * `update` writes only the columns it is given. The rest of the stored row is never sent, so a
+ * change can't put back a value this screen read before another device changed it, and it never
+ * depends on whether the read answered. A member with no row yet gets the table's column
+ * defaults for the rest (the same values as DEFAULT_PRIVACY). After every save, successful or
+ * not, the settings are read again, so the screen ends on what the database stored (its triggers
+ * apply the minor floor and the AI clamp to every insert and update). If that read fails after a
+ * successful save, or after a save that got no answer (it may have been stored), `prefs` is
+ * undefined and `isError` is set, as for a failed first read.
  *
  * Read per account: right after an account switch (a guardian acting as a managed child
- * included) another account's answer is never shown or saved; `prefs` stays undefined until the
- * signed-in account is known and its own read answers. While the client's session is still
- * another account's, the read is an error (with Try again), not an endless wait.
+ * included) another account's answer is never shown; `prefs` stays undefined until the signed-in
+ * account is known and its own read answers. While the client's session is still another
+ * account's, the read is an error (with Try again), not an endless wait, and a change is refused.
  */
 export function useMyPrivacy() {
   const qc = useQueryClient();
@@ -173,57 +197,139 @@ export function useMyPrivacy() {
   });
 
   const mutation = useMutation({
-    mutationFn: async (patch: Partial<PrivacyPreferences>) => {
+    // Per account: when another account signs in, a save made for the previous one keeps its own
+    // checks (a save paused offline, for example), so it is refused rather than written there.
+    mutationKey: [...QUERY_KEY, "save", userId],
+    mutationFn: async (patch: Partial<PrivacyPreferences>): Promise<void> => {
+      if (!userId) throw new Error(SIGN_IN_TO_CHANGE);
       const { data: auth } = await supabase.auth.getUser();
-      if (!auth.user) throw new Error("Sign in to change privacy settings");
-      // Merged onto this member's stored settings only: with no answer from the read, nothing is written.
-      const stored = qc.getQueryData<PrivacyAnswer>(queryKey);
-      if (!stored || stored.userId !== userId || stored.userId !== auth.user.id) {
-        throw new Error(PRIVACY_NOT_LOADED);
-      }
-      const next = { ...stored.prefs, ...patch };
-      const { error } = await supabase
+      if (!auth.user) throw new Error(SIGN_IN_TO_CHANGE);
+      // The change was made on this account's screen: a session still answering as another
+      // account writes nothing.
+      if (auth.user.id !== userId) throw new Error(PRIVACY_NOT_LOADED);
+      // Only the changed columns. On an existing row the upsert updates just these, so every
+      // other stored value stays as the database has it; a new row takes the column defaults.
+      const { error, status } = await supabase
         .from("privacy_preferences" as never)
-        .upsert({ user_id: auth.user.id, ...next } as never, { onConflict: "user_id" });
-      if (error) throw error;
-      return next;
+        .upsert({ ...patch, user_id: auth.user.id } as never, { onConflict: "user_id" });
+      // Any status that is not a success counts, even with no error: postgrest-js hands back a
+      // body of `0`, `false`, `""` or `null` on a failed status as a falsy error.
+      if (error || status < 200 || status >= 300) {
+        // postgrest-js hands back an error body that is not a JSON object (a gateway answering
+        // `502`) as the error itself: kept as an object, so it can be recognised in onError.
+        const failure: { code?: unknown; message?: string } =
+          typeof error === "object" && error !== null
+            ? error
+            : { message: String(error ?? `HTTP ${status}`) };
+        // PostgREST and Postgres answer with a text code; without one, no answer came back.
+        if (typeof failure.code !== "string" || failure.code === "") unansweredSaves.add(failure);
+        throw failure;
+      }
     },
-    onMutate: (patch) => {
-      const previous = qc.getQueryData<PrivacyAnswer>(queryKey);
-      if (previous) {
+    onMutate: async (patch) => {
+      // A read already on its way would land over this change with the value from before it.
+      await qc.cancelQueries({ queryKey, exact: true });
+      const current = qc.getQueryData<PrivacyAnswer>(queryKey);
+      // Shown at once only on settings this account has read and is showing: never on the
+      // defaults, and never on a saved change the read after it could not confirm (hidden).
+      const hidden = qc.getQueryState(queryKey)?.status === "error" && !!current?.unconfirmed;
+      const loaded = current?.userId === userId && !hidden ? current : undefined;
+      if (loaded) {
         qc.setQueryData<PrivacyAnswer>(queryKey, {
-          ...previous,
-          prefs: { ...previous.prefs, ...patch },
+          ...loaded,
+          prefs: { ...loaded.prefs, ...patch },
         });
       }
       // The account this change was made for, even if the signed-in account changes meanwhile.
-      return { queryKey, previous };
+      return { queryKey, previous: loaded };
     },
-    onSuccess: (next, _patch, context) => {
-      qc.setQueryData<PrivacyAnswer>(context.queryKey, (current) =>
-        current ? { ...current, prefs: next } : current,
-      );
+    onError: (error, patch, context) => {
+      if (!context) return;
+      const current = qc.getQueryData<PrivacyAnswer>(context.queryKey);
+      if (current?.userId !== context.queryKey[1]) return;
+      // No answer came back: the change may have been stored, so it is not shown as read either.
+      const unanswered = typeof error === "object" && error !== null && unansweredSaves.has(error);
+      const previous = context.previous;
+      if (!previous) {
+        // The change was not shown. Settings a read put on screen during the write are marked
+        // only if the change may have been stored, and only once: setting the data would also
+        // clear a read error that hides them.
+        if (unanswered && !current.unconfirmed) {
+          qc.setQueryData<PrivacyAnswer>(context.queryKey, { ...current, unconfirmed: true });
+        }
+        return;
+      }
+      // Put back what was read for the columns this change set, until the read in onSettled
+      // answers; only where the screen still shows what was sent, so a newer read stays.
+      const restored = Object.fromEntries(
+        (Object.keys(patch) as (keyof PrivacyPreferences)[])
+          .filter((key) => current.prefs[key] === patch[key])
+          .map((key) => [key, previous.prefs[key]]),
+      ) as Partial<PrivacyPreferences>;
+      qc.setQueryData<PrivacyAnswer>(context.queryKey, {
+        ...current,
+        prefs: { ...current.prefs, ...restored },
+        ...(unanswered ? { unconfirmed: true as const } : {}),
+      });
     },
-    onError: (_error, _patch, context) => {
-      // Back to what is stored, then read it again.
-      if (context?.previous) qc.setQueryData(context.queryKey, context.previous);
-      void qc.invalidateQueries({ queryKey: QUERY_KEY });
+    onSuccess: (_data, _patch, context) => {
+      // Saved, but what the screen shows (the change, or a read that answered during the write)
+      // is unconfirmed until the read in onSettled answers. An answer already marked is left as
+      // it is: setting the data would also clear a read error that hides it.
+      const current = qc.getQueryData<PrivacyAnswer>(context.queryKey);
+      if (current?.userId !== context.queryKey[1] || current.unconfirmed) return;
+      qc.setQueryData<PrivacyAnswer>(context.queryKey, { ...current, unconfirmed: true });
+    },
+    onSettled: async (_data, _error, _patch, context) => {
+      if (!context) return;
+      // Read again whether or not it saved: the screen ends on what the database stored, which
+      // its triggers may have changed (the minor floor, the AI clamp) or another device may have.
+      // A read that started before the write landed is cancelled first: it would answer with the
+      // value from before the save, and invalidating alone does not cancel it when nothing is
+      // cached yet or the screen was left during the save.
+      await qc.cancelQueries({ queryKey: context.queryKey, exact: true });
+      void qc.invalidateQueries({ queryKey: context.queryKey, exact: true });
     },
   });
+
+  // Any save for this account still out, from this screen or another: signing out and back in
+  // during a save does not enable the controls again before it answers. Counted during render,
+  // so the first render after an account change already counts that account's saves;
+  // useIsMutating only re-renders when the count changes.
+  const savingFilters = { mutationKey: [...QUERY_KEY, "save", userId], exact: true };
+  useIsMutating(savingFilters);
+  const saving = qc.isMutating(savingFilters) > 0;
 
   const update = useCallback(
     (patch: Partial<PrivacyPreferences>) => mutation.mutateAsync(patch),
     [mutation],
   );
 
-  // Only the signed-in account's own answer.
-  const answer = query.data?.userId === userId ? query.data : undefined;
+  // Only the signed-in account's own answer, and not a saved change the read after it failed to
+  // confirm: that is the load error (with Try again), never a value the database may not hold.
+  const answer =
+    query.data?.userId === userId && !(query.isError && query.data.unconfirmed)
+      ? query.data
+      : undefined;
+  const loaded = answer !== undefined;
 
   return {
     prefs: answer?.prefs,
+    /**
+     * Settings from this account's own read are shown. False until the first read answers, and
+     * false again when the read after a save that was stored, or got no answer, fails.
+     */
+    loaded,
+    /** No answer yet and no failure: still waiting for the account or for the read. */
+    isLoading: !loaded && !query.isError,
+    /**
+     * The latest read failed, and the cached settings have not been updated since (a change shown
+     * at once, or settings marked after a save, clear it). With `loaded` the earlier answer is
+     * still shown.
+     */
     isError: query.isError,
     refetch: query.refetch,
-    saving: mutation.isPending,
+    saving,
     update,
   };
 }
