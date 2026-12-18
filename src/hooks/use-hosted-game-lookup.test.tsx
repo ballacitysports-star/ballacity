@@ -97,8 +97,8 @@ describe("useHostedGameLookup", () => {
     const fetchGame = vi.fn().mockRejectedValue(new Error("down"));
     renderHook(() => useHostedGameLookup("g1", false, fetchGame));
     await advance(0);
-    // 1 + 2 + 4 + 8 + 16 s, then every 30 s.
-    await advance(31_000);
+    // 1 + 2 + 4 + 8 + 8 s, then every 8 s.
+    await advance(23_000);
     expect(fetchGame).toHaveBeenCalledTimes(6);
     await advance(READ_RETRY_MAX_MS - 1);
     expect(fetchGame).toHaveBeenCalledTimes(6);
