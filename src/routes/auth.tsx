@@ -14,6 +14,20 @@ import { readLastVisited } from "@/lib/last-visited";
 import { postAuthDestination } from "@/lib/post-auth-destination";
 import { clearOAuthProvider, oauthNextForPage, stashOAuthProvider } from "@/lib/oauth-next";
 import { validateCredentials } from "@/lib/auth-credentials";
+import {
+  AUTH_REQUEST_DEADLINE_MS,
+  SIGN_UP_SLOW_MESSAGE,
+  authRequestBlocked,
+  authRequestEndedMessage,
+  describesAuthRequest,
+  onAuthRequestSettled,
+  sameAccount,
+  signInSlowMessage,
+  startAuthRequest,
+  type AuthRefusal,
+  type HeldAuthRequest,
+} from "@/lib/auth-in-flight";
+import { noticePastDeadline } from "@/lib/past-deadline";
 import { userErrorMessage } from "@/lib/user-error";
 import { RolePicker } from "@/components/RolePicker";
 import { ConfirmEmailPanel } from "@/components/auth/ConfirmEmailPanel";
@@ -150,13 +164,51 @@ function AuthPage() {
   const [waitingProvider, setWaitingProvider] = useState<string | null>(null);
   // Monotonic token: bumping it cancels any in-flight session poll.
   const waitingRef = useRef(0);
+  // The request whose answers the form still shows. supabase-js cannot cancel a sign-in (see auth-in-flight), so a new
+  // submit, a mode switch, the Forgot password button or leaving the page moves this on and an older answer changes
+  // nothing here.
+  const attemptRef = useRef(0);
+  // Set once this tab has signed in (SIGNED_IN, or a sign-in answer that carries a session, since supabase-js can hold
+  // SIGNED_IN back): the redirect is taking them on, so slow and failure messages stay quiet.
+  const signedIn = useRef(false);
+  // The refusal shown with a Start over button (a held sign-in), so the button shows only beside that text.
+  const [startOverFor, setStartOverFor] = useState<string | null>(null);
+  // The held request (see auth-in-flight) that last settled, for the effect below.
+  const [settledRequest, setSettledRequest] = useState<HeldAuthRequest | null>(null);
 
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    // Back on /auth while an earlier visit's request is still out (anything held refuses Google/Apple): say so before
+    // they start another. Read here, never during render: the page is also rendered on the server.
+    const held = authRequestBlocked("oauth");
+    if (held) {
+      if (held.startOver) setStartOverFor(held.message);
+      setNotice(held.message);
+    }
+    const stopListening = onAuthRequestSettled(setSettledRequest);
+    return () => {
+      stopListening();
       waitingRef.current += 1;
-    },
-    [],
-  );
+      attemptRef.current += 1; // nothing is shown or toasted for a page that is gone
+    };
+  }, []);
+
+  // A held request has settled without signing in. If the page still says it is out (its refusal, the notice on
+  // arrival, a sign-in's slow message), say instead that it has ended: its answer may have been dropped (another
+  // account in the field, a newer submit, a remount), and the member would wait for nothing. If the submit's own answer
+  // comes after this, it replaces the ended status. Not once this tab has signed in: the redirect is taking them on.
+  useEffect(() => {
+    if (!settledRequest || signedIn.current) return;
+    const stale = (text: string | null) => describesAuthRequest(text, settledRequest);
+    if (!stale(errors.form) && !stale(errors.type) && !stale(notice)) return;
+    setErrors((p) => ({
+      ...p,
+      form: stale(p.form) ? null : p.form,
+      type: stale(p.type) ? null : p.type,
+    }));
+    // A status, not an error: nothing failed that the member did just now, and focus stays where they are typing.
+    setNotice(authRequestEndedMessage(settledRequest));
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- once per settle, against what is on screen then
+  }, [settledRequest]);
 
   // Never let a stalled network call trap the user on the sign-in form: every
   // await between "submit succeeded" and "leave /auth" is bounded, and the
@@ -286,6 +338,7 @@ function AuthPage() {
       if (!cancelled && data.session) void goPostAuth(data.session.user);
     });
     const { data: sub } = supabase.auth.onAuthStateChange((event, session) => {
+      if (event === "SIGNED_IN" || event === "SIGNED_OUT") signedIn.current = event === "SIGNED_IN";
       if (
         session &&
         (event === "SIGNED_IN" || event === "INITIAL_SESSION" || event === "TOKEN_REFRESHED")
@@ -302,12 +355,37 @@ function AuthPage() {
 
   const cleanEmail = email.trim();
 
+  /** Says why nothing new can start (see auth-in-flight); on the role step too, when `roleStep`. */
+  const refuse = (r: AuthRefusal, roleStep = false) => {
+    setStartOverFor(r.startOver ? r.message : null);
+    setNotice(null);
+    setErrors((p) => ({ ...p, form: r.message, ...(roleStep ? { type: r.message } : {}) }));
+    // The same refusal again changes nothing on screen, so the focus effect below would not run: announce it here.
+    summaryRef.current?.focus();
+  };
+
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (busy) return;
+    const attempt = ++attemptRef.current;
+    const current = () => attemptRef.current === attempt;
+    // Set when the sign-in's deadline passes: busy went then, and the member may have moved on to another account since.
+    let late = false;
+    // Whether an answer still belongs on the form: this is the request on screen, no sign-in has landed (the redirect
+    // is taking them on), and an answer past the deadline is for the account still in the email field.
+    const shows = () =>
+      current() &&
+      !signedIn.current &&
+      (!late || sameAccount(emailRef.current?.value ?? "", cleanEmail));
     setErrors({ type: null, dob: null, email: null, password: null, consent: null, form: null });
     setUnconfirmed(false);
     setNotice(null);
+    // Before any check or stash: a refused sign-up must not overwrite what the one still out has stashed.
+    const blocked = authRequestBlocked(mode, cleanEmail);
+    if (blocked) {
+      refuse(blocked);
+      return;
+    }
     // The form is noValidate so messages can be inline and announced, which
     // means nothing else stops an empty or malformed submit from becoming a
     // real auth request with blank credentials. Check here, in reading order,
@@ -364,7 +442,7 @@ function AuthPage() {
         setPendingAccountType(accountType);
         stashPendingDob(dobCheck.iso);
 
-        const { data, error } = await supabase.auth.signUp({
+        const credentials = {
           email: cleanEmail,
           password,
           options: {
@@ -380,7 +458,17 @@ function AuthPage() {
               ...(setup === "child" || isGuardianEntry ? { is_guardian: true } : {}),
             },
           },
-        });
+        };
+        // Past the deadline the form stays locked and only says so: a second create could carry another role or birth
+        // date than the one already sent, so the answer, however late, is what the form shows next.
+        const { data, error } = await noticePastDeadline(
+          startAuthRequest("signup", cleanEmail, () => supabase.auth.signUp(credentials)),
+          AUTH_REQUEST_DEADLINE_MS,
+          () => {
+            if (current()) setNotice(SIGN_UP_SLOW_MESSAGE);
+          },
+        );
+        if (!current()) return;
         if (error) throw error;
         // Supabase returns 200 with empty identities for already-registered emails.
         if (data.user && data.user.identities && data.user.identities.length === 0) {
@@ -398,8 +486,35 @@ function AuthPage() {
           setConfirmEmail(cleanEmail);
         }
       } else {
-        const { error } = await supabase.auth.signInWithPassword({ email: cleanEmail, password });
+        const { data, error } = await noticePastDeadline(
+          startAuthRequest("signin", cleanEmail, () =>
+            supabase.auth.signInWithPassword({ email: cleanEmail, password }),
+          ),
+          AUTH_REQUEST_DEADLINE_MS,
+          () => {
+            late = true;
+            // The request runs on (see auth-in-flight), but the form is the member's again.
+            setBusy(false);
+            if (!current() || signedIn.current) return;
+            console.warn(
+              `[auth] no sign-in answer within ${AUTH_REQUEST_DEADLINE_MS} ms; still waiting`,
+            );
+            const message = signInSlowMessage(cleanEmail);
+            setErrors((p) => ({ ...p, form: message }));
+            toast.error(message);
+          },
+        );
+        if (data.session) {
+          // The session is stored, whichever try this is: SIGNED_IN will take them on, even if it comes late. Nothing on
+          // the form is left to say (a slow message, a newer try's failure) but the refusal naming this account.
+          signedIn.current = true;
+          const held = authRequestBlocked("oauth")?.message;
+          setErrors((p) => ({ ...p, form: p.form === held ? p.form : null }));
+        }
         if (error) {
+          if (!shows()) return;
+          // This answer is what the form says now, in place of any status that the request has ended.
+          setNotice(null);
           const msg = error.message?.toLowerCase() ?? "";
           if (msg.includes("invalid login") || msg.includes("invalid credentials")) {
             setErrors((p) => ({ ...p, form: "Email or password is incorrect." }));
@@ -423,6 +538,8 @@ function AuthPage() {
         }
       }
     } catch (err) {
+      if (!shows()) return;
+      setNotice(null);
       const message = authErrorMessage(
         err,
         mode === "signup"
@@ -432,7 +549,10 @@ function AuthPage() {
       setErrors((p) => ({ ...p, form: message }));
       toast.error(message);
     } finally {
-      setBusy(false);
+      // Past the deadline busy went already, and may be a newer try's now.
+      if (!late) setBusy(false);
+      // The sign-up's slow status goes with its answer, whatever the answer was.
+      if (mode === "signup" && current()) setNotice(null);
     }
   };
 
@@ -440,6 +560,13 @@ function AuthPage() {
     if (!cleanEmail) {
       // The error summary takes focus, so the message is announced.
       setErrors((p) => ({ ...p, form: "Enter your email above, then tap Forgot password." }));
+      return;
+    }
+    // Not for another account while one is out (see auth-in-flight): the page would stop naming the account a late
+    // answer may still take them on as.
+    const blocked = authRequestBlocked("signin", cleanEmail);
+    if (blocked) {
+      refuse(blocked);
       return;
     }
     try {
@@ -471,11 +598,19 @@ function AuthPage() {
   };
 
   const switchMode = (nextMode: "signin" | "signup") => {
+    // Not while the form is busy (a sign-up out, a sign-in still in time, Forgot password, or a Google/Apple sign-in
+    // finishing). A sign-in's answer past its deadline no longer belongs on the other form.
+    if (busy) return;
+    attemptRef.current += 1;
     setMode(nextMode);
     setErrors({ type: null, dob: null, email: null, password: null, consent: null, form: null });
     setUnconfirmed(false);
     setNotice(null);
     if (nextMode === "signup") setSignupStep("type");
+    // Name a request still out at once: on the role step, before they pick a role, a birth date and the consent boxes
+    // for an account that cannot start yet; on the sign-in form, as the account a late answer may still take them on as.
+    const blocked = authRequestBlocked("oauth");
+    if (blocked) refuse(blocked, nextMode === "signup");
   };
 
   // Move focus to the error summary so it is announced immediately.
@@ -491,6 +626,13 @@ function AuthPage() {
         consent: "Please agree to the Terms of Service and Privacy Policy to continue.",
       }));
       toast.error("Please agree to the Terms of Service and Privacy Policy to continue.");
+      return;
+    }
+    // Not while an email sign-in or sign-up is out (see auth-in-flight), a toast's Retry included. As cheap as the
+    // guard above, so the tap gesture is still unspent for the helper.
+    const blocked = authRequestBlocked("oauth");
+    if (blocked) {
+      refuse(blocked);
       return;
     }
     // CRITICAL: start the OAuth helper before storage writes, state updates,
@@ -672,6 +814,33 @@ function AuthPage() {
       });
   };
 
+  // Beside a held sign-in's refusal. Reloading cancels its request (unloading cancels the fetch); if it had already
+  // signed in, the new page takes them on as the account the refusal named.
+  const startOverButton = (text: string | null) =>
+    text && text === startOverFor ? (
+      <span className="mt-2 block">
+        <button
+          type="button"
+          onClick={() => window.location.reload()}
+          className="font-semibold underline"
+        >
+          Start over
+        </button>
+      </span>
+    ) : null;
+
+  // A status, never an error: on the role step too, so a request still out is named before they pick a role.
+  const noticeStatus = notice ? (
+    <p
+      role="status"
+      aria-live="polite"
+      className="rounded-2xl border border-border bg-surface px-4 py-3 text-sm"
+    >
+      {notice}
+      {startOverButton(notice)}
+    </p>
+  ) : null;
+
   return (
     <div className="page-shell-narrow min-h-dvh flex flex-col pb-12">
       <header className="flex items-center gap-2 px-4 py-3">
@@ -679,7 +848,8 @@ function AuthPage() {
           <button
             type="button"
             onClick={() => setSignupStep("type")}
-            className="grid h-10 w-10 place-items-center rounded-full border border-border bg-surface"
+            disabled={busy}
+            className="grid h-10 w-10 place-items-center rounded-full border border-border bg-surface disabled:opacity-50"
             aria-label="Back to role"
           >
             <ArrowLeft className="h-4 w-4" />
@@ -726,8 +896,10 @@ function AuthPage() {
             {errors.type ? (
               <p role="alert" className="text-center text-xs font-semibold text-destructive">
                 {errors.type}
+                {startOverButton(errors.type)}
               </p>
             ) : null}
+            {noticeStatus}
 
             <button
               onClick={() => {
@@ -769,7 +941,8 @@ function AuthPage() {
                 <button
                   type="button"
                   onClick={() => setSignupStep("type")}
-                  className="text-xs text-muted-foreground underline"
+                  disabled={busy}
+                  className="text-xs text-muted-foreground underline disabled:opacity-50"
                 >
                   Change
                 </button>
@@ -839,6 +1012,7 @@ function AuthPage() {
                 className="rounded-2xl border border-destructive/40 bg-destructive/10 px-4 py-3 text-sm text-destructive"
               >
                 {errors.form}
+                {startOverButton(errors.form)}
                 {unconfirmed && cleanEmail ? (
                   <button
                     type="button"
@@ -859,15 +1033,7 @@ function AuthPage() {
               </div>
             ) : null}
 
-            {notice ? (
-              <p
-                role="status"
-                aria-live="polite"
-                className="rounded-2xl border border-border bg-surface px-4 py-3 text-sm"
-              >
-                {notice}
-              </p>
-            ) : null}
+            {noticeStatus}
 
             <form onSubmit={submit} noValidate className="space-y-3">
               {mode === "signup" && (
@@ -1075,6 +1241,8 @@ function AuthPage() {
             {mode === "signin" && (
               <button
                 onClick={async () => {
+                  // The request on screen now: a late sign-in answer no longer replaces what the reset says.
+                  attemptRef.current += 1;
                   setBusy(true);
                   try {
                     await sendReset();
@@ -1091,7 +1259,8 @@ function AuthPage() {
 
             <button
               onClick={() => switchMode(mode === "signin" ? "signup" : "signin")}
-              className="w-full text-center text-xs text-muted-foreground py-2"
+              disabled={busy}
+              className="w-full text-center text-xs text-muted-foreground py-2 disabled:opacity-50"
             >
               {mode === "signin"
                 ? "New to BallaCity? Create an account"
