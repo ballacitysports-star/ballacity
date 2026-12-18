@@ -1,6 +1,5 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { supabase } from "@/integrations/supabase/client";
-import { getCurrentUserId } from "@/lib/current-user-id";
 import { liveChannel, onLive } from "@/lib/realtime-channel";
 import {
   getGamePaymentSettings,
@@ -147,25 +146,65 @@ export function isGameId(id: string | null | undefined): id is string {
   return typeof id === "string" && (UUID_RE.test(id) || HOSTED_GAME_ID_RE.test(id));
 }
 
-async function fetchFlowInputs(gameId: string, userId: string) {
+type FlowInputs = {
+  settings: GamePaymentSettings | null;
+  joinRequest: JoinRequest | null;
+  submissions: PaymentSubmission[];
+  isJoined: boolean;
+  rowIds: string[];
+};
+
+/** Thrown by assertSessionIs: the stored session could not be read, or it was not the viewer's. */
+class SessionCheckError extends Error {}
+
+/**
+ * Throws a SessionCheckError unless the stored session is `userId`'s. A session that cannot be read (an access token
+ * that has expired and whose refresh failed) does not make the reads below fail: the two in payments.ts find no viewer
+ * and answer "no request" and "no payments", and supabase-js sends the other two with the anonymous key, which
+ * row-level security answers with no rows. Read as an answer, that would show "not joined" to a player who is in.
+ */
+async function assertSessionIs(userId: string): Promise<void> {
+  const { data, error } = await supabase.auth.getSession().catch((cause: unknown) => {
+    throw new SessionCheckError("The session could not be read.", { cause });
+  });
+  if (error) throw new SessionCheckError("The session could not be read.", { cause: error });
+  if (data?.session?.user?.id !== userId) {
+    throw new SessionCheckError("The session is not the viewer's.");
+  }
+}
+
+/**
+ * Reads everything the viewer's flow status is computed from. Rejects when any of the four reads throws or answers
+ * with an error: a failed read says nothing about the rows, and taken as "no settings", "no request", "no payment" or
+ * "not on the roster" it would replace a known status with a wrong one (a verified payment shown as still to pay, an
+ * unpaid spot on a paid game shown as in). The caller keeps what it last showed instead.
+ *
+ * It rejects too, with a SessionCheckError, when the session is not the viewer's before or after the reads. Each of
+ * the four looks the session up again on its own, so the two checks cannot prove that every one of them used it. They
+ * make it likely: the four look it up right after the first check (outside the editor's preview, from localStorage,
+ * with no request in between unless the token needs refreshing), and the second check catches a session that ended
+ * while they were out. On a device whose clock is far enough ahead that every lookup refreshes the token, the two
+ * checks add up to two refreshes to each read.
+ */
+async function fetchFlowInputs(gameId: string, userId: string): Promise<FlowInputs> {
+  await assertSessionIs(userId);
   const [settings, joinRequest, submissions, participantRowId] = await Promise.all([
-    getGamePaymentSettings(gameId).catch(() => null),
-    getMyJoinRequest(gameId).catch(() => null),
-    listMySubmissionsForGame(gameId).catch(() => [] as PaymentSubmission[]),
+    getGamePaymentSettings(gameId),
+    getMyJoinRequest(gameId),
+    listMySubmissionsForGame(gameId),
     (async () => {
-      try {
-        const res = await supabase
-          .from("game_participants")
-          .select("id")
-          .eq("game_id", gameId)
-          .eq("user_id", userId)
-          .maybeSingle();
-        return (res.data as { id?: string } | null)?.id ?? null;
-      } catch {
-        return null;
-      }
+      const res = await supabase
+        .from("game_participants")
+        .select("id")
+        .eq("game_id", gameId)
+        .eq("user_id", userId)
+        .maybeSingle();
+      // supabase-js answers a failed query with `error` set rather than throwing.
+      if (res.error) throw res.error;
+      return (res.data as { id?: string } | null)?.id ?? null;
     })(),
   ]);
+  await assertSessionIs(userId);
   // Ids of the viewer's own rows for this game, so a realtime DELETE (which
   // carries only the row id) can be recognised as one of them. Only
   // game_participants DELETEs reach useMyFlowStatus's filtered channel, though:
@@ -216,6 +255,47 @@ export function refreshMyFlowStatus(gameId: string): void {
 let flowChannelSeq = 0;
 
 /**
+ * How long useMyFlowStatus waits before reading again after a failed read, one entry per retry; each delay is spread by
+ * up to a fifth either way, so the hooks on one page (one per game card) do not all retry at the same moment. Each
+ * failed retry waits for the next entry; after the last there are no more retries until a read sent after the newest
+ * failure answers, which starts the count again. Realtime changes, SUBSCRIBED and refreshMyFlowStatus read as always,
+ * whatever the count, and so does the tab being shown again; after the session check's failure, so does auth reporting
+ * the session working, once per run of failures (see onShown and sessionWorking in useMyFlowStatus). A read sent for
+ * one of those in place of a waiting retry does not use that retry up. Nothing else reads again: a failure that
+ * outlasts the retries stays until one of those comes.
+ */
+const FLOW_READ_RETRY_DELAYS_MS: readonly number[] = [2_000, 5_000, 10_000];
+
+/**
+ * The read useMyFlowStatus sends after a failed read when the tab is shown again, or when auth reports the session
+ * working, waits a random time up to this, so the hooks on one page (one per game card) do not all read at the same
+ * moment.
+ */
+const FLOW_SESSION_READ_SPREAD_MS = 500;
+
+/**
+ * Who is signed in: undefined until the stored session has been read, or while it cannot be (`failed`). `epoch` counts
+ * the changes of `id`, so an answer read before the viewer last changed (even to the same member, signed out and back
+ * in) is never shown after it.
+ */
+type Viewer = { id: string | null | undefined; failed: boolean; epoch: number };
+
+function nextViewer(prev: Viewer, id: string | null | undefined, failed: boolean): Viewer {
+  if (prev.id === id && prev.failed === failed) return prev;
+  return { id, failed, epoch: prev.id === id ? prev.epoch : prev.epoch + 1 };
+}
+
+/**
+ * The newest answer for one game and viewer (`key`, with the viewer's epoch), and whether a read sent after it has
+ * failed.
+ */
+type FlowRead = {
+  key: string;
+  answer: { status: PlayerFlowStatus; settings: GamePaymentSettings | null } | null;
+  failed: boolean;
+};
+
+/**
  * Live-derived join → payment flow status for the signed-in viewer.
  * Refetches whenever a relevant realtime event fires on join_requests,
  * payment_submissions, or game_participants for this (game, user).
@@ -233,25 +313,59 @@ let flowChannelSeq = 0;
  * another device or by the host therefore does not update an open page until
  * something else makes it re-read (a game_participants change, the page's own
  * refreshMyFlowStatus after this device's leave or withdrawal, or a remount).
+ *
+ * Only a read whose four parts all answered, under the viewer's session, changes `status` and `settings`. Until the
+ * first one for this game and viewer, `status` is "none", `settings` null and `loading` true, from the first render
+ * with that game and viewer; after it, a failed read leaves the last answer shown. `readFailed` is true while a read
+ * sent after the answer now shown (before any answer: any read) has failed and no read sent after that failed one has
+ * answered, and while the session cannot be read. A failed read is tried again on its own, after each delay in
+ * FLOW_READ_RETRY_DELAYS_MS in turn. After the last, the failure and the last answer stay until a realtime change,
+ * SUBSCRIBED, refreshMyFlowStatus, the tab being shown again or (after the session check's failure, once per run of
+ * failures) auth reporting the session working sends a read.
  */
 export function useMyFlowStatus(gameId: string | undefined): {
   status: PlayerFlowStatus;
   loading: boolean;
   meta: FlowStepMeta;
   settings: GamePaymentSettings | null;
+  readFailed: boolean;
 } {
-  const [status, setStatus] = useState<PlayerFlowStatus>("none");
-  const [settings, setSettings] = useState<GamePaymentSettings | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [userId, setUserId] = useState<string | null>(null);
+  const [viewer, setViewer] = useState<Viewer>({ id: undefined, failed: false, epoch: 0 });
+  const [read, setRead] = useState<FlowRead | null>(null);
+  const userId = viewer.id;
+  const epoch = viewer.epoch;
+  // Set by the read effect while it runs: told when auth reports a working session (see there).
+  const onSessionWorking = useRef<((userId: string) => void) | null>(null);
 
   useEffect(() => {
     let cancelled = false;
-    void getCurrentUserId().then((id) => {
-      if (!cancelled) setUserId(id);
-    });
-    const { data: sub } = supabase.auth.onAuthStateChange((_e, session) => {
-      if (!cancelled) setUserId(session?.user?.id ?? null);
+    // An auth event is at least as new as the session read below, so once one has been heard that read is dropped.
+    let heard = false;
+    const fromSessionRead = (id: string | null | undefined, failed: boolean) => {
+      if (!cancelled && !heard) setViewer((prev) => nextViewer(prev, id, failed));
+    };
+    // A session that cannot be read (an expired token whose refresh failed) says nothing about who is signed in: the
+    // viewer stays unknown until auth reports the session working (TOKEN_REFRESHED, SIGNED_IN) or ended (SIGNED_OUT).
+    // Reading it again sooner would not help: auth-js answers a failed refresh from its cache for up to a minute, and
+    // what ends that sooner (a refresh here or in another tab, a sign-in, a sign-out) comes here as one of those
+    // events.
+    supabase.auth.getSession().then(
+      ({ data, error }) =>
+        error
+          ? fromSessionRead(undefined, true)
+          : fromSessionRead(data?.session?.user?.id ?? null, false),
+      () => fromSessionRead(undefined, true),
+    );
+    const { data: sub } = supabase.auth.onAuthStateChange((event, session) => {
+      // INITIAL_SESSION repeats the read above, and auth-js reports a session it failed to load there as none, which
+      // would read as signed out.
+      if (cancelled || event === "INITIAL_SESSION") return;
+      heard = true;
+      const id = session?.user?.id ?? null;
+      setViewer((prev) => nextViewer(prev, id, false));
+      if (id !== null && (event === "TOKEN_REFRESHED" || event === "SIGNED_IN")) {
+        onSessionWorking.current?.(id);
+      }
     });
     return () => {
       cancelled = true;
@@ -259,30 +373,95 @@ export function useMyFlowStatus(gameId: string | undefined): {
     };
   }, []);
 
+  const readable = !!gameId && isGameId(gameId);
+  const key = readable && typeof userId === "string" ? `${gameId}\n${userId}\n${epoch}` : null;
+
   useEffect(() => {
-    if (!gameId || !userId || !isGameId(gameId)) {
-      setStatus("none");
-      setSettings(null);
-      setLoading(false);
-      return;
-    }
+    if (!gameId || !isGameId(gameId) || typeof userId !== "string") return;
+    const readKey = `${gameId}\n${userId}\n${epoch}`;
     let cancelled = false;
     const knownRowIds = new Set<string>();
     // Reads, numbered as they are sent. Several can be out at once (the read on mount, the one on SUBSCRIBED, one per
-    // change) and they can answer in either order: an answer from a read sent earlier is older and must not replace
-    // a later one's.
+    // change, a retry) and they can answer in any order. The rule:
+    // - An answer is shown only when its read was sent after the read whose answer is shown now (loadNo >
+    //   newestApplied), so an answer never replaces a newer one.
+    // - A failure shows nothing and does not move newestApplied: it carried no answer. So a read sent before it that
+    //   answers later is still shown, if nothing sent after that read has been shown; it is newer than what is up.
+    //   It may predate whatever prompted the failed read, though, so readFailed stays true and the retry stays due
+    //   until a read sent after the newest failed one answers (newestFailed > newestApplied). newestFailed only
+    //   grows, so an older failure arriving late cannot hide a newer one.
+    // - A failure of a read sent before the answer now shown changes nothing and is not retried: that answer is newer.
     let loadsSent = 0;
-    let newestLoadApplied = 0;
+    let newestApplied = 0;
+    let newestFailed = 0;
+    const failureOutstanding = () => newestFailed > newestApplied;
+    // Whether the read numbered newestFailed failed its session check, and whether a read has been sent because auth
+    // reported the session working since the last answer that left no failure behind it (see sessionWorking).
+    let newestFailedOnSession = false;
+    let sessionReadSent = false;
+    // Retries since the last answer that left no failure behind it, and the one retry waiting, if any.
+    let retriesSent = 0;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    // Whether the timer waiting is one of those retries (counted in retriesSent), not a read sent by readSoon.
+    let retryCounted = false;
+    const stopRetrying = () => {
+      if (retryTimer !== null) clearTimeout(retryTimer);
+      retryTimer = null;
+    };
+    const retryAfter = (ms: number, counted: boolean) => {
+      retryCounted = counted;
+      retryTimer = setTimeout(() => {
+        retryTimer = null;
+        void reload();
+      }, ms);
+    };
     const reload = async () => {
       const loadNo = ++loadsSent;
-      const inputs = await fetchFlowInputs(gameId, userId);
-      if (cancelled || loadNo < newestLoadApplied) return;
-      newestLoadApplied = loadNo;
+      let inputs: FlowInputs;
+      try {
+        inputs = await fetchFlowInputs(gameId, userId);
+      } catch (error) {
+        if (cancelled || loadNo < newestApplied) return;
+        // Once per run of failures: a read that keeps failing (a broken policy, say) leaves the last answer in place,
+        // or nothing before any answer, until a read answers, and this says why.
+        if (!failureOutstanding()) {
+          console.warn(
+            `[flow-status] reading the status for ${gameId} failed; keeping the last answer`,
+            error,
+          );
+        }
+        if (loadNo > newestFailed) {
+          newestFailed = loadNo;
+          newestFailedOnSession = error instanceof SessionCheckError;
+        }
+        setRead((prev) =>
+          prev?.key !== readKey
+            ? { key: readKey, answer: null, failed: true }
+            : prev.failed
+              ? prev
+              : { ...prev, failed: true },
+        );
+        const delay = FLOW_READ_RETRY_DELAYS_MS[retriesSent];
+        if (retryTimer === null && delay !== undefined) {
+          retryAfter(delay * (0.8 + 0.4 * Math.random()), true);
+          retriesSent += 1;
+        }
+        return;
+      }
+      if (cancelled || loadNo < newestApplied) return;
+      newestApplied = loadNo;
       // Keep ids seen earlier too: a DELETE arrives after the row is gone.
       inputs.rowIds.forEach((id) => knownRowIds.add(id));
-      setSettings(inputs.settings);
-      setStatus(computePlayerFlowStatus(inputs));
-      setLoading(false);
+      setRead({
+        key: readKey,
+        answer: { status: computePlayerFlowStatus(inputs), settings: inputs.settings },
+        failed: failureOutstanding(),
+      });
+      if (!failureOutstanding()) {
+        retriesSent = 0;
+        sessionReadSent = false;
+        stopRetrying();
+      }
     };
     void reload();
     const reloadNow = () => void reload();
@@ -292,6 +471,44 @@ export function useMyFlowStatus(gameId: string | undefined): {
     const onChange = (p: { eventType?: string; new?: unknown; old?: unknown }) => {
       if (flowChangeConcernsGame(p, gameId, knownRowIds)) void reload();
     };
+    // Sends the read that is due now, in place of any retry waiting, after a random wait up to
+    // FLOW_SESSION_READ_SPREAD_MS, so the hooks on one page do not all read at once. A retry it replaces was never
+    // sent, so it is given back: if this read fails too, that retry still comes.
+    const readSoon = () => {
+      if (retryTimer !== null && retryCounted) retriesSent -= 1;
+      stopRetrying();
+      retryAfter(Math.random() * FLOW_SESSION_READ_SPREAD_MS, false);
+    };
+    // Auth reporting the session working (TOKEN_REFRESHED, SIGNED_IN) sends a read when the newest failure was the
+    // session check's: such a read fails again on every retry while auth-js answers the failed refresh from its cache
+    // (up to a minute, longer than the retries last). None after any other failure, and one per run of failures, not
+    // one per failed read, because the reads can set TOKEN_REFRESHED off themselves: auth-js refreshes inside
+    // getSession() when the token looks close to expiry by this device's clock, which with a clock far enough ahead is
+    // every time, and a listener elsewhere that throws on that TOKEN_REFRESHED makes the lookup that set it off reject,
+    // failing its session check. Each failed read, this hook's or another's, in this tab or another (auth-js passes the
+    // event on to the other tabs), would then send the next.
+    const sessionWorking = (id: string) => {
+      if (
+        cancelled ||
+        id !== userId ||
+        !failureOutstanding() ||
+        !newestFailedOnSession ||
+        sessionReadSent
+      ) {
+        return;
+      }
+      sessionReadSent = true;
+      readSoon();
+    };
+    onSessionWorking.current = sessionWorking;
+    // The tab being shown again sends a read after any failure, so coming back to a page whose retries are spent reads
+    // again. This goes by the page's own visibility, not by auth's report of it: when the tab is shown again auth-js
+    // sends SIGNED_IN only if the token does not need refreshing then; otherwise it refreshes the token and sends
+    // TOKEN_REFRESHED, which says nothing about a failure other than the session check's. The reads never set this off.
+    const onShown = () => {
+      if (document.visibilityState === "visible" && failureOutstanding()) readSoon();
+    };
+    document.addEventListener("visibilitychange", onShown);
 
     // Every table here is in the supabase_realtime publication, so the join can wait for the change stream.
     const chan = liveChannel(`flow-status:${gameId}:${userId}:${++flowChannelSeq}`)
@@ -331,6 +548,9 @@ export function useMyFlowStatus(gameId: string | undefined): {
 
     return () => {
       cancelled = true;
+      stopRetrying();
+      if (onSessionWorking.current === sessionWorking) onSessionWorking.current = null;
+      document.removeEventListener("visibilitychange", onShown);
       reloaders.delete(reloadNow);
       if (reloaders.size === 0) flowReloaders.delete(gameId);
       try {
@@ -339,7 +559,19 @@ export function useMyFlowStatus(gameId: string | undefined): {
         /* ignore */
       }
     };
-  }, [gameId, userId]);
+  }, [gameId, userId, epoch]);
 
-  return { status, loading, meta: FLOW_META[status], settings };
+  // Derived here rather than reset in the effect, so the first render with a new game or viewer (or the same member
+  // signed in again) already shows nothing read for the previous one. No game to read, or nobody signed in, is an
+  // answer: nothing is loading.
+  const current = key !== null && read?.key === key ? read : null;
+  const status = current?.answer?.status ?? "none";
+  const settled = !readable || userId === null;
+  return {
+    status,
+    loading: settled ? false : !current?.answer,
+    meta: FLOW_META[status],
+    settings: current?.answer?.settings ?? null,
+    readFailed: settled ? false : userId === undefined ? viewer.failed : !!current?.failed,
+  };
 }

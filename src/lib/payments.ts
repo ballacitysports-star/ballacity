@@ -253,14 +253,27 @@ export async function createPaymentMethod(
   if (error) throw error;
 }
 
+/** No row came back from a method write: the method is gone or not this host's, so nothing changed. */
+const PAYMENT_METHOD_NOT_SAVED = "Couldn't save this payment method. Please try again.";
+
 export async function updatePaymentMethod(id: string, patch: Partial<PaymentMethod>) {
-  const { error } = await supabase.from("host_payment_methods").update(patch).eq("id", id);
+  const { data, error } = await supabase
+    .from("host_payment_methods")
+    .update(patch)
+    .eq("id", id)
+    .select("id");
   if (error) throw error;
+  if (!data?.length) throw new Error(PAYMENT_METHOD_NOT_SAVED);
 }
 
 export async function deletePaymentMethod(id: string) {
-  const { error } = await supabase.from("host_payment_methods").delete().eq("id", id);
+  const { data, error } = await supabase
+    .from("host_payment_methods")
+    .delete()
+    .eq("id", id)
+    .select("id");
   if (error) throw error;
+  if (!data?.length) throw new Error(PAYMENT_METHOD_NOT_SAVED);
 }
 
 // ----- Host PayPal checkout connection -----
@@ -935,9 +948,14 @@ export async function createPaymentSubmission(
   throw new PaymentClaimUnconfirmedError();
 }
 
+/**
+ * The viewer's own claims for a game. A read that could not tell who is signed in (getCurrentUserId answers null when
+ * the session read fails) throws rather than answer "no claims": a screen would say "Not submitted yet" to a player
+ * whose payment the host has verified.
+ */
 export async function listMySubmissionsForGame(gameId: string): Promise<PaymentSubmission[]> {
   const userId = await getCurrentUserId();
-  if (!userId) return [];
+  if (!userId) throw new Error("Couldn't load your payments. Please try again.");
   const { data, error } = await supabase
     .from("payment_submissions")
     .select("*")
@@ -948,11 +966,12 @@ export async function listMySubmissionsForGame(gameId: string): Promise<PaymentS
   return (data ?? []) as PaymentSubmission[];
 }
 
+/** The signed-in host's claims to review. Without a known user it throws: never "no submissions". */
 export async function listHostSubmissions(
   status?: PaymentSubmissionStatus,
 ): Promise<PaymentSubmission[]> {
   const userId = await getCurrentUserId();
-  if (!userId) return [];
+  if (!userId) throw new Error("Couldn't load payments. Please try again.");
   let q = supabase
     .from("payment_submissions")
     .select("*")
@@ -964,20 +983,18 @@ export async function listHostSubmissions(
   return (data ?? []) as PaymentSubmission[];
 }
 
-export async function reviewSubmission(
-  id: string,
-  status: "verified" | "rejected" | "pending",
-  notes?: string,
-) {
-  const { error } = await supabase
+/**
+ * The host's note to the player on a claim they just reviewed. The review itself goes through reviewPaymentAction
+ * (expected status, roster place), which takes no note. A write that matched no row throws: the note was not saved.
+ */
+export async function saveReviewerNote(id: string, note: string) {
+  const { data, error } = await supabase
     .from("payment_submissions")
-    .update({
-      status,
-      reviewer_notes: notes ?? null,
-      reviewed_at: status === "pending" ? null : new Date().toISOString(),
-    })
-    .eq("id", id);
+    .update({ reviewer_notes: note })
+    .eq("id", id)
+    .select("id");
   if (error) throw error;
+  if (!data?.length) throw new Error("Couldn't save your note. Please try again.");
 }
 
 /**
@@ -1397,11 +1414,12 @@ export async function getMyJoinRequest(gameId: string): Promise<JoinRequest | nu
   return (data as JoinRequest) ?? null;
 }
 
+/** The signed-in host's join requests. Without a known user it throws: never "no requests". */
 export async function listHostJoinRequests(
   status?: "pending" | "approved" | "rejected",
 ): Promise<JoinRequest[]> {
   const userId = await getCurrentUserId();
-  if (!userId) return [];
+  if (!userId) throw new Error("Couldn't load join requests. Please try again.");
   let q = supabase
     .from("join_requests")
     .select("*")

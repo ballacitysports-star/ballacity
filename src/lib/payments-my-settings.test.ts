@@ -10,6 +10,13 @@ const env = vi.hoisted(() => ({
   userId: "host-1" as string | null,
   answer: { data: null, error: null } as Answer,
   reads: [] as { table: string; filters: unknown[] }[],
+  writes: [] as {
+    table: string;
+    op: "update" | "delete";
+    patch?: unknown;
+    // What the write asked to get back with .select(); without it postgrest-js answers no rows.
+    returning?: unknown;
+  }[],
 }));
 
 vi.mock("@/lib/current-user-id", () => ({ getCurrentUserId: async () => env.userId }));
@@ -17,10 +24,32 @@ vi.mock("@/integrations/supabase/client", () => {
   const builder = (table: string) => {
     const filters: unknown[] = [];
     env.reads.push({ table, filters });
+    let write: (typeof env.writes)[number] | null = null;
     const b: Record<string, unknown> = {
-      select: () => b,
+      select: (columns: unknown) => {
+        if (write) write.returning = columns;
+        return b;
+      },
       eq: (c: string, v: unknown) => (filters.push(["eq", c, v]), b),
+      order: () => b,
+      update: (patch: unknown) => {
+        write = { table, op: "update", patch };
+        env.writes.push(write);
+        return b;
+      },
+      delete: () => {
+        write = { table, op: "delete" };
+        env.writes.push(write);
+        return b;
+      },
       maybeSingle: async () => env.answer,
+      // A list read is awaited as is; a write answers its rows only when it asked for them with .select().
+      then: (resolve: (a: Answer) => unknown, reject: (e: unknown) => unknown) =>
+        Promise.resolve(
+          write && write.returning === undefined
+            ? { data: null, error: env.answer.error }
+            : env.answer,
+        ).then(resolve, reject),
     };
     return b;
   };
@@ -32,12 +61,19 @@ const {
   getMyPayPalAccount,
   listMyPaymentMethods,
   disconnectMyPayPalAccount,
+  listMySubmissionsForGame,
+  listHostSubmissions,
+  listHostJoinRequests,
+  updatePaymentMethod,
+  deletePaymentMethod,
+  saveReviewerNote,
 } = await import("@/lib/payments");
 
 beforeEach(() => {
   env.userId = "host-1";
   env.answer = { data: null, error: null };
   env.reads.length = 0;
+  env.writes.length = 0;
 });
 
 describe("getMyGamePaymentSettings", () => {
@@ -123,5 +159,101 @@ describe("the host's methods and PayPal disconnect without a known user", () => 
     env.userId = null;
     await expect(disconnectMyPayPalAccount()).rejects.toThrow("Sign in to connect PayPal.");
     expect(env.reads).toEqual([]);
+  });
+});
+
+/**
+ * The payment lists. getCurrentUserId answers null when the session read fails; that used to come back as "no claims"
+ * or "no requests", so the screens said "Not submitted yet" to a player the host had verified, or "No pending
+ * submissions" to a host with proofs waiting. Each now throws instead, reading nothing, and a failed read throws.
+ */
+describe("the payment lists never answer empty for a failure", () => {
+  const lists = [
+    [
+      "listMySubmissionsForGame",
+      () => listMySubmissionsForGame("g1"),
+      "Couldn't load your payments. Please try again.",
+    ],
+    [
+      "listHostSubmissions",
+      () => listHostSubmissions("pending"),
+      "Couldn't load payments. Please try again.",
+    ],
+    [
+      "listHostJoinRequests",
+      () => listHostJoinRequests("pending"),
+      "Couldn't load join requests. Please try again.",
+    ],
+  ] as const;
+
+  it.each(lists)(
+    "%s throws, reading nothing, when it cannot tell who is signed in",
+    async (_, list, words) => {
+      env.userId = null;
+      await expect(list()).rejects.toThrow(words);
+      expect(env.reads).toEqual([]);
+    },
+  );
+
+  it.each(lists)("%s throws on a failed read", async (_, list) => {
+    env.answer = { data: null, error: { code: "PGRST003", message: "timeout" } };
+    await expect(list()).rejects.toMatchObject({ code: "PGRST003" });
+  });
+
+  it.each(lists)(
+    "%s answers the rows a read returns, and an empty list only from a read",
+    async (_, list) => {
+      env.answer = { data: [{ id: "r1", game_id: "g1", player_id: "p1" }], error: null };
+      await expect(list()).resolves.toEqual([{ id: "r1", game_id: "g1", player_id: "p1" }]);
+      env.answer = { data: [], error: null };
+      await expect(list()).resolves.toEqual([]);
+    },
+  );
+});
+
+/**
+ * A host's change to a payment method, and the note on a reviewed claim. A write that matches no row (the method is
+ * gone, or row security hid it) used to return no error and count as done; each now asks for the row back and throws
+ * when none came, so the host is told the change did not happen.
+ */
+describe("payment method and reviewer note writes confirm a row", () => {
+  const writes = [
+    [
+      "updatePaymentMethod",
+      () => updatePaymentMethod("m1", { is_enabled: false }),
+      "host_payment_methods",
+    ],
+    ["deletePaymentMethod", () => deletePaymentMethod("m1"), "host_payment_methods"],
+    ["saveReviewerNote", () => saveReviewerNote("s1", "Thanks!"), "payment_submissions"],
+  ] as const;
+
+  it.each(writes)("%s resolves when the row comes back", async (_, write, table) => {
+    env.answer = { data: [{ id: "x" }], error: null };
+    await expect(write()).resolves.toBeUndefined();
+    expect(env.writes.map((w) => [w.table, w.returning])).toEqual([[table, "id"]]);
+  });
+
+  it.each(writes)("%s throws when no row came back", async (_, write) => {
+    env.answer = { data: [], error: null };
+    await expect(write()).rejects.toThrow(/^Couldn't save /);
+  });
+
+  it.each(writes)("%s throws on a failed write", async (_, write) => {
+    env.answer = { data: null, error: { code: "42501", message: "permission denied" } };
+    await expect(write()).rejects.toMatchObject({ code: "42501" });
+  });
+
+  it("the note write changes only the note, on that claim", async () => {
+    env.answer = { data: [{ id: "s1" }], error: null };
+    await saveReviewerNote("s1", "Thanks!");
+    expect(env.writes).toEqual([
+      {
+        table: "payment_submissions",
+        op: "update",
+        patch: { reviewer_notes: "Thanks!" },
+        returning: "id",
+      },
+    ]);
+    expect(env.reads.at(-1)?.filters).toEqual([["eq", "id", "s1"]]);
   });
 });

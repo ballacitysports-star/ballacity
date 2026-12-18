@@ -2,7 +2,7 @@
 import type { ReactNode } from "react";
 import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
 /**
@@ -15,6 +15,8 @@ const env = vi.hoisted(() => ({
   user: { id: "me" } as { id: string } | null,
   parentMode: false,
   parentLoading: false,
+  parentError: false,
+  askParentModeAgain: vi.fn(),
   canPost: true,
   reason: null as null | string,
   gateLoading: false,
@@ -33,7 +35,12 @@ vi.mock("@tanstack/react-router", () => ({
 vi.mock("sonner", () => ({ toast: { error: vi.fn(), success: vi.fn() } }));
 vi.mock("@/hooks/use-auth", () => ({ useAuth: () => ({ user: env.user, loading: false }) }));
 vi.mock("@/hooks/use-parent-mode", () => ({
-  useParentMode: () => ({ isParentMode: env.parentMode, loading: env.parentLoading }),
+  useParentMode: () => ({
+    isParentMode: env.parentMode,
+    loading: env.parentLoading,
+    isError: env.parentError,
+    refetch: env.askParentModeAgain,
+  }),
 }));
 vi.mock("@/lib/availability-gate", () => ({
   useAvailabilityGate: () => ({
@@ -102,6 +109,7 @@ beforeEach(() => {
   env.user = { id: "me" };
   env.parentMode = false;
   env.parentLoading = false;
+  env.parentError = false;
   env.canPost = true;
   env.reason = null;
   env.gateLoading = false;
@@ -202,6 +210,29 @@ describe("/availability", () => {
     expect(screen.getByText("Redirect to /feed")).toBeTruthy();
     expect(env.navigate).not.toHaveBeenCalled();
     expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("when the parent-mode check failed: an error with Try again, never the page, the redirect or posting", () => {
+    env.parentError = true;
+    env.search = { compose: "quick" };
+    show();
+    const alert = screen.getByRole("alert");
+    expect(alert.textContent).toContain("Couldn't load this page.");
+    // The usual sentence itself, not ErrorState's default (which contains it).
+    expect(within(alert).getByText("It's usually temporary — try again in a moment.")).toBeTruthy();
+    expect(alert.textContent).not.toContain("This didn't load.");
+    // The page's own header stays, with its way back.
+    expect(screen.getByRole("banner").textContent).toBe("My availability & invitations");
+    expect(screen.queryByText("Redirect to /feed")).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.queryByRole("button", { name: /I'm available/ })).toBeNull();
+    expect(
+      screen.queryByRole("region", { name: "Your posts, invitations and requests" }),
+    ).toBeNull();
+    // The compose flag waits for an answer.
+    expect(env.navigate).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(env.askParentModeAgain).toHaveBeenCalledTimes(1);
   });
 
   it("switched to the player profile and it can post: the quick sheet opens", () => {
