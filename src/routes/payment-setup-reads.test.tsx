@@ -81,6 +81,7 @@ vi.mock("@/integrations/supabase/client", () => {
   const b: Record<string, unknown> = {
     select: () => b,
     eq: () => b,
+    abortSignal: () => b,
     maybeSingle: async () => ({ data: env.row, error: null }),
   };
   return { supabase: { from: () => b } };
@@ -100,7 +101,8 @@ vi.mock("sonner", () => ({ toast: { error: vi.fn(), success: vi.fn() } }));
 
 const { Route } = await import("@/routes/games.$gameId.payment-setup");
 const { toast } = await import("sonner");
-const { READ_RETRY_FIRST_MS } = await import("@/lib/read-retry");
+const { READ_RETRY_FIRST_MS, READ_TRY_FIRST_DEADLINE_MS, READ_TRY_MAX_DEADLINE_MS } =
+  await import("@/lib/read-retry");
 const realPayments = await vi.importActual<typeof import("@/lib/payments")>("@/lib/payments");
 const SetupPage = (Route as unknown as { options: { component: () => ReactNode } }).options
   .component;
@@ -793,6 +795,135 @@ describe("payment setup: the game lookup", () => {
     render(<SetupPage />);
     await advance(0);
     expect(screen.getByText("Game not found")).toBeTruthy();
+  });
+});
+
+/**
+ * Each read hands its request the AbortSignal of the try it belongs to (src/lib/read-retry.ts), so a try that is let go
+ * ends its HTTP request instead of leaving it open. While every request is lost, tries start at 0, 8 and 24 s, and the
+ * one at 40 s lets the third go.
+ */
+describe("payment setup: a try that is let go ends its request", () => {
+  it("cancels the request of each read's try that is let go, and every request still out when the page goes away", async () => {
+    const lost = () => new Promise<never>(() => {});
+    env.getSettings.mockImplementation(lost);
+    env.listMethods.mockImplementation(lost);
+    env.getPayPal.mockImplementation(lost);
+    const { unmount } = render(<SetupPage />);
+    await advance(READ_TRY_FIRST_DEADLINE_MS + 2 * READ_TRY_MAX_DEADLINE_MS);
+    // Whether each request's signal is aborted, by try; getMyGamePaymentSettings takes the game first.
+    const cancelled = () => ({
+      settings: env.getSettings.mock.calls.map((c) => (c[1] as AbortSignal | undefined)?.aborted),
+      methods: env.listMethods.mock.calls.map((c) => (c[0] as AbortSignal | undefined)?.aborted),
+      paypal: env.getPayPal.mock.calls.map((c) => (c[0] as AbortSignal | undefined)?.aborted),
+    });
+    const thirdLetGo = [false, false, true, false];
+    expect(cancelled()).toEqual({ settings: thirdLetGo, methods: thirdLetGo, paypal: thirdLetGo });
+    unmount();
+    const all = [true, true, true, true];
+    expect(cancelled()).toEqual({ settings: all, methods: all, paypal: all });
+  });
+});
+
+/**
+ * Each read's request carries its own try's signal, never another read's. The test above loses every request of all
+ * three reads on the same schedule, so their signals are aborted alike, and a read sent the signal of another read's
+ * try sent just before it passes it. Here the other reads answer at once, which stops them and aborts their signals,
+ * while the read checked is out on a request that its signal ends, as fetch does. The page sends the settings read
+ * first, then the methods, then PayPal. Once the others have answered, the methods and PayPal reads are checked on
+ * their first try, whose request fails ANSWER_MS after it is sent, and on the retry that follows. When the page opens,
+ * the settings read is sent before any other, so its first try cannot carry another read's signal: its first request
+ * fails at once, and its retry is checked. (The settings read again after a Save found them changed is not covered.)
+ */
+describe("payment setup: each read's request carries its own try's signal", () => {
+  const ANSWER_MS = 2_000;
+  /** A request that answers `value` ANSWER_MS after it is sent, unless its signal is aborted first (it then fails). */
+  function request<T>(signal: AbortSignal | undefined, value: T): Promise<T> {
+    return new Promise((resolve, reject) => {
+      const abort = () => reject(new DOMException("The operation was aborted.", "AbortError"));
+      if (signal?.aborted) return abort();
+      signal?.addEventListener("abort", abort, { once: true });
+      setTimeout(() => resolve(value), ANSWER_MS);
+    });
+  }
+  /** A request that fails ANSWER_MS after it is sent, unless its signal is aborted first (it then fails at once). */
+  const failing = (signal: AbortSignal | undefined) =>
+    request(signal, null).then(() => Promise.reject(new Error("Failed to fetch")));
+
+  it("the settings and methods reads answering cancel neither PayPal's first request nor its retry, and PayPal shows once the retry answers", async () => {
+    env.getPayPal.mockImplementationOnce((signal?: AbortSignal) => failing(signal));
+    env.getPayPal.mockImplementation((signal?: AbortSignal) => request(signal, PAYPAL));
+    render(<SetupPage />);
+    await advance(0);
+    expect(env.listMethods).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("Venmo")).toBeTruthy();
+    expect(env.getPayPal).toHaveBeenCalledTimes(1);
+    const first = env.getPayPal.mock.calls[0]![0] as AbortSignal | undefined;
+    expect(first).toBeInstanceOf(AbortSignal);
+    expect(first!.aborted).toBe(false);
+    await advance(ANSWER_MS);
+    expect(statuses()).toEqual([PAYPAL_RETRYING]);
+    await advance(READ_RETRY_FIRST_MS);
+    expect(env.getPayPal).toHaveBeenCalledTimes(2);
+    const retry = env.getPayPal.mock.calls[1]![0] as AbortSignal | undefined;
+    expect(retry).toBeInstanceOf(AbortSignal);
+    expect(retry!.aborted).toBe(false);
+    await advance(ANSWER_MS);
+    expect(screen.getByText("Connected")).toBeTruthy();
+    expect(statuses()).toEqual([]);
+    expect(env.getPayPal).toHaveBeenCalledTimes(2);
+  });
+
+  it("the settings and PayPal reads answering cancel neither the methods read's first request nor its retry, and the methods show once the retry answers", async () => {
+    const methods = [
+      { id: "m-venmo", payment_type: "venmo", label: "Venmo", username: "@host", is_enabled: true },
+    ];
+    env.listMethods.mockImplementationOnce((signal?: AbortSignal) => failing(signal));
+    env.listMethods.mockImplementation((signal?: AbortSignal) => request(signal, methods));
+    render(<SetupPage />);
+    await advance(0);
+    expect(screen.getByText("Connected")).toBeTruthy();
+    expect(env.listMethods).toHaveBeenCalledTimes(1);
+    const first = env.listMethods.mock.calls[0]![0] as AbortSignal | undefined;
+    expect(first).toBeInstanceOf(AbortSignal);
+    expect(first!.aborted).toBe(false);
+    await advance(ANSWER_MS);
+    expect(statuses()).toEqual([METHODS_RETRYING]);
+    await advance(READ_RETRY_FIRST_MS);
+    expect(env.listMethods).toHaveBeenCalledTimes(2);
+    const retry = env.listMethods.mock.calls[1]![0] as AbortSignal | undefined;
+    expect(retry).toBeInstanceOf(AbortSignal);
+    expect(retry!.aborted).toBe(false);
+    await advance(ANSWER_MS);
+    expect(screen.getByText("Venmo")).toBeTruthy();
+    expect(statuses()).toEqual([]);
+    expect(env.listMethods).toHaveBeenCalledTimes(2);
+  });
+
+  it("the methods and PayPal reads answering do not cancel the settings request, and the form opens once it answers", async () => {
+    env.getSettings.mockRejectedValueOnce(new Error("Failed to fetch"));
+    env.getSettings.mockImplementation((_gameId: string, signal?: AbortSignal) =>
+      request(signal, SAVED),
+    );
+    render(<SetupPage />);
+    await advance(0);
+    expect(status()).toBe(SETTINGS_RETRYING);
+    expect(env.listMethods).toHaveBeenCalledTimes(1);
+    expect(env.getPayPal).toHaveBeenCalledTimes(1);
+    await advance(READ_RETRY_FIRST_MS);
+    expect(env.getSettings).toHaveBeenCalledTimes(2);
+    const signal = env.getSettings.mock.calls[1]![1] as AbortSignal | undefined;
+    expect(signal).toBeInstanceOf(AbortSignal);
+    expect(signal!.aborted).toBe(false);
+    await advance(ANSWER_MS);
+    expect(screen.getByRole("button", SAVE)).toBeTruthy();
+    // The methods and PayPal answered while the settings were out: both show, and neither was read again.
+    expect(statuses()).toEqual([]);
+    expect(screen.getByText("Venmo")).toBeTruthy();
+    expect(screen.getByText("Connected")).toBeTruthy();
+    expect(env.getSettings).toHaveBeenCalledTimes(2);
+    expect(env.listMethods).toHaveBeenCalledTimes(1);
+    expect(env.getPayPal).toHaveBeenCalledTimes(1);
   });
 });
 

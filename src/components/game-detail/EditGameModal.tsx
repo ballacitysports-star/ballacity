@@ -370,7 +370,7 @@ export function EditGameModal({
   useEffect(
     () =>
       readUntilAnswered(
-        () => listMyPaymentMethods(),
+        (signal) => listMyPaymentMethods(signal),
         (m) => {
           setMyMethods(m.filter((x) => x.is_enabled));
           setMethodsRead("read");

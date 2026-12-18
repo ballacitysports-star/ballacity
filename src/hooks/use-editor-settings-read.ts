@@ -39,9 +39,9 @@ export function useEditorSettingsRead({
     let stop = () => {};
     const readSettings = () => {
       stop = readUntilAnswered(
-        async () => {
+        async (signal) => {
           const readNo = ++reads.sent;
-          return { readNo, row: await getGamePaymentSettings(gameId) };
+          return { readNo, row: await getGamePaymentSettings(gameId, signal) };
         },
         ({ readNo, row }) => {
           if (!claimNewestRead(reads, readNo)) {
