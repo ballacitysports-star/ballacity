@@ -15,6 +15,13 @@ import {
   readMapSpotsLeft,
 } from "./helpers/realtime-counters";
 import { ROSTER_TEST_TIMEOUT_MS, SURFACES_BUDGET_MS } from "./helpers/surface-load-core";
+import { RealtimeDiagnostics, beforeAfter, linkToGameShown } from "./helpers/realtime-diagnostics";
+import {
+  rosterHeaderCapacity,
+  rosterHeaderCount,
+  type Change,
+  type ObserverSpec,
+} from "./helpers/realtime-diagnostics-core";
 import {
   FirstLoadLog,
   describeSurfaces,
@@ -90,6 +97,15 @@ test("another device joining updates roster + counters on feed, map, detail, pro
 }) => {
   // Device A's four first loads share SURFACES_BUDGET_MS (see below); a normal pass still takes ~14 s.
   test.setTimeout(ROSTER_TEST_TIMEOUT_MS);
+  // The join and the leave each run as a diagnosed step (helpers/realtime-diagnostics.ts): from B's
+  // action until A's waits end it follows B's game_participants writes, the database's own count and
+  // the realtime frames on each of A's tabs, and prints them, classified, only if the step fails. It
+  // changes no wait and no timeout, and rethrows the step's own error.
+  const diag = new RealtimeDiagnostics({
+    spec: "join-cross-device-roster",
+    gameId: GAME_ID,
+    testTimeoutMs: ROSTER_TEST_TIMEOUT_MS,
+  });
 
   // --- Device A: passive observer with four surfaces open ---
   const deviceA = await browser.newContext();
@@ -101,15 +117,19 @@ test("another device joining updates roster + counters on feed, map, detail, pro
 
   await answerSessionChecks(aDetail);
   await trackRequests(aDetail, { name: "detail" });
+  diag.followFrames(aDetail, "aDetail");
   const aFeed = await deviceA.newPage();
   await answerSessionChecks(aFeed);
   await trackRequests(aFeed, { name: "feed" });
+  diag.followFrames(aFeed, "aFeed");
   const aMap = await deviceA.newPage();
   await answerSessionChecks(aMap);
   await trackRequests(aMap, { name: "map" });
+  diag.followFrames(aMap, "aMap");
   const aProfile = await deviceA.newPage();
   await answerSessionChecks(aProfile);
   await trackRequests(aProfile, { name: "profile" });
+  diag.followFrames(aProfile, "aProfile");
 
   // --- Device B: joiner ---
   const deviceB = await browser.newContext();
@@ -206,45 +226,91 @@ test("another device joining updates roster + counters on feed, map, detail, pro
       ready: () => profileGamesHeading(aProfile).isVisible(),
     });
     const beforeRoster = await readSpotsFromDetail(aDetail);
+    const beforeJoined = rosterHeaderCount(beforeRoster);
+    expect(beforeJoined, "the game page should show its roster count").not.toBeNull();
     const beforeFeed = (await readCardJoinedCount(aFeed, GAME_ID))!;
     const beforeMap = await readMapSpotsLeft(aMap, GAME_ID);
     expect(beforeMap, "map card should show a spots count").not.toBeNull();
 
-    // Device B joins (through the "Join this game?" confirmation) and flips locally.
-    afterJoin.arm();
-    await joinFreeRun(bDetail);
+    // What a failed step reads off every tab, with what each showed before the join and should
+    // show after it (the other way round for the leave), and for the map's spots left the game's
+    // capacity (the header's Y), so a failure can set it against the database's count. Read only if
+    // the step fails.
+    const observers = (change: Change): ObserverSpec[] => [
+      {
+        key: "aDetail",
+        read: async () => rosterHeaderCount(await readSpotsFromDetail(aDetail)),
+        ...beforeAfter(change, beforeJoined!, beforeJoined! + 1),
+      },
+      {
+        key: "aFeed",
+        read: () => readCardJoinedCount(aFeed, GAME_ID),
+        ...beforeAfter(change, beforeFeed, beforeFeed + 1),
+      },
+      {
+        key: "aMap",
+        read: () => readMapSpotsLeft(aMap, GAME_ID),
+        ...beforeAfter(change, beforeMap!, beforeMap! - 1),
+        capacity: rosterHeaderCapacity(beforeRoster),
+      },
+      {
+        key: "aProfile",
+        read: () => linkToGameShown(aProfile, GAME_ID),
+        ...beforeAfter(change, false, true),
+      },
+      {
+        key: "bDetail",
+        read: async () => rosterHeaderCount(await readSpotsFromDetail(bDetail)),
+        ...beforeAfter(change, beforeJoined!, beforeJoined! + 1),
+      },
+    ];
 
-    // --- Realtime propagation to Device A ---
+    await diag.step(
+      { step: "join", change: "join", actor: bDetail, observers: observers("join") },
+      async (step) => {
+        // Device B joins (through the "Join this game?" confirmation) and flips locally.
+        afterJoin.arm();
+        await joinFreeRun(bDetail);
+        step.flipped();
 
-    // 1. Detail: roster header count must change (increase by 1).
-    await expect
-      .poll(async () => await readSpotsFromDetail(aDetail), {
-        timeout: 20_000,
-        message: "detail roster header did not update on Device A",
-      })
-      .not.toBe(beforeRoster);
+        // --- Realtime propagation to Device A ---
 
-    // 2. Feed card: one more player joined.
-    await expect
-      .poll(async () => await readCardJoinedCount(aFeed, GAME_ID), {
-        timeout: 20_000,
-        message: "feed card counter did not update on Device A",
-      })
-      .toBe(beforeFeed + 1);
+        // 1. Detail: the roster header count goes up by exactly one (a count that went up by two,
+        // or changed any other way, is not the join arriving).
+        step.waitingOn("aDetail");
+        await expect
+          .poll(async () => rosterHeaderCount(await readSpotsFromDetail(aDetail)), {
+            timeout: 20_000,
+            message: "detail roster header did not go up by one on Device A",
+          })
+          .toBe(beforeJoined! + 1);
 
-    // 3. Map surface: the bottom card's spots pill has one spot fewer.
-    await expect
-      .poll(async () => await readMapSpotsLeft(aMap, GAME_ID), {
-        timeout: 20_000,
-        message: "map card counter did not update on Device A",
-      })
-      .toBe(beforeMap! - 1);
+        // 2. Feed card: one more player joined.
+        step.waitingOn("aFeed");
+        await expect
+          .poll(async () => await readCardJoinedCount(aFeed, GAME_ID), {
+            timeout: 20_000,
+            message: "feed card counter did not update on Device A",
+          })
+          .toBe(beforeFeed + 1);
 
-    // 4. Profile: because both devices are the same user, joining from B
-    // also puts the game in this user's upcoming list on A via realtime.
-    await expect(aProfile.locator(`a[href*="/games/${GAME_ID}"]`).first()).toBeVisible({
-      timeout: 20_000,
-    });
+        // 3. Map surface: the bottom card's spots pill has one spot fewer.
+        step.waitingOn("aMap");
+        await expect
+          .poll(async () => await readMapSpotsLeft(aMap, GAME_ID), {
+            timeout: 20_000,
+            message: "map card counter did not update on Device A",
+          })
+          .toBe(beforeMap! - 1);
+
+        // 4. Profile: because both devices are the same user, joining from B
+        // also puts the game in this user's upcoming list on A via realtime.
+        step.waitingOn("aProfile");
+        await expect(aProfile.locator(`a[href*="/games/${GAME_ID}"]`).first()).toBeVisible({
+          timeout: 20_000,
+        });
+      },
+    );
 
     expect(
       afterJoin.navigations(),
@@ -252,14 +318,21 @@ test("another device joining updates roster + counters on feed, map, detail, pro
     ).toEqual([]);
 
     // --- Reverse: leave from B and confirm Device A tears back down ---
-    await leaveFreeRun(bDetail);
+    await diag.step(
+      { step: "leave", change: "leave", actor: bDetail, observers: observers("leave") },
+      async (step) => {
+        await leaveFreeRun(bDetail);
+        step.flipped();
 
-    await expect
-      .poll(async () => await readSpotsFromDetail(aDetail), {
-        timeout: 20_000,
-        message: "detail roster header did not revert after leave on Device A",
-      })
-      .toBe(beforeRoster);
+        step.waitingOn("aDetail");
+        await expect
+          .poll(async () => await readSpotsFromDetail(aDetail), {
+            timeout: 20_000,
+            message: "detail roster header did not revert after leave on Device A",
+          })
+          .toBe(beforeRoster);
+      },
+    );
     expect(
       afterJoin.navigations(),
       "no Device A surface may reload or navigate after the join",
@@ -276,6 +349,7 @@ test("another device joining updates roster + counters on feed, map, detail, pro
       })}\n${afterJoin.summary()}`;
     throw e;
   } finally {
+    diag.dispose();
     firstLoads.print();
     await leaveIfJoinedViaApi(bDetail);
     await deviceA.close();
