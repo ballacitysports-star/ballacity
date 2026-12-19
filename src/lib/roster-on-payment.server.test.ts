@@ -37,6 +37,8 @@ const db: {
   blockChecks: unknown[];
   /** Tables whose reads fail. */
   failing: string[];
+  /** The game_payee_id call fails. */
+  payeeDown: boolean;
 } = {
   rows: {},
   inserts: [],
@@ -47,6 +49,7 @@ const db: {
   blocked: false,
   blockChecks: [],
   failing: [],
+  payeeDown: false,
 };
 
 function from(table: string) {
@@ -92,10 +95,22 @@ const rpc = async (fn: string, args?: unknown) => {
       ? { data: null, error: { message: "unavailable" } }
       : { data: db.blocked, error: null };
   }
+  if (fn === "game_payee_id" && db.payeeDown) {
+    return { data: null, error: { code: "", message: "TypeError: fetch failed" } };
+  }
   return { data: fn === "game_payee_id" ? db.payee : null, error: null };
 };
 
 vi.mock("@/integrations/supabase/client.server", () => ({ supabaseAdmin: { from, rpc } }));
+
+/** What reached the app's error reports (app_error_events). */
+const reports: string[] = [];
+vi.mock("@/lib/error-report.server", () => ({
+  saveErrorReport: async (report: { message: string }) => {
+    reports.push(report.message);
+    return true;
+  },
+}));
 
 const { addPaidPlayerToRoster, holdsPlace, notPlacedWhy, placedAfterVerify } =
   await import("./roster-on-payment.server");
@@ -121,6 +136,8 @@ beforeEach(() => {
   db.blocked = false;
   db.blockChecks = [];
   db.failing = [];
+  db.payeeDown = false;
+  reports.length = 0;
 });
 
 describe("addPaidPlayerToRoster", () => {
@@ -416,6 +433,148 @@ describe("addPaidPlayerToRoster", () => {
   });
 });
 
+describe("addPaidPlayerToRoster when a check fails (a failed read is not an answer)", () => {
+  /** Nothing placed, nothing sent, and the failure logged and reported. */
+  async function expectCheckFailed(step: string) {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const result = await addPaidPlayerToRoster("g1", "p1");
+    expect(result).toEqual({ added: false, reason: "check_failed" });
+    expect(holdsPlace(result)).toBe(false);
+    expect(rostered()).toHaveLength(0);
+    expect(db.inserts.filter((i) => i.table === "notifications")).toEqual([]);
+    expect(error).toHaveBeenCalledWith(
+      `[roster] check before placing failed: ${step}`,
+      expect.anything(),
+    );
+    expect(reports).toEqual([
+      expect.stringMatching(new RegExp(`^Error: ROSTER_CHECK_FAILED: ${step}: `)),
+    ]);
+    error.mockRestore();
+  }
+
+  it("the payee cannot be read: not taken as a game with no settings (request-to-join)", async () => {
+    db.payeeDown = true;
+    db.rows.game_payment_settings = { requires_approval: false };
+    await expectCheckFailed("payee");
+    // Nothing more was asked on a guess.
+    expect(db.eqs.filter((e) => e.table === "game_payment_settings")).toEqual([]);
+  });
+
+  it("the game cannot be read: not taken as a game that is gone", async () => {
+    db.failing = ["hosted_games"];
+    db.rows.game_payment_settings = { requires_approval: false };
+    await expectCheckFailed("game");
+  });
+
+  it("the settings cannot be read: not taken as approval required, so no false 'not approved' notice", async () => {
+    db.failing = ["game_payment_settings"];
+    await expectCheckFailed("settings");
+    expect(notPlaced()).toEqual([]);
+  });
+
+  it("the approval cannot be read: not taken as 'not approved'", async () => {
+    db.rows.game_payment_settings = { requires_approval: true };
+    db.failing = ["join_requests"];
+    await expectCheckFailed("approval");
+    expect(notPlaced()).toEqual([]);
+  });
+
+  it("the roster cannot be read: a refusal is told to nobody, as the player may hold the place already", async () => {
+    db.rows.game_payment_settings = { requires_approval: true };
+    db.failing = ["game_participants"];
+    await expectCheckFailed("roster");
+  });
+
+  it("the roster cannot be read and the host blocked the player: told to nobody either", async () => {
+    db.rows.game_payment_settings = { requires_approval: false };
+    db.rows.user_blocks = { blocker_id: "host-1" };
+    db.failing = ["game_participants"];
+    await expectCheckFailed("roster");
+  });
+
+  it("the roster cannot be read and the join gate refuses the insert: told to nobody either", async () => {
+    db.rows.game_payment_settings = { requires_approval: false };
+    db.failing = ["game_participants"];
+    db.insertError = { code: "P0001", message: "GAME_FULL: the roster is full." };
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const result = await addPaidPlayerToRoster("g1", "p1");
+    error.mockRestore();
+    expect(result).toEqual({ added: false, reason: "check_failed" });
+    expect(notPlaced()).toEqual([]);
+    expect(reports).toEqual([expect.stringMatching(/^Error: ROSTER_CHECK_FAILED: roster: /)]);
+  });
+
+  it("the roster cannot be read on an open game: the player is still placed (a duplicate would answer 23505)", async () => {
+    db.rows.game_payment_settings = { requires_approval: false };
+    db.failing = ["game_participants"];
+    await expect(addPaidPlayerToRoster("g1", "p1")).resolves.toEqual({ added: true });
+    expect(rostered()).toHaveLength(1);
+    expect(reports).toEqual([]);
+  });
+
+  it.each([
+    ["a lost connection (empty code)", { code: "", message: "TypeError: fetch failed" }],
+    ["a gateway page (no code)", { message: "502 Bad Gateway" }],
+  ])(
+    "an insert with no answer from the database (%s) is not a refusal: the row may be written",
+    async (_label, insertError) => {
+      db.rows.game_payment_settings = { requires_approval: false };
+      db.insertError = insertError;
+      const error = vi.spyOn(console, "error").mockImplementation(() => {});
+      const result = await addPaidPlayerToRoster("g1", "p1");
+      error.mockRestore();
+      expect(result).toEqual({ added: false, reason: "check_failed" });
+      expect(notPlaced()).toEqual([]);
+      expect(reports).toEqual([expect.stringMatching(/^Error: ROSTER_CHECK_FAILED: insert: /)]);
+    },
+  );
+
+  // A PostgREST code (PGRST + three digits) is longer than a SQLSTATE, but it is PostgREST's own answer to the insert, as
+  // paypal.functions.ts reads it: the request was refused, nothing was written, so it is a refusal both sides are told.
+  it("an insert PostgREST refused with its own PGRST code is a refusal, not a lost answer", async () => {
+    db.rows.game_payment_settings = { requires_approval: false };
+    db.insertError = {
+      code: "PGRST204",
+      message: "Could not find the 'position' column of 'game_participants' in the schema cache",
+    };
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const result = await addPaidPlayerToRoster("g1", "p1");
+    error.mockRestore();
+    expect(result).toEqual({ added: false, reason: "refused", noticeSent: true });
+    expect(holdsPlace(result)).toBe(false);
+    expect(placedAfterVerify(result)).toBe(false);
+    expect(reports).toEqual([]);
+    const [host, player] = notPlaced();
+    expect(host).toMatchObject({ user_id: "host-1", title: "Paid, not on the roster · Pat" });
+    expect(host.body).toMatch(
+      /couldn't be added to the roster: the game's joining rules don't allow it\./,
+    );
+    expect(player).toMatchObject({ user_id: "p1" });
+    // PostgREST's own text reaches neither side.
+    expect(JSON.stringify(notPlaced())).not.toMatch(/schema cache|PGRST/);
+  });
+
+  it("control: real answers are unchanged (no settings row is request-to-join, a real 'not approved' is told)", async () => {
+    await expect(addPaidPlayerToRoster("g1", "p1")).resolves.toEqual({
+      added: false,
+      reason: "approval_required",
+      noticeSent: true,
+    });
+    expect(notPlaced()).toHaveLength(2);
+    expect(reports).toEqual([]);
+  });
+
+  it("the report names the check and the database's own error, scrubbed by buildErrorReport", async () => {
+    db.failing = ["game_payment_settings"];
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    await addPaidPlayerToRoster("g1", "p1");
+    error.mockRestore();
+    expect(reports).toEqual([
+      "Error: ROSTER_CHECK_FAILED: settings: canceling statement due to statement timeout (57014)",
+    ]);
+  });
+});
+
 describe("placedAfterVerify (what the host's verify call reports)", () => {
   it("is true when the player holds the place", () => {
     expect(placedAfterVerify({ added: true })).toBe(true);
@@ -433,6 +592,7 @@ describe("placedAfterVerify (what the host's verify call reports)", () => {
 
   it("is null when no notice went out, so the caller sends the usual verified notice", () => {
     expect(placedAfterVerify({ added: false, reason: "game_missing" })).toBeNull();
+    expect(placedAfterVerify({ added: false, reason: "check_failed" })).toBeNull();
     expect(
       placedAfterVerify({ added: false, reason: "refused", code: "GAME_FULL", noticeSent: false }),
     ).toBeNull();
@@ -446,6 +606,13 @@ describe("placedAfterVerify (what the host's verify call reports)", () => {
     db.notificationsDown = true;
     expect(placedAfterVerify(await addPaidPlayerToRoster("g1", "p1"))).toBeNull();
     db.rows.hosted_games = null;
+    expect(placedAfterVerify(await addPaidPlayerToRoster("g1", "p1"))).toBeNull();
+    // A check that failed: never "not placed" (false), which the host's screens read as "we've sent you both a notice".
+    db.rows.hosted_games = { id: "g1", host_id: "host-1", title: "Sunday Run", cancelled_at: null };
+    db.notificationsDown = false;
+    db.insertError = null;
+    db.rows.game_payment_settings = { requires_approval: true };
+    db.failing = ["join_requests"];
     expect(placedAfterVerify(await addPaidPlayerToRoster("g1", "p1"))).toBeNull();
     error.mockRestore();
   });

@@ -11,7 +11,7 @@
 
 import { reelStyleDirectives } from "@/lib/reel-style";
 import { DEFAULT_AI_PROVIDER, type AiProviderConfig } from "@/lib/ai/config";
-import { runAiCall, type AiSession } from "@/lib/ai/gate.server";
+import { TIER_READ_FAILED, runAiCall, type AiSession } from "@/lib/ai/gate.server";
 import { createLovableGatewayProvider } from "@/lib/ai/gateway.server";
 import type { AiMessagePart } from "@/lib/ai/provider";
 import { normalizePoseMetrics, poseAllowedForCohort, poseGrounding } from "@/lib/pose-metrics";
@@ -21,6 +21,7 @@ import {
   PIPELINE_RUN_CAP_SECONDS,
   claimedReelSeconds,
   clipLengthProblem,
+  type ClipLimits,
 } from "@/lib/ai/upload-limits";
 import { AiError } from "@/lib/ai/errors";
 import { loadClipLimits } from "@/lib/ai/upload-limits.server";
@@ -190,6 +191,8 @@ async function runBudgetSeconds(supabaseAdmin: any, reel: Reel, session?: AiSess
   try {
     return (await loadClipLimits(supabaseAdmin, reel.user_id)).maxProcessingSeconds;
   } catch {
+    // The reel is already claimed here: a tier that can't be read gives it the run cap rather than a throw, which
+    // would end the worker's run after the claim used an attempt.
     return PIPELINE_RUN_CAP_SECONDS;
   }
 }
@@ -902,6 +905,18 @@ export async function claimReel(supabaseAdmin: any, reel: Reel) {
   return (data?.length ?? 0) > 0;
 }
 
+/** Errors rejectIfOverClipLimits threw because the member's clip limits couldn't be read. */
+const CLIP_LIMITS_READ_FAILURES = new WeakSet<Error>();
+
+/**
+ * Whether `error` is rejectIfOverClipLimits failing to read the member's clip
+ * limits. That throw comes before anything is written to the reel, so the
+ * reel can be left as it is for a later run.
+ */
+export function isClipLimitsReadFailure(error: unknown): boolean {
+  return error instanceof Error && CLIP_LIMITS_READ_FAILURES.has(error);
+}
+
 /**
  * Backstop for the plan's clip-length limit. The real check runs on upload, in
  * finalizeVideoUpload; this catches a reel row written without it. Only a
@@ -909,10 +924,20 @@ export async function claimReel(supabaseAdmin: any, reel: Reel) {
  * and a restyle of a finished reel is never refused.
  *
  * Returns true when the reel was refused (and marked failed, not retried).
+ * Throws when the limits can't be read, leaving the reel as it is for a later run;
+ * isClipLimitsReadFailure recognises that throw.
  */
 export async function rejectIfOverClipLimits(supabaseAdmin: any, reel: Reel): Promise<boolean> {
   if (reel.attempts !== 0 || firstStep(reel.processing_step) !== STEPS[0]) return false;
-  const limits = await loadClipLimits(supabaseAdmin, reel.user_id);
+  let limits: ClipLimits;
+  try {
+    limits = await loadClipLimits(supabaseAdmin, reel.user_id);
+  } catch (e) {
+    // The same error is rethrown, marked, so the failure behind it is still found.
+    const failure = e instanceof Error ? e : errorInsteadOf(e, TIER_READ_FAILED);
+    CLIP_LIMITS_READ_FAILURES.add(failure);
+    throw failure;
+  }
   const problem = clipLengthProblem(claimedReelSeconds(reel), limits);
   if (!problem) return false;
   await supabaseAdmin

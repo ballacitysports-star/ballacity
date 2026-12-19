@@ -138,3 +138,43 @@ describe("pay page: the entry reads keep an answer that comes after their deadli
     );
   });
 });
+
+describe("pay page: a PayPal lookup that failed is not 'Host hasn't set up payment yet'", () => {
+  // The decision (payOptionsView 'failed' only for a failed or timed-out lookup, 'empty' only from an answer) is tested
+  // in use-paypal-checkout-config.test.tsx.
+  it("a failed or timed-out PayPal lookup with nothing else to offer shows the payment-service card and its Retry", () => {
+    expect(pay).toMatch(
+      /const paypalUnreachable =\s*payOptionsView\(\{ hasOtherMethods: !!setup && methods\.length > 0, paypal: paypalOptions \}\) ===\s*"failed";/,
+    );
+    expect(pay).toMatch(
+      /\) : fetchTimedOut \|\| paypalUnreachable \? \(\s*<div[^>]*>\s*<div className="text-sm text-muted-foreground">Couldn't reach the payment service\.<\/div>\s*<button\s*type="button"\s*onClick=\{\(\) => setFetchAttempt\(\(n\) => n \+ 1\)\}/,
+    );
+  });
+
+  it("that Retry asks PayPal again too (its retry key)", () => {
+    expect(pay).toMatch(
+      /usePayPalCheckoutConfig\(\s*hasGame \? gameId : undefined,\s*undefined,\s*fetchAttempt,\s*\);/,
+    );
+  });
+
+  it("no PayPal on offer, or no payment setup, is an answer: those fallbacks are never 'failed'", () => {
+    // Read as failed, every such game would show Retry, never "Host hasn't set up payment yet".
+    expect(pay).toMatch(
+      /const paypal = payPalOffered\(joinGate\.joinState\)\s*\? paypalLookup\s*: \{ config: null, settled: true, failed: false \};/,
+    );
+    expect(pay).toContain(
+      "const paypalOptions = setup ? paypal : { config: null, settled: true, failed: false };",
+    );
+    expect(pay.match(/failed: (true|false)/g)).toEqual(["failed: false", "failed: false"]);
+  });
+
+  it("the no-setup card shows only when payOptionsView says 'empty', after the payment-service card", () => {
+    const heading = '<div className="font-semibold text-sm">Host hasn\'t set up payment yet</div>';
+    const card = pay.indexOf(heading);
+    const retry = pay.indexOf(") : fetchTimedOut || paypalUnreachable ? (");
+    expect(retry).toBeGreaterThan(0);
+    expect(card).toBeGreaterThan(retry);
+    expect(pay.split(heading)).toHaveLength(2);
+    expect(pay.slice(retry, card)).toMatch(/\}\) === "empty" \? \(\s*<div[^>]*>\s*$/);
+  });
+});

@@ -25,10 +25,11 @@ export type GameJoinPolicy = {
  * default on every game.
  *
  * The public read is retried until it answers (src/lib/read-retry.ts: each try
- * has a deadline, starting at 8 s and growing, and the pause between tries
- * starts at 1 s and doubles, at most 30 s). One failed read (a 504 from a busy
- * database, a dropped connection) used to leave the answer unknown for the life
- * of the page, so a free game offered "Request Spot" until a reload.
+ * has a deadline, 8 s and then 16 s once a try has run out of time, and the
+ * pause after a failed try starts at 1 s and doubles, at most 8 s). One failed
+ * read (a 504 from a busy database, a dropped connection) used to leave the
+ * answer unknown for the life of the page, so a free game offered "Request
+ * Spot" until a reload.
  *
  * An answer belongs to one game: another game's answer, or a settings row for
  * another game, never stands in for this one. While the viewer reads the row,

@@ -34,8 +34,6 @@ import { reviewPaymentAction } from "@/lib/payments.functions";
 import { hostCancelPaymentSubmission } from "@/lib/payments";
 import {
   CANCELLATION_REASON_LABELS,
-  CANCELLED_CLAIM_REVIEW_MESSAGE,
-  DECLINED_CLAIM_REVIEW_MESSAGE,
   PAYMENT_DISCLAIMER,
   PAYMENT_STATE_META,
   canHostConfirm,
@@ -45,24 +43,15 @@ import {
 import { PaymentSafetyNotice } from "@/components/PaymentSafetyNotice";
 import { createNotification } from "@/lib/notifications";
 import { UserAvatar } from "@/components/UserAvatar";
+import { ErrorState } from "@/components/ui/error-state";
 import { useMyChildStatus } from "@/lib/child-safety";
 import {
   PAID_NOT_PLACED_MESSAGE,
   PAYMENTS_BLOCKED_MESSAGE,
   PAYMENT_SAVE_FAILED_MESSAGE,
 } from "@/lib/payments-policy";
-import { errorText, paymentSubmissionErrorMessage, userErrorMessage } from "@/lib/user-error";
-
-/** The sentences reviewPaymentAction words itself for a host; shown as they are (WP 4.0). Same list as RosterPlayerRow. */
-const PAYMENT_REVIEW_SENTENCES: readonly string[] = [
-  "Only this game's host can review its payments.",
-  "This player isn't part of this game.",
-  "Payment coordination isn't available for this account yet.",
-  "Payment coordination isn't available for this player's account yet.",
-  "No payment submission to update.",
-  CANCELLED_CLAIM_REVIEW_MESSAGE,
-  DECLINED_CLAIM_REVIEW_MESSAGE,
-];
+import { paymentSubmissionErrorMessage, userErrorMessage } from "@/lib/user-error";
+import { paymentReviewErrorMessage } from "@/lib/payment-review-messages";
 
 /**
  * What a host sees when cancelling a claim or marking a refund sent fails: the payment mapper's words for a payment
@@ -71,16 +60,6 @@ const PAYMENT_REVIEW_SENTENCES: readonly string[] = [
 function hostPaymentActionErrorMessage(e: unknown, fallback: string): string {
   const mapped = paymentSubmissionErrorMessage(e);
   return mapped === PAYMENT_SAVE_FAILED_MESSAGE ? userErrorMessage(e, fallback) : mapped;
-}
-
-/** What a host sees when reviewing a payment fails: our own sentence, else the payment mapper's, never raw text. */
-function paymentReviewErrorMessage(e: unknown): string {
-  const text = errorText(e) ?? "";
-  if (text.startsWith("Payment status changed since you loaded the page")) {
-    return "This payment changed since you loaded the page. Refresh and try again.";
-  }
-  if (PAYMENT_REVIEW_SENTENCES.includes(text)) return text;
-  return paymentSubmissionErrorMessage(e);
 }
 import { MANUAL_GUARDIAN_HOLD_MESSAGE } from "@/lib/pay-entry-gate";
 import { useAuth } from "@/hooks/use-auth";
@@ -108,11 +87,18 @@ function freshPaymentsTopic(base: string): string {
  * change or action) and they can answer in either order; each replaces the list wholesale, so an answer from a load
  * sent earlier is older and must not replace a later one's.
  */
-function useLoadOrder(): { send: () => number; isNewest: (loadNo: number) => boolean } {
+function useLoadOrder(): {
+  send: () => number;
+  isNewest: (loadNo: number) => boolean;
+  isLatestSent: (loadNo: number) => boolean;
+} {
   const order = useRef({ sent: 0, newestApplied: 0 });
   return useMemo(
     () => ({
       send: () => ++order.current.sent,
+      // True when no load was sent after this one. Only that load's failure is the panel's: a later one is still out
+      // or has answered.
+      isLatestSent: (loadNo: number) => loadNo === order.current.sent,
       // True when no later load has been applied yet, and records this one as applied.
       isNewest: (loadNo: number) => {
         if (loadNo < order.current.newestApplied) return false;
@@ -400,8 +386,9 @@ export function HostPaymentsPanel({
 }) {
   const { can: canFeature } = useMyChildStatus();
   const paymentsGate = canFeature("game_payments");
-  const [rows, setRows] = useState<HostRow[]>([]);
-  const [loading, setLoading] = useState(true);
+  // null until a read answers: a failed read is never "No pending submissions" with 0 counts.
+  const [rows, setRows] = useState<HostRow[] | null>(null);
+  const [failed, setFailed] = useState(false);
   const [filter, setFilter] = useState<Filter>("pending");
   const [busyId, setBusyId] = useState<string | null>(null);
   const loadOrder = useLoadOrder();
@@ -419,10 +406,11 @@ export function HostPaymentsPanel({
       const ids = Array.from(new Set(subs.map((s) => s.player_id)));
       const nameMap: Record<string, { n: string; i: string; a: string | null }> = {};
       if (ids.length) {
-        const { data: read } = await supabase
+        const { data: read, error: readErr } = await supabase
           .from("profiles")
           .select("id, display_name, avatar_initials, avatar_url")
           .in("id", ids);
+        if (readErr) throw readErr;
         // A block or suspension hides the row; the host still needs the name.
         const profs = await withManagedProfileNames(supabase, ids, read);
         for (const p of profs as Array<{
@@ -447,10 +435,13 @@ export function HostPaymentsPanel({
           playerAvatarUrl: nameMap[s.player_id]?.a ?? null,
         })),
       );
+      setFailed(false);
     } catch (e: any) {
+      // A load that a later one superseded says nothing: the later one answers or fails for the panel.
+      if (!loadOrder.isLatestSent(loadNo)) return;
+      // A failed refresh keeps the list on screen; with none yet, the panel offers Try again.
+      setFailed(true);
       toast.error(userErrorMessage(e, "Couldn't load payments. Please try again."));
-    } finally {
-      setLoading(false);
     }
   };
 
@@ -477,14 +468,17 @@ export function HostPaymentsPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [gameId]);
 
+  // Counts only from an answer.
   const counts = useMemo(() => {
+    if (!rows) return null;
     const c = { pending: 0, verified: 0, rejected: 0, disputed: 0, cancelled: 0 };
     for (const r of rows) if (r.status in c) c[r.status as keyof typeof c]++;
     return c;
   }, [rows]);
 
   const filtered = useMemo(
-    () => (filter === "all" ? rows : rows.filter((r) => r.status === filter)),
+    () =>
+      rows === null ? null : filter === "all" ? rows : rows.filter((r) => r.status === filter),
     [rows, filter],
   );
 
@@ -498,11 +492,30 @@ export function HostPaymentsPanel({
     }
     setBusyId(row.id);
     // optimistic
-    setRows((prev) => prev.map((r) => (r.id === row.id ? { ...r, status: next } : r)));
+    setRows((prev) => prev && prev.map((r) => (r.id === row.id ? { ...r, status: next } : r)));
     try {
+      // The claim on this row: the server refuses when the player's newest claim is another one.
       const res = await reviewPaymentAction({
-        data: { gameId: row.game_id, playerId: row.player_id, next, expectedFrom: row.status },
+        data: {
+          gameId: row.game_id,
+          playerId: row.player_id,
+          next,
+          expectedFrom: row.status,
+          expectedId: row.id,
+        },
       });
+      // What the server holds, not what was asked, on the claim it answered for.
+      setRows(
+        (prev) =>
+          prev &&
+          prev.map((r) =>
+            r.id === res.submission.id
+              ? { ...r, status: res.submission.status }
+              : r.id === row.id
+                ? { ...r, status: row.status }
+                : r,
+          ),
+      );
       const notPlaced = next === "verified" && res.placed === false;
       if (!res.changed) toast.info("Already up to date.");
       else if (notPlaced) toast.warning(PAID_NOT_PLACED_MESSAGE);
@@ -516,16 +529,22 @@ export function HostPaymentsPanel({
             next === "verified"
               ? `Payment verified for ${gameTitle}`
               : `Payment declined for ${gameTitle}`,
+          // "All set" only when the server says the player holds the place; null means it could not tell.
           body:
             next === "verified"
-              ? "The host confirmed your payment. You're all set."
+              ? res.placed === true
+                ? "The host confirmed your payment. You're all set."
+                : "The host confirmed your payment. Check the game page for your spot on the roster."
               : reason || "The host couldn't verify your payment. Please resubmit.",
           link: `/games/${row.game_id}`,
         }).catch(() => {});
       }
     } catch (e: any) {
-      // rollback
-      setRows((prev) => prev.map((r) => (r.id === row.id ? { ...r, status: row.status } : r)));
+      // rollback, then read what the server holds
+      setRows(
+        (prev) => prev && prev.map((r) => (r.id === row.id ? { ...r, status: row.status } : r)),
+      );
+      void load();
       toast.error(paymentReviewErrorMessage(e));
     } finally {
       setBusyId(null);
@@ -563,7 +582,7 @@ export function HostPaymentsPanel({
     return <PaymentsUnavailableCard reason={paymentsGate.reason} />;
   }
 
-  const refundRows = rows.filter(
+  const refundRows = (rows ?? []).filter(
     (r) => r.refund_status === "owed" || r.refund_status === "refunded",
   );
   const owedTotal = refundRows
@@ -662,15 +681,21 @@ export function HostPaymentsPanel({
         </div>
         <div className="mt-3 grid grid-cols-3 gap-2 text-center">
           <div className="rounded-xl border border-amber-400/30 bg-amber-500/10 p-2">
-            <div className="font-display text-lg font-bold text-amber-500">{counts.pending}</div>
+            <div className="font-display text-lg font-bold text-amber-500">
+              {counts?.pending ?? "–"}
+            </div>
             <div className="micro-label text-muted-foreground">Pending</div>
           </div>
           <div className="rounded-xl border border-lime/30 bg-lime/10 p-2">
-            <div className="font-display text-lg font-bold text-lime">{counts.verified}</div>
+            <div className="font-display text-lg font-bold text-lime">
+              {counts?.verified ?? "–"}
+            </div>
             <div className="micro-label text-muted-foreground">Verified</div>
           </div>
           <div className="rounded-xl border border-coral/40 bg-coral/10 p-2">
-            <div className="font-display text-lg font-bold text-coral">{counts.rejected}</div>
+            <div className="font-display text-lg font-bold text-coral">
+              {counts?.rejected ?? "–"}
+            </div>
             <div className="micro-label text-muted-foreground">Declined</div>
           </div>
         </div>
@@ -699,16 +724,28 @@ export function HostPaymentsPanel({
                 : "text-muted-foreground hover:text-foreground"
             }`}
           >
-            {f === "all" ? "All" : f} {f !== "all" ? `· ${counts[f]}` : ""}
+            {f === "all" ? "All" : f} {f !== "all" && counts ? `· ${counts[f]}` : ""}
           </button>
         ))}
       </div>
 
       {/* Rows */}
-      {loading ? (
-        <div className="rounded-2xl border border-dashed border-border p-6 text-center text-sm text-muted-foreground">
-          Loading payments…
-        </div>
+      {filtered === null ? (
+        failed ? (
+          <ErrorState
+            className="rounded-2xl px-4 py-5"
+            title="Couldn't load payments."
+            description="It's usually temporary — try again in a moment."
+            onRetry={() => {
+              setFailed(false);
+              void load();
+            }}
+          />
+        ) : (
+          <div className="rounded-2xl border border-dashed border-border p-6 text-center text-sm text-muted-foreground">
+            Loading payments…
+          </div>
+        )
       ) : filtered.length === 0 ? (
         <div className="rounded-2xl border border-dashed border-border p-6 text-center text-sm text-muted-foreground">
           {filter === "pending"
@@ -856,8 +893,9 @@ export function PlayerPaymentsPanel({
   const { user } = useAuth();
   // The manual-claim trigger's guardian rule (section 6 (d)): no handles for a manual payment the database would refuse.
   const manualClaim = useGameManualClaimGuardianReady(gameId, user?.id ?? null, "payments-tab");
-  const [subs, setSubs] = useState<PaymentSubmission[]>([]);
-  const [loading, setLoading] = useState(true);
+  // null until a read answers: a failed read is never "Not submitted yet".
+  const [subs, setSubs] = useState<PaymentSubmission[] | null>(null);
+  const [failed, setFailed] = useState(false);
 
   const loadOrder = useLoadOrder();
 
@@ -867,10 +905,13 @@ export function PlayerPaymentsPanel({
       const list = await listMySubmissionsForGame(gameId);
       if (!loadOrder.isNewest(loadNo)) return;
       setSubs(list);
+      setFailed(false);
     } catch (e: any) {
+      // A load that a later one superseded says nothing: the later one answers or fails for the card.
+      if (!loadOrder.isLatestSent(loadNo)) return;
+      // A failed refresh keeps the list on screen; with none yet, the card offers Try again.
+      setFailed(true);
       toast.error(userErrorMessage(e, "Couldn't load your payments. Please try again."));
-    } finally {
-      setLoading(false);
     }
   };
 
@@ -910,7 +951,7 @@ export function PlayerPaymentsPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [gameId]);
 
-  const latest = subs[0] ?? null;
+  const latest = subs?.[0] ?? null;
   const fee = Number(settings?.entry_fee ?? 0);
 
   if (!paymentsGate.allowed) {
@@ -933,8 +974,20 @@ export function PlayerPaymentsPanel({
         <div className="text-xs uppercase tracking-wider font-bold text-muted-foreground">
           Your payment status
         </div>
-        {loading ? (
-          <div className="mt-2 text-sm text-muted-foreground">Loading…</div>
+        {subs === null ? (
+          failed ? (
+            <ErrorState
+              className="mt-3 rounded-xl px-4 py-5"
+              title="Couldn't load your payment."
+              description="It's usually temporary — try again in a moment."
+              onRetry={() => {
+                setFailed(false);
+                void load();
+              }}
+            />
+          ) : (
+            <div className="mt-2 text-sm text-muted-foreground">Loading…</div>
+          )
         ) : !latest ? (
           <>
             <div className="mt-1 font-display text-lg font-bold">Not submitted yet</div>
@@ -1010,7 +1063,7 @@ export function PlayerPaymentsPanel({
       />
 
       {/* History */}
-      {subs.length > 0 && (
+      {subs && subs.length > 0 && (
         <div className="rounded-2xl border border-border bg-surface p-4">
           <div className="text-xs uppercase tracking-wider font-bold text-muted-foreground mb-3">
             My history ({subs.length})

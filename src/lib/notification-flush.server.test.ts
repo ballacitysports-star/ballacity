@@ -19,12 +19,19 @@ type Row = QueuedRow & {
   sent_at?: string | null;
 };
 
-/** Select/eq/lte/order/limit, update().eq()...select(), insert. Updates apply when awaited. */
-function fakeAdmin(rows: Row[]) {
+type Refuse = (patch: Record<string, unknown>, matched: Row[]) => boolean | "throw";
+
+/**
+ * Select/eq/lte/order/limit, update().eq()...select(), insert. Updates apply when awaited; one `refuse` picks answers
+ * { error } (or rejects, for "throw") and changes nothing. `writes` lists every update tried, the claims included.
+ */
+function fakeAdmin(rows: Row[], refuse: Refuse = () => false) {
   const log: any[] = [];
+  const writes: Record<string, unknown>[] = [];
   const admin = {
     log,
     rows,
+    writes,
     from(table: string) {
       if (table === "notification_delivery_log") {
         return { insert: async (r: any) => (log.push(r), { error: null }) };
@@ -41,9 +48,15 @@ function fakeAdmin(rows: Row[]) {
         lte: (k: string, v: string) => (filters.push((r) => String(r[k]) <= v), q),
         order: () => q,
         limit: (n: number) => ((max = n), q),
-        then: (resolve: (v: unknown) => unknown) => {
+        then: (resolve: (v: unknown) => unknown, reject: (e: unknown) => unknown) => {
           const matched = rows.filter((r) => filters.every((f) => f(r))).slice(0, max);
           if (patch) {
+            writes.push(patch);
+            const refused = refuse(patch, matched);
+            if (refused === "throw") return reject(new Error("fetch failed"));
+            if (refused) {
+              return resolve({ data: null, error: { message: "write failed" } });
+            }
             for (const r of matched) Object.assign(r, patch);
             return resolve({ data: matched.map((r) => ({ id: r.id })), error: null });
           }
@@ -68,8 +81,8 @@ const row = (over: Partial<Row> = {}): Row => ({
   ...over,
 });
 
-function deps(rows: Row[], over: Partial<FlushDeps> = {}) {
-  const admin = fakeAdmin(rows);
+function deps(rows: Row[], over: Partial<FlushDeps> = {}, refuse?: Refuse) {
+  const admin = fakeAdmin(rows, refuse);
   const send = vi.fn(async () => ({ ok: true as const, recipients: 1 }));
   const gateFor = vi.fn(async (): Promise<Gate> => ({ action: "send" }));
   return {
@@ -190,6 +203,96 @@ describe("flushQueue", () => {
     await flushQueue(d.deps);
     expect(rows[0]).toMatchObject({ status: "sent", last_error: "no_subscribers" });
     expect(d.admin.log[0]).toMatchObject({ status: "skipped", error: "no_subscribers" });
+  });
+
+  it("tries a failed 'sent' write once more, then counts the row unsettled and never sends it again", async () => {
+    const rows = [row(), row({ id: "n2", user_id: "kid2" })];
+    const d = deps(rows, {}, (p, m) => p.status === "sent" && m.some((r) => r.id === "n1"));
+    const s = await flushQueue(d.deps);
+
+    expect(d.send.mock.calls.map(([r]: any[]) => r.id)).toEqual(["n1", "n2"]);
+    expect(d.admin.writes.filter((p) => p.status === "sent")).toHaveLength(3);
+    expect(rows[0]).toMatchObject({ status: "queued", attempts: 1 });
+    expect(rows[1]).toMatchObject({ status: "sent", attempts: 1 });
+    expect(s).toMatchObject({ processed: 2, sent: 2, unsettled: 1, retrying: 0, failed: 0 });
+    // The push went, so the log says so.
+    expect(d.admin.log.map((l) => l.status)).toEqual(["sent", "sent"]);
+  });
+
+  it("a 'sent' write that goes through the second time leaves nothing unsettled", async () => {
+    const rows = [row()];
+    let refused = 0;
+    const d = deps(rows, {}, (p) => p.status === "sent" && refused++ === 0);
+    const s = await flushQueue(d.deps);
+    expect(d.send).toHaveBeenCalledTimes(1);
+    expect(rows[0]).toMatchObject({ status: "sent", sent_at: NOW.toISOString() });
+    expect(s).toMatchObject({ sent: 1, unsettled: 0 });
+  });
+
+  it("reads every other status write too: a failed cancel, wait, retry or give-up is unsettled", async () => {
+    const later = new Date(NOW.getTime() + 3 * 3600_000).toISOString();
+    const rows = [
+      row({ id: "a", user_id: "blocked" }),
+      row({ id: "b", user_id: "quiet" }),
+      row({ id: "c", user_id: "lookup" }),
+      row({ id: "d", user_id: "last", attempts: MAX_ATTEMPTS - 1 }),
+    ];
+    const gateFor = vi.fn(async (userId: string): Promise<Gate> => {
+      if (userId === "blocked") return { action: "blocked", reason: "guardian_notifications_off" };
+      if (userId === "quiet") return { action: "queue", deliverAfter: later };
+      if (userId === "lookup") throw new Error("db down");
+      return { action: "send" };
+    });
+    const send = vi.fn(async () => ({ ok: false as const, error: "http_503" }));
+    // Only the claims go through.
+    const d = deps(rows, { gateFor, send }, (p) => Object.keys(p).join() !== "attempts");
+    const s = await flushQueue(d.deps);
+
+    expect(s).toMatchObject({
+      processed: 4,
+      cancelled: 1,
+      rescheduled: 1,
+      retrying: 1,
+      failed: 1,
+      sent: 0,
+      unsettled: 4,
+    });
+    expect(rows.map((r) => r.status)).toEqual(["queued", "queued", "queued", "queued"]);
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it("a failed 'not configured' write is unsettled, and the row is never sent", async () => {
+    const rows = [row()];
+    const d = deps(rows, { configured: false }, (p) => p.status === "failed");
+    const s = await flushQueue(d.deps);
+
+    expect(d.send).not.toHaveBeenCalled();
+    expect(rows[0]).toMatchObject({ status: "queued", attempts: 1 });
+    expect(s).toMatchObject({ processed: 1, failed: 1, sent: 0, unsettled: 1 });
+    expect(d.admin.log.map((l) => l.error)).toEqual(["not_configured"]);
+  });
+
+  it("a status write that throws is unsettled too, and the rows after it are still handled", async () => {
+    const rows = [row(), row({ id: "n2", user_id: "kid2" }), row({ id: "n3", user_id: "kid3" })];
+    const gateFor = vi.fn(async (userId: string): Promise<Gate> =>
+      userId === "kid2"
+        ? { action: "blocked", reason: "guardian_notifications_off" }
+        : { action: "send" },
+    );
+    const d = deps(rows, { gateFor }, (p, m) =>
+      p.status === "sent" && m.some((r) => r.id === "n1") ? "throw" : false,
+    );
+    const s = await flushQueue(d.deps);
+
+    expect(d.send.mock.calls.map(([r]: any[]) => r.id)).toEqual(["n1", "n3"]);
+    expect(rows.map((r) => r.status)).toEqual(["queued", "cancelled", "sent"]);
+    expect(s).toMatchObject({ processed: 3, sent: 2, cancelled: 1, unsettled: 1 });
+    expect(d.admin.log.map((l) => l.status)).toEqual(["sent", "skipped", "sent"]);
+  });
+
+  it("a run whose writes all go through has nothing unsettled", async () => {
+    const s = await flushQueue(deps([row()]).deps);
+    expect(s.unsettled).toBe(0);
   });
 
   it("reports rows more than an hour overdue", async () => {

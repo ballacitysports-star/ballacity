@@ -12,8 +12,8 @@ export type ReviewPaymentResult = {
   /**
    * Set when this call verified the payment: whether the player now holds a roster place (true), could not be given
    * one and the host and the player were both sent a "payment_not_placed" notice (false), or neither is known (null:
-   * the placement or its notice failed, or the game is gone), in which case the caller says what it says for any
-   * verified payment.
+   * a check before placing, the placement or its notice failed, or the game is gone), in which case the caller tells
+   * the player the payment is verified without saying they have a place.
    */
   placed?: boolean | null;
   submission: {
@@ -52,6 +52,10 @@ async function placeVerifiedPlayer(gameId: string, playerId: string): Promise<bo
  * - Optional `expectedFrom` gives optimistic concurrency: if the row
  *   changed under the caller since they loaded it, we return a 409-ish
  *   error instead of blindly overwriting.
+ * - Optional `expectedId` is the claim the host is looking at. When the
+ *   player's newest claim is another one (or there is none), the call is
+ *   refused before anything is written, so a tap on one claim never
+ *   reviews another.
  * - `mark-paid` (no prior submission + next="verified") inserts once;
  *   a concurrent second call sees the row and returns `changed: false`.
  *
@@ -62,7 +66,13 @@ async function placeVerifiedPlayer(gameId: string, playerId: string): Promise<bo
 export const reviewPaymentAction = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
   .inputValidator(
-    (input: { gameId: string; playerId: string; next: Next; expectedFrom?: From | "none" }) => {
+    (input: {
+      gameId: string;
+      playerId: string;
+      next: Next;
+      expectedFrom?: From | "none";
+      expectedId?: string;
+    }) => {
       if (!input?.gameId || typeof input.gameId !== "string") {
         throw new Error("gameId is required.");
       }
@@ -77,7 +87,7 @@ export const reviewPaymentAction = createServerFn({ method: "POST" })
   )
   .handler(async ({ data, context }): Promise<ReviewPaymentResult> => {
     const { supabase, userId } = context;
-    const { gameId, playerId, next, expectedFrom } = data;
+    const { gameId, playerId, next, expectedFrom, expectedId } = data;
 
     // Defense in depth: cohorts blocked from `game_payments` (see
     // PERMISSION_MATRIX in child-policy.ts) may never record or confirm a
@@ -155,6 +165,11 @@ export const reviewPaymentAction = createServerFn({ method: "POST" })
       .maybeSingle();
     if (readErr) throw new Error(readErr.message);
 
+    // The host reviewed a claim they saw: when the newest claim is a different one (or none), refuse before any write.
+    if (expectedId !== undefined && existing?.id !== expectedId) {
+      throw new Error("Payment status changed since you loaded the page. Please refresh.");
+    }
+
     // No submission yet: only "verified" is meaningful (host marks as paid).
     if (!existing) {
       if (next !== "verified") {
@@ -181,8 +196,10 @@ export const reviewPaymentAction = createServerFn({ method: "POST" })
         .select("id, status, screenshot_path, game_id, player_id, host_id")
         .single();
       if (insErr) {
-        // Race: another tab inserted first. Re-read and treat as no-op.
-        const { data: after } = await supabase
+        // Race: another tab inserted first. Re-read: a no-op only when the claim there is verified. Another claim (the
+        // player's own pending one, say) is a change since the page loaded. A failed re-read leaves the insert's own
+        // error, which the client words (a trigger refusal, say); it is never "already marked as paid".
+        const { data: after, error: afterErr } = await supabase
           .from("payment_submissions")
           .select("id, status, screenshot_path, game_id, player_id, host_id")
           .eq("game_id", gameId)
@@ -191,12 +208,15 @@ export const reviewPaymentAction = createServerFn({ method: "POST" })
           .order("submitted_at", { ascending: false })
           .limit(1)
           .maybeSingle();
-        if (after) {
+        if (!afterErr && after?.status === "verified") {
           return {
             ok: true,
             changed: false,
             submission: after as ReviewPaymentResult["submission"],
           };
+        }
+        if (!afterErr && after) {
+          throw new Error("Payment status changed since you loaded the page. Please refresh.");
         }
         throw new Error(insErr.message);
       }
@@ -244,16 +264,25 @@ export const reviewPaymentAction = createServerFn({ method: "POST" })
     if (updErr) throw new Error(updErr.message);
 
     if (!updated) {
-      // Another writer beat us. Re-read and return current state as no-op.
-      const { data: after } = await supabase
+      // Another writer beat us. Re-read: a no-op only when the row now holds `next`. Anything else, or a failed
+      // re-read, is an error, so the caller reads again instead of keeping a status the database does not hold.
+      const [{ errorInsteadOf }, { PAYMENT_SAVE_FAILED_MESSAGE }] = await Promise.all([
+        import("@/lib/error-report"),
+        import("@/lib/payments-policy"),
+      ]);
+      const { data: after, error: afterErr } = await supabase
         .from("payment_submissions")
         .select("id, status, screenshot_path, game_id, player_id, host_id")
         .eq("id", existing.id)
         .maybeSingle();
+      if (afterErr) throw errorInsteadOf(afterErr, PAYMENT_SAVE_FAILED_MESSAGE);
+      if (after?.status !== next) {
+        throw new Error("Payment status changed since you loaded the page. Please refresh.");
+      }
       return {
         ok: true,
         changed: false,
-        submission: (after ?? existing) as ReviewPaymentResult["submission"],
+        submission: after as ReviewPaymentResult["submission"],
       };
     }
 

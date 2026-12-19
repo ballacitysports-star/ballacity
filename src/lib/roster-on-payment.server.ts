@@ -13,10 +13,23 @@
 // and pay. The host's notice names the player, as the host's screens do (managed_profile_names, 20261125100000),
 // except a suspended account ("A player", as visible_avatars has no entry for it). Naming only some of them would
 // tell the host which payers blocked them.
+//
+// A read the decision needs that fails (the payee, the game, its settings, the approval) is not an answer: the player is
+// not placed on it, neither side is sent a notice, and the failure is logged and reported ("check_failed"). The same
+// for a refusal when the roster could not be read (the player may hold the place already), and for an insert the
+// database gave no answer to.
 
-/** Why a verified payment did not give the player a place. */
+/**
+ * Why a verified payment did not give the player a place. "check_failed": not known, a read it needed (or the insert's
+ * answer) failed.
+ */
 export type NotPlacedReason =
-  "game_missing" | "already_on_roster" | "cancelled" | "approval_required" | "refused";
+  | "game_missing"
+  | "already_on_roster"
+  | "cancelled"
+  | "approval_required"
+  | "refused"
+  | "check_failed";
 
 export type RosterOnPaymentResult =
   | { added: true }
@@ -38,8 +51,8 @@ export function holdsPlace(result: RosterOnPaymentResult): boolean {
 
 /**
  * What a host's verify call reports about the place (ReviewPaymentResult.placed): true when the player holds it, false
- * only when they do not and both sides were sent the "payment_not_placed" notice, else null (the game is gone, or the
- * notice could not be written), so the host is never told of a notice that did not go out.
+ * only when they do not and both sides were sent the "payment_not_placed" notice, else null (the game is gone, a check
+ * failed, or the notice could not be written), so the host is never told of a notice that did not go out.
  */
 export function placedAfterVerify(result: RosterOnPaymentResult): boolean | null {
   if (holdsPlace(result)) return true;
@@ -49,6 +62,40 @@ export function placedAfterVerify(result: RosterOnPaymentResult): boolean | null
 /** The join gate's code at the start of a refused insert ("GAME_FULL: the roster is full."), if any. */
 function refusalCode(message: string): string | undefined {
   return /^\s*([A-Z][A-Z_]*):/.exec(message)?.[1];
+}
+
+/**
+ * True when the database answered the insert with an error of its own (a SQLSTATE, or a PostgREST PGRST code), as
+ * paypal.functions.ts reads it. A lost connection, a timeout or a gateway answers with no such code: the row may have
+ * been written.
+ */
+function databaseAnswered(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === "string" && (/^[0-9A-Z]{5}$/.test(code) || code.startsWith("PGRST"));
+}
+
+/**
+ * A read the placement needs failed, or the insert got no answer (`step` names which): the server log, with a stable
+ * tag, and the app's own error reports (app_error_events, scrubbed of ids). Nobody is told anything on it. Never throws.
+ */
+async function checkFailed(step: string, failure: unknown): Promise<RosterOnPaymentResult> {
+  console.error(`[roster] check before placing failed: ${step}`, failure);
+  try {
+    const { buildErrorReport, errorMessageOf } = await import("@/lib/error-report");
+    const { saveErrorReport } = await import("@/lib/error-report.server");
+    await saveErrorReport(
+      buildErrorReport({
+        source: "server",
+        kind: "server_fn",
+        error: new Error(`ROSTER_CHECK_FAILED: ${step}: ${errorMessageOf(failure)}`),
+        route: "/_serverFn/roster-on-payment",
+        signedIn: true,
+      }),
+    );
+  } catch {
+    // reporting never changes the answer
+  }
+  return { added: false, reason: "check_failed" };
 }
 
 /**
@@ -128,13 +175,15 @@ export async function addPaidPlayerToRoster(
   const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
   // The settings that count are the ones held by the game's payee (its host, or a minor host's payment manager).
   // A row written by anyone else is ignored even if it is the newest.
-  const { data: payee } = await supabaseAdmin.rpc(
+  const { data: payee, error: payeeError } = await supabaseAdmin.rpc(
     "game_payee_id" as never,
     {
       _game_id: gameId,
     } as never,
   );
-  const [{ data: game }, { data: settings }] = await Promise.all([
+  // Without the payee the settings below would be nobody's, and the game would read as request-to-join.
+  if (payeeError) return checkFailed("payee", payeeError);
+  const [gameRead, settingsRead] = await Promise.all([
     supabaseAdmin
       .from("hosted_games")
       .select("id, host_id, title, cancelled_at")
@@ -150,6 +199,11 @@ export async function addPaidPlayerToRoster(
       .limit(1)
       .maybeSingle(),
   ]);
+  const { data: game, error: gameError } = gameRead;
+  const { data: settings, error: settingsError } = settingsRead;
+  if (gameError) return checkFailed("game", gameError);
+  // A failed settings read is not "no settings row" (request-to-join).
+  if (settingsError) return checkFailed("settings", settingsError);
   if (!game) return { added: false, reason: "game_missing" };
 
   const hostId = (game as { host_id: string }).host_id;
@@ -216,12 +270,16 @@ export async function addPaidPlayerToRoster(
     .limit(1)
     .maybeSingle();
   if (!rosterReadError && onRoster) return { added: false, reason: "already_on_roster" };
+  // The insert below still runs (a duplicate answers 23505), but a refusal is told to nobody when the roster was not
+  // read: the player may already hold the place.
+  const refuse = (reason: "approval_required" | "refused", code?: string) =>
+    rosterReadError ? checkFailed("roster", rosterReadError) : notPlaced(reason, code);
 
   // Approval-required games still need an approved request before rostering. A
   // game with no settings row is request-to-join, as the game page treats it.
   const requiresApproval = settings ? !!settings.requires_approval : true;
   if (requiresApproval) {
-    const { data: req } = await supabaseAdmin
+    const { data: req, error: reqError } = await supabaseAdmin
       .from("join_requests")
       .select("id")
       .eq("game_id", gameId)
@@ -229,7 +287,9 @@ export async function addPaidPlayerToRoster(
       .eq("status", "approved")
       .limit(1)
       .maybeSingle();
-    if (!req) return notPlaced("approval_required");
+    // A failed read is not "not approved".
+    if (reqError) return checkFailed("approval", reqError);
+    if (!req) return refuse("approval_required");
   }
 
   // The server's insert passes no join gate check for blocks (auth.uid() is not the player), so it is made here, the
@@ -237,15 +297,17 @@ export async function addPaidPlayerToRoster(
   // it was before this check.
   const blocked = await hostBlockedPlayer();
   if (blocked === null) console.error("[roster] block check before placing failed");
-  if (blocked === true) return notPlaced("refused");
+  if (blocked === true) return refuse("refused");
 
   const row: Record<string, unknown> = { game_id: gameId, user_id: playerId };
   if (position && position.trim()) row.position = position.trim();
   const { error } = await supabaseAdmin.from("game_participants").insert(row as never);
   if (error?.code === "23505") return { added: false, reason: "already_on_roster" };
+  // No answer from the database: the row may have been written, so it is not a refusal.
+  if (error && !databaseAnswered(error)) return checkFailed("insert", error);
   if (error) {
     console.error("[roster] auto-add after payment failed", error.message);
-    return notPlaced("refused", refusalCode(error.message ?? ""));
+    return refuse("refused", refusalCode(error.message ?? ""));
   }
   await supabaseAdmin.from("notifications").insert({
     user_id: playerId,

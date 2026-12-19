@@ -8,6 +8,15 @@ import {
   leaveIfJoinedViaApi,
 } from "./helpers/realtime-join";
 import { mapSpotsPill, mapViewUrlFor, readMapSpotsLeft } from "./helpers/realtime-counters";
+import { crossDeviceTestTimeoutMs, surfacesBudgetMs } from "./helpers/surface-load-core";
+import {
+  FirstLoadLog,
+  describeSurfaces,
+  feedFacts,
+  openSurface,
+  trackRequests,
+  watchNavigations,
+} from "./helpers/surface-load";
 
 /**
  * E2E: joining a game from a second device must instantly refresh the
@@ -63,6 +72,9 @@ async function restoreSession(ctx: BrowserContext, page: Page) {
 test("Discover bottom card 'N spots' pill refreshes instantly when another device joins", async ({
   browser,
 }) => {
+  // The map's first load has surfacesBudgetMs(1) (see below).
+  test.setTimeout(crossDeviceTestTimeoutMs(1));
+
   // --- Device A: observer on the Discover map ---
   const deviceA = await browser.newContext();
   const bootA = await deviceA.newPage();
@@ -70,6 +82,7 @@ test("Discover bottom card 'N spots' pill refreshes instantly when another devic
   await bootA.close();
   const aDiscover = await deviceA.newPage();
   await answerSessionChecks(aDiscover);
+  await trackRequests(aDiscover, { name: "map" });
 
   // --- Device B: joiner on the game detail page ---
   const deviceB = await browser.newContext();
@@ -79,6 +92,11 @@ test("Discover bottom card 'N spots' pill refreshes instantly when another devic
   const bDetail = await deviceB.newPage();
   await answerSessionChecks(bDetail);
   await stubRiskAcknowledged(bDetail);
+  await trackRequests(bDetail, { name: "Device B detail" });
+
+  // After the join, the pill has to change over realtime: the map may not reload or navigate.
+  const afterJoin = watchNavigations({ map: aDiscover });
+  const firstLoads = new FirstLoadLog();
 
   try {
     // Device B starts un-joined: if a prior run left this account on the
@@ -88,16 +106,29 @@ test("Discover bottom card 'N spots' pill refreshes instantly when another devic
     await ensureNotJoined(bDetail);
 
     // Device A: the map view, filtered to the target game so its pin is the
-    // active one and the bottom card shows it.
+    // active one and the bottom card shows it. Its first load is a cold boot of
+    // the dev app; as in join-cross-device-roster.spec.ts it is reloaded at most
+    // once, only while still booting or waiting on a request, and a failure says
+    // what the page showed (helpers/surface-load-core.ts).
     const title = (await bDetail.getByRole("heading", { level: 1 }).first().textContent())?.trim();
     expect(title, "game page should name the game").toBeTruthy();
-    await aDiscover.goto(mapViewUrlFor(title!), { waitUntil: "domcontentloaded" });
-    await expect(mapSpotsPill(aDiscover, GAME_ID)).toBeVisible({ timeout: 20_000 });
+    await openSurface(aDiscover, {
+      name: "Device A's map spots pill for the game",
+      short: "map",
+      url: mapViewUrlFor(title!),
+      deadline: Date.now() + surfacesBudgetMs(1),
+      log: firstLoads,
+      facts: (page) => feedFacts(page, GAME_ID),
+      ready: async () =>
+        (await mapSpotsPill(aDiscover, GAME_ID).isVisible()) &&
+        (await readMapSpotsLeft(aDiscover, GAME_ID)) !== null,
+    });
 
     const beforeCount = await readMapSpotsLeft(aDiscover, GAME_ID);
     expect(beforeCount, "should read a numeric spots count before join").not.toBeNull();
 
     // Device B joins (through the "Join this game?" confirmation) and flips locally.
+    afterJoin.arm();
     await joinFreeRun(bDetail);
 
     // --- Realtime: Device A's spots pill decrements by exactly 1 ---
@@ -108,6 +139,10 @@ test("Discover bottom card 'N spots' pill refreshes instantly when another devic
       })
       .toBe((beforeCount ?? 0) - 1);
 
+    expect(afterJoin.navigations(), "the map may not reload or navigate after the join").toEqual(
+      [],
+    );
+
     // --- Reverse: leave from B and confirm pill increments back ---
     await leaveFreeRun(bDetail);
 
@@ -117,7 +152,19 @@ test("Discover bottom card 'N spots' pill refreshes instantly when another devic
         message: "Discover 'N spots' pill did not revert on Device A after remote leave",
       })
       .toBe(beforeCount);
+    expect(afterJoin.navigations(), "the map may not reload or navigate after the join").toEqual(
+      [],
+    );
+  } catch (e) {
+    // A check after the join failed: add what the map showed and its requests (whether its
+    // realtime socket was open among them), and whether it navigated.
+    if (afterJoin.armed && e instanceof Error)
+      e.message += `\n\nDevice A's map:\n${await describeSurfaces({
+        map: { page: aDiscover, facts: (page) => feedFacts(page, GAME_ID) },
+      })}\n${afterJoin.summary()}`;
+    throw e;
   } finally {
+    firstLoads.print();
     await leaveIfJoinedViaApi(bDetail);
     await deviceA.close();
     await deviceB.close();

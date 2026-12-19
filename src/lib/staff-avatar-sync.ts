@@ -2,7 +2,9 @@
  * Staff avatars after a save. updateTeam cleans every staff photo again before storing it (cleanStaffAvatars in
  * inline-image-metadata.ts) and replaces one it cannot clean with the member's initials, so the row can hold
  * something other than what the edit screen sent. The edit screen keeps its own staff list, and these helpers bring
- * that list in line with the stored one, so it stops showing and re-sending a photo the server dropped.
+ * that list in line with the stored one, so it stops showing and re-sending a photo the server dropped. Until React
+ * has committed that list, the screen applies the stored avatars to each save it starts as well (see persistOrg in
+ * EditOrgScreen.tsx).
  */
 
 type StaffMember = { name: string; role: string; avatar: string };
@@ -35,19 +37,36 @@ export function staffPhotosReplacedByInitials(sent: StaffMember[], saved: StaffM
 }
 
 /**
- * The screen's current staff list with the stored avatars taken in. Only members still exactly as they were sent
- * are changed, so staff added, moved, removed or given a new photo while the save was in flight are kept as the
- * owner left them. Returns `current` itself when nothing changes, so an unchanged list does not start another save.
+ * The avatars one save stored in place of what it sent, keyed by the member as sent. Empty when the server stored
+ * what was sent, or when the stored list does not line up with the sent one.
+ */
+export function storedStaffAvatars(sent: StaffMember[], saved: StaffMember[]): Map<string, string> {
+  const stored = new Map<string, string>();
+  for (const [a, b] of pairs(sent, saved) ?? []) {
+    if (a.avatar !== b.avatar) stored.set(memberKey(a), b.avatar);
+  }
+  return stored;
+}
+
+/**
+ * The screen's current staff list with the stored avatars from one save taken in. Only members still exactly as
+ * they were sent are changed, so staff added, moved, removed or given a new photo while the save was in flight are
+ * kept as the owner left them. Returns `current` itself when nothing changes, so an unchanged list does not start
+ * another save.
  */
 export function adoptSavedStaffAvatars<T extends StaffMember>(
   current: T[],
   sent: T[],
   saved: T[],
 ): T[] {
-  const matched = pairs(sent, saved);
-  if (!matched) return current;
-  const stored = new Map<string, string>();
-  for (const [a, b] of matched) if (a.avatar !== b.avatar) stored.set(memberKey(a), b.avatar);
+  return withStoredStaffAvatars(current, storedStaffAvatars(sent, saved));
+}
+
+/** `current` with stored avatars (from storedStaffAvatars) taken in, as adoptSavedStaffAvatars describes. */
+export function withStoredStaffAvatars<T extends StaffMember>(
+  current: T[],
+  stored: ReadonlyMap<string, string>,
+): T[] {
   if (stored.size === 0) return current;
   let changed = false;
   const next = current.map((m) => {

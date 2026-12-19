@@ -6,6 +6,7 @@ import { pageHead } from "@/lib/seo";
 import { useMyChildStatus, useRequestParentalConsent } from "@/lib/child-safety";
 import { CHILD_POLICY_DISCLAIMER } from "@/lib/child-policy";
 import { Button } from "@/components/ui/button";
+import { ErrorState } from "@/components/ui/error-state";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { OnboardingShell } from "@/components/onboarding/OnboardingShell";
@@ -53,7 +54,9 @@ const NOT_COLLECTED_BEFORE_CONSENT = [
 ];
 
 function ChildOnboardingPage() {
-  const { status, state, isLoading, refetch, policy } = useMyChildStatus();
+  // Everything below the intro waits for an answer: a failed or paused read is not "nothing asked yet", and a new
+  // request would replace the link the parent already has. A failed refresh keeps the last answer.
+  const { status, state, isError, refetch, policy } = useMyChildStatus();
   const request = useRequestParentalConsent();
   const [parentEmail, setParentEmail] = useState("");
   const [parentName, setParentName] = useState("");
@@ -88,7 +91,7 @@ function ChildOnboardingPage() {
       description={`BallaCity requires a parent or guardian to approve accounts for members under ${policy.parentalConsentMaxAge + 1}. Until they do, we keep things switched off — no messages, no videos, no public profile.`}
     >
       <>
-        {!isLoading && !approved && (
+        {status && !approved && (
           <Link
             to="/feed"
             className="mt-3 inline-block text-sm font-semibold text-primary underline underline-offset-2"
@@ -97,8 +100,17 @@ function ChildOnboardingPage() {
           </Link>
         )}
 
-        {isLoading ? (
-          <p className="mt-6 text-sm text-muted-foreground">Checking your account…</p>
+        {!status ? (
+          isError ? (
+            <ErrorState
+              className="mt-6 rounded-2xl px-4 py-5"
+              title="Couldn't check your account."
+              description="It's usually temporary — try again in a moment."
+              onRetry={() => void refetch()}
+            />
+          ) : (
+            <p className="mt-6 text-sm text-muted-foreground">Checking your account…</p>
+          )
         ) : approved ? (
           <div className="mt-6 rounded-2xl border border-emerald-500/30 bg-emerald-500/10 p-4">
             <div className="flex items-center gap-2 font-semibold text-emerald-600">

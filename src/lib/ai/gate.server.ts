@@ -16,6 +16,7 @@
 
 import { supabaseAdmin } from "@/integrations/supabase/client.server";
 import type { AgeCohort } from "@/lib/child-policy";
+import { errorInsteadOf } from "@/lib/error-report";
 import {
   EMPTY_ENTITLEMENTS,
   entitlementsFor,
@@ -66,30 +67,57 @@ export type AiSession = {
   provider: AiProvider;
 };
 
-export async function resolveAiTier(admin: any, userId: string): Promise<AiTier> {
+/**
+ * The words for a failed read of this account's AI settings: thrown in place of a failed tier read, and the reels
+ * worker's message when the AI permission check keeps failing. Says to try again; names no plan.
+ */
+export const TIER_READ_FAILED = "Couldn't load this account's AI settings. Please try again.";
+
+/**
+ * The member's subscription rows. Throws when the read fails or answers no
+ * list, so a failed read is never taken as "no subscription". An answer with
+ * no rows is a real answer.
+ */
+async function readSubscriptions(
+  admin: Parameters<typeof resolveAiTier>[0],
+  userId: string,
+): Promise<SubscriptionLike[]> {
+  let read: { data?: unknown; error?: unknown };
   try {
-    const monetization = await loadMonetizationConfig(admin);
-    const access = resolveFeatureAccess(monetization);
-
-    // While BallaCity is free, nobody's tier depends on what they bought. The
-    // quota itself still applies — it is a cost ceiling, not a paywall — so an
-    // admin can dial the tier down without charging anyone.
-    if (access.aiTierOverride && AI_TIERS.includes(access.aiTierOverride as AiTier)) {
-      return access.aiTierOverride as AiTier;
-    }
-
-    const { data } = await admin
+    read = await admin
       .from("subscriptions")
       .select("status,price_id,tier,current_period_end")
       .eq("user_id", userId);
-    const state = entitlementsFor((data ?? []) as SubscriptionLike[], Date.now(), monetization);
-    if (state.entitlements.has("facility_pro") || state.entitlements.has("org_pro")) return "gym";
-    if (state.entitlements.has("team_pro")) return "team";
-    if (state.entitlements.has("player_plus") || state.entitlements.has("host_pro")) {
-      return "premium";
-    }
-  } catch {
-    /* fall through to free */
+  } catch (e) {
+    throw errorInsteadOf(e, TIER_READ_FAILED);
+  }
+  if (read?.error || !Array.isArray(read?.data)) {
+    throw errorInsteadOf(read?.error ?? "no rows read", TIER_READ_FAILED);
+  }
+  return read.data as SubscriptionLike[];
+}
+
+/**
+ * The member's AI tier. A failed subscriptions read throws, so callers see a
+ * failure to try again: it is never the free tier, and never a paid one.
+ */
+export async function resolveAiTier(admin: any, userId: string): Promise<AiTier> {
+  const monetization = await loadMonetizationConfig(admin);
+  const access = resolveFeatureAccess(monetization);
+
+  // While BallaCity is free, nobody's tier depends on what they bought. The
+  // quota itself still applies — it is a cost ceiling, not a paywall — so an
+  // admin can dial the tier down without charging anyone.
+  if (access.aiTierOverride && AI_TIERS.includes(access.aiTierOverride as AiTier)) {
+    return access.aiTierOverride as AiTier;
+  }
+
+  const rows = await readSubscriptions(admin, userId);
+  const state = entitlementsFor(rows, Date.now(), monetization);
+  if (state.entitlements.has("facility_pro") || state.entitlements.has("org_pro")) return "gym";
+  if (state.entitlements.has("team_pro")) return "team";
+  if (state.entitlements.has("player_plus") || state.entitlements.has("host_pro")) {
+    return "premium";
   }
   return "free";
 }
