@@ -725,7 +725,8 @@ describe("a refused read", () => {
     expect(visitorSaw()).toBe(false);
     expect(screen.getByRole("heading", { level: 1, name: /Pat Player/ })).toBeTruthy();
     expect(screen.queryByText("Open availability")).toBeNull();
-    // The refusal is in, and the visitor's key keeps its own earlier answer (no row).
+    // The refusal is in, and the visitor's key keeps its own earlier answer (no row, as before: it changes nothing on
+    // screen, so no commit need follow it; the watch above catches an accepted answer, which would show the card).
     expect(client.getQueryState(key)?.status).toBe("error");
     expect(client.getQueryData(key)).toBeNull();
   });
