@@ -3,7 +3,8 @@ import { BackButton } from "@/components/layout/BackButton";
 import { useMessageOrGuardian } from "@/components/messages/useMessageOrGuardian";
 import { pageHead, ogImageUrl } from "@/lib/seo";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useWaitDeadline } from "@/hooks/use-wait-deadline";
 import { useReelRealtime } from "@/hooks/use-reel-realtime";
 
 import {
@@ -102,35 +103,97 @@ type ProfileRow = {
 };
 
 /**
- * The profile and the player's newest open availability, read together. A failed profile read throws (the page offers
- * Try again); no row is an answer (ProfileUnavailable). A failed availability read leaves the card out, as when there is
- * none: the page never says there is none.
+ * How long the page waits for the profile read before it says it couldn't load, with Try again. The read is not given
+ * up: an answer that comes later is shown.
  */
-async function readPlayerProfile(
+const PROFILE_READ_DEADLINE_MS = 6000;
+
+/**
+ * Every profile id is a UUID (profiles.id). Any other id names no profile, so none of this page's profile, availability
+ * or age reads are sent for it (the other hooks on the page still read).
+ */
+const PROFILE_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Throws unless the session the client holds now is `viewerId`'s ("anon": none). supabase-js sends each request with
+ * the session it holds then. Each read below calls this with the viewer its key names, just before it is sent and
+ * again when it has answered, before it returns or throws: a read is refused unless the client held that viewer's
+ * session at both points, and a read refused before it is sent sends nothing. Not covered: a session that changes and
+ * changes back while the read is out. That read may have gone out with the other session, and its answer is stored
+ * under the viewer's key. Reads keyed to a viewer other than the session's happen: a profile switch refetches every
+ * cached read (src/lib/account-profiles.ts), and a sign-in reloads the reads in use before this page has rendered for
+ * the new viewer (__root.tsx). A refused read is a failed read: its key keeps its own earlier answer, if any.
+ */
+async function assertSentAs(viewerId: string): Promise<void> {
+  const { data } = await supabase.auth.getSession();
+  const sentAs = data.session?.user.id ?? "anon";
+  if (sentAs !== viewerId) throw new Error("read sent as another viewer");
+}
+
+/**
+ * The player's profile as the viewer may see it. A failed read throws (the page offers Try again); no row is an answer
+ * (ProfileUnavailable): a missing account and one the read rule hides from this viewer both come back as no row.
+ */
+async function readProfile(
   userId: string,
-): Promise<{ profile: ProfileRow | null; availability: PlayerAvailability | null }> {
-  const [prof, avail] = await Promise.all([
-    supabase
-      .from("profiles")
-      .select(
-        "id, display_name, avatar_initials, bio, sport, username, city, avatar_url, cover_url, graduating_class, search_radius_mi, links, sport_levels",
-      )
-      .eq("id", userId)
-      .maybeSingle(),
-    supabase
-      .from("player_availabilities" as any)
-      .select("*")
-      .eq("user_id", userId)
-      .eq("status", "open")
-      .order("created_at", { ascending: false })
-      .limit(1)
-      .maybeSingle(),
-  ]);
-  if (prof.error) throw prof.error;
-  return {
-    profile: (prof.data as ProfileRow | null) ?? null,
-    availability: avail.error ? null : ((avail.data as unknown as PlayerAvailability) ?? null),
-  };
+  viewerId: string,
+  signal: AbortSignal,
+): Promise<ProfileRow | null> {
+  await assertSentAs(viewerId);
+  const { data, error } = await supabase
+    .from("profiles")
+    .select(
+      "id, display_name, avatar_initials, bio, sport, username, city, avatar_url, cover_url, graduating_class, search_radius_mi, links, sport_levels",
+    )
+    .eq("id", userId)
+    .abortSignal(signal)
+    .maybeSingle();
+  await assertSentAs(viewerId);
+  if (error) throw error;
+  return (data as ProfileRow | null) ?? null;
+}
+
+/**
+ * The player's newest open availability, read beside the profile and never holding it up. A failed read throws; the
+ * page then leaves the card out, as when there is none, and never says there is none.
+ */
+async function readOpenAvailability(
+  userId: string,
+  viewerId: string,
+  signal: AbortSignal,
+): Promise<PlayerAvailability | null> {
+  await assertSentAs(viewerId);
+  const { data, error } = await supabase
+    .from("player_availabilities" as any)
+    .select("*")
+    .eq("user_id", userId)
+    .eq("status", "open")
+    .order("created_at", { ascending: false })
+    .limit(1)
+    .abortSignal(signal)
+    .maybeSingle();
+  await assertSentAs(viewerId);
+  if (error) throw error;
+  return (data as unknown as PlayerAvailability) ?? null;
+}
+
+/**
+ * The age beside the name, as profile_ages answers this viewer (a minor's age only to themselves, a guardian or a
+ * moderator). A failed read throws; the page then shows no age, as for anyone whose age is not shown to this viewer.
+ * A signed-out visitor may not call profile_ages (EXECUTE is revoked from anon), so the page never asks it for one.
+ */
+async function readAge(
+  userId: string,
+  viewerId: string,
+  signal: AbortSignal,
+): Promise<number | null> {
+  await assertSentAs(viewerId);
+  const { data, error } = await supabase
+    .rpc("profile_ages", { _ids: [userId] })
+    .abortSignal(signal);
+  await assertSentAs(viewerId);
+  if (error) throw error;
+  return data?.[0]?.age ?? null;
 }
 
 type PublicReel = {
@@ -237,7 +300,6 @@ function PlayerProfilePage() {
   const { userId } = Route.useParams();
   const { user, loading: authLoading } = useAuth();
   const navigate = useNavigate();
-  const [age, setAge] = useState<number | null>(null);
   const [opening, setOpening] = useState(false);
   const [reviewsOpen, setReviewsOpen] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
@@ -256,30 +318,72 @@ function PlayerProfilePage() {
   const privacyFlags = usePublicPrivacyFlags(userId);
   const showSports = privacyFlags.data?.show_sports ?? true;
 
-  // Read as the signed-in viewer, once the session is known: under RLS the answer depends on who asks.
+  // Read as the signed-in viewer, once the session is known: under RLS the answer depends on who asks. Each read is
+  // keyed by the viewer, and assertSentAs refuses it unless the client held that viewer's session just before it was
+  // sent and again when it answered; a session that changes and changes back while the read is out is not seen. The
+  // page shows each viewer only the answers under their own key.
   const viewerId = authLoading ? null : (user?.id ?? "anon");
+  const idIsProfileId = PROFILE_ID_RE.test(userId);
+  const readsOn = viewerId !== null && idIsProfileId;
+  // profile_ages refuses a signed-out visitor every time: it is not asked for one, nor by Try again (no age shows).
+  const ageReadOn = readsOn && viewerId !== "anon";
+  const queryClient = useQueryClient();
+  const profileKey = useMemo(
+    () => ["player-profile", userId, viewerId] as const,
+    [userId, viewerId],
+  );
   const profileQuery = useQuery({
-    queryKey: ["player-profile", userId, viewerId],
-    queryFn: () => readPlayerProfile(userId),
-    enabled: viewerId !== null,
+    queryKey: profileKey,
+    queryFn: ({ signal }) => readProfile(userId, viewerId as string, signal),
+    enabled: readsOn,
   });
-  const profile = profileQuery.data?.profile ?? null;
-  const availability = profileQuery.data?.availability ?? null;
+  // Beside the profile, never holding it up: a failed or slow read leaves the card out, and shows no age.
+  const availabilityQuery = useQuery({
+    queryKey: ["player-availability", userId, viewerId],
+    queryFn: ({ signal }) => readOpenAvailability(userId, viewerId as string, signal),
+    enabled: readsOn,
+  });
+  const ageQuery = useQuery({
+    queryKey: ["player-age", userId, viewerId],
+    queryFn: ({ signal }) => readAge(userId, viewerId as string, signal),
+    enabled: ageReadOn,
+  });
+  // null is an answer (no row); undefined is none yet.
+  const answered = profileQuery.data !== undefined;
+  const profile = profileQuery.data ?? null;
+  const availability = availabilityQuery.data ?? null;
+  const age = ageQuery.data ?? null;
 
-  // The age beside the name. A failed read shows no age, as for anyone whose age is not shown.
-  useEffect(() => {
-    let cancelled = false;
-    setAge(null);
-    (supabase.rpc as any)("profile_ages", { _ids: [userId] }).then(
-      ({ data }: { data: { age: number | null }[] | null }) => {
-        if (!cancelled) setAge(data?.[0]?.age ?? null);
-      },
-      () => undefined,
-    );
-    return () => {
-      cancelled = true;
-    };
-  }, [userId]);
+  // Try again, counted per read (this player, this viewer). Another player or viewer starts from none, with a deadline
+  // of its own. A return to an earlier one sends its read again and starts from none too: the count is reset, and the
+  // visit counted, while rendering. If its read had neither answered nor failed, the skeleton shows, with a fresh
+  // deadline, and no frame shows the card. If it had failed (the cached query keeps errorUpdateCount), the card shows
+  // at once, busy until the new read's own deadline, as on a fresh mount over a cached failed read.
+  const readKey = `${userId}#${viewerId}`;
+  const [tryAgain, setTryAgain] = useState({ readKey, visit: 0, count: 0 });
+  if (tryAgain.readKey !== readKey) {
+    setTryAgain({ readKey, visit: tryAgain.visit + 1, count: 0 });
+  }
+  const tries = tryAgain.readKey === readKey ? tryAgain.count : 0;
+  // Waiting on the profile: no answer and no failure yet (loading, a quiet retry after a failure, or paused offline).
+  // Each wait, each visit and each Try again has its own deadline.
+  const waiting = readsOn && !answered && !profileQuery.isError;
+  const timedOut = useWaitDeadline(
+    waiting,
+    `${readKey}#${tryAgain.visit}#${tries}`,
+    PROFILE_READ_DEADLINE_MS,
+  );
+  const retryProfile = () => {
+    setTryAgain({ readKey, visit: tryAgain.visit, count: tries + 1 });
+    // A read still out would be the one refetch waits on: cancel it (react-query aborts it) and send a new one.
+    void queryClient
+      .cancelQueries({ queryKey: profileKey, exact: true })
+      .then(() => profileQuery.refetch());
+    // The reads beside it that failed (as a rule, in the same outage) are read again with it; those that answered are
+    // not, and the age is never asked for a signed-out visitor.
+    if (availabilityQuery.isError) void availabilityQuery.refetch();
+    if (ageReadOn && ageQuery.isError) void ageQuery.refetch();
+  };
 
   // If viewing your own card, redirect to the full profile page
   if (user && user.id === userId) {
@@ -299,19 +403,27 @@ function PlayerProfilePage() {
     }
   };
 
-  // No answer yet (loading, paused offline, or retrying): the skeleton. A failed read with no answer offers Try again,
-  // never "unavailable", and keeps it, disabled, while Try again's read is out (with no answer, that read puts the
-  // query back to pending); a failed later refresh keeps the profile on screen.
-  if (!profileQuery.data) {
+  // An id that is not a profile id names no profile: the same screen as no row, and none of this page's profile,
+  // availability or age reads are sent (the other hooks above still read).
+  if (!idIsProfileId) return <ProfileUnavailable kind="profile" />;
+
+  // No answer yet (loading, paused offline, or retrying): the skeleton, until the deadline. A failed read, or one with
+  // no answer by the deadline, offers Try again, never "unavailable", and keeps it while Try again's read is out (with
+  // no answer, that read puts the query back to pending), disabled until that read's own deadline. Offline, Try
+  // again's read waits for the network and is not sent, so none is out: Try again stays pressable. A failed later
+  // refresh keeps the answer on screen. An answer that comes after the deadline is shown.
+  if (!answered) {
+    const failed =
+      profileQuery.isError || profileQuery.errorUpdateCount > 0 || timedOut || tries > 0;
     return (
       <div className="page-shell-content pt-6 pb-24">
-        {profileQuery.isError || profileQuery.errorUpdateCount > 0 ? (
+        {failed ? (
           <ErrorState
             className="rounded-lg px-4 py-5"
             title="Couldn't load this profile."
             description="It's usually temporary — try again in a moment."
-            onRetry={() => void profileQuery.refetch()}
-            retryBusy={profileQuery.isFetching}
+            onRetry={retryProfile}
+            retryBusy={profileQuery.isFetching && !timedOut}
           />
         ) : (
           <div data-testid="player-profile-loading">
