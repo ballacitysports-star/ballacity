@@ -139,7 +139,7 @@ function sources() {
  * Every notification the app's own code builds, as { file, type expression, link expression }: each
  * createNotification({ … }) call, and, in a file that imports @/lib/notifications.functions, each object literal that
  * starts with user_id and carries type and link (the notices GameDayActionSheet sends through sendEach to
- * createNotificationForUser).
+ * createNotificationForUser, and UnpaidPlayersPanel's payment reminders).
  */
 function callSites() {
   const out: CallSite[] = [];
@@ -191,12 +191,17 @@ describe("the app's call sites stay inside the guard", () => {
     expect(sites.filter((s) => s.via === "call").length).toBeGreaterThanOrEqual(20);
   });
 
-  it("finds the notices built for createNotificationForUser: the game-day sheet's two", () => {
+  it("finds the notices built for createNotificationForUser: the game-day sheet's two and the unpaid reminder", () => {
     expect(
       sites.filter((s) => s.via === "notice").map((s) => [rel(s.file), s.type, s.link]),
     ).toEqual([
       ["components/games/GameDayActionSheet.tsx", '"game_broadcast"', "`/games/${gameId}`"],
       ["components/games/GameDayActionSheet.tsx", '"payment_reminder"', "`/games/${gameId}/pay`"],
+      [
+        "components/payments/UnpaidPlayersPanel.tsx",
+        '"payment_reminder"',
+        "`/games/${r.gameId}/pay`",
+      ],
     ]);
   });
 
@@ -206,6 +211,19 @@ describe("the app's call sites stay inside the guard", () => {
       // sendEach: its notices are the game-day sheet's two, read above.
       ["components/games/GameDayActionSheet.tsx", ' } from "@/lib/notifications.functions";'],
       ["components/games/GameDayActionSheet.tsx", "({ data: n })"],
+      // UnpaidPlayersPanel: one payment reminder per unpaid player, its notice read above (what follows the call is cut
+      // at the first parenthesis, in its title).
+      ["components/payments/UnpaidPlayersPanel.tsx", ' } from "@/lib/notifications.functions";'],
+      [
+        "components/payments/UnpaidPlayersPanel.tsx",
+        [
+          "({",
+          "            data: {",
+          "              user_id: id,",
+          '              type: "payment_reminder",',
+          "              title: `Payment reminder · ${r.title}`.slice(0, 200)",
+        ].join("\n"),
+      ],
       // createNotification: each createNotification({ … }) call is read above.
       ["lib/notifications.ts", ' } = await import("@/lib/notifications.functions");'],
       ["lib/notifications.ts", "({ data: input })"],
