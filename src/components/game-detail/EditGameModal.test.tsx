@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 
 /**
  * The host's game editor starts its payment fields from the game's settings row and Save sends every one of them back
@@ -25,6 +25,12 @@ const env = vi.hoisted(() => ({
   // The game's roster, as the end-time notice reads it (game_participants), and the notices it sends.
   roster: [] as { user_id: string }[],
   notify: vi.fn(async (_n: Record<string, unknown>): Promise<unknown> => undefined),
+  // useBlockedUsersList: the host's blocked accounts (undefined until the read answers) and whether it failed.
+  blocked: {
+    users: [] as { id: string; displayName: string }[] | undefined,
+    isError: false,
+    refetch: vi.fn(),
+  },
 }));
 
 vi.mock("@/hooks/use-auth", () => ({ useAuth: () => ({ user: env.user, loading: false }) }));
@@ -55,7 +61,7 @@ vi.mock("@/integrations/supabase/client", () => ({
   },
 }));
 vi.mock("@/lib/moderation", () => ({
-  useBlockedUsersList: () => ({ users: [], loading: false, unblock: vi.fn(), unblocking: false }),
+  useBlockedUsersList: () => ({ ...env.blocked, unblock: vi.fn(), unblocking: false }),
 }));
 vi.mock("@/components/LocationAutocomplete", () => ({ LocationAutocomplete: () => null }));
 vi.mock("@/components/games/GamePolicyFields", () => ({
@@ -180,6 +186,7 @@ beforeEach(() => {
   env.listMethods.mockResolvedValue([]);
   env.roster = [];
   env.notify.mockClear();
+  env.blocked = { users: [], isError: false, refetch: vi.fn() };
   vi.mocked(toast.error).mockClear();
   vi.mocked(toast.success).mockClear();
   vi.mocked(toast.info).mockClear();
@@ -1178,5 +1185,45 @@ describe("EditGameModal: the payment deadline", () => {
     expect(env.write.mock.calls[0]![0]).toMatchObject({
       payment_deadline: "2030-11-03T06:30:00.000Z",
     });
+  });
+});
+
+describe("EditGameModal: the blocked accounts section", () => {
+  const EMPTY = /You haven't blocked anyone/;
+  const section = () => screen.getByText("Blocked accounts").parentElement!;
+
+  it("says Loading…, not that nobody is blocked, until the read answers (offline included)", () => {
+    env.blocked = { users: undefined, isError: false, refetch: vi.fn() };
+    render(modal({ settings: SAVED, settingsLoaded: true }));
+    expect(within(section()).getByText("Loading…")).toBeTruthy();
+    expect(within(section()).queryByText(EMPTY)).toBeNull();
+    expect(within(section()).queryByRole("alert")).toBeNull();
+    expect(within(section()).queryByRole("button", { name: "Unblock" })).toBeNull();
+  });
+
+  it("shows an error with Try again after a failed read, never that nobody is blocked", () => {
+    const refetch = vi.fn();
+    env.blocked = { users: undefined, isError: true, refetch };
+    render(modal({ settings: SAVED, settingsLoaded: true }));
+    const alert = within(section()).getByRole("alert");
+    expect(alert.textContent).toContain("Couldn't load your blocked accounts.");
+    expect(within(section()).queryByText(EMPTY)).toBeNull();
+    expect(within(section()).queryByText("Loading…")).toBeNull();
+    fireEvent.click(within(section()).getByRole("button", { name: "Try again" }));
+    expect(refetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("says nobody is blocked only for a read that answered with none", () => {
+    render(modal({ settings: SAVED, settingsLoaded: true }));
+    expect(within(section()).getByText(EMPTY)).toBeTruthy();
+    expect(within(section()).queryByRole("alert")).toBeNull();
+  });
+
+  it("lists the answer with Unblock, keeping it when a later refresh fails", () => {
+    env.blocked = { users: [{ id: "bob", displayName: "Bob" }], isError: true, refetch: vi.fn() };
+    render(modal({ settings: SAVED, settingsLoaded: true }));
+    expect(within(section()).getByText("Bob")).toBeTruthy();
+    expect(within(section()).getByRole("button", { name: "Unblock" })).toBeTruthy();
+    expect(within(section()).queryByRole("alert")).toBeNull();
   });
 });
