@@ -3,7 +3,6 @@ import {
   formatDatedWhen,
   formatGameEnds,
   formatGameWhen,
-  formatNotificationWhen,
   formatWhen,
   formatWhenDate,
 } from "./format";
@@ -57,29 +56,69 @@ describe("formatGameEnds", () => {
   });
 });
 
-describe("formatNotificationWhen", () => {
-  const iso = "2026-09-05T22:00:00Z";
+describe("Today and Tomorrow are New York calendar days", () => {
+  afterEach(() => vi.useRealTimers());
+  const at = (iso: string) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(iso));
+  };
 
-  it("includes the time for timed games", () => {
-    expect(formatNotificationWhen({ date: iso })).toMatch(TIME_RE);
+  it("on a New York evening, when UTC is already on the next day", () => {
+    at("2026-12-20T01:30:00Z"); // Sat Dec 19, 8:30 PM
+    expect(formatWhen("2026-12-20T02:30:00Z")).toBe("Today · 9:30 PM");
+    expect(formatWhen("2026-12-20T23:00:00Z")).toBe("Tomorrow · 6:00 PM");
+    expect(formatWhen("2026-12-21T23:00:00Z")).toBe("Mon, Dec 21 · 6:00 PM");
+    expect(formatWhenDate("2026-12-20T17:00:00Z")).toBe("Tomorrow");
+    expect(formatWhenDate("2026-12-21T17:00:00Z")).toBe("Mon, Dec 21");
   });
 
-  it("shows date only for all-day games", () => {
-    const label = formatNotificationWhen({ date: iso, allDay: true });
-    expect(label).not.toMatch(TIME_RE);
-    expect(label).toContain("all day");
+  it("on a daylight-time evening", () => {
+    at("2026-07-12T00:30:00Z"); // Sat Jul 11, 8:30 PM
+    expect(formatWhen("2026-07-12T22:00:00Z")).toBe("Tomorrow · 6:00 PM");
+  });
+
+  it("for an early game tomorrow and an early game today", () => {
+    at("2026-12-19T15:00:00Z"); // Sat Dec 19, 10 AM
+    expect(formatWhen("2026-12-20T11:00:00Z")).toBe("Tomorrow · 6:00 AM");
+    expect(formatWhen("2026-12-19T11:00:00Z")).toBe("Today · 6:00 AM");
+    expect(formatWhen("2026-12-19T04:59:00Z")).toBe("Fri, Dec 18 · 11:59 PM");
+  });
+
+  it("changes at midnight in New York", () => {
+    const game = "2026-12-20T23:00:00Z";
+    at("2026-12-20T04:59:59Z");
+    expect(formatWhen(game)).toBe("Tomorrow · 6:00 PM");
+    at("2026-12-20T05:00:00Z");
+    expect(formatWhen(game)).toBe("Today · 6:00 PM");
+  });
+
+  it("across both clock changes and the new year", () => {
+    at("2026-11-01T03:30:00Z"); // Sat Oct 31, 11:30 PM; the next day has 25 hours
+    expect(formatWhen("2026-11-02T04:30:00Z")).toBe("Tomorrow · 11:30 PM");
+    at("2027-03-14T04:30:00Z"); // Sat Mar 13, 11:30 PM; the next day has 23 hours
+    expect(formatWhen("2027-03-15T04:30:00Z")).toBe("Mon, Mar 15 · 12:30 AM");
+    at("2027-01-01T01:00:00Z"); // Thu Dec 31, 8 PM
+    expect(formatWhen("2027-01-01T17:00:00Z")).toBe("Tomorrow · 12:00 PM");
+  });
+
+  it("for all-day games, stored as midnight in New York", () => {
+    at("2026-12-20T01:30:00Z");
+    expect(formatGameWhen({ date: "2026-12-19T05:00:00Z", allDay: true })).toBe("Today · All day");
+    expect(formatGameWhen({ date: "2026-12-20T05:00:00Z", allDay: true })).toBe(
+      "Tomorrow · All day",
+    );
   });
 });
 
-describe("formatDatedWhen (push text)", () => {
+describe("formatDatedWhen (stored and push text)", () => {
   afterEach(() => vi.useRealTimers());
 
-  it("names the weekday and date in New York time where the relative line says Today", () => {
-    // 7:30 PM on Sunday Nov 8 in New York is already Monday in UTC, where days are counted.
+  it("names the weekday and date in New York time where the relative line says Tomorrow", () => {
+    // 7:30 PM on Sunday Nov 8 in New York is already Monday in UTC.
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-11-09T00:30:00Z"));
     const mondayEvening = "2026-11-09T23:00:00Z";
-    expect(formatWhen(mondayEvening)).toBe("Today · 6:00 PM");
+    expect(formatWhen(mondayEvening)).toBe("Tomorrow · 6:00 PM");
     expect(formatDatedWhen({ date: mondayEvening })).toBe("Mon, Nov 9 · 6:00 PM");
   });
 

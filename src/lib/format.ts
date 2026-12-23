@@ -1,12 +1,15 @@
-// Use a fixed timezone and day anchor so SSR and client hydration render identically.
+import { dateKeyInZone, daysBetweenKeys } from "@/lib/datetime";
+
+// Use a fixed timezone so SSR and client hydration render identically.
 // The app is NYC-centric, so we display everything in America/New_York.
 const TZ = "America/New_York";
-const HOUR_MS = 3600_000;
 
-function dayAnchorMs() {
-  const d = new Date();
-  d.setUTCHours(12, 0, 0, 0);
-  return d.getTime();
+/** "Today" or "Tomorrow" by the calendar day in the app's zone, or null for any other day. */
+function relativeDay(d: Date): "Today" | "Tomorrow" | null {
+  const key = dateKeyInZone(d, TZ);
+  if (!key) return null;
+  const days = daysBetweenKeys(dateKeyInZone(new Date(), TZ), key);
+  return days === 0 ? "Today" : days === 1 ? "Tomorrow" : null;
 }
 
 /** "Sat, Sep 5" in the app's zone. */
@@ -26,20 +29,13 @@ function timeLabel(d: Date) {
 
 export function formatWhen(iso: string) {
   const d = new Date(iso);
-  const time = timeLabel(d);
-  const hrs = Math.round((d.getTime() - dayAnchorMs()) / HOUR_MS);
-  if (hrs < 24 && hrs >= 0) return `Today · ${time}`;
-  if (hrs < 48 && hrs >= 0) return `Tomorrow · ${time}`;
-  return `${dayLabel(d)} · ${time}`;
+  return `${relativeDay(d) ?? dayLabel(d)} · ${timeLabel(d)}`;
 }
 
 /** Date-only "when" line (no time), used for all-day events. */
 export function formatWhenDate(iso: string) {
   const d = new Date(iso);
-  const hrs = Math.round((d.getTime() - dayAnchorMs()) / HOUR_MS);
-  if (hrs < 24 && hrs >= 0) return `Today`;
-  if (hrs < 48 && hrs >= 0) return `Tomorrow`;
-  return dayLabel(d);
+  return relativeDay(d) ?? dayLabel(d);
 }
 
 /** Minimal shape needed to format an event's "when" line. */
@@ -84,16 +80,9 @@ export function formatGameEnds(game: EndsLike): string {
 }
 
 /**
- * Notification body "when" line. All-day games show the date only, never a time.
- */
-export function formatNotificationWhen(game: WhenLike): string {
-  return game.allDay ? `${formatWhenDate(game.date)} (all day)` : formatWhen(game.date);
-}
-
-/**
  * Notification "when" line that names the weekday and date and never says "Today" or
- * "Tomorrow", for text read away from the app, such as a push on a lock screen. formatWhen
- * counts days from noon UTC, so on a New York evening its "Today" is already tomorrow. Same
+ * "Tomorrow", for text that is stored or read later, such as a reminder in the notifications list
+ * or a push on a lock screen: a stored "Tomorrow" is wrong once the day changes. Same
  * format and zone (America/New_York) as the app's other game times, whatever zone the server
  * runs in. All-day games show the date only.
  */
