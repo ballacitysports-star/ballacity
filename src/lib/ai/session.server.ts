@@ -9,7 +9,13 @@
 import type { AiFeature } from "./config";
 import { AiError, toAiError } from "./errors";
 import { assertAiAllowed, type AiSession } from "./gate.server";
-import { failJob, finishJob } from "./usage.server";
+import { failJob, finishJob, touchJob } from "./usage.server";
+
+/**
+ * How often a running job says it is alive. ai_reserve_quota stops counting a job whose heartbeat is 15 minutes old, so a
+ * long provider call must not leave a live one silent.
+ */
+export const JOB_HEARTBEAT_MS = 60_000;
 
 export type AiSessionInput = {
   admin?: any;
@@ -42,6 +48,10 @@ export async function withAiSession<T>(
     throw new Error(err.userMessage);
   }
 
+  const heartbeat = setInterval(
+    () => void touchJob(session.admin, session.jobId),
+    JOB_HEARTBEAT_MS,
+  );
   try {
     const result = await fn(session);
     await finishJob(session.admin, session.jobId, { status: "succeeded" });
@@ -50,5 +60,7 @@ export async function withAiSession<T>(
     const err = e instanceof AiError ? e : toAiError(e);
     await failJob(session.admin, session.jobId, err);
     throw new Error(err.userMessage);
+  } finally {
+    clearInterval(heartbeat);
   }
 }
