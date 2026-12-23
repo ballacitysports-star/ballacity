@@ -4,6 +4,7 @@ import { formatDatedWhen, formatNotificationWhen } from "./format";
 import {
   dueOffset,
   leadText,
+  runScheduledSweeps,
   sendDueGameReminders,
   type ReminderAdmin,
   type ReminderGame,
@@ -68,6 +69,11 @@ function fakeAdmin(
   games: ReminderGame[],
   opts: {
     failInsert?: boolean;
+    failClaim?: boolean;
+    /** Only the update that gives a claim back fails. */
+    failGiveBack?: boolean;
+    /** Runs as each read is answered. */
+    onRead?: (table: string) => void;
     prefs?: Record<string, unknown>;
     failPrefs?: boolean;
     roster?: Pair[];
@@ -114,6 +120,10 @@ function fakeAdmin(
       // A read returns only the columns it selected, as PostgREST does, so a select that drops a
       // column the sweep relies on fails a test instead of reading a whole row.
       let picked: string[] | null = null;
+      const orderBy: string[] = [];
+      let from = 0;
+      let to = Number.POSITIVE_INFINITY;
+      let isClaim = false;
       const run = () => {
         if (badColumn) return { data: null, error: { message: `column ${badColumn} missing` } };
         if (mode === "insert") {
@@ -127,6 +137,9 @@ function fakeAdmin(
         if (mode === "delete") opts.beforeDelete?.();
         const rows = (source[table]?.() ?? []).filter((r) => filters.every((f) => f(r)));
         if (mode === "update") {
+          if (isClaim ? opts.failClaim : opts.failGiveBack) {
+            return { data: null, error: { message: "timeout" } };
+          }
           for (const r of rows) Object.assign(r, patch);
           return { data: rows.map((r) => ({ id: r.id })), error: null };
         }
@@ -138,10 +151,18 @@ function fakeAdmin(
           return { data: rows.map((r) => ({ id: r.id })), error: null };
         }
         const cols = picked;
+        opts.onRead?.(table);
+        const sorted = orderBy.length
+          ? [...rows].sort((a, b) => {
+              const c = orderBy.find((k) => a[k] !== b[k]);
+              return c ? (String(a[c]) < String(b[c]) ? -1 : 1) : 0;
+            })
+          : rows;
         return {
-          data: rows.map((r) =>
-            cols ? Object.fromEntries(cols.map((c) => [c, r[c] ?? null])) : { ...r },
-          ),
+          // The API's row cap: 1000 rows, whatever was asked for, with no sign that there are more.
+          data: sorted
+            .slice(from, Math.min(to + 1, from + 1000))
+            .map((r) => (cols ? Object.fromEntries(cols.map((c) => [c, r[c] ?? null])) : { ...r })),
           error: null,
         };
       };
@@ -154,7 +175,9 @@ function fakeAdmin(
           if (mode === "read") picked = list;
           return q;
         },
-        limit: () => q,
+        limit: (n: number) => ((to = n - 1), q),
+        order: (c: string) => (orderBy.push(c), q),
+        range: (a: number, b: number) => ((from = a), (to = b), q),
         eq: (c: string, v: unknown) => (filters.push((r) => r[c] === v), q),
         in: (c: string, v: unknown[]) => (filters.push((r) => v.includes(r[c])), q),
         gt: (c: string, v: string) => (filters.push((r) => String(r[c]) > v), q),
@@ -163,6 +186,7 @@ function fakeAdmin(
         or: (f: string) => {
           // only the claim filter is used: last_sent_offset.is.null,last_sent_offset.gt.N
           opts.beforeClaim?.();
+          isClaim = true;
           const n = Number(f.split("gt.")[1]);
           filters.push((r) => r.last_sent_offset == null || Number(r.last_sent_offset) > n);
           return q;
@@ -573,7 +597,7 @@ describe("sendDueGameReminders: an approved request on a free game is a place (P
       error: null,
     });
     await sendDueGameReminders(admin, { now: NOW });
-    expect(notifications.map((n) => n.user_id)).toEqual(["kid", "grown"]);
+    expect(notifications.map((n) => n.user_id).sort()).toEqual(["grown", "kid"]);
     // kid still waits on a guardian (in-app only); grown holds a place (pushed)
     expect(pushes().map((p) => p.userId)).toEqual(["grown"]);
   });
@@ -824,6 +848,104 @@ describe("sendDueGameReminders keeps inside pg_net's 5 seconds (P2-7 review)", (
     expect(notifications.map((n) => n.link)).toEqual(["/games/g3", "/games/g2"]);
     expect(out).toMatchObject({ sent: 2, deferred: 1 });
     expect(reminders[0].last_sent_offset).toBeNull();
+  });
+});
+
+describe("the sweep at volume", () => {
+  const past = (n: number) =>
+    Array.from({ length: n }, (_, i) => rem(`a${i}`, `p${i}`, "old", [120]));
+
+  it("sends an upcoming game's reminder however many rows past games have left behind", async () => {
+    const { admin } = fakeAdmin(
+      [...past(2500), rem("z1", "u1", "g1", [120])],
+      [game("old", -7 * 1440), game("g1", 100)],
+    );
+    const out = await sendDueGameReminders(admin, { now: NOW });
+    expect(out).toMatchObject({ sent: 1, checked: 1 });
+  });
+
+  it("reads every reminder of a game past the API's row cap", async () => {
+    const rows = Array.from({ length: 1200 }, (_, i) => rem(`r${i}`, `u${i}`, "g1", [120]));
+    const { admin } = fakeAdmin(rows, [game("g1", 100)]);
+    const out = await sendDueGameReminders(admin, { now: NOW });
+    expect(out.checked).toBe(1200);
+    expect(out.sent + out.deferred).toBe(1200);
+  });
+
+  it("reads every upcoming game past the API's row cap", async () => {
+    const id = (i: number) => `g${String(i).padStart(4, "0")}`;
+    const games = Array.from({ length: 1100 }, (_, i) => game(id(i), 100 + i));
+    const { admin } = fakeAdmin([rem("r1", "u1", id(1099), [1440])], games);
+    expect((await sendDueGameReminders(admin, { now: NOW })).sent).toBe(1);
+  });
+
+  it("finds a player's own upcoming reminder behind their past ones", async () => {
+    const rows = Array.from({ length: 1100 }, (_, i) => rem(`a${i}`, "u1", `old${i}`, [120]));
+    const { admin } = fakeAdmin([...rows, rem("z1", "u1", "g1", [120])], [game("g1", 100)]);
+    expect((await sendDueGameReminders(admin, { now: NOW, userId: "u1" })).sent).toBe(1);
+  });
+
+  it("stops reading at half the budget, sends the soonest games' reminders, and reports the rest", async () => {
+    const id = (i: number) => `g${String(i).padStart(3, "0")}`;
+    const games = Array.from({ length: 250 }, (_, i) => game(id(i), 100 + i));
+    const rows = [rem("r1", "u1", id(0), [1440]), rem("r2", "u2", id(249), [1440])];
+    let t = 0;
+    const { admin, notifications } = fakeAdmin(rows, games, {
+      onRead: (table) => {
+        if (table === "game_reminders") t += 800;
+      },
+    });
+    const out = await sendDueGameReminders(admin, { now: NOW, clock: () => t });
+    expect(out).toMatchObject({ sent: 1, unreadGames: 150 });
+    expect(notifications.map((n) => n.user_id)).toEqual(["u1"]);
+  });
+});
+
+describe("a failed write is reported", () => {
+  const sweep = (opts: Parameters<typeof fakeAdmin>[2]) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(NOW);
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const reminders = [rem("r1", "u1", "g1", [120])];
+    const { admin } = fakeAdmin(reminders, [game("g1", 100)], opts);
+    return { reminders, admin };
+  };
+
+  it("a claim that fails", async () => {
+    const { admin, reminders } = sweep({ failClaim: true });
+    const out = await runScheduledSweeps(admin);
+    expect(out.reminders).toMatchObject({ sent: 0, failed: 1 });
+    expect(out.errors).toContain("reminder_write_failed");
+    expect(out.errors).not.toContain("reminder_lost");
+    expect(reminders[0].last_sent_offset).toBeNull();
+  });
+
+  it("a notification that fails, with the claim given back", async () => {
+    const { admin, reminders } = sweep({ failInsert: true });
+    const out = await runScheduledSweeps(admin);
+    expect(out.reminders).toMatchObject({ sent: 0, failed: 1 });
+    expect(out.errors).toContain("reminder_write_failed");
+    expect(out.errors).not.toContain("reminder_lost");
+    expect(reminders[0].last_sent_offset).toBeNull();
+  });
+
+  it("a claim that cannot be given back", async () => {
+    const { admin } = sweep({ failInsert: true, failGiveBack: true });
+    const out = await runScheduledSweeps(admin);
+    expect(out.reminders).toMatchObject({ sent: 0, failed: 1, lost: 1 });
+    expect(out.errors).toContain("reminder_lost");
+  });
+
+  it("but not a reminder another caller claimed first", async () => {
+    const reminders = [rem("r1", "u1", "g1", [120])];
+    const { admin } = fakeAdmin(reminders, [game("g1", 100)], {
+      beforeClaim: () => {
+        reminders[0].last_sent_offset = 120;
+      },
+    });
+    const out = await sendDueGameReminders(admin, { now: NOW });
+    expect(out.sent).toBe(0);
+    expect(out.failed).toBeUndefined();
   });
 });
 
