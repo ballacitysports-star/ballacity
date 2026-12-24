@@ -86,7 +86,13 @@ import {
 import { reportPaymentClaimIn } from "@/lib/payment-claim-report";
 import { reloadRoster, retryRosterLoad, useIsJoined, useRosterLoadState } from "@/lib/games-store";
 import { hasPaymentIn } from "@/lib/spots-urgency";
-import { useMyFlowStatus, FLOW_STEPS, FLOW_META } from "@/lib/game-flow-status";
+import {
+  useMyFlowStatus,
+  FLOW_STEPS,
+  FLOW_META,
+  refreshMyFlowStatus,
+  verifiedStatusLine,
+} from "@/lib/game-flow-status";
 import { PlayerFlowPill } from "@/components/PlayerFlowPill";
 import { useJoinGate } from "@/lib/live-status";
 import { useMyChildStatus } from "@/lib/child-safety";
@@ -1256,6 +1262,9 @@ function PayPage() {
                     const paidGame = game.id;
                     setPaypalPaidFor(paidGame);
                     setRosterReloadFor(paidGame);
+                    // The flow status (the header pill, the approval indicator) reads the payment and the place again
+                    // too, so a place the capture gave does not wait on realtime to stop reading "Not on the roster".
+                    refreshMyFlowStatus(paidGame);
                     try {
                       await Promise.all([readSubsAfterWrite(gameId, viewerKey), reloadRoster()]);
                     } catch (e) {
@@ -2665,9 +2674,9 @@ function Field({ label, value }: { label: string; value: string }) {
 }
 
 function PayFlowPillHeader({ gameId }: { gameId: string }) {
-  const { status } = useMyFlowStatus(gameId);
+  const { status, onRoster } = useMyFlowStatus(gameId);
   if (status === "none") return null;
-  return <PlayerFlowPill status={status} />;
+  return <PlayerFlowPill status={status} onRoster={onRoster} />;
 }
 
 function PayFlowStepper({ gameId }: { gameId: string }) {
@@ -2721,7 +2730,7 @@ function PayApprovalIndicator({
   isPaid: boolean;
   requiresApproval: boolean;
 }) {
-  const { status } = useMyFlowStatus(gameId);
+  const { status, onRoster } = useMyFlowStatus(gameId);
   if (!requiresApproval) return null;
   // Nothing to show before the viewer has any relationship to the game.
   if (status === "none") return null;
@@ -2748,8 +2757,9 @@ function PayApprovalIndicator({
       tone: "bad",
       icon: "x",
     },
+    // "You're in" only when the same answer found the player on the roster.
     payment_verified: {
-      label: "You're in! Payment confirmed",
+      label: verifiedStatusLine(onRoster),
       tone: "ok",
       icon: "shield",
     },

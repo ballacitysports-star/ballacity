@@ -1264,7 +1264,7 @@ describe("a read of the price that fails at capture is handled as before (nothin
 });
 
 describe("the roster place after a PayPal capture", () => {
-  it("a check that failed before placing is not known (null), never 'the host will confirm your spot' (false)", async () => {
+  it("a check that failed before placing is not known (null), never 'not on the roster' (false)", async () => {
     h.rosterResult = { added: false, reason: "check_failed" };
     await expect(capture()).resolves.toEqual({ ok: true, already: false, rostered: null });
     // The payment itself is recorded and kept: nothing is refunded over the place.

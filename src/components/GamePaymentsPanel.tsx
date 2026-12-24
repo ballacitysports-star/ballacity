@@ -884,9 +884,16 @@ export function HostPaymentsPanel({
 export function PlayerPaymentsPanel({
   gameId,
   settings,
+  onRoster = null,
 }: {
   gameId: string;
   settings: GamePaymentSettings | null;
+  /**
+   * Whether the viewer is on the roster, from the flow status answer that also saw the verified payment (the game page
+   * passes null otherwise). A confirmed payment says "you're locked in" only when this is true; left out or null, it
+   * claims neither. Wording only.
+   */
+  onRoster?: boolean | null;
 }) {
   const { can: canFeature } = useMyChildStatus();
   const paymentsGate = canFeature("game_payments");
@@ -1010,7 +1017,11 @@ export function PlayerPaymentsPanel({
             </div>
             <div className="mt-2 font-display text-lg font-bold">
               {latest.status === "verified"
-                ? "Payment confirmed — you're locked in."
+                ? onRoster === true
+                  ? "Payment confirmed — you're locked in."
+                  : onRoster === false
+                    ? "Payment confirmed — you're not on the roster."
+                    : "Payment confirmed."
                 : latest.status === "rejected"
                   ? "Payment declined"
                   : latest.status === "disputed"
@@ -1021,7 +1032,8 @@ export function PlayerPaymentsPanel({
             </div>
             <p className="text-xs text-muted-foreground mt-1">
               {latest.status === "verified"
-                ? `The host confirmed ${fmtMoney(latest.paid_amount ?? fee)}. See you at the game.`
+                ? `The host confirmed ${fmtMoney(latest.paid_amount ?? fee)}.` +
+                  (onRoster === true ? " See you at the game." : "")
                 : latest.status === "rejected"
                   ? latest.reviewer_notes ||
                     "The host couldn't verify your last payment. Send new proof to lock your spot."

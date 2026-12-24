@@ -123,6 +123,13 @@ export function guardedOpenCopy(
  * The player's own line on a request card (Me tab, "My sent requests"). A request to the parent on an open game is
  * never answered by the host, so it must not say "Waiting for host approval"; a guardian's no is the parent's, not
  * the host's. The exception is a player the host removed from the game (opts.removedByHost): the host answers too.
+ *
+ * An approved request says only that the host approved it, never that the player is on the roster. The host's approval
+ * places no one (reviewJoinRequest only sets the status): on a paid game the place comes with the verified payment, and
+ * the server can verify a payment and still not place the player (game full, ended or closed); on a free game the game
+ * page joins the player afterwards, which can be refused. Only accepting a host's invitation to a free game (with no
+ * guardian step pending) places the player with the approval, and its request reads the same as one on a paid game. Nothing here tells a paid game from
+ * a free one, or whether the player was placed, so the line claims no place either way.
  */
 export function playerRequestLine(
   r: {
@@ -141,7 +148,7 @@ export function playerRequestLine(
     return r.reviewer_notes === "Declined by guardian"
       ? "Declined by your parent."
       : "Declined by host.";
-  if (r.status === "approved") return "Approved — you're on the roster.";
+  if (r.status === "approved") return "Approved by the host.";
   if (isGuardianOnlyRequest(r) && opts?.removedByHost)
     return r.guardian_approved_at
       ? "Your parent said yes. Waiting for the host to let you back in."
