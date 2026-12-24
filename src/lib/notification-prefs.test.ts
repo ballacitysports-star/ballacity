@@ -1,16 +1,45 @@
 // @vitest-environment jsdom
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { act, renderHook } from "@testing-library/react";
 
-// supabase client is touched by persistToBackend; stub before importing the module.
+/**
+ * The saved notification settings (notification_preferences.prefs) are what the server reads to
+ * decide pushes (game-reminders.server.ts). A change is saved and awaited: it resolves only once
+ * the server has it, and a failed save puts the switch back. Nothing is changed or saved before
+ * the saved settings have been read, so a failed read never writes this device's copy or the
+ * defaults over them. The table is faked; each test starts from an answered read.
+ */
+type Row = { user_id: string; prefs: Record<string, Record<string, boolean>> };
+const db = vi.hoisted(() => ({
+  read: { data: null, error: null } as { data: unknown; error: unknown },
+  /** When set, a read waits for the test to answer it. */
+  readHold: null as null | Promise<void>,
+  /** What the next saves answer, in order; then { error: null }. `wait` holds one until the test answers. */
+  writes: [] as { error: unknown; wait?: Promise<void> }[],
+  reads: 0,
+  upserts: [] as Row[],
+}));
+
 vi.mock("@/integrations/supabase/client", () => ({
   supabase: {
-    auth: { getUser: vi.fn().mockResolvedValue({ data: { user: null } }) },
-    from: vi.fn(() => ({
-      upsert: vi.fn().mockResolvedValue({ error: null }),
-      select: vi.fn().mockReturnThis(),
-      eq: vi.fn().mockReturnThis(),
-      maybeSingle: vi.fn().mockResolvedValue({ data: null, error: null }),
-    })),
+    from: vi.fn(() => {
+      const q: Record<string, unknown> = {
+        upsert: vi.fn(async (row: Row) => {
+          db.upserts.push(row);
+          const next = db.writes.shift() ?? { error: null };
+          if (next.wait) await next.wait;
+          return { error: next.error };
+        }),
+        select: vi.fn(() => q),
+        eq: vi.fn(() => q),
+        maybeSingle: vi.fn(async () => {
+          db.reads += 1;
+          if (db.readHold) await db.readHold;
+          return db.read;
+        }),
+      };
+      return q;
+    }),
   },
 }));
 
@@ -20,28 +49,43 @@ import {
   NOTIF_CATEGORIES,
   categoryFor,
   getNotifPrefs,
+  hydrateNotifPrefsFromBackend,
   isAllowed,
   isLockedChannel,
+  resetNotifPrefsHydration,
   setNotifPref,
+  setNotifPrefs,
+  useHydrateNotifPrefs,
   type NotifCategory,
 } from "./notification-prefs";
 
 const ALL_CATEGORIES = NOTIF_CATEGORIES;
+const USER = "user-1";
+/** The database's text: a failed save rejects with it, and the screens show their own words. */
+const RAW = { message: "permission denied for table notification_preferences" };
 
-function resetPrefsToDefaults() {
-  for (const c of ALL_CATEGORIES) {
-    setNotifPref(c, "inApp", DEFAULT_NOTIF_PREFS[c].inApp);
-    setNotifPref(c, "push", DEFAULT_NOTIF_PREFS[c].push);
-  }
+/** A save the test answers: `answer()` lets it through with `error`. */
+function heldWrite(error: unknown = null) {
+  let answer!: () => void;
+  db.writes.push({ error, wait: new Promise<void>((r) => (answer = r)) });
+  return () => answer();
 }
 
-beforeEach(() => {
-  window.localStorage.clear();
-  resetPrefsToDefaults();
-});
+/** A fresh read for USER that answers `read`. */
+async function readAs(read: { data: unknown; error: unknown }) {
+  resetNotifPrefsHydration();
+  db.read = read;
+  await hydrateNotifPrefsFromBackend(USER);
+}
 
-afterEach(() => {
-  resetPrefsToDefaults();
+beforeEach(async () => {
+  window.localStorage.clear();
+  db.writes = [];
+  db.readHold = null;
+  await readAs({ data: null, error: null });
+  await setNotifPrefs(() => DEFAULT_NOTIF_PREFS);
+  db.reads = 0;
+  db.upserts = [];
 });
 
 describe("categoryFor", () => {
@@ -166,6 +210,222 @@ describe("persistence", () => {
     expect(getNotifPrefs().general.push).toBe(true);
     setNotifPref("general", "push", false);
     expect(getNotifPrefs().general.push).toBe(false);
+  });
+});
+
+describe("saving a change", () => {
+  it("resolves only once the server has it, and saves the whole settings with the change", async () => {
+    const answer = heldWrite();
+    let settled = false;
+    const save = setNotifPref("gameReminders", "push", false).then(() => (settled = true));
+    // The switch moves at once while the save is out.
+    expect(getNotifPrefs().gameReminders.push).toBe(false);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(settled).toBe(false);
+    answer();
+    await save;
+    expect(settled).toBe(true);
+    expect(db.upserts).toHaveLength(1);
+    expect(db.upserts[0].user_id).toBe(USER);
+    expect(db.upserts[0].prefs.gameReminders).toEqual({ inApp: true, push: false });
+    expect(db.upserts[0].prefs.messages).toEqual(DEFAULT_NOTIF_PREFS.messages);
+    expect(isAllowed("game_reminder", "push")).toBe(false);
+  });
+
+  it("a failed save rejects and puts the switch back on the saved value", async () => {
+    db.writes.push({ error: RAW });
+    await expect(setNotifPref("gameReminders", "push", false)).rejects.toBe(RAW);
+    expect(getNotifPrefs().gameReminders.push).toBe(true);
+    expect(isAllowed("game_reminder", "push")).toBe(true);
+    const local = JSON.parse(window.localStorage.getItem("openrun.notifPrefs.v3")!);
+    expect(local.gameReminders.push).toBe(true);
+  });
+
+  it("a later save is built on what the server has, without an earlier change that failed", async () => {
+    const answer = heldWrite(RAW);
+    const first = setNotifPref("gameReminders", "push", false);
+    const firstResult = first.then(
+      () => "saved",
+      () => "failed",
+    );
+    const second = setNotifPref("messages", "push", false);
+    // Both show while they are out.
+    expect(getNotifPrefs().gameReminders.push).toBe(false);
+    expect(getNotifPrefs().messages.push).toBe(false);
+    answer();
+    expect(await firstResult).toBe("failed");
+    await second;
+    expect(db.upserts).toHaveLength(2);
+    expect(db.upserts[1].prefs.gameReminders.push).toBe(true);
+    expect(db.upserts[1].prefs.messages.push).toBe(false);
+    expect(getNotifPrefs().gameReminders.push).toBe(true);
+    expect(getNotifPrefs().messages.push).toBe(false);
+  });
+
+  it("saves one change at a time, each on what the server has after the one before", async () => {
+    const answer = heldWrite();
+    const first = setNotifPref("gameReminders", "push", false);
+    const second = setNotifPref("messages", "push", false);
+    await new Promise((r) => setTimeout(r, 0));
+    // The second waits for the first.
+    expect(db.upserts).toHaveLength(1);
+    answer();
+    await first;
+    await second;
+    expect(db.upserts).toHaveLength(2);
+    expect(db.upserts[1].prefs.gameReminders.push).toBe(false);
+    expect(db.upserts[1].prefs.messages.push).toBe(false);
+    expect(getNotifPrefs().gameReminders.push).toBe(false);
+    expect(getNotifPrefs().messages.push).toBe(false);
+  });
+
+  it("a queued change that fails is in no save that went through, and its switch goes back", async () => {
+    const answer = heldWrite();
+    db.writes.push({ error: null });
+    db.writes.push({ error: RAW });
+    const a = setNotifPref("gameReminders", "push", false);
+    const b = setNotifPref("messages", "push", false);
+    const c = setNotifPref("payments", "push", false);
+    const cResult = c.then(
+      () => "saved",
+      () => "failed",
+    );
+    answer();
+    await a;
+    await b;
+    expect(await cResult).toBe("failed");
+    expect(db.upserts).toHaveLength(3);
+    // The first two saves carry their own changes, never the one still waiting behind them.
+    expect(db.upserts[0].prefs.payments.push).toBe(true);
+    expect(db.upserts[1].prefs.gameReminders.push).toBe(false);
+    expect(db.upserts[1].prefs.messages.push).toBe(false);
+    expect(db.upserts[1].prefs.payments.push).toBe(true);
+    expect(getNotifPrefs().gameReminders.push).toBe(false);
+    expect(getNotifPrefs().messages.push).toBe(false);
+    expect(getNotifPrefs().payments.push).toBe(true);
+  });
+
+  it("a save queued before another account's settings are read is refused, never written with them", async () => {
+    const answer = heldWrite();
+    const first = setNotifPref("gameReminders", "push", false);
+    const queued = setNotifPref("messages", "push", false);
+    const queuedResult = queued.then(
+      () => "saved",
+      (e: Error) => e.message,
+    );
+    await new Promise((r) => setTimeout(r, 0));
+    expect(db.upserts).toHaveLength(1);
+    // Another account signs in on this device, and its settings answer while the first save is out.
+    db.read = { data: { prefs: { nearbyGames: { inApp: true, push: true } } }, error: null };
+    await hydrateNotifPrefsFromBackend("user-2");
+    answer();
+    await first;
+    expect(await queuedResult).toBe("Couldn't load your notification settings. Please try again.");
+    expect(db.upserts).toHaveLength(1);
+    expect(db.upserts[0].user_id).toBe(USER);
+    expect(getNotifPrefs().nearbyGames.push).toBe(true);
+    expect(getNotifPrefs().messages.push).toBe(true);
+  });
+
+  it("changes every switch at once in one save", async () => {
+    await setNotifPrefs((prefs) => {
+      const next = { ...prefs };
+      for (const c of ALL_CATEGORIES) next[c] = { inApp: false, push: false };
+      return next;
+    });
+    expect(db.upserts).toHaveLength(1);
+    // In-app safety alerts stay on.
+    expect(db.upserts[0].prefs.safety).toEqual({ inApp: true, push: false });
+    expect(db.upserts[0].prefs.gameReminders).toEqual({ inApp: false, push: false });
+  });
+});
+
+describe("reading the saved settings", () => {
+  it("shows the saved row and builds a change on it, not on this device's copy or the defaults", async () => {
+    await setNotifPref("nearbyGames", "push", true);
+    expect(getNotifPrefs().nearbyGames.push).toBe(true);
+    await readAs({
+      data: { prefs: { gameReminders: { inApp: true, push: false } } },
+      error: null,
+    });
+    expect(getNotifPrefs().gameReminders.push).toBe(false);
+    expect(getNotifPrefs().nearbyGames.push).toBe(false);
+    db.upserts = [];
+    await setNotifPref("messages", "push", false);
+    expect(db.upserts[0].prefs.gameReminders.push).toBe(false);
+    expect(db.upserts[0].prefs.nearbyGames.push).toBe(false);
+    expect(db.upserts[0].prefs.messages.push).toBe(false);
+  });
+
+  it("no row yet is an answer: this device's settings are saved once, then changes go through", async () => {
+    await setNotifPref("nearbyGames", "push", true);
+    db.upserts = [];
+    await readAs({ data: null, error: null });
+    expect(db.upserts).toHaveLength(1);
+    expect(db.upserts[0].prefs.nearbyGames.push).toBe(true);
+    await setNotifPref("messages", "push", false);
+    expect(db.upserts).toHaveLength(2);
+  });
+
+  it("a failed read refuses every change and writes nothing", async () => {
+    await readAs({ data: null, error: RAW });
+    const before = getNotifPrefs();
+    await expect(setNotifPref("gameReminders", "push", false)).rejects.toThrow(
+      "Couldn't load your notification settings. Please try again.",
+    );
+    await expect(setNotifPrefs(() => DEFAULT_NOTIF_PREFS)).rejects.toThrow();
+    expect(db.upserts).toEqual([]);
+    expect(getNotifPrefs()).toEqual(before);
+  });
+
+  it("a failed first save of a member with no row is a failed read, not an answer", async () => {
+    db.writes.push({ error: RAW });
+    await readAs({ data: null, error: null });
+    db.upserts = [];
+    await expect(setNotifPref("gameReminders", "push", false)).rejects.toThrow();
+    expect(db.upserts).toEqual([]);
+  });
+
+  it("nothing is changed before the read answers", async () => {
+    resetNotifPrefsHydration();
+    await expect(setNotifPref("gameReminders", "push", false)).rejects.toThrow();
+    expect(db.upserts).toEqual([]);
+  });
+});
+
+describe("useHydrateNotifPrefs", () => {
+  it("says loading, then failed on a failed read, and answered after Try again", async () => {
+    resetNotifPrefsHydration();
+    let answer!: () => void;
+    db.readHold = new Promise<void>((r) => (answer = r));
+    db.read = { data: null, error: RAW };
+    const { result } = renderHook(() => useHydrateNotifPrefs(USER));
+    expect(result.current.status).toBe("loading");
+    await act(async () => {
+      answer();
+      await db.readHold;
+    });
+    expect(result.current.status).toBe("failed");
+    db.readHold = null;
+    db.read = { data: { prefs: { messages: { inApp: true, push: false } } }, error: null };
+    await act(async () => {
+      result.current.retry();
+    });
+    expect(result.current.status).toBe("answered");
+    expect(getNotifPrefs().messages.push).toBe(false);
+  });
+
+  it("is loading, not answered, for another account than the one read, from the first render", async () => {
+    // USER's settings are answered (beforeEach); the first render comes before the effect reads someone-else's.
+    const seen: string[] = [];
+    renderHook(() => {
+      const load = useHydrateNotifPrefs("someone-else");
+      seen.push(load.status);
+      return load;
+    });
+    expect(seen[0]).toBe("loading");
+    await act(async () => {});
   });
 });
 

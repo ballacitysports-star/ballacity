@@ -20,7 +20,7 @@ import {
 } from "@/lib/post-engagement.functions";
 import { UserAvatar } from "@/components/UserAvatar";
 import { useAuth } from "@/hooks/use-auth";
-import { useMyChildStatus } from "@/lib/child-safety";
+import { STATUS_CHECK_FAILED_REASON, useMyChildStatus } from "@/lib/child-safety";
 import { supabase } from "@/integrations/supabase/client";
 import { liveChannel, onLive } from "@/lib/realtime-channel";
 import { formatWhen } from "@/lib/format";
@@ -41,6 +41,12 @@ export function PostEngagement({ subjectType, subjectId }: Props) {
   const authSearch = useAuthSearchHere();
   const { can: canChildFeature } = useMyChildStatus();
   const commentsDecision = canChildFeature("comments");
+  // A failed status read refuses every member, adults too: the box says so, not that a parent must approve.
+  const commentPlaceholder = commentsDecision.allowed
+    ? "Add a comment…"
+    : commentsDecision.reason === STATUS_CHECK_FAILED_REASON
+      ? STATUS_CHECK_FAILED_REASON
+      : "Parent approval needed to comment";
   const [body, setBody] = useState("");
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editBody, setEditBody] = useState("");
@@ -251,9 +257,7 @@ export function PostEngagement({ subjectType, subjectId }: Props) {
           <textarea
             value={body}
             onChange={(e) => setBody(e.target.value.slice(0, 1000))}
-            placeholder={
-              commentsDecision.allowed ? "Add a comment…" : "Parent approval needed to comment"
-            }
+            placeholder={commentPlaceholder}
             rows={2}
             disabled={!commentsDecision.allowed}
             className="w-full resize-none bg-transparent text-sm outline-none placeholder:text-muted-foreground disabled:opacity-50"

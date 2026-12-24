@@ -18,6 +18,7 @@ import {
   CAPTURE_PENDING_MESSAGE,
   paymentPreconditionMessage,
 } from "@/lib/payments-policy";
+import { errorInsteadOf } from "@/lib/error-report";
 
 const gameIdSchema = z.object({ gameId: z.string().min(1).max(200) });
 
@@ -27,15 +28,28 @@ type AdminClient = (typeof import("@/integrations/supabase/client.server"))["sup
  * The server's price for a game's PayPal checkout: the host, the fee in cents
  * (latest payment settings, else the game's listed price) and the host's
  * connected merchant id. Null when the game doesn't exist.
+ *
+ * With `failOnReadError` (starting a checkout) a read that fails throws PAYMENT_CHECK_FAILED_MESSAGE, so a failure is
+ * never priced at the game's price, "Game not found." or "hasn't connected PayPal". The capture calls it without, as
+ * before (a failed read there fails the order, or refunds a capture an earlier attempt made): nothing retries an order
+ * the capture leaves as it was.
  */
-async function quoteGamePayPalFee(admin: AdminClient, gameId: string) {
+async function quoteGamePayPalFee(
+  admin: AdminClient,
+  gameId: string,
+  opts: { failOnReadError?: boolean } = {},
+) {
+  const check = (error: unknown) => {
+    if (error && opts.failOnReadError) throw errorInsteadOf(error, PAYMENT_CHECK_FAILED_MESSAGE);
+  };
   // Money goes to the game's payee (its host, or a minor host's payment manager), and only the payee's settings count.
-  const { data: payeeRaw } = await admin.rpc(
+  const { data: payeeRaw, error: payeeError } = await admin.rpc(
     "game_payee_id" as never,
     { _game_id: gameId } as never,
   );
+  check(payeeError);
   const payee = (payeeRaw as unknown as string | null) ?? null;
-  const [{ data: game }, { data: settings }] = await Promise.all([
+  const [gameRead, settingsRead] = await Promise.all([
     admin.from("hosted_games").select("title, price, host_id").eq("id", gameId).maybeSingle(),
     admin
       .from("game_payment_settings")
@@ -46,13 +60,18 @@ async function quoteGamePayPalFee(admin: AdminClient, gameId: string) {
       .limit(1)
       .maybeSingle(),
   ]);
+  const { data: game, error: gameError } = gameRead;
+  const { data: settings, error: settingsError } = settingsRead;
+  check(gameError);
+  check(settingsError);
   if (!game || !payee) return null;
   const fee = Number(settings?.entry_fee ?? game.price ?? 0);
-  const { data: pp } = await admin
+  const { data: pp, error: ppError } = await admin
     .from("host_paypal_accounts")
     .select("merchant_id")
     .eq("host_id", payee)
     .maybeSingle();
+  check(ppError);
   return {
     hostId: payee,
     title: game.title as string | null,
@@ -239,14 +258,14 @@ async function refundUnrecorded(
  * submission the capture is refunded (refundUnrecorded). If the insert got no clear answer the row may have been
  * written, so it is looked for: found, carry on; not found or not known, nothing is refunded (that could give back
  * money for a payment the app has recorded as verified) and the order is kept as captured and reported. Returns
- * whether the player is on the roster.
+ * whether the player is on the roster, or null when that is not known.
  */
 async function recordCapturedPayment(
   admin: AdminClient,
   paypal: PayPalServer,
   order: OrderRow,
   captureId: string | null,
-): Promise<boolean> {
+): Promise<boolean | null> {
   const now = new Date().toISOString();
   // Verified payment submission: the game page's realtime listener and the roster placement below rely on it.
   let insertError: unknown = null;
@@ -307,14 +326,19 @@ async function recordCapturedPayment(
   });
   if (!marked) await reportPaymentProblem("recorded_order_not_marked", order.order_id);
 
-  let rostered = false;
+  // Null (not known) when a check before placing failed or the placement threw: nobody was told the place was refused.
+  let rostered: boolean | null = null;
   try {
     // A place that cannot be given is reported to the host and the player by addPaidPlayerToRoster.
     const { addPaidPlayerToRoster } = await import("./roster-on-payment.server");
     const placed = await addPaidPlayerToRoster(order.game_id, order.player_id);
-    rostered = placed.added || placed.reason === "already_on_roster";
+    rostered =
+      !placed.added && placed.reason === "check_failed"
+        ? null
+        : placed.added || placed.reason === "already_on_roster";
   } catch (e) {
     console.error("[paypal] roster placement after payment failed", e);
+    await reportPaymentProblem("roster_placement_failed", order.order_id, e);
   }
 
   await notifyHostOfPayment(admin, order);
@@ -390,9 +414,11 @@ export const getPayPalCheckoutConfig = createServerFn({ method: "GET" })
       process.env.SUPABASE_PUBLISHABLE_KEY ?? process.env.SUPABASE_ANON_KEY!,
       { auth: { persistSession: false } },
     );
-    const { data: rows } = await pub.rpc("get_game_host_paypal", {
+    const { data: rows, error } = await pub.rpc("get_game_host_paypal", {
       _game_id: data.gameId,
     });
+    // A failed lookup is not "this host has no PayPal": the pay page offers a Retry instead of its no-setup message.
+    if (error) throw errorInsteadOf(error, PAYMENT_CHECK_FAILED_MESSAGE);
     const merchantId = (rows as { merchant_id: string }[] | null)?.[0]?.merchant_id ?? null;
     return { clientId, merchantId };
   });
@@ -408,7 +434,7 @@ export const createGamePayPalOrder = createServerFn({ method: "POST" })
 
     // Pricing is read with server privileges so it matches what capture recomputes.
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-    const quote = await quoteGamePayPalFee(supabaseAdmin, data.gameId);
+    const quote = await quoteGamePayPalFee(supabaseAdmin, data.gameId, { failOnReadError: true });
     if (!quote) throw new Error("Game not found.");
     if (quote.hostId === context.userId) throw new Error("You host this game.");
     if (quote.amountCents <= 0) throw new Error("This game is free — no payment needed.");

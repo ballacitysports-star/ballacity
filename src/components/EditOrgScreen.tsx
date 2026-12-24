@@ -2,7 +2,7 @@
 // file) so it can be reused by other routes without pulling this large
 // editor into the shared initial bundle.
 import { Link, useNavigate } from "@tanstack/react-router";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import {
   ArrowLeft,
@@ -58,6 +58,8 @@ import {
   adoptSavedStaffAvatars,
   staffPhotoReplacedMessage,
   staffPhotosReplacedByInitials,
+  storedStaffAvatars,
+  withStoredStaffAvatars,
 } from "@/lib/staff-avatar-sync";
 import { useAutosave } from "@/hooks/use-autosave";
 import { SaveStatus } from "@/components/SaveStatus";
@@ -425,11 +427,29 @@ export function EditOrgScreen({ org }: { org: Org }) {
     return null;
   }
 
+  // Avatars the server stored in place of staff photos, kept from a save's reply until React commits the new staff
+  // list that takes them in. A save can start in between (the autosave timer, a hidden tab, Done): it must send what
+  // is stored, or the server replaces the photo again and the owner is told twice. Cleared in that commit (a layout
+  // effect), so no save starts between the commit and the clear: from then on the list on screen is what is sent.
+  // A photo picked again is sent by the next save whose value differs from the last one the autosave sent, and
+  // reported like the first. (When no member is still as sent, the list does not change, and nothing on screen
+  // matches what is kept.)
+  const storedStaffAvatarsRef = useRef(new Map<string, string>());
+  useLayoutEffect(() => {
+    storedStaffAvatarsRef.current.clear();
+  }, [staff]);
+  // Counts the saves that sent stored avatars in place of the list on screen. The autosave records that list as
+  // what such a save stored. The count is part of the autosave value, so no later screen matches that record, and a
+  // photo picked again while the save is in flight is still sent by a later save (the timer, Done, leaving, or a
+  // hidden tab).
+  const [storedAvatarSends, setStoredAvatarSends] = useState(0);
+
   async function persistOrg() {
     const handleClean = (handle.startsWith("@") ? handle.slice(1) : handle)
       .replace(/[^a-zA-Z0-9_]/g, "")
       .toLowerCase();
-    const sentStaff = staff;
+    const sentStaff = withStoredStaffAvatars(staff, storedStaffAvatarsRef.current);
+    if (sentStaff !== staff) setStoredAvatarSends((n) => n + 1);
     const saved = await updateOrg(org.id, {
       name,
       handle: `@${handleClean || org.handle.slice(1)}`,
@@ -494,12 +514,15 @@ export function EditOrgScreen({ org }: { org: Org }) {
       league: kind === "team" ? league : undefined,
       record: kind === "team" ? { w: wins, l: losses } : undefined,
       homeCourt: kind === "team" ? homeCourt : undefined,
-      staff: kind === "team" ? staff : undefined,
-      roster: kind === "team" ? staff.length : org.roster,
+      staff: kind === "team" ? sentStaff : undefined,
+      roster: kind === "team" ? sentStaff.length : org.roster,
     });
     if (kind === "team") {
       // updateTeam may have replaced a photo it could not clean with initials: show and send what it stored.
       const savedStaff = saved.staff ?? [];
+      for (const [member, avatar] of storedStaffAvatars(sentStaff, savedStaff)) {
+        storedStaffAvatarsRef.current.set(member, avatar);
+      }
       setStaff((cur) => adoptSavedStaffAvatars(cur, sentStaff, savedStaff));
       const replaced = staffPhotosReplacedByInitials(sentStaff, savedStaff);
       if (replaced > 0) {
@@ -541,6 +564,7 @@ export function EditOrgScreen({ org }: { org: Org }) {
       losses,
       homeCourt,
       staff,
+      storedAvatarSends,
     },
     validate: validateOrg,
     save: persistOrg,

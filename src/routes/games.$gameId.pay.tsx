@@ -416,7 +416,9 @@ function PayPage() {
   );
   // PayPal refuses an ended or cancelled game to every player (paypal_payment_precondition), so it is not offered
   // there; a rostered player who still owes for an ended game keeps the host's manual methods.
-  const paypal = payPalOffered(joinGate.joinState) ? paypalLookup : { config: null, settled: true };
+  const paypal = payPalOffered(joinGate.joinState)
+    ? paypalLookup
+    : { config: null, settled: true, failed: false };
   const paypalCfg = paypal.config;
   const [fetchTimedOut, setFetchTimedOut] = useState(false);
   const stage: "auth" | "lookup" | "fetch" | "ready" = loading
@@ -921,7 +923,12 @@ function PayPage() {
   // PayPal counts as an option only with a payment setup: the button pays the game's payee, and with no settings row
   // at all PayPal's precondition refuses a player the host has not approved (HOST_APPROVAL_REQUIRED). Without this a
   // PayPal config alone made the page draw an empty "How do you want to pay?" list.
-  const paypalOptions = setup ? paypal : { config: null, settled: true };
+  const paypalOptions = setup ? paypal : { config: null, settled: true, failed: false };
+  // The PayPal lookup failed or has not answered, with nothing else to offer: the payment-service Retry, never "Host
+  // hasn't set up payment yet".
+  const paypalUnreachable =
+    payOptionsView({ hasOtherMethods: !!setup && methods.length > 0, paypal: paypalOptions }) ===
+    "failed";
   const requiresApproval = !!setup?.requiresApproval;
   const isApproved = myReq?.status === "approved";
 
@@ -1159,7 +1166,7 @@ function PayPage() {
         <div className="rounded-2xl border border-dashed border-border bg-surface/40 p-5 text-center text-sm text-muted-foreground">
           Loading payment options…
         </div>
-      ) : fetchTimedOut ? (
+      ) : fetchTimedOut || paypalUnreachable ? (
         <div className="rounded-2xl border border-dashed border-coral/40 bg-coral/5 p-5 text-center space-y-2">
           <div className="text-sm text-muted-foreground">Couldn't reach the payment service.</div>
           <button

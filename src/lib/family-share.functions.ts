@@ -24,7 +24,12 @@ export type FamilyShareLink = {
 };
 
 /** The guardian's per-child opt-in for a reel's child. Off on any doubt. */
-async function childAllows(supabase: any, userId: string, reelId: string | undefined, kind: "link" | "team") {
+async function childAllows(
+  supabase: any,
+  userId: string,
+  reelId: string | undefined,
+  kind: "link" | "team",
+) {
   if (!reelId) return true;
   const { data: reel } = await supabase
     .from("highlight_reels")
@@ -35,10 +40,13 @@ async function childAllows(supabase: any, userId: string, reelId: string | undef
   const childId = (reel as { subject_child_id?: string | null } | null)?.subject_child_id;
   if (!childId) return false;
   const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-  const { data } = await supabaseAdmin.rpc("family_child_allows" as never, {
-    _child: childId,
-    _kind: kind,
-  } as never);
+  const { data } = await supabaseAdmin.rpc(
+    "family_child_allows" as never,
+    {
+      _child: childId,
+      _kind: kind,
+    } as never,
+  );
   return data === true;
 }
 
@@ -50,7 +58,9 @@ export const getFamilyShareEnabled = createServerFn({ method: "GET" })
     try {
       const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
       const { data } = await supabaseAdmin.rpc("family_share_enabled" as never);
-      const allowed = data === true && (await childAllows(context.supabase, context.userId, input.reelId, "link"));
+      const allowed =
+        data === true &&
+        (await childAllows(context.supabase, context.userId, input.reelId, "link"));
       return { enabled: allowed };
     } catch {
       return { enabled: false };
@@ -191,32 +201,33 @@ export const getSharedFamilyPost = createServerFn({ method: "GET" })
     if (!data.token) return { found: false };
     try {
       const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-      const { quarantinedMediaPaths, signablePath } = await import(
-        "@/lib/reel-visibility.server"
-      );
-      const { ownedMediaPathOrNull } = await import("@/lib/media-path-guard");
+      const { quarantinedMediaPaths, signableReelMedia } =
+        await import("@/lib/reel-visibility.server");
 
-      const { data: rows, error } = await supabaseAdmin.rpc("resolve_family_post_link" as never, {
-        _token_hash: await hashShareToken(data.token),
-      } as never);
+      const { data: rows, error } = await supabaseAdmin.rpc(
+        "resolve_family_post_link" as never,
+        {
+          _token_hash: await hashShareToken(data.token),
+        } as never,
+      );
       if (error) return { found: false };
       const r = ((rows ?? []) as any[])[0];
       if (!r) return { found: false };
 
-      const owner = r.owner_id as string;
       const quarantined = await quarantinedMediaPaths(supabaseAdmin, [
         r.playback_path,
         r.video_path,
         r.thumbnail_path,
       ]);
-      const primary = signablePath(
-        ownedMediaPathOrNull(owner, r.playback_path ?? r.video_path),
+      const { primary, original, thumb } = signableReelMedia(
+        {
+          user_id: r.owner_id,
+          video_path: r.video_path,
+          playback_path: r.playback_path,
+          thumbnail_path: r.thumbnail_path,
+        },
         quarantined,
       );
-      const original = r.playback_path
-        ? signablePath(ownedMediaPathOrNull(owner, r.video_path), quarantined)
-        : null;
-      const thumb = signablePath(ownedMediaPathOrNull(owner, r.thumbnail_path), quarantined);
       if (!primary) return { found: false };
 
       const sign = async (p: string | null) =>

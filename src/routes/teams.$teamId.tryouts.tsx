@@ -9,14 +9,25 @@ import { Switch } from "@/components/ui/switch";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Textarea } from "@/components/ui/textarea";
 import { UserAvatar } from "@/components/UserAvatar";
-import { getTeamRosterOverview, getTryoutResults, saveTryoutEvaluation, getTryoutSharing, setTryoutSharing } from "@/lib/tryouts.functions";
+import { ErrorState } from "@/components/ui/error-state";
+import {
+  getTeamRosterOverview,
+  getTryoutResults,
+  saveTryoutEvaluation,
+  getTryoutSharing,
+  setTryoutSharing,
+} from "@/lib/tryouts.functions";
+import { isTeamManagerRefusal } from "@/lib/team-manager-refusal";
 
 export const Route = createFileRoute("/teams/$teamId/tryouts")({
   ssr: false,
   head: () => ({
     meta: [
       { title: "Tryout & camp check-in | BallaCity" },
-      { name: "description", content: "Run your team's tryouts and camps: track attendance, score and rank applicants." },
+      {
+        name: "description",
+        content: "Run your team's tryouts and camps: track attendance, score and rank applicants.",
+      },
       { property: "og:title", content: "Tryout & camp check-in | BallaCity" },
       { property: "og:description", content: "Track tryout attendance and rank applicants." },
       { property: "og:type", content: "website" },
@@ -30,7 +41,10 @@ export const Route = createFileRoute("/teams/$teamId/tryouts")({
 function TryoutResultsPage() {
   const { teamId } = Route.useParams();
   const rosterFn = useServerFn(getTeamRosterOverview);
-  const roster = useQuery({ queryKey: ["team-roster-overview", teamId], queryFn: () => rosterFn({ data: { teamId } }) });
+  const roster = useQuery({
+    queryKey: ["team-roster-overview", teamId],
+    queryFn: () => rosterFn({ data: { teamId } }),
+  });
   const [postId, setPostId] = useState<string | null>(null);
   const [kind, setKind] = useState<"tryout" | "clinic">("tryout");
 
@@ -39,19 +53,31 @@ function TryoutResultsPage() {
     .sort((a, b) => new Date(a.eventDate!).getTime() - new Date(b.eventDate!).getTime());
   useEffect(() => {
     if ((!postId || !events.some((e) => e.id === postId)) && events.length) {
-      const next = events.find((e) => new Date(e.eventDate!).getTime() >= Date.now() - 864e5) ?? events[events.length - 1];
+      const next =
+        events.find((e) => new Date(e.eventDate!).getTime() >= Date.now() - 864e5) ??
+        events[events.length - 1];
       setPostId(next.id);
     }
   }, [events.length, kind]); // eslint-disable-line react-hooks/exhaustive-deps
 
   return (
     <main className="page-shell max-w-3xl py-6">
-      <Link to="/teams/$teamId/manage" params={{ teamId }} className="inline-flex items-center gap-1 text-sm text-muted-foreground">
+      <Link
+        to="/teams/$teamId/manage"
+        params={{ teamId }}
+        className="inline-flex items-center gap-1 text-sm text-muted-foreground"
+      >
         <ArrowLeft className="h-4 w-4" /> Manage team
       </Link>
       <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
-        <h1 className="font-display text-2xl font-bold">{kind === "clinic" ? "Camp check-in & scoring" : "Tryout schedule & results"}</h1>
-        <Link to="/teams/$teamId/season" params={{ teamId }} className="rounded-full border border-border px-3 py-1 text-xs font-bold text-muted-foreground">
+        <h1 className="font-display text-2xl font-bold">
+          {kind === "clinic" ? "Camp check-in & scoring" : "Tryout schedule & results"}
+        </h1>
+        <Link
+          to="/teams/$teamId/season"
+          params={{ teamId }}
+          className="rounded-full border border-border px-3 py-1 text-xs font-bold text-muted-foreground"
+        >
           Season
         </Link>
       </div>
@@ -70,13 +96,29 @@ function TryoutResultsPage() {
         ))}
       </div>
 
-      {roster.isLoading ? (
-        <p className="mt-6 text-sm text-muted-foreground">Loading…</p>
-      ) : roster.error ? (
-        <p className="mt-6 text-sm text-coral">Only owners, managers and coaches can view this page.</p>
+      {roster.isError && isTeamManagerRefusal(roster.error) ? (
+        <p className="mt-6 text-sm text-coral">
+          Only owners, managers and coaches can view this page.
+        </p>
+      ) : !roster.data ? (
+        // A failed read is not a refusal or "No tryouts yet"; a failed refresh keeps the schedule on screen.
+        roster.isError ? (
+          <ErrorState
+            className="mt-6 rounded-lg px-4 py-5"
+            title="Couldn't load your team's events."
+            description="It's usually temporary — try again in a moment."
+            onRetry={() => void roster.refetch()}
+          />
+        ) : (
+          <p className="mt-6 text-sm text-muted-foreground">Loading…</p>
+        )
       ) : events.length === 0 ? (
         <p className="mt-6 rounded-2xl border border-dashed border-border p-6 text-center text-sm text-muted-foreground">
-          No {kind === "clinic" ? "camps" : "tryouts"} yet. <Link to="/teams/$teamId/events" params={{ teamId }} className="underline">Post one</Link>.
+          No {kind === "clinic" ? "camps" : "tryouts"} yet.{" "}
+          <Link to="/teams/$teamId/events" params={{ teamId }} className="underline">
+            Post one
+          </Link>
+          .
         </p>
       ) : (
         <>
@@ -91,11 +133,24 @@ function TryoutResultsPage() {
                     onClick={() => setPostId(e.id)}
                     className={`min-w-44 rounded-2xl border p-3 text-left ${postId === e.id ? "border-primary bg-primary/10" : "border-border bg-surface"}`}
                   >
-                    <p className="text-xs text-muted-foreground">{new Date(e.eventDate!).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}{past ? " · done" : ""}</p>
+                    <p className="text-xs text-muted-foreground">
+                      {new Date(e.eventDate!).toLocaleString(undefined, {
+                        month: "short",
+                        day: "numeric",
+                        hour: "numeric",
+                        minute: "2-digit",
+                      })}
+                      {past ? " · done" : ""}
+                    </p>
                     <p className="text-sm font-semibold">{e.title}</p>
                     <p className="text-xs text-muted-foreground">
                       {going} applied
-                      {e.turnoutPct != null && <span className="font-semibold text-foreground"> · {e.turnoutPct}% turnout</span>}
+                      {e.turnoutPct != null && (
+                        <span className="font-semibold text-foreground">
+                          {" "}
+                          · {e.turnoutPct}% turnout
+                        </span>
+                      )}
                     </p>
                   </button>
                 </li>
@@ -113,46 +168,112 @@ type Row = Awaited<ReturnType<typeof getTryoutResults>>[number];
 
 function Results({ teamId, postId }: { teamId: string; postId: string }) {
   const fn = useServerFn(getTryoutResults);
-  const q = useQuery({ queryKey: ["tryout-results", postId], queryFn: () => fn({ data: { teamId, postId } }) });
+  const q = useQuery({
+    queryKey: ["tryout-results", postId],
+    queryFn: () => fn({ data: { teamId, postId } }),
+  });
   const [view, setView] = useState<"checkin" | "rank">("checkin");
-  if (q.isLoading) return <p className="mt-4 text-sm text-muted-foreground">Loading applicants…</p>;
-  if (q.error || !q.data) return <p className="mt-4 text-sm text-coral">Couldn't load applicants.</p>;
+  // Rows, and their editable controls, come only from the latest answer: each save sends the whole row back, so rows
+  // left from before a failed refresh are not editable either.
+  if (q.isError)
+    return (
+      <ErrorState
+        className="mt-4 rounded-lg px-4 py-5"
+        title="Couldn't load applicants."
+        description="It's usually temporary — try again in a moment."
+        onRetry={() => void q.refetch()}
+      />
+    );
+  if (!q.data) return <p className="mt-4 text-sm text-muted-foreground">Loading applicants…</p>;
   const rows = q.data;
   const attended = rows.filter((r) => r.attended).length;
-  const ranked = [...rows].sort((a, b) => (b.score ?? 0) - (a.score ?? 0) || Number(b.attended) - Number(a.attended));
+  const ranked = [...rows].sort(
+    (a, b) => (b.score ?? 0) - (a.score ?? 0) || Number(b.attended) - Number(a.attended),
+  );
 
   return (
     <section className="mt-4">
       <div className="mb-3 flex items-center justify-between">
         <p className="text-sm text-muted-foreground">
           {attended}/{rows.length} attended
-          {rows.length > 0 && <span className="font-semibold text-foreground"> · {Math.round((attended / rows.length) * 100)}% turnout</span>}
+          {rows.length > 0 && (
+            <span className="font-semibold text-foreground">
+              {" "}
+              · {Math.round((attended / rows.length) * 100)}% turnout
+            </span>
+          )}
         </p>
         <div className="flex gap-1">
-          <Button size="sm" variant={view === "checkin" ? "default" : "outline"} onClick={() => setView("checkin")}>Check-in &amp; score</Button>
-          <Button size="sm" variant={view === "rank" ? "default" : "outline"} onClick={() => setView("rank")}><Trophy className="mr-1 h-4 w-4" />Rankings</Button>
-          <Link to="/teams/$teamId/roster" params={{ teamId }} className="inline-flex items-center rounded-md border border-border px-3 text-xs font-bold text-muted-foreground">Roster</Link>
-          <Link to="/teams/$teamId/invite-parent" params={{ teamId }} className="inline-flex items-center rounded-md border border-border px-3 text-xs font-bold text-muted-foreground">Invite parent</Link>
+          <Button
+            size="sm"
+            variant={view === "checkin" ? "default" : "outline"}
+            onClick={() => setView("checkin")}
+          >
+            Check-in &amp; score
+          </Button>
+          <Button
+            size="sm"
+            variant={view === "rank" ? "default" : "outline"}
+            onClick={() => setView("rank")}
+          >
+            <Trophy className="mr-1 h-4 w-4" />
+            Rankings
+          </Button>
+          <Link
+            to="/teams/$teamId/roster"
+            params={{ teamId }}
+            className="inline-flex items-center rounded-md border border-border px-3 text-xs font-bold text-muted-foreground"
+          >
+            Roster
+          </Link>
+          <Link
+            to="/teams/$teamId/invite-parent"
+            params={{ teamId }}
+            className="inline-flex items-center rounded-md border border-border px-3 text-xs font-bold text-muted-foreground"
+          >
+            Invite parent
+          </Link>
         </div>
       </div>
       <SharingControls teamId={teamId} postId={postId} />
       {rows.length === 0 ? (
-        <p className="rounded-2xl border border-dashed border-border p-6 text-center text-sm text-muted-foreground">No applicants yet.</p>
+        <p className="rounded-2xl border border-dashed border-border p-6 text-center text-sm text-muted-foreground">
+          No applicants yet.
+        </p>
       ) : view === "checkin" ? (
-        <ul className="space-y-2">{rows.map((r) => <EvalRow key={r.rsvpId} row={r} teamId={teamId} postId={postId} />)}</ul>
+        <ul className="space-y-2">
+          {rows.map((r) => (
+            <EvalRow key={r.rsvpId} row={r} teamId={teamId} postId={postId} />
+          ))}
+        </ul>
       ) : (
         <ol className="space-y-2">
           {ranked.map((r, i) => (
-            <li key={r.rsvpId} className="flex items-center gap-3 rounded-2xl border border-border bg-surface p-3">
-              <span className="w-6 text-center font-display text-lg font-bold">{r.score != null ? i + 1 : "–"}</span>
+            <li
+              key={r.rsvpId}
+              className="flex items-center gap-3 rounded-2xl border border-border bg-surface p-3"
+            >
+              <span className="w-6 text-center font-display text-lg font-bold">
+                {r.score != null ? i + 1 : "–"}
+              </span>
               <UserAvatar avatarUrl={r.avatar} name={r.name} size="sm" />
               <div className="min-w-0 flex-1">
                 <p className="truncate text-sm font-semibold">{r.name}</p>
                 <p className="truncate text-xs text-muted-foreground">
-                  {[r.birthYear ? `Born ${r.birthYear}` : null, r.position || null, r.attended ? "Attended" : "No-show", r.notes || null].filter(Boolean).join(" · ")}
+                  {[
+                    r.birthYear ? `Born ${r.birthYear}` : null,
+                    r.position || null,
+                    r.attended ? "Attended" : "No-show",
+                    r.notes || null,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}
                 </p>
               </div>
-              <span className="text-lg font-extrabold">{r.score ?? "—"}<span className="text-xs text-muted-foreground">/10</span></span>
+              <span className="text-lg font-extrabold">
+                {r.score ?? "—"}
+                <span className="text-xs text-muted-foreground">/10</span>
+              </span>
             </li>
           ))}
         </ol>
@@ -174,12 +295,21 @@ function EvalRow({ row, teamId, postId }: { row: Row; teamId: string; postId: st
   return (
     <li className="rounded-2xl border border-border bg-surface p-3">
       <div className="flex items-center gap-3">
-        <Checkbox checked={row.attended} onCheckedChange={(v) => persist({ attended: v === true })} aria-label={`${row.name} attended`} />
+        <Checkbox
+          checked={row.attended}
+          onCheckedChange={(v) => persist({ attended: v === true })}
+          aria-label={`${row.name} attended`}
+        />
         <UserAvatar avatarUrl={row.avatar} name={row.name} size="sm" />
         <div className="min-w-0 flex-1">
           <p className="truncate text-sm font-semibold">{row.name}</p>
           <p className="flex flex-wrap items-center gap-1 text-[11px] text-muted-foreground">
-            {row.byGuardian && <span className="inline-flex items-center gap-0.5 text-lime"><ShieldCheck className="h-3 w-3" />Parent applied</span>}
+            {row.byGuardian && (
+              <span className="inline-flex items-center gap-0.5 text-lime">
+                <ShieldCheck className="h-3 w-3" />
+                Parent applied
+              </span>
+            )}
             {!row.isMember && <span>New prospect</span>}
           </p>
         </div>
@@ -190,7 +320,11 @@ function EvalRow({ row, teamId, postId }: { row: Row; teamId: string; postId: st
           onChange={(e) => persist({ score: e.target.value ? Number(e.target.value) : null })}
         >
           <option value="">Score</option>
-          {Array.from({ length: 10 }, (_, i) => i + 1).map((n) => <option key={n} value={n}>{n}</option>)}
+          {Array.from({ length: 10 }, (_, i) => i + 1).map((n) => (
+            <option key={n} value={n}>
+              {n}
+            </option>
+          ))}
         </select>
       </div>
       <Textarea
@@ -210,7 +344,10 @@ function SharingControls({ teamId, postId }: { teamId: string; postId: string })
   const getFn = useServerFn(getTryoutSharing);
   const setFn = useServerFn(setTryoutSharing);
   const qc = useQueryClient();
-  const q = useQuery({ queryKey: ["tryout-sharing", postId], queryFn: () => getFn({ data: { teamId, postId } }) });
+  const q = useQuery({
+    queryKey: ["tryout-sharing", postId],
+    queryFn: () => getFn({ data: { teamId, postId } }),
+  });
   const update = async (patch: { shareScores?: boolean; shareNotes?: boolean }) => {
     try {
       await setFn({ data: { teamId, postId, ...patch } });
@@ -220,18 +357,37 @@ function SharingControls({ teamId, postId }: { teamId: string; postId: string })
       toast.error("Couldn't update sharing.");
     }
   };
-  if (!q.data) return null;
+  if (!q.data)
+    return q.isError ? (
+      <ErrorState
+        className="mb-3 rounded-2xl px-4 py-4"
+        title="Couldn't load sharing settings."
+        description="It's usually temporary — try again in a moment."
+        onRetry={() => void q.refetch()}
+      />
+    ) : null;
   return (
     <div className="mb-3 space-y-2 rounded-2xl border border-border bg-card p-3 text-sm">
       <label className="flex items-center justify-between gap-3">
         <span>Share scores with players &amp; parents</span>
-        <Switch checked={q.data.shareScores} onCheckedChange={(v) => update({ shareScores: v })} aria-label="Share scores with players and parents" />
+        <Switch
+          checked={q.data.shareScores}
+          onCheckedChange={(v) => update({ shareScores: v })}
+          aria-label="Share scores with players and parents"
+        />
       </label>
       <label className="flex items-center justify-between gap-3">
         <span>Share coach notes with players &amp; parents</span>
-        <Switch checked={q.data.shareNotes} onCheckedChange={(v) => update({ shareNotes: v })} aria-label="Share coach notes with players and parents" />
+        <Switch
+          checked={q.data.shareNotes}
+          onCheckedChange={(v) => update({ shareNotes: v })}
+          aria-label="Share coach notes with players and parents"
+        />
       </label>
-      <p className="text-xs text-muted-foreground">Each player and their parent see only their own result. Rankings and other applicants stay private.</p>
+      <p className="text-xs text-muted-foreground">
+        Each player and their parent see only their own result. Rankings and other applicants stay
+        private.
+      </p>
     </div>
   );
 }

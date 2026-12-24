@@ -286,11 +286,11 @@ function ReelsPanel() {
   const mut = useMutation({
     mutationFn: (v: { id: string; restart?: boolean }) =>
       retry({ data: { id: v.id, restart: v.restart } }),
-    onSuccess: (res: any) => {
-      qc.invalidateQueries({ queryKey: ["admin-reels"] });
-      toast.success(res?.resumed ? "Resumed from last step" : "Reel restarted from scratch");
-    },
+    onSuccess: (res: any) =>
+      toast.success(res?.resumed ? "Resumed from last step" : "Reel restarted from scratch"),
     onError: (e: Error) => toast.error(staffErrorMessage(e, "Couldn't restart this reel.")),
+    // Reload after a failure too, so a reel held or removed meanwhile shows as it is now.
+    onSettled: () => qc.invalidateQueries({ queryKey: ["admin-reels"] }),
   });
   const runMut = useMutation({
     mutationFn: () => run({}),
@@ -632,7 +632,14 @@ function GamesPanel() {
     onSuccess: (res) => {
       setConfirmOpen(false);
       setPreviewOpen(false);
-      toast.success(`Backfill complete — claimed ${res.claimed}/${res.scanned} local games`);
+      // Not "complete" while a game could not be checked: it stays unclaimed until a run that reaches it.
+      if (res.failed.length) {
+        toast.error(
+          `Claimed ${res.claimed} of ${res.scanned}; ${res.failed.length} couldn't be checked. Try again.`,
+        );
+      } else {
+        toast.success(`Backfill complete — claimed ${res.claimed}/${res.scanned} local games`);
+      }
     },
     onError: (e: Error) => toast.error(staffErrorMessage(e, "Couldn't run the backfill.")),
   });
@@ -645,6 +652,7 @@ function GamesPanel() {
     );
   const willClaim = preview?.plan.filter((p) => p.action !== "skip-other-host") ?? [];
   const willSkip = preview?.plan.filter((p) => p.action === "skip-other-host") ?? [];
+  const couldNotCheck = preview?.failed ?? [];
 
   return (
     <div className="space-y-4">
@@ -716,9 +724,23 @@ function GamesPanel() {
             <DialogDescription>
               Scanned {preview?.scanned ?? 0} local games. {willClaim.length} would be claimed,{" "}
               {willSkip.length} would be skipped. Nothing has been written.
+              {couldNotCheck.length
+                ? ` ${couldNotCheck.length} couldn't be checked. Try again.`
+                : ""}
             </DialogDescription>
           </DialogHeader>
           <div className="max-h-[50vh] overflow-y-auto space-y-2">
+            {couldNotCheck.map((f) => (
+              <div key={f.gameId} className="border rounded-md p-3 text-sm space-y-1">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div className="font-medium truncate">{f.title}</div>
+                  <Badge variant="destructive">Couldn't check</Badge>
+                </div>
+                <div className="text-xs text-muted-foreground font-mono break-all">
+                  id: {f.gameId}
+                </div>
+              </div>
+            ))}
             {preview?.plan.length ? (
               preview.plan.map((p) => {
                 const label = actionLabel(p.action);
@@ -762,7 +784,7 @@ function GamesPanel() {
                   </div>
                 );
               })
-            ) : (
+            ) : couldNotCheck.length ? null : (
               <p className="text-sm text-muted-foreground">
                 No unclaimed local games on this device.
               </p>

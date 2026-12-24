@@ -170,3 +170,31 @@ describe("UsersTab account list", () => {
     expect(screen.queryByRole("alert")).toBeNull();
   });
 });
+
+describe("UsersTab account emails", () => {
+  const withEmail = (email: string | null, emailFailed: boolean) => ({
+    total: 1,
+    users: [{ ...users().users[0], email, emailFailed }],
+  });
+
+  it("says couldn't load email, never no email, when the account's email lookup failed", async () => {
+    listUsers.mockResolvedValue(withEmail(null, true));
+    renderTab();
+    expect(await screen.findByText("Sam Example")).toBeTruthy();
+    expect(screen.getByText(/^couldn't load email · player$/)).toBeTruthy();
+    expect(screen.queryByText(/no email/)).toBeNull();
+  });
+
+  it("says no email for an account that has none", async () => {
+    listUsers.mockResolvedValue(withEmail(null, false));
+    renderTab();
+    expect(await screen.findByText(/^no email · player$/)).toBeTruthy();
+    expect(screen.queryByText(/couldn't load email/)).toBeNull();
+  });
+
+  it("shows the email it found", async () => {
+    listUsers.mockResolvedValue(withEmail("sam@example.test", false));
+    renderTab();
+    expect(await screen.findByText(/^sam@example\.test · player$/)).toBeTruthy();
+  });
+});

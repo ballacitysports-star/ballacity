@@ -1,5 +1,12 @@
-import { test, expect } from "@playwright/test";
+import { test, expect, type Locator, type Page } from "@playwright/test";
 import { HAS_BACKEND, childStatus, signInAs, stubChildStatus } from "./helpers/fixture-auth";
+import {
+  FIRST_LOAD_MS,
+  FIRST_LOAD_SLOT_MS,
+  expectFirstLoad,
+  expectMonetizationSettings,
+  monetizationSettingsRead,
+} from "./helpers/first-load";
 import { serverFnId } from "./helpers/server-fn";
 import { DEFAULT_CHILD_CONTROLS } from "../src/lib/child-policy";
 
@@ -11,6 +18,31 @@ import { DEFAULT_CHILD_CONTROLS } from "../src/lib/child-policy";
  *         which is the property that must never regress.
  *
  * Requires the seeded fixture accounts, so it skips without E2E credentials.
+ *
+ * Every `page.goto` here is a cold boot of the app, so the page's own content gets the first-load
+ * budget (up to 30 s, helpers/first-load.ts) before anything on it is checked. A check that copy is
+ * absent proves nothing on a page that has not drawn yet, so none runs before that content is up.
+ * /plans and /reels draw first with the app's default monetization settings, in which the platform
+ * is free, so there the checks also wait for the settings read, started before the goto, to answer
+ * within the first load's 30 s. The other pages do not read the settings; monetizationSettingsRead
+ * skips them. That wait ends when the answer's headers arrive. On /plans nothing on the page shows
+ * that the app has applied the answer, so a check there can still run on the defaults for a moment;
+ * today the sandbox's settings are free as well, so either render passes.
+ * The config's 60 s keeps what it held before (the sign-in, and the age test's 20 s decision wait),
+ * and each test adds one FIRST_LOAD_SLOT_MS per first load. The settings read's 30 s count from
+ * the goto's own document, as the first load's do, so it ends inside that slot and adds none.
+ *
+ * On /reels the paywall and allowance copy also waits for useSubscription's two reads: until they
+ * answer, the plan shows "Loading plan…" and nothing is locked. So there the checks also wait for
+ * the plan's "Unlimited reels · Free" line, drawn only once those reads and the settings have
+ * answered with the platform free (src/routes/_tabs.reels.tsx), for any signed-in member, the
+ * guardian test's minor included. It is attached, not visible: the plan is in a closed <details>.
+ * Those two reads are not waited for themselves, and the client retries a failed read after 1, 2
+ * and 4 s, so the line gets PLAN_SETTLED_MS (the first load's 30 s) and each test that visits
+ * /reels adds that much to its timeout.
+ *
+ * src/lib/e2e-free-mode-first-load.test.ts pins the order these checks were written in. It does
+ * not prove that no check runs early: a reviewer still reads each change here.
  */
 
 test.skip(!HAS_BACKEND, "Requires a configured Supabase project (VITE_SUPABASE_URL).");
@@ -33,12 +65,69 @@ const PAYWALL_COPY = [/upgrade to/i, /unlock premium/i, /subscribe to (keep|crea
 const PRICE_PATTERN = /\$\d+\s*\/\s*mo/i;
 const PRICES_EXPECTED_ON = ["/plans"];
 
+type OwnPath = "/feed" | "/reels" | "/plans" | "/profile" | "/settings" | "/create";
+
+/**
+ * Each page's own content: what its first load waits for after `page.goto`. The /plans heading
+ * reads "Your plan" while the platform is free and "Plans & Subscriptions" otherwise; either one is
+ * the page, and the tests below check which. The profile draws its switcher for every kind of
+ * profile and the settings link on a player's own; the feed's heading is for screen readers only.
+ * /settings waits for one of the hub's own section headings, not its "Sign out" button, which the
+ * account-type gate draws too. The /create heading is also drawn signed out; the test's own
+ * decision check tells them apart.
+ */
+const OWN_CONTENT: Record<OwnPath, (page: Page) => Locator> = {
+  "/feed": (page) =>
+    page.getByRole("heading", { level: 1, name: /^(pickup|finished) games$/i }).first(),
+  "/reels": (page) =>
+    page.getByRole("heading", { level: 1, name: /^ai highlight reels$/i }).first(),
+  "/plans": (page) =>
+    page.getByRole("heading", { level: 1, name: /^(your plan|plans & subscriptions)$/i }).first(),
+  "/profile": (page) =>
+    page
+      .getByRole("button", { name: /^switch profile$/i })
+      .or(page.getByRole("link", { name: /^settings$/i }))
+      .first(),
+  "/settings": (page) =>
+    page.getByRole("heading", { level: 2, name: /^legal & privacy$/i }).first(),
+  "/create": (page) =>
+    page.getByRole("heading", { level: 1, name: /^(host a game|post an event)$/i }).first(),
+};
+
+const NORMAL_EXPERIENCE: readonly OwnPath[] = [
+  "/feed",
+  "/reels",
+  "/plans",
+  "/profile",
+  "/settings",
+];
+
+/** How long /reels may take, once its settings have answered, to draw its plan (see the header). */
+const PLAN_SETTLED_MS = FIRST_LOAD_MS;
+
+/** How long /create may take, once drawn, to show its decision for an under-13 account. */
+const DECISION_MS = 20_000;
+
 test.describe("adult member, free platform", () => {
   test("meets no payment requirement anywhere in the normal experience", async ({ page }) => {
+    // One first load per page, each with its own slot (30 s and the failure's reading), and the
+    // wait for /reels' plan.
+    test.setTimeout(
+      test.info().timeout + NORMAL_EXPERIENCE.length * FIRST_LOAD_SLOT_MS + PLAN_SETTLED_MS,
+    );
     await signInAs(page, "player");
 
-    for (const path of ["/feed", "/reels", "/plans", "/profile", "/settings"]) {
+    for (const path of NORMAL_EXPERIENCE) {
+      const settings = monetizationSettingsRead(page, path);
       await page.goto(path, { waitUntil: "domcontentloaded" });
+      await expectFirstLoad(page, OWN_CONTENT[path](page), path);
+      await expectMonetizationSettings(settings, path);
+      // /reels' plan has settled in free mode (see the header).
+      if (path === "/reels") {
+        await expect(page.getByText(/^Unlimited reels · Free/)).toBeAttached({
+          timeout: PLAN_SETTLED_MS,
+        });
+      }
       const body = await page.locator("body").innerText();
       for (const pattern of PAYWALL_COPY) {
         expect(body, `${path} should not show paywall copy matching ${pattern}`).not.toMatch(
@@ -52,8 +141,12 @@ test.describe("adult member, free platform", () => {
   });
 
   test("sees the real plans on /plans, marked free, with nothing to buy", async ({ page }) => {
+    test.setTimeout(test.info().timeout + FIRST_LOAD_SLOT_MS);
     await signInAs(page, "player");
+    const settings = monetizationSettingsRead(page, "/plans");
     await page.goto("/plans", { waitUntil: "domcontentloaded" });
+    await expectFirstLoad(page, OWN_CONTENT["/plans"](page), "/plans");
+    await expectMonetizationSettings(settings, "/plans");
 
     await expect(page.getByRole("heading", { name: /your plan/i })).toBeVisible();
 
@@ -73,14 +166,26 @@ test.describe("adult member, free platform", () => {
   test("does not mark a plan as current for a member who never paid", async ({ page }) => {
     // Free mode grants every entitlement, so a naive "do you hold this?" check
     // would badge every card "Current plan". Only a real subscription counts.
+    test.setTimeout(test.info().timeout + FIRST_LOAD_SLOT_MS);
     await signInAs(page, "player");
+    const settings = monetizationSettingsRead(page, "/plans");
     await page.goto("/plans", { waitUntil: "domcontentloaded" });
+    await expectFirstLoad(page, OWN_CONTENT["/plans"](page), "/plans");
+    await expectMonetizationSettings(settings, "/plans");
     await expect(page.getByRole("button", { name: /^current plan$/i })).toHaveCount(0);
   });
 
   test("can generate reels without hitting an allowance lock", async ({ page }) => {
+    test.setTimeout(test.info().timeout + FIRST_LOAD_SLOT_MS + PLAN_SETTLED_MS);
     await signInAs(page, "player");
+    const settings = monetizationSettingsRead(page, "/reels");
     await page.goto("/reels", { waitUntil: "domcontentloaded" });
+    await expectFirstLoad(page, OWN_CONTENT["/reels"](page), "/reels");
+    await expectMonetizationSettings(settings, "/reels");
+    // The plan has settled in free mode (see the header), so the lock below has been decided.
+    await expect(page.getByText(/^Unlimited reels · Free/)).toBeAttached({
+      timeout: PLAN_SETTLED_MS,
+    });
 
     await expect(page.getByRole("button", { name: /subscribe to create more reels/i })).toHaveCount(
       0,
@@ -89,6 +194,7 @@ test.describe("adult member, free platform", () => {
   });
 
   test("cannot reach the superadmin monetization controls", async ({ page }) => {
+    test.setTimeout(test.info().timeout + FIRST_LOAD_SLOT_MS);
     await signInAs(page, "player");
     // What the console asks for as soon as it renders on the Monetization tab: server functions named superadmin*, in
     // src/lib/superadmin*.functions.ts (the free-mode switch reads and writes through these), and the tab's
@@ -111,8 +217,13 @@ test.describe("adult member, free platform", () => {
 
     // /superadmin sends a member home with a "Superadmin access required" toast. A member let in stays on
     // /superadmin with the console, and a check that never answers stays there on the loading screen, so neither
-    // passes. 30 s, as in superadmin-funnel.spec.ts: the session, the app's gate and the check come first.
-    await page.waitForURL((u) => u.pathname !== "/superadmin", { timeout: 30_000 });
+    // passes. The first load's 30 s (helpers/first-load.ts), as in superadmin-funnel.spec.ts: the session, the
+    // app's gate and the check come first.
+    await expectFirstLoad(
+      page,
+      (timeout) => page.waitForURL((u) => u.pathname !== "/superadmin", { timeout }),
+      "/superadmin, for a member",
+    );
     await expect(
       page
         .locator('[data-sonner-toast][data-type="error"]')
@@ -135,23 +246,28 @@ test.describe("adult member, free platform", () => {
 
 test.describe("minor member, free platform", () => {
   test("age restrictions still apply even though everything is free", async ({ page }) => {
+    // One slot for the first load. The decision's 20 s wait fitted in the config's 60 s before the
+    // first load was added, and still does.
+    test.setTimeout(test.info().timeout + FIRST_LOAD_SLOT_MS);
     await signInAs(page, "player");
     // Under-13 cohort: hosting is blocked by PERMISSION_MATRIX regardless of price.
     await stubChildStatus(page, childStatus("child_under_13", "approved"));
 
     await page.goto("/create", { waitUntil: "domcontentloaded" });
+    await expectFirstLoad(page, OWN_CONTENT["/create"](page), "/create");
     // The page shows "Loading…" until the child-status answer lands; wait for
     // the decision rather than reading the body on first paint.
     await expect(
       page.locator("body"),
       "hosting must stay blocked for an under-13 account",
-    ).toContainText(/isn't available|not available/i, { timeout: 20_000 });
+    ).toContainText(/isn't available|not available/i, { timeout: DECISION_MS });
     const body = await page.locator("body").innerText();
     // And the block must not be explained as a payment problem.
     expect(body).not.toMatch(/subscri|upgrade|premium/i);
   });
 
   test("guardian restrictions still apply", async ({ page }) => {
+    test.setTimeout(test.info().timeout + FIRST_LOAD_SLOT_MS + PLAN_SETTLED_MS);
     await signInAs(page, "player");
     await stubChildStatus(
       page,
@@ -160,7 +276,14 @@ test.describe("minor member, free platform", () => {
       }),
     );
 
+    const settings = monetizationSettingsRead(page, "/reels");
     await page.goto("/reels", { waitUntil: "domcontentloaded" });
+    await expectFirstLoad(page, OWN_CONTENT["/reels"](page), "/reels");
+    await expectMonetizationSettings(settings, "/reels");
+    // The plan has settled in free mode (see the header); the stubbed child status does not hide it.
+    await expect(page.getByText(/^Unlimited reels · Free/)).toBeAttached({
+      timeout: PLAN_SETTLED_MS,
+    });
     const body = await page.locator("body").innerText();
     expect(body).not.toMatch(/upgrade to|unlock premium/i);
   });

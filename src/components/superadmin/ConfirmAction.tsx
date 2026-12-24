@@ -22,6 +22,10 @@ export type ConfirmActionProps = {
   confirmLabel?: string;
   pending?: boolean;
   onConfirm: (reason: string) => void;
+  /** Shown in the dialog as an alert, e.g. what an attempt that failed partway already did. */
+  notice?: string | null;
+  /** Each change clears the typed confirm word (the reason stays), so the next confirm needs it typed again. */
+  confirmWordResetKey?: number;
 };
 
 export function ConfirmAction({
@@ -34,30 +38,43 @@ export function ConfirmAction({
   confirmLabel = "Confirm",
   pending,
   onConfirm,
+  notice,
+  confirmWordResetKey,
 }: ConfirmActionProps) {
   const [reason, setReason] = useState("");
   const [typed, setTyped] = useState("");
+  const [seenResetKey, setSeenResetKey] = useState(confirmWordResetKey);
+  if (confirmWordResetKey !== seenResetKey) {
+    setSeenResetKey(confirmWordResetKey);
+    setTyped("");
+  }
+  // Closed by anything (Cancel, Escape, or the caller after the action worked): the next opening starts empty, so the
+  // next action needs its word and reason typed again.
+  const [wasOpen, setWasOpen] = useState(open);
+  if (open !== wasOpen) {
+    setWasOpen(open);
+    if (!open) {
+      setReason("");
+      setTyped("");
+    }
+  }
 
   const ready =
     (!confirmWord || typed.trim().toUpperCase() === confirmWord.toUpperCase()) &&
     (!requireReason || reason.trim().length >= 3);
 
   return (
-    <Dialog
-      open={open}
-      onOpenChange={(v) => {
-        if (!v) {
-          setReason("");
-          setTyped("");
-        }
-        onOpenChange(v);
-      }}
-    >
+    <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-w-md">
         <DialogHeader>
           <DialogTitle>{title}</DialogTitle>
           {description ? <DialogDescription>{description}</DialogDescription> : null}
         </DialogHeader>
+        {notice ? (
+          <p className="text-xs text-destructive" role="alert">
+            {notice}
+          </p>
+        ) : null}
         <div className="space-y-3">
           {requireReason ? (
             <div className="space-y-1">

@@ -28,8 +28,10 @@ import { HomeAvailabilityPanel } from "./HomeAvailabilityPanel";
 import { MaintenancePanel } from "./MaintenancePanel";
 import { sendTestPushToSelf } from "@/lib/push.functions";
 import { PushOptInButton } from "./PushOptInButton";
-import { errorCode, userErrorMessage } from "@/lib/user-error";
+import { errorCode, errorText, userErrorMessage } from "@/lib/user-error";
 import { notEnforcedNote } from "@/lib/not-enforced-settings";
+import { broadcastFailedPartwayText } from "@/lib/announcement-broadcast";
+import { IMAGE_DIRECT_UPLOADS_KEY } from "@/lib/image-staging";
 
 /** Staff screen: the readable sentence, with the error code (when there is one) for support. */
 function staffErrorMessage(e: unknown, fallback: string): string {
@@ -59,6 +61,9 @@ const STRUCTURED_KEYS = new Set(Object.keys(STRUCTURED_KEY_TABS));
 // Keys whose editor is a card on this tab, so no pointer is needed.
 const EDITED_ON_THIS_TAB = new Set(["landing_listings"]);
 
+// Release steps, not settings: no editor here, and the server refuses them (G3b/F06 direct-upload switch).
+const RELEASE_STEP_KEYS = new Set([IMAGE_DIRECT_UPLOADS_KEY]);
+
 const STRUCTURED_KEYS_PRESENT = (rows: { key: string }[]) =>
   rows.map((r) => r.key).filter((k) => STRUCTURED_KEYS.has(k) && !EDITED_ON_THIS_TAB.has(k));
 
@@ -85,6 +90,9 @@ export function OpsTab() {
   const [link, setLink] = useState("");
   const [audience, setAudience] = useState<"all" | "player" | "team" | "trainer" | "gym">("all");
   const [confirmBroadcast, setConfirmBroadcast] = useState(false);
+  // The server's words after a send that failed partway, kept in the dialog; each one asks for SEND to be typed again.
+  const [sentPartway, setSentPartway] = useState<string | null>(null);
+  const [sentPartwayCount, setSentPartwayCount] = useState(0);
 
   const save = useMutation({
     mutationFn: async (fn: () => Promise<unknown>) => fn(),
@@ -110,12 +118,23 @@ export function OpsTab() {
     onSuccess: (r: any) => {
       toast.success(`Announcement sent to ${r.sent} accounts`);
       setConfirmBroadcast(false);
+      setSentPartway(null);
       setTitle("");
       setBody("");
       setLink("");
       qc.invalidateQueries({ queryKey: ["superadmin-audit"] });
     },
-    onError: (e: unknown) => toast.error(staffErrorMessage(e, "Couldn't send the announcement.")),
+    onError: (e: unknown) => {
+      // Sent partway: the server's words say how many got it (a resend reaches them again), and it audited that.
+      const partway = broadcastFailedPartwayText(errorText(e));
+      if (partway) {
+        qc.invalidateQueries({ queryKey: ["superadmin-audit"] });
+        // One more click would resend to everyone, those already sent to included: SEND must be typed again.
+        setSentPartway(partway);
+        setSentPartwayCount((n) => n + 1);
+      }
+      toast.error(partway ?? staffErrorMessage(e, "Couldn't send the announcement."));
+    },
   });
 
   return (
@@ -145,7 +164,10 @@ export function OpsTab() {
           ) : (
             <>
               {(settings.data.settings ?? [])
-                .filter((s: { key: string }) => !STRUCTURED_KEYS.has(s.key))
+                .filter(
+                  (s: { key: string }) =>
+                    !STRUCTURED_KEYS.has(s.key) && !RELEASE_STEP_KEYS.has(s.key),
+                )
                 .map((s: any) => (
                   <SettingRow
                     // Keyed on the value as well as the key so the row re-seeds
@@ -160,6 +182,17 @@ export function OpsTab() {
                     }
                   />
                 ))}
+
+              {(settings.data.settings ?? []).some((s: { key: string }) =>
+                RELEASE_STEP_KEYS.has(s.key),
+              ) ? (
+                <div className="rounded-lg border border-dashed p-3 text-xs text-muted-foreground">
+                  <span className="font-mono">{IMAGE_DIRECT_UPLOADS_KEY}</span> (direct image
+                  uploads) is a release step, not a setting: closing it is a cutover with its own
+                  approval once the app that stages uploads is published, and re-opening it needs a
+                  reviewed migration. See the G3b design doc (docs/privacy/g3b-image-staging.md).
+                </div>
+              ) : null}
 
               {STRUCTURED_KEYS_PRESENT(settings.data.settings ?? []).map((key) => (
                 <div
@@ -299,12 +332,17 @@ export function OpsTab() {
 
       <ConfirmAction
         open={confirmBroadcast}
-        onOpenChange={setConfirmBroadcast}
+        onOpenChange={(open) => {
+          setConfirmBroadcast(open);
+          if (!open) setSentPartway(null);
+        }}
         title="Send announcement"
         description={`This creates a notification for every ${audience === "all" ? "active account" : `${audience} account`}.`}
         confirmWord="SEND"
         pending={send.isPending}
         onConfirm={(reason) => send.mutate(reason)}
+        notice={sentPartway}
+        confirmWordResetKey={sentPartwayCount}
       />
     </div>
   );
