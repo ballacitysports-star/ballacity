@@ -53,6 +53,12 @@ function fingerprint(value: unknown): string {
   }
 }
 
+/** Stops a timer that has not run out, and forgets it. */
+function stopTimer(timer: { current: ReturnType<typeof setTimeout> | null }) {
+  if (timer.current) clearTimeout(timer.current);
+  timer.current = null;
+}
+
 /**
  * Debounced auto-save with fingerprint de-duplication, single-flight writes,
  * and stale-response protection.
@@ -84,13 +90,32 @@ export function useAutosave<T>({
 
   const baselineRef = useRef<string | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const inFlightRef = useRef<Promise<void> | null>(null);
+  /** The save under way: the fingerprint of the value it sent, and its end. */
+  const inFlightRef = useRef<{ fp: string; done: Promise<void> } | null>(null);
   const seqRef = useRef(0);
   // Whether the most recent attempt left the latest value saved.
   const okRef = useRef(true);
+  // The debounce. A ref like the callbacks above, so runSave can start it too.
+  const startTimerRef = useRef(() => {});
+  startTimerRef.current = () => {
+    stopTimer(timerRef);
+    timerRef.current = setTimeout(() => {
+      timerRef.current = null;
+      // Starts nothing during a save: runSave starts the timer again once that save is done.
+      if (!inFlightRef.current) void runSave();
+    }, delay);
+  };
 
   const runSave = useCallback(async (): Promise<void> => {
-    if (inFlightRef.current) return inFlightRef.current;
+    const running = inFlightRef.current;
+    if (running) {
+      await running.done;
+      // Changed since that save was sent? Then the latest value still has to go, unless another caller that was
+      // waiting here too has just sent it.
+      if (fingerprint(valueRef.current) === running.fp) return;
+      if (inFlightRef.current) return inFlightRef.current.done;
+      stopTimer(timerRef);
+    }
 
     const snapshot = valueRef.current;
     const fp = fingerprint(snapshot);
@@ -111,7 +136,7 @@ export function useAutosave<T>({
     const seq = ++seqRef.current;
     setStatus("saving");
 
-    const promise = (async () => {
+    const done = (async () => {
       try {
         await saveRef.current(snapshot);
         if (seq !== seqRef.current) return; // a newer save superseded this one
@@ -119,8 +144,14 @@ export function useAutosave<T>({
         okRef.current = true;
         setError(null);
         setSavedAt(Date.now());
-        // Anything typed while saving keeps us dirty; the debounce picks it up.
-        setStatus(fingerprint(valueRef.current) === fp ? "saved" : "dirty");
+        if (fingerprint(valueRef.current) === fp) {
+          setStatus("saved");
+          return;
+        }
+        // Changed while saving, so not saved yet (or refused, as the effect below has said). The debounce picks it up;
+        // it starts over here if it ran out during the save.
+        setStatus((s) => (s === "invalid" ? s : "dirty"));
+        if (!timerRef.current) startTimerRef.current();
       } catch (e) {
         if (seq !== seqRef.current) return;
         okRef.current = false;
@@ -134,8 +165,8 @@ export function useAutosave<T>({
       }
     })();
 
-    inFlightRef.current = promise;
-    return promise;
+    inFlightRef.current = { fp, done };
+    return done;
   }, []);
 
   useEffect(() => {
@@ -161,14 +192,8 @@ export function useAutosave<T>({
       setStatus((s) => (s === "saving" ? s : "dirty"));
     }
 
-    if (timerRef.current) clearTimeout(timerRef.current);
-    timerRef.current = setTimeout(() => {
-      void runSave();
-    }, delay);
-
-    return () => {
-      if (timerRef.current) clearTimeout(timerRef.current);
-    };
+    startTimerRef.current();
+    return () => stopTimer(timerRef);
   }, [fingerprint(value), enabled, delay, runSave]);
 
   // Flush pending work when the component unmounts or the tab is hidden.
@@ -180,13 +205,13 @@ export function useAutosave<T>({
     document.addEventListener("visibilitychange", onHide);
     return () => {
       document.removeEventListener("visibilitychange", onHide);
-      if (timerRef.current) clearTimeout(timerRef.current);
+      stopTimer(timerRef);
       void runSave();
     };
   }, [enabled, runSave]);
 
   const flush = useCallback(async () => {
-    if (timerRef.current) clearTimeout(timerRef.current);
+    stopTimer(timerRef);
     await runSave();
     return okRef.current;
   }, [runSave]);

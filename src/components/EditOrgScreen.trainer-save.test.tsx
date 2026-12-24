@@ -269,4 +269,24 @@ describe("EditOrgScreen when a change is not saved", () => {
     fireEvent.click(await screen.findByRole("button", { name: /done/i }, slow));
     await waitFor(() => expect(h.nav).toHaveBeenCalledTimes(1), slow);
   }, 20_000);
+
+  it("stays on the page when Done is pressed during a save and the edit made since can't be saved", async () => {
+    let answer!: (saved: Org) => void;
+    h.updateOrg.mockImplementationOnce(() => new Promise<Org>((resolve) => (answer = resolve)));
+    render(<EditOrgScreen org={trainer()} />);
+    goForward(4);
+    fireEvent.click(await screen.findByRole("button", { name: "Coral" }, slow));
+    await waitFor(() => expect(h.updateOrg).toHaveBeenCalledTimes(1), slow);
+
+    h.updateOrg.mockRejectedValue(new TypeError("Failed to fetch"));
+    click(/^sky$/i);
+    click(/done/i);
+    answer({ ...trainer(), accent: "#ff3d68" });
+    expect((await screen.findByRole("alert", undefined, slow)).textContent).toMatch(
+      /^Not saved — /,
+    );
+    expect(h.updateOrg.mock.lastCall![1].accent).toBe("#8ad6ff");
+    await sleep(50);
+    expect(h.nav).not.toHaveBeenCalled();
+  }, 15_000);
 });
