@@ -76,3 +76,41 @@ describe("useAutosave flush result", () => {
     expect(result.current.status).toBe("error");
   });
 });
+
+describe("useAutosave when the value goes back to what is saved", () => {
+  it("drops the refusal of the value in between", () => {
+    const { result, rerender } = setup({
+      validate: (v) => (v.name.trim() ? null : "name is required"),
+    });
+    rerender({ value: { name: "" } });
+    expect(result.current.status).toBe("invalid");
+    expect(result.current.reason).toBe("name is required");
+    rerender({ value: { name: "Sam" } });
+    expect(result.current.status).toBe("idle");
+    expect(result.current.reason).toBeNull();
+  });
+
+  it("sends it again after a failed save, which may have been stored", async () => {
+    const save = vi.fn<(v: V) => Promise<void>>(async () => {
+      throw new Error("no answer");
+    });
+    const { result, rerender } = setup({ save });
+    rerender({ value: { name: "Sammy" } });
+    await act(async () => {
+      await result.current.flush();
+    });
+    expect(result.current.status).toBe("error");
+
+    save.mockImplementation(async () => {});
+    rerender({ value: { name: "Sam" } });
+    expect(result.current.status).toBe("dirty");
+    let ok: boolean | undefined;
+    await act(async () => {
+      ok = await result.current.flush();
+    });
+    expect(save.mock.calls.map(([v]) => v.name)).toEqual(["Sammy", "Sam"]);
+    expect(ok).toBe(true);
+    expect(result.current.status).toBe("saved");
+    expect(result.current.error).toBeNull();
+  });
+});

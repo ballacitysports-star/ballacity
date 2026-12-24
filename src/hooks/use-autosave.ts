@@ -42,6 +42,9 @@ type Options<T> = {
   errorMessage?: (error: unknown) => string;
 };
 
+/** The baseline after a failed save. No fingerprint equals it: JSON never contains a bare word like this. */
+const NOTHING_KNOWN_SAVED = "nothing known saved";
+
 function fingerprint(value: unknown): string {
   try {
     return JSON.stringify(value) ?? "";
@@ -121,6 +124,9 @@ export function useAutosave<T>({
       } catch (e) {
         if (seq !== seqRef.current) return;
         okRef.current = false;
+        // The save may have been stored all the same (a lost answer), so no value counts as saved until the next save
+        // succeeds: going back to the earlier value sends it again.
+        baselineRef.current = NOTHING_KNOWN_SAVED;
         setError(errorMessageRef.current?.(e) ?? userErrorMessage(e, AUTOSAVE_ERROR_FALLBACK));
         setStatus("error");
       } finally {
@@ -139,7 +145,12 @@ export function useAutosave<T>({
       baselineRef.current = fp;
       return;
     }
-    if (fp === baselineRef.current) return;
+    if (fp === baselineRef.current) {
+      // Back to what is saved: nothing is unsaved, so a refusal of the value in between no longer applies.
+      setReason(null);
+      setStatus((s) => (s === "saving" || s === "saved" ? s : "idle"));
+      return;
+    }
 
     const invalid = validateRef.current?.(value) ?? null;
     if (invalid) {

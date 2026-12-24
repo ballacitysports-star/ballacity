@@ -35,6 +35,8 @@ function isSameMonth(a: Date, b: Date) {
 export type AvailabilityCalendarProps = {
   weekly: Slot[];
   overrides: DayOverride[];
+  /** The overrides as last saved: a date that has passed since is not an error (see validateOverrides). */
+  savedOverrides?: DayOverride[];
   venues: string[]; // verified venue addresses
   primaryVenue?: string | null;
   /** IANA timezone this schedule is anchored to. Used only for a subtle header label. */
@@ -46,6 +48,7 @@ export type AvailabilityCalendarProps = {
 export function AvailabilityCalendar({
   weekly,
   overrides,
+  savedOverrides,
   venues,
   primaryVenue,
   timezone,
@@ -77,8 +80,13 @@ export function AvailabilityCalendar({
 
   const weeklyError = useMemo(() => validateSlots(weekly), [weekly]);
   const overridesError = useMemo(
-    () => validateOverrides(overrides, new Set(venues.map((v) => v.trim().toLowerCase()))),
-    [overrides, venues],
+    () =>
+      validateOverrides(
+        overrides,
+        new Set(venues.map((v) => v.trim().toLowerCase())),
+        savedOverrides,
+      ),
+    [overrides, venues, savedOverrides],
   );
 
   const currentOverride = editingDate
@@ -544,9 +552,7 @@ function DayPreview({
   }
   return (
     <div className="rounded-2xl border border-border bg-surface p-3">
-      <div className="mb-1 micro-label text-muted-foreground">
-        Currently
-      </div>
+      <div className="mb-1 micro-label text-muted-foreground">Currently</div>
       <ul className="space-y-1">
         {resolved.map((r, i) => (
           <li key={i} className="flex items-center justify-between text-xs">

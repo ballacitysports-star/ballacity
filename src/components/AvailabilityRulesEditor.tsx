@@ -19,6 +19,8 @@ type Props = {
   value: AvailabilityRule[];
   onChange: (rules: AvailabilityRule[]) => void;
   venues?: string[];
+  /** The rules as last saved: a start date that has passed since is not an error (see validateRules). */
+  saved?: AvailabilityRule[];
 };
 
 const WEEKDAY_LABEL: Record<Weekday, string> = {
@@ -60,11 +62,11 @@ function ruleSummary(r: AvailabilityRule): string {
   return `${weeks || "—"} ${days} of month`;
 }
 
-export function AvailabilityRulesEditor({ value, onChange, venues = [] }: Props) {
+export function AvailabilityRulesEditor({ value, onChange, venues = [], saved }: Props) {
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const error = useMemo(
-    () => validateRules(value, new Set(venues.map((v) => v.trim().toLowerCase()))),
-    [value, venues],
+    () => validateRules(value, new Set(venues.map((v) => v.trim().toLowerCase())), saved),
+    [value, venues, saved],
   );
   const horizon = useMemo(() => toDateKey(maxHorizonDate(new Date())), []);
   const todayKey = useMemo(() => toDateKey(new Date()), []);
