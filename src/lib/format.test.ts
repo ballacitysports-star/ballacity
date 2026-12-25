@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
-  formatAllDayDates,
+  formatAllDayStart,
   formatDatedWhen,
   formatGameEnds,
   formatGameWhen,
@@ -213,17 +213,15 @@ describe("formatDatedWhen (stored and push text)", () => {
   });
 });
 
-describe("formatAllDayDates (stored and push text)", () => {
+describe("formatAllDayStart (stored and push text)", () => {
   afterEach(() => vi.useRealTimers());
 
-  it("names the day, or the first and last day, also when that is today or tomorrow", () => {
+  it("names the day, or the first of several, also when that is today", () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-12-18T17:00:00Z"));
     const game = { date: "2026-12-18T05:00:00Z", allDay: true };
-    expect(formatAllDayDates(game)).toBe("on Fri, Dec 18");
-    expect(formatAllDayDates({ ...game, duration: "1440 min" })).toBe("on Fri, Dec 18");
-    expect(formatAllDayDates({ ...game, duration: "4320 min" })).toBe(
-      "from Fri, Dec 18 to Sun, Dec 20",
-    );
+    expect(formatAllDayStart(game)).toBe("on Fri, Dec 18");
+    expect(formatAllDayStart({ ...game, duration: "1440 min" })).toBe("on Fri, Dec 18");
+    expect(formatAllDayStart({ ...game, duration: "4320 min" })).toBe("starting Fri, Dec 18");
   });
 });

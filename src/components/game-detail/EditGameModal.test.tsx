@@ -3,6 +3,7 @@ import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { datetimeLocalValue } from "@/lib/datetime-local-value";
+import { formatGameEnds } from "@/lib/format";
 
 /**
  * The host's game editor starts its payment fields from the game's settings row and Save sends every one of them back
@@ -1256,7 +1257,7 @@ describe("EditGameModal tells players about a changed schedule, by its dates", (
       "other days for a longer all-day game",
       { ...ALL_DAY, duration: "4320 min" },
       { start: "2026-12-25T05:00:00Z" },
-      "Friday Night Run is now an all-day event from Fri, Dec 25 to Sun, Dec 27.",
+      "Friday Night Run is now an all-day event starting Fri, Dec 25.",
     ],
     [
       "an all-day game given times",
@@ -1273,11 +1274,11 @@ describe("EditGameModal tells players about a changed schedule, by its dates", (
 
   // An all-day game of 48 hours is two days, but from Friday 6 PM they are on three: a minute less keeps Sunday.
   it.each<[string, string, string, string]>([
-    ["an evening", "60 min", "60 min", "on Fri, Dec 18"],
-    ["Friday 6 PM to Saturday 6 PM", "24 h", "1439 min", "from Fri, Dec 18 to Sat, Dec 19"],
-    ["Friday 6 PM to Sunday 6 PM", "2880 min", "2879 min", "from Fri, Dec 18 to Sun, Dec 20"],
-    ["Friday 6 PM to Sunday 5 PM", "2820 min", "2820 min", "from Fri, Dec 18 to Sun, Dec 20"],
-  ])("keeps the days of %s made all-day, however often it is saved", async (_n, was, is, days) => {
+    ["an evening", "60 min", "60 min", "Today"],
+    ["Friday 6 PM to Saturday 6 PM", "24 h", "1439 min", "Tomorrow"],
+    ["Friday 6 PM to Sunday 6 PM", "2880 min", "2879 min", "Sun, Dec 20"],
+    ["Friday 6 PM to Sunday 5 PM", "2820 min", "2820 min", "Sun, Dec 20"],
+  ])("keeps the days of %s made all-day, however often it is saved", async (_n, was, is, ends) => {
     const game = { ...TIMED, date: "2026-12-18T23:00:00.000Z", duration: was };
     const view = render(editor(game));
     // The first save stores the game but not its payment settings, so the form stays open on the stored game.
@@ -1285,20 +1286,37 @@ describe("EditGameModal tells players about a changed schedule, by its dates", (
     edit({ toggle: true });
     fireEvent.click(screen.getByRole("button", SAVE));
     await waitFor(() => expect(sent()).toHaveLength(1));
-    view.rerender(editor({ ...game, allDay: true, duration: is }));
+    const saved = { ...game, allDay: true, duration: is };
+    expect(formatGameEnds(saved)).toBe(ends);
+    view.rerender(editor(saved));
     await waitFor(() =>
       expect(screen.getByRole<HTMLButtonElement>("button", SAVE).disabled).toBe(false),
     );
     await save();
     const stored = env.updateGame.mock.calls.map(([, p]) => (p as { duration?: string }).duration);
     expect(stored.filter(Boolean)).toEqual([is, is]);
-    expect(sent()).toEqual([["player-1", `Friday Night Run is now an all-day event ${days}.`]]);
+    const day = `${ends === "Today" ? "on" : "starting"} Fri, Dec 18`;
+    expect(sent()).toEqual([["player-1", `Friday Night Run is now an all-day event ${day}.`]]);
+  });
+
+  it.each([
+    ["an all-day game", ALL_DAY],
+    ["a timed game of 48 hours", { ...TIMED, duration: "2880 min" }],
+  ])("keeps the length of %s", async (_n, game) => {
+    render(editor(game));
+    await save();
+    expect(env.updateGame.mock.calls[0]![1]).toMatchObject({ duration: game.duration });
   });
 
   it.each<[string, object, Edit]>([
     ["the times are the same", { ...TIMED, date: "2026-12-19T23:00:30.000Z" }, {}],
     ["the day is the same", ALL_DAY, {}],
     ["only an all-day game's clock time changes", ALL_DAY, { start: "2026-12-19T14:00:00Z" }],
+    [
+      "only the clock time of a Friday 6 PM to Saturday 2 PM game made all-day changes",
+      { ...TIMED, allDay: true, date: "2026-12-18T23:00:00.000Z", duration: "1200 min" },
+      { start: "2026-12-18T05:00:00Z" },
+    ],
   ])("says nothing when %s", async (_n, game, change) => {
     render(editor(game));
     edit(change);

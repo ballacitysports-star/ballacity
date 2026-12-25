@@ -2,7 +2,7 @@ import { Check, X as XIcon, Lock, DollarSign, Home, ShieldCheck } from "lucide-r
 import { SPORTS, imageFor } from "@/lib/sample-data";
 import { TierChips } from "@/components/sports/TierChips";
 import { AgeRequirementFields } from "@/components/games/AgeRequirementFields";
-import { formatAllDayDates, formatDatedWhen } from "@/lib/format";
+import { formatAllDayStart, formatDatedWhen } from "@/lib/format";
 import { gameEndsAt, parseDurationMin } from "@/lib/game-time";
 import { GamePolicyFields } from "@/components/games/GamePolicyFields";
 import { normalizeGamePolicy, validateGamePolicy, type GamePolicy } from "@/lib/game-policy";
@@ -1199,14 +1199,13 @@ type Schedule = Pick<Game, "date" | "duration" | "allDay"> & { endsAt?: string |
  * maybe read on a later day, so it names the date, never "Today" or "Tomorrow".
  */
 function scheduleNews(before: Schedule, after: Schedule, title: string): string {
-  const switched = !!before.allDay !== !!after.allDay;
   if (after.allDay) {
-    const dates = formatAllDayDates(after);
-    if (!switched && dates === formatAllDayDates(before)) return "";
-    return `${title} is now an all-day event ${dates}.`;
+    // Only a new first day is news. An all-day game's clock time isn't shown, but changing it can move the last day.
+    if (formatDatedWhen(before) === formatDatedWhen(after)) return "";
+    return `${title} is now an all-day event ${formatAllDayStart(after)}.`;
   }
   const line = (label: string, was: number, now: number) =>
-    switched || toLocalInput(was) !== toLocalInput(now)
+    before.allDay || toLocalInput(was) !== toLocalInput(now)
       ? `New ${label} time: ${formatDatedWhen({ date: new Date(now).toISOString() })}.`
       : "";
   return [
