@@ -219,6 +219,47 @@ describe("all-day calendar exports", () => {
     expect(ics).toContain("DTEND;VALUE=DATE:20260904");
   });
 
+  // [case, start, end, first day, last day]
+  it.each([
+    [
+      "the day the clocks go forward",
+      "2027-03-14T05:00Z",
+      "2027-03-15T05:00Z",
+      "2027-03-14",
+      "2027-03-14",
+    ],
+    [
+      "a weekend with that day",
+      "2027-03-13T05:00Z",
+      "2027-03-15T05:00Z",
+      "2027-03-13",
+      "2027-03-14",
+    ],
+    [
+      "the day the clocks go back",
+      "2026-11-01T04:00Z",
+      "2026-11-02T04:00Z",
+      "2026-11-01",
+      "2026-11-01",
+    ],
+    ["one day from 9 AM", "2026-09-01T13:00Z", "2026-09-02T13:00Z", "2026-09-01", "2026-09-01"],
+    [
+      "a 6 to 8 PM game made all-day",
+      "2026-09-01T22:00Z",
+      "2026-09-02T00:00Z",
+      "2026-09-01",
+      "2026-09-01",
+    ],
+  ])("gives %s its own days and no more", (_n, start, end, first, last) => {
+    const event = { ...allDay, start, end };
+    const [from, after] = [first, addDaysToKey(last, 1)].map((key) => key.replace(/-/g, ""));
+    expect(buildIcs(event)).toContain(`DTSTART;VALUE=DATE:${from}`);
+    expect(buildIcs(event)).toContain(`DTEND;VALUE=DATE:${after}`);
+    expect(googleCalendarUrl(event)).toContain(`dates=${from}%2F${after}`);
+    expect(whenSpansDays(event)).toBe(first !== last);
+    expect(formatEventWhen(event).includes(" – ")).toBe(first !== last);
+  });
+
   it("uses date-only ranges for Google and Outlook links", () => {
     expect(googleCalendarUrl(allDay)).toContain("dates=20260901%2F20260902");
     const outlook = outlookCalendarUrl(allDay);

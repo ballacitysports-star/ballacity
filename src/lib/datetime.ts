@@ -222,6 +222,23 @@ export function whenBounds(when: EventWhen): { start: Date; end: Date } {
   return { start, end };
 }
 
+/** An end up to 6 AM is the night of the day before. */
+const NIGHT_MS = 6 * 60 * MINUTE_MS;
+
+/**
+ * The last day of an all-day event, as a date key in `tz`.
+ * - Created all-day, it is a number of whole days, 24 hours each, and they are counted from the first one. The end
+ *   instant can't tell: it is an hour off after a clock change, and the start can have got a daytime clock time.
+ * - Any other length is a timed event made all-day later, which ends on the day, or night, of its end.
+ */
+export function allDayLastKey(start: Date, end: Date, tz?: string | null): string {
+  const first = dateKeyInZone(start, tz);
+  const days = (end.getTime() - start.getTime()) / (ALL_DAY_MIN * MINUTE_MS);
+  if (days > 0 && Number.isInteger(days)) return addDaysToKey(first, days - 1);
+  const last = dateKeyInZone(end.getTime() - NIGHT_MS - 1, tz);
+  return last < first ? first : last;
+}
+
 export function whenDurationMin(when: EventWhen): number {
   const { start, end } = whenBounds(when);
   return Math.max(1, Math.round((end.getTime() - start.getTime()) / MINUTE_MS));
@@ -230,7 +247,8 @@ export function whenDurationMin(when: EventWhen): number {
 export function whenSpansDays(when: EventWhen): boolean {
   const { start, end } = whenBounds(when);
   const tz = when.timezone;
-  return dateKeyInZone(start, tz) !== dateKeyInZone(when.allDay ? end.getTime() - 1 : end, tz);
+  const last = when.allDay ? allDayLastKey(start, end, tz) : dateKeyInZone(end, tz);
+  return dateKeyInZone(start, tz) !== last;
 }
 
 /** Time players should show up (start minus arrive-early buffer). */
@@ -370,9 +388,8 @@ export function formatEventWhen(
   const zone = opts.withZone === false ? "" : ` ${timeZoneAbbr(start, tz)}`.trimEnd();
 
   if (when.allDay) {
-    const lastDayKey = dateKeyInZone(new Date(end.getTime() - 1), tz);
-    const startKey = dateKeyInZone(start, tz);
-    if (lastDayKey !== startKey) {
+    const lastDayKey = allDayLastKey(start, end, tz);
+    if (lastDayKey !== dateKeyInZone(start, tz)) {
       return `${day} – ${formatDay(zonedTimeToInstant(lastDayKey, "12:00", tz), tz)} · All day`;
     }
     return `${day} · All day`;
@@ -558,13 +575,10 @@ function icsVTimezone(tzid: string, start: Date, end: Date): string[] {
 /** All-day calendar range as YYYYMMDD keys; DTEND is exclusive (spec-required). */
 function allDayRangeKeys(event: CalendarEvent): { start: string; end: string } {
   const { start, end } = whenBounds(event);
-  const startKey = dateKeyInZone(start, event.timezone);
-  // A block that ends exactly at midnight belongs to the previous day.
-  const lastKey = dateKeyInZone(new Date(end.getTime() - 1), event.timezone);
-  const inclusiveLast = lastKey < startKey ? startKey : lastKey;
+  const lastKey = allDayLastKey(start, end, event.timezone);
   return {
-    start: startKey.replace(/-/g, ""),
-    end: addDaysToKey(inclusiveLast, 1).replace(/-/g, ""),
+    start: dateKeyInZone(start, event.timezone).replace(/-/g, ""),
+    end: addDaysToKey(lastKey, 1).replace(/-/g, ""),
   };
 }
 
