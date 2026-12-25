@@ -905,9 +905,24 @@ describe("the sweep at volume", () => {
         if (table === "game_reminders") t += 800;
       },
     });
-    const out = await sendDueGameReminders(admin, { now: NOW, clock: () => t });
-    expect(out).toMatchObject({ sent: 1, unreadGames: 50 });
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(NOW);
+    const out = await runScheduledSweeps(admin, { clock: () => t });
+    expect(out.reminders).toMatchObject({ sent: 1, unreadGames: 50 });
+    expect(out.errors).toContain("reminder_reads_incomplete");
     expect(notifications.map((n) => n.user_id)).toEqual(["u1"]);
+  });
+
+  it.each([
+    ["reminders", 20_001, 1, "reminder read failed: too many rows"],
+    ["games", 1, 20_001, "game read failed: too many rows"],
+  ])("fails when there are more %s than it can read", async (_n, reminders, games, message) => {
+    const id = (i: number) => `g${String(i).padStart(5, "0")}`;
+    const { admin } = fakeAdmin(
+      Array.from({ length: reminders }, (_, i) => rem(id(i), `u${i}`, id(0), [120])),
+      Array.from({ length: games }, (_, i) => game(id(i), 100)),
+    );
+    await expect(sendDueGameReminders(admin, { now: NOW })).rejects.toThrow(message);
   });
 });
 
