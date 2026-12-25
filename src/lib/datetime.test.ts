@@ -219,8 +219,8 @@ describe("all-day calendar exports", () => {
     expect(ics).toContain("DTEND;VALUE=DATE:20260904");
   });
 
-  // [case, start, end, first day, last day]
-  it.each([
+  // [case, start, end, first day, last day, zone when it isn't New York]
+  it.each<[string, string, string, string, string, string?]>([
     [
       "the day the clocks go forward",
       "2027-03-14T05:00Z",
@@ -250,8 +250,24 @@ describe("all-day calendar exports", () => {
       "2026-09-01",
       "2026-09-01",
     ],
-  ])("gives %s its own days and no more", (_n, start, end, first, last) => {
-    const event = { ...allDay, start, end };
+    [
+      "a day in London",
+      "2026-08-31T23:00Z",
+      "2026-09-01T23:00Z",
+      "2026-09-01",
+      "2026-09-01",
+      "Europe/London",
+    ],
+    [
+      "a 6 PM to noon game made all-day in London",
+      "2026-09-01T17:00Z",
+      "2026-09-02T11:00Z",
+      "2026-09-01",
+      "2026-09-02",
+      "Europe/London",
+    ],
+  ])("gives %s its own days and no more", (_n, start, end, first, last, zone) => {
+    const event = { ...allDay, start, end, timezone: zone ?? allDay.timezone };
     const [from, after] = [first, addDaysToKey(last, 1)].map((key) => key.replace(/-/g, ""));
     expect(buildIcs(event)).toContain(`DTSTART;VALUE=DATE:${from}`);
     expect(buildIcs(event)).toContain(`DTEND;VALUE=DATE:${after}`);

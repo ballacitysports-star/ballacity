@@ -1247,12 +1247,6 @@ describe("EditGameModal tells players about a changed schedule, by its dates", (
       "Friday Night Run is now an all-day event on Sun, Dec 20.",
     ],
     [
-      "a weekend made all-day",
-      { ...TIMED, date: "2026-12-18T23:00:00.000Z", duration: "2880 min" },
-      { toggle: true },
-      "Friday Night Run is now an all-day event from Fri, Dec 18 to Sun, Dec 20.",
-    ],
-    [
       "another day for an all-day game",
       ALL_DAY,
       { start: "2026-12-20T05:00:00Z" },
@@ -1277,14 +1271,14 @@ describe("EditGameModal tells players about a changed schedule, by its dates", (
     expect(sent()).toEqual([["player-1", body]]);
   });
 
-  // An all-day game's length counts its days, so 48 hours from Friday 6 PM, which are on three days, become three days.
+  // An all-day game of 48 hours is two days, but from Friday 6 PM they are on three: a minute less keeps Sunday.
   it.each<[string, string, string, string]>([
-    ["an evening", "2026-12-18T23:00:00.000Z", "60 min", "60 min"],
-    ["midnight to midnight", "2026-12-18T05:00:00.000Z", "1440 min", "1440 min"],
-    ["Friday 6 PM to Sunday 6 PM", "2026-12-18T23:00:00.000Z", "2880 min", "4320 min"],
-    ["Friday 6 PM to Sunday 5 PM", "2026-12-18T23:00:00.000Z", "2820 min", "2820 min"],
-  ])("keeps the days of %s made all-day, however often it is saved", async (_n, date, was, is) => {
-    const game = { ...TIMED, date, duration: was };
+    ["an evening", "60 min", "60 min", "on Fri, Dec 18"],
+    ["Friday 6 PM to Saturday 6 PM", "24 h", "1439 min", "from Fri, Dec 18 to Sat, Dec 19"],
+    ["Friday 6 PM to Sunday 6 PM", "2880 min", "2879 min", "from Fri, Dec 18 to Sun, Dec 20"],
+    ["Friday 6 PM to Sunday 5 PM", "2820 min", "2820 min", "from Fri, Dec 18 to Sun, Dec 20"],
+  ])("keeps the days of %s made all-day, however often it is saved", async (_n, was, is, days) => {
+    const game = { ...TIMED, date: "2026-12-18T23:00:00.000Z", duration: was };
     const view = render(editor(game));
     // The first save stores the game but not its payment settings, so the form stays open on the stored game.
     env.write.mockRejectedValueOnce(new Error("Failed to fetch"));
@@ -1298,7 +1292,7 @@ describe("EditGameModal tells players about a changed schedule, by its dates", (
     await save();
     const stored = env.updateGame.mock.calls.map(([, p]) => (p as { duration?: string }).duration);
     expect(stored.filter(Boolean)).toEqual([is, is]);
-    expect(sent()).toHaveLength(1);
+    expect(sent()).toEqual([["player-1", `Friday Night Run is now an all-day event ${days}.`]]);
   });
 
   it.each<[string, object, Edit]>([
