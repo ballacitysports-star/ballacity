@@ -2,6 +2,7 @@
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { datetimeLocalValue } from "@/lib/datetime-local-value";
 
 /**
  * The host's game editor starts its payment fields from the game's settings row and Save sends every one of them back
@@ -1216,17 +1217,28 @@ describe("EditGameModal names the date in its notices about a changed end", () =
     expect(env.notify.mock.calls[0]![0]).toMatchObject({ user_id: "player-1", body });
   });
 
-  it("the new date of a game made all-day and moved in one save", async () => {
-    const view = render(modal({ game: SATURDAY, settings: SAVED, settingsLoaded: true }));
+  it.each([
+    ["made all-day and moved in one save", SATURDAY, true],
+    ["that is already all-day and moved", { ...SATURDAY, allDay: true }, false],
+  ])("the new day of a game %s", async (_n, game, toggle) => {
+    const view = render(modal({ game, settings: SAVED, settingsLoaded: true }));
     const [start] = view.baseElement.querySelectorAll<HTMLInputElement>(
       'input[type="datetime-local"]',
     );
-    fireEvent.change(start!, { target: { value: start!.value.replace("-19T", "-20T") } });
-    fireEvent.click(screen.getByRole("button", { name: "All-day event" }));
+    fireEvent.change(start!, { target: { value: datetimeLocalValue("2026-12-20T23:00:00.000Z") } });
+    if (toggle) fireEvent.click(screen.getByRole("button", { name: "All-day event" }));
     fireEvent.click(screen.getByRole("button", SAVE));
     await waitFor(() => expect(env.notify).toHaveBeenCalledTimes(1));
     expect(env.notify.mock.calls[0]![0]).toMatchObject({
       body: "Friday Night Run is now an all-day event on Sun, Dec 20.",
     });
+  });
+
+  it("and sends none when an all-day game keeps its day", async () => {
+    const game = { ...SATURDAY, allDay: true };
+    render(modal({ game, settings: SAVED, settingsLoaded: true }));
+    fireEvent.click(screen.getByRole("button", SAVE));
+    await waitFor(() => expect(env.saved).toHaveBeenCalled());
+    expect(env.notify).not.toHaveBeenCalled();
   });
 });

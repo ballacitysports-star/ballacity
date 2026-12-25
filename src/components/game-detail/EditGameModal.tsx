@@ -560,13 +560,15 @@ export function EditGameModal({
         }
       }
 
-      // Notify confirmed players when the schedule end changed (end time or
-      // all-day toggle) — their plans and calendar invites depend on it.
+      // Notify confirmed players when the schedule end changed (end time, all-day
+      // toggle, or an all-day game's day) — their plans and calendar invites depend on it.
       const prevEndMs = gameEndsAt(game);
       const nextEndMs = allDay ? prevEndMs : Number.isFinite(endMs) ? endMs : prevEndMs;
       const endChanged = !allDay && nextEndMs !== prevEndMs;
       const allDayChanged = !!game.allDay !== allDay;
-      if (endChanged || allDayChanged) {
+      const day = formatDay(iso, DEFAULT_TIME_ZONE);
+      const dayChanged = allDay && day !== formatDay(game.date, DEFAULT_TIME_ZONE);
+      if (endChanged || allDayChanged || dayChanged) {
         void (async () => {
           try {
             const { data: roster } = await supabase
@@ -578,11 +580,11 @@ export function EditGameModal({
               .filter((uid) => uid && uid !== user?.id);
             // Stored and pushed, and maybe read on a later day: the date, never "Today" or "Tomorrow".
             const endsAt = formatDatedWhen({ date: new Date(nextEndMs).toISOString() });
-            const body = allDayChanged
-              ? allDay
-                ? `${title.trim() || game.title} is now an all-day event on ${formatDay(iso, DEFAULT_TIME_ZONE)}.`
-                : `${title.trim() || game.title} now ends at ${endsAt}.`
-              : `New end time: ${endsAt}.`;
+            const body = allDay
+              ? `${title.trim() || game.title} is now an all-day event on ${day}.`
+              : allDayChanged
+                ? `${title.trim() || game.title} now ends at ${endsAt}.`
+                : `New end time: ${endsAt}.`;
             await Promise.all(
               targets.map((uid) =>
                 createNotification({

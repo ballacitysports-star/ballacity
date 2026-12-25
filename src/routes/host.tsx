@@ -36,6 +36,7 @@ type HostedGame = {
   id: string;
   title: string;
   date: string;
+  all_day: boolean | null;
   price: number | null;
   location: string | null;
   cancelled_at: string | null;
@@ -59,7 +60,7 @@ function HostDashboard() {
 
   const gameShare = (g: HostedGame) => ({
     title: g.title,
-    text: `Join my game "${g.title}" on BallaCity — ${formatDatedWhen({ date: g.date })}`,
+    text: `Join my game "${g.title}" on BallaCity — ${formatDatedWhen({ date: g.date, allDay: g.all_day })}`,
     url: `${window.location.origin}/games/${g.id}`,
   });
 
@@ -72,7 +73,7 @@ function HostDashboard() {
     let alive = true;
     supabase
       .from("hosted_games")
-      .select("id, title, date, price, location, cancelled_at")
+      .select("id, title, date, all_day, price, location, cancelled_at")
       .eq("host_id", user.id)
       .order("date", { ascending: false })
       .limit(50)
@@ -170,7 +171,8 @@ function HostDashboard() {
                   <div className="truncate text-sm font-semibold">{g.title}</div>
                   <div className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-muted-foreground">
                     <span className="inline-flex items-center gap-1">
-                      <CalendarDays className="h-3 w-3" /> {formatGameWhen({ date: g.date })}
+                      <CalendarDays className="h-3 w-3" />{" "}
+                      {formatGameWhen({ date: g.date, allDay: g.all_day })}
                     </span>
                     {g.location && (
                       <span className="inline-flex items-center gap-1 truncate">

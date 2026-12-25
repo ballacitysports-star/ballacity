@@ -36,11 +36,7 @@ export function gamePageHead(gameId: string, seo: PublicGameSeo | null) {
       kind: "game",
       title: seo.title,
       subtitle: [seo.sport, seo.neighborhood || seo.location].filter(Boolean).join(" • "),
-      meta: [
-        formatDatedWhen({ date: seo.date }),
-        seo.location,
-        seo.price ? `$${seo.price}` : "Free",
-      ],
+      meta: [formatDatedWhen(seo), seo.location, seo.price ? `$${seo.price}` : "Free"],
     }),
     jsonLd: {
       "@context": "https://schema.org",
