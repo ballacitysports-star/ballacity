@@ -123,6 +123,7 @@ function fakeAdmin(
       const orderBy: string[] = [];
       let from = 0;
       let to = Number.POSITIVE_INFINITY;
+      let wantsTotal = false;
       let isClaim = false;
       const run = () => {
         if (badColumn) return { data: null, error: { message: `column ${badColumn} missing` } };
@@ -164,10 +165,12 @@ function fakeAdmin(
             .slice(from, Math.min(to + 1, from + 1000))
             .map((r) => (cols ? Object.fromEntries(cols.map((c) => [c, r[c] ?? null])) : { ...r })),
           error: null,
+          count: wantsTotal ? sorted.length : null,
         };
       };
       const q: Record<string, unknown> = {
-        select: (cols: string) => {
+        select: (cols: string, o?: { count?: "exact" }) => {
+          wantsTotal = o?.count === "exact";
           const known = columnsOf(table);
           const list = cols.split(",").map((c) => c.trim());
           const unknown = list.find((c) => !known.includes(c));
@@ -866,10 +869,21 @@ describe("the sweep at volume", () => {
 
   it("reads every reminder of a game past the API's row cap", async () => {
     const rows = Array.from({ length: 1200 }, (_, i) => rem(`r${i}`, `u${i}`, "g1", [120]));
-    const { admin } = fakeAdmin(rows, [game("g1", 100)]);
+    const { admin, readsOf } = fakeAdmin(rows, [game("g1", 100)]);
     const out = await sendDueGameReminders(admin, { now: NOW });
     expect(out.checked).toBe(1200);
     expect(out.sent + out.deferred).toBe(1200);
+    expect(readsOf("game_reminders")).toBe(2);
+  });
+
+  // When the database is slow, each request more is time the run cannot spend sending.
+  it.each([
+    ["the scheduled run", undefined],
+    ["a player's own", "u1"],
+  ])("%s asks once for each list that fits in one page", async (_n, userId) => {
+    const { admin, readsOf } = fakeAdmin([rem("r1", "u1", "g1", [120])], [game("g1", 100)]);
+    expect((await sendDueGameReminders(admin, { now: NOW, userId })).sent).toBe(1);
+    expect([readsOf("hosted_games"), readsOf("game_reminders")]).toEqual([1, 1]);
   });
 
   it("reads every upcoming game past the API's row cap", async () => {
@@ -896,7 +910,7 @@ describe("the sweep at volume", () => {
       },
     });
     const out = await sendDueGameReminders(admin, { now: NOW, clock: () => t });
-    expect(out).toMatchObject({ sent: 1, unreadGames: 150 });
+    expect(out).toMatchObject({ sent: 1, unreadGames: 50 });
     expect(notifications.map((n) => n.user_id)).toEqual(["u1"]);
   });
 });
