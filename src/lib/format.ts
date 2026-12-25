@@ -1,4 +1,4 @@
-import { allDayLastKey, zonedTimeToInstant } from "@/lib/datetime";
+import { allDayLastDay } from "@/lib/all-day";
 
 // Use a fixed timezone so SSR and client hydration render identically.
 // The app is NYC-centric, so we display everything in America/New_York.
@@ -14,7 +14,8 @@ const DAY_PARTS = new Intl.DateTimeFormat("en-US", {
 });
 
 /** The calendar day in the app's zone, counted in days, or NaN for an invalid date. */
-function dayNumber(d: Date): number {
+export function dayNumber(at: Date | number): number {
+  const d = new Date(at);
   if (Number.isNaN(d.getTime())) return Number.NaN;
   const part: Record<string, number> = {};
   for (const { type, value } of DAY_PARTS.formatToParts(d)) part[type] = Number(value);
@@ -80,11 +81,13 @@ function endMs(game: EndsLike): number {
   return start + (/^h/i.test(m[2]!) ? n * 60 : n) * 60_000;
 }
 
-/** Noon, in the app's zone, on the last day of an all-day game (its first day when its end isn't known). */
+/** A moment on the last day of an all-day game, in the app's zone (its start when its end isn't known). */
 function lastDay(game: EndsLike): Date {
+  const start = new Date(game.date).getTime();
   const end = endMs(game);
-  if (!Number.isFinite(end)) return new Date(game.date);
-  return zonedTimeToInstant(allDayLastKey(new Date(game.date), new Date(end), TZ), "12:00", TZ);
+  if (!Number.isFinite(end)) return new Date(start);
+  // 5 PM UTC is about noon in New York, on the same date.
+  return new Date((allDayLastDay(start, end, dayNumber) * 24 + 17) * HOUR_MS);
 }
 
 /**

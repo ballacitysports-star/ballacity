@@ -2,7 +2,8 @@ import { Check, X as XIcon, Lock, DollarSign, Home, ShieldCheck } from "lucide-r
 import { SPORTS, imageFor } from "@/lib/sample-data";
 import { TierChips } from "@/components/sports/TierChips";
 import { AgeRequirementFields } from "@/components/games/AgeRequirementFields";
-import { formatAllDayDates, formatDatedWhen } from "@/lib/format";
+import { DAY_MS, timedLastDay } from "@/lib/all-day";
+import { dayNumber, formatAllDayDates, formatDatedWhen } from "@/lib/format";
 import { gameEndsAt } from "@/lib/game-time";
 import { GamePolicyFields } from "@/components/games/GamePolicyFields";
 import { normalizeGamePolicy, validateGamePolicy, type GamePolicy } from "@/lib/game-policy";
@@ -167,8 +168,10 @@ export function EditGameModal({
     const pad = (n: number) => String(n).padStart(2, "0");
     return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
   });
+  // The game's length as the form opened, and whether that was an all-day game's.
   const [duration] = useState(game.duration);
-  const [allDay, setAllDay] = useState(!!game.allDay);
+  const [openedAllDay] = useState(!!game.allDay);
+  const [allDay, setAllDay] = useState(openedAllDay);
   const [endLocal, setEndLocal] = useState(() => toLocalInput(gameEndsAt(game)));
   const [maxPlayers, setMaxPlayers] = useState<number>(
     Math.max(2, Math.min(30, Number(game.maxPlayers) || 10)),
@@ -436,6 +439,7 @@ export function EditGameModal({
         endsAt: allDay ? null : Number.isFinite(endMs) ? new Date(endMs).toISOString() : null,
         allDay,
       };
+      if (allDay && !openedAllDay) schedule.duration = allDayDuration(schedule);
       const before = playersKnow.current ?? game;
       const changes = {
         title: title.trim() || game.title,
@@ -1187,6 +1191,17 @@ function EditToggle({
 }
 
 type Schedule = Pick<Game, "date" | "duration" | "allDay"> & { endsAt?: string | null };
+
+/**
+ * The length of a timed game made all-day. An all-day game's length counts its days (allDayLastDay), so whole days, as
+ * from Friday 6 PM to Sunday 6 PM, become one for each day the game was on. Any other length stays as it is.
+ */
+function allDayDuration(game: Schedule): string {
+  const start = new Date(game.date).getTime();
+  const end = gameEndsAt(game);
+  if ((end - start) % DAY_MS !== 0) return game.duration;
+  return `${(timedLastDay(start, end, dayNumber) - dayNumber(start) + 1) * 1440} min`;
+}
 
 /**
  * What players are told about a changed schedule, or "" when it is the same to the minute. It is stored and pushed, and
