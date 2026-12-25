@@ -10,6 +10,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
  */
 const env = vi.hoisted(() => ({
   auth: { user: { id: "host-1" }, loading: false },
+  tab: "",
   games: [
     {
       id: "g1",
@@ -35,7 +36,7 @@ const env = vi.hoisted(() => ({
 vi.mock("@tanstack/react-router", () => ({
   createFileRoute: () => (options: Record<string, unknown>) => ({
     options,
-    useSearch: () => ({ tab: "" }),
+    useSearch: () => ({ tab: env.tab }),
   }),
   useNavigate: () => vi.fn(),
   Link: ({ children }: { children: ReactNode }) => <a href="#">{children}</a>,
@@ -59,13 +60,13 @@ vi.mock("@/components/ShareSheet", () => ({
   ShareSheet: ({ content }: { content: { text: string } }) => <p>Shared: {content.text}</p>,
 }));
 vi.mock("@/components/payments/UnpaidPlayersPanel", () => ({ UnpaidPlayersPanel: () => null }));
-vi.mock("@/components/games/HostGamesCalendar", () => ({ HostGamesCalendar: () => null }));
 
 const { Route } = await import("./host");
 const HostDashboard = (Route as unknown as { options: { component: ComponentType } }).options
   .component;
 
 beforeEach(() => {
+  env.tab = "";
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(new Date("2026-12-18T17:00:00Z")); // Friday noon in New York
 });
@@ -85,4 +86,12 @@ describe("the host dashboard's shared text", () => {
     expect(screen.getByText(`Shared: Join my game "${title}" on BallaCity — ${when}`)).toBeTruthy();
     expect(screen.getByText(onThePage)).toBeTruthy();
   });
+});
+
+it("the host dashboard's calendar says All day, not a clock time, for an all-day game", async () => {
+  env.tab = "calendar";
+  render(<HostDashboard />);
+  // The first day with games is the all-day game's, whatever time zone this runs in.
+  fireEvent.click((await screen.findAllByRole("button", { name: /, [1-9]\d* games?$/ }))[0]!);
+  expect(screen.getByText("Tomorrow · All day")).toBeTruthy();
 });

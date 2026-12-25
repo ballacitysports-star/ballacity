@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  formatAllDayDates,
   formatDatedWhen,
   formatGameEnds,
   formatGameWhen,
@@ -36,7 +37,8 @@ describe("formatGameEnds", () => {
   });
 
   it("derives the end from duration when endsAt is missing", () => {
-    expect(formatGameEnds({ date: start, duration: "2h" })).toMatch(TIME_RE);
+    expect(formatGameEnds({ date: start, duration: "2h" })).toMatch(/ · 8:00\sPM$/);
+    expect(formatGameEnds({ date: start, duration: "90 min" })).toMatch(/ · 7:30\sPM$/);
   });
 
   it("shows only the end date for all-day games", () => {
@@ -49,6 +51,7 @@ describe("formatGameEnds", () => {
     const label = formatGameEnds({ date: start, allDay: true });
     expect(label).not.toMatch(TIME_RE);
     expect(label).toBe(formatWhenDate(start));
+    expect(formatGameEnds({ date: "not a date", allDay: true })).toBe("Invalid Date");
   });
 
   it("falls back to the raw length text when no end can be computed", () => {
@@ -81,8 +84,12 @@ describe("formatGameEnds: an all-day game ends on its last day", () => {
     ["a Friday to Sunday game", "2026-12-18T05:00:00Z", "2026-12-21T05:00:00Z", "Sun, Dec 20"],
     ["midnight in California", "2026-12-19T08:00:00Z", "2026-12-20T08:00:00Z", "Sat, Dec 19"],
     ["midnight in Hawaii in summer", "2026-07-11T10:00:00Z", "2026-07-12T10:00:00Z", "Sat, Jul 11"],
+    // The editor lets a host change the start's clock time, and the game stays whole days long.
+    ["one day from 9 AM", "2026-12-19T14:00:00Z", "2026-12-20T14:00:00Z", "Sat, Dec 19"],
+    ["three days from 9 PM", "2026-12-19T02:00:00Z", "2026-12-22T02:00:00Z", "Sun, Dec 20"],
     ["midnight and 90 minutes long", "2026-12-19T05:00:00Z", "2026-12-19T06:30:00Z", "Sat, Dec 19"],
     ["Friday 6 PM to Sunday 7 AM", "2026-12-18T23:00:00Z", "2026-12-20T12:00:00Z", "Sun, Dec 20"],
+    ["Friday 5 PM to Sunday 6 AM", "2026-12-18T22:00:00Z", "2026-12-20T11:00:00Z", "Sat, Dec 19"],
     // 24 hours from midnight are 1 AM or 11 PM when the day has 23 or 25 hours.
     [
       "the day the clocks go forward",
@@ -202,6 +209,21 @@ describe("formatDatedWhen (stored and push text)", () => {
   it("shows the date only for an all-day game (stored as midnight in New York)", () => {
     expect(formatDatedWhen({ date: "2026-11-10T05:00:00Z", allDay: true })).toBe(
       "Tue, Nov 10 (all day)",
+    );
+  });
+});
+
+describe("formatAllDayDates (stored and push text)", () => {
+  afterEach(() => vi.useRealTimers());
+
+  it("names the day, or the first and last day, also when that is today or tomorrow", () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-18T17:00:00Z"));
+    const game = { date: "2026-12-18T05:00:00Z", allDay: true };
+    expect(formatAllDayDates(game)).toBe("on Fri, Dec 18");
+    expect(formatAllDayDates({ ...game, duration: "1440 min" })).toBe("on Fri, Dec 18");
+    expect(formatAllDayDates({ ...game, duration: "4320 min" })).toBe(
+      "from Fri, Dec 18 to Sun, Dec 20",
     );
   });
 });

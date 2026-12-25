@@ -1,9 +1,9 @@
+import { allDayLastKey, zonedTimeToInstant } from "@/lib/datetime";
+
 // Use a fixed timezone so SSR and client hydration render identically.
 // The app is NYC-centric, so we display everything in America/New_York.
 const TZ = "America/New_York";
 const HOUR_MS = 3600_000;
-/** The last midnight in the US: Hawaii's, which is 6 AM in New York in summer. */
-const LATEST_MIDNIGHT_MS = 6 * HOUR_MS;
 
 /** Built once: building a formatter costs far more than using it, and long lists make a label per row. */
 const DAY_PARTS = new Intl.DateTimeFormat("en-US", {
@@ -48,7 +48,7 @@ export function formatWhen(iso: string) {
 }
 
 /** Date-only "when" line (no time), used for all-day events. */
-export function formatWhenDate(iso: string) {
+export function formatWhenDate(iso: string | Date) {
   const d = new Date(iso);
   return relativeDay(d) ?? dayLabel(d);
 }
@@ -67,31 +67,33 @@ export function formatGameWhen(game: WhenLike): string {
 /** Minimal shape needed to format an event's "ends" line. */
 export type EndsLike = WhenLike & { duration?: string | null; endsAt?: string | null };
 
+/** When a game ends: its stored end, else its start plus its length. Infinity when neither says. */
+function endMs(game: EndsLike): number {
+  const start = new Date(game.date).getTime();
+  if (game.endsAt) {
+    const e = new Date(game.endsAt).getTime();
+    if (Number.isFinite(e) && e > start) return e;
+  }
+  const m = game.duration && /(\d+(?:\.\d+)?)\s*(h|hour|hr|m|min)/i.exec(game.duration);
+  if (!m || !Number.isFinite(start)) return Number.POSITIVE_INFINITY;
+  const n = Number(m[1]);
+  return start + (/^h/i.test(m[2]!) ? n * 60 : n) * 60_000;
+}
+
+/** Noon, in the app's zone, on the last day of an all-day game (its first day when its end isn't known). */
+function lastDay(game: EndsLike): Date {
+  const end = endMs(game);
+  if (!Number.isFinite(end)) return new Date(game.date);
+  return zonedTimeToInstant(allDayLastKey(new Date(game.date), new Date(end), TZ), "12:00", TZ);
+}
+
 /**
  * Canonical "ends" line for games. All-day events never show a clock time —
  * they render their last day only (falling back to the start date).
  */
 export function formatGameEnds(game: EndsLike): string {
-  const start = new Date(game.date).getTime();
-  let end = Number.POSITIVE_INFINITY;
-  if (game.endsAt) {
-    const e = new Date(game.endsAt).getTime();
-    if (Number.isFinite(e) && e > start) end = e;
-  }
-  if (!Number.isFinite(end) && game.duration) {
-    const m = /(\d+(?:\.\d+)?)\s*(h|hour|hr|m|min)/i.exec(game.duration);
-    if (m && Number.isFinite(start)) {
-      const n = Number(m[1]);
-      const mins = /^h/i.test(m[2]!) ? n * 60 : n;
-      end = start + mins * 60_000;
-    }
-  }
-  if (game.allDay) {
-    // The stored end is the midnight after the last day, so an end in the night counts as the day before: the midnight
-    // can also be another US zone's, or an hour off after a clock change.
-    if (!Number.isFinite(end)) return formatWhenDate(game.date);
-    return formatWhenDate(new Date(Math.max(start, end - LATEST_MIDNIGHT_MS - 1)).toISOString());
-  }
+  if (game.allDay) return formatWhenDate(lastDay(game));
+  const end = endMs(game);
   if (!Number.isFinite(end)) return game.duration ?? "—";
   return formatWhen(new Date(end).toISOString());
 }
@@ -106,4 +108,11 @@ export function formatGameEnds(game: EndsLike): string {
 export function formatDatedWhen(game: WhenLike): string {
   const d = new Date(game.date);
   return game.allDay ? `${dayLabel(d)} (all day)` : `${dayLabel(d)} · ${timeLabel(d)}`;
+}
+
+/** An all-day game's dates for stored or sent text: "on Sat, Dec 19", or "from Fri, Dec 18 to Sun, Dec 20". */
+export function formatAllDayDates(game: EndsLike): string {
+  const first = dayLabel(new Date(game.date));
+  const last = dayLabel(lastDay(game));
+  return first === last ? `on ${first}` : `from ${first} to ${last}`;
 }
