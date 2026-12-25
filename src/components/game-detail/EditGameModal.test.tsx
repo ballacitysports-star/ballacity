@@ -1215,4 +1215,18 @@ describe("EditGameModal names the date in its notices about a changed end", () =
     await waitFor(() => expect(env.notify).toHaveBeenCalledTimes(1));
     expect(env.notify.mock.calls[0]![0]).toMatchObject({ user_id: "player-1", body });
   });
+
+  it("the new date of a game made all-day and moved in one save", async () => {
+    const view = render(modal({ game: SATURDAY, settings: SAVED, settingsLoaded: true }));
+    const [start] = view.baseElement.querySelectorAll<HTMLInputElement>(
+      'input[type="datetime-local"]',
+    );
+    fireEvent.change(start!, { target: { value: start!.value.replace("-19T", "-20T") } });
+    fireEvent.click(screen.getByRole("button", { name: "All-day event" }));
+    fireEvent.click(screen.getByRole("button", SAVE));
+    await waitFor(() => expect(env.notify).toHaveBeenCalledTimes(1));
+    expect(env.notify.mock.calls[0]![0]).toMatchObject({
+      body: "Friday Night Run is now an all-day event on Sun, Dec 20.",
+    });
+  });
 });

@@ -580,7 +580,7 @@ export function EditGameModal({
             const endsAt = formatDatedWhen({ date: new Date(nextEndMs).toISOString() });
             const body = allDayChanged
               ? allDay
-                ? `${title.trim() || game.title} is now an all-day event on ${formatDay(game.date, DEFAULT_TIME_ZONE)}.`
+                ? `${title.trim() || game.title} is now an all-day event on ${formatDay(iso, DEFAULT_TIME_ZONE)}.`
                 : `${title.trim() || game.title} now ends at ${endsAt}.`
               : `New end time: ${endsAt}.`;
             await Promise.all(
