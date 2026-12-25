@@ -56,8 +56,62 @@ describe("formatGameEnds", () => {
   });
 });
 
-describe("Today and Tomorrow are New York calendar days", () => {
+// Stored from midnight to midnight, so the stored end is already the next day.
+describe("formatGameEnds: an all-day game ends on its last day", () => {
   afterEach(() => vi.useRealTimers());
+  const at = (iso: string) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(iso));
+  };
+  const saturday = { date: "2026-12-19T05:00:00Z", endsAt: "2026-12-20T05:00:00Z", allDay: true };
+
+  it("for a one-day game, on the day, the day before and earlier", () => {
+    at("2026-12-19T17:00:00Z");
+    expect(formatGameWhen(saturday)).toBe("Today · All day");
+    expect(formatGameEnds(saturday)).toBe("Today");
+    at("2026-12-20T02:00:00Z"); // still Saturday, 9 PM
+    expect(formatGameEnds(saturday)).toBe("Today");
+    at("2026-12-18T17:00:00Z");
+    expect(formatGameEnds(saturday)).toBe("Tomorrow");
+    at("2026-12-17T17:00:00Z");
+    expect(formatGameEnds(saturday)).toBe("Sat, Dec 19");
+  });
+
+  it.each([
+    ["a Friday to Sunday game", "2026-12-18T05:00:00Z", "2026-12-21T05:00:00Z", "Sun, Dec 20"],
+    ["midnight in California", "2026-12-19T08:00:00Z", "2026-12-20T08:00:00Z", "Sat, Dec 19"],
+    // 24 hours from midnight are 1 AM or 11 PM when the day has 23 or 25 hours.
+    [
+      "the day the clocks go forward",
+      "2027-03-14T05:00:00Z",
+      "2027-03-15T05:00:00Z",
+      "Sun, Mar 14",
+    ],
+    ["the day the clocks go back", "2026-11-01T04:00:00Z", "2026-11-02T04:00:00Z", "Sun, Nov 1"],
+    [
+      "a 6 to 8 PM game made all-day",
+      "2026-12-19T23:00:00Z",
+      "2026-12-20T01:00:00Z",
+      "Sat, Dec 19",
+    ],
+  ])("%s", (_n, date, endsAt, label) => {
+    at("2026-10-01T12:00:00Z");
+    expect(formatGameEnds({ date, endsAt, allDay: true })).toBe(label);
+  });
+
+  it("when only its length is stored", () => {
+    at("2026-10-01T12:00:00Z");
+    const { date } = saturday;
+    expect(formatGameEnds({ date, duration: "24 h", allDay: true })).toBe("Sat, Dec 19");
+    expect(formatGameEnds({ date, duration: "2880 min", allDay: true })).toBe("Sun, Dec 20");
+  });
+});
+
+describe("Today and Tomorrow are New York calendar days", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
   const at = (iso: string) => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date(iso));
@@ -99,6 +153,16 @@ describe("Today and Tomorrow are New York calendar days", () => {
     expect(formatWhen("2027-03-15T04:30:00Z")).toBe("Mon, Mar 15 · 12:30 AM");
     at("2027-01-01T01:00:00Z"); // Thu Dec 31, 8 PM
     expect(formatWhen("2027-01-01T17:00:00Z")).toBe("Tomorrow · 12:00 PM");
+  });
+
+  it("without building a formatter for each label, which made long lists slow", () => {
+    const build = vi.spyOn(Intl, "DateTimeFormat");
+    expect(formatWhenDate(new Date().toISOString())).toBe("Today");
+    expect(build).not.toHaveBeenCalled();
+  });
+
+  it("and an invalid date is neither", () => {
+    expect(formatWhenDate("not a date")).toBe("Invalid Date");
   });
 
   it("for all-day games, stored as midnight in New York", () => {

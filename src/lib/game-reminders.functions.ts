@@ -1,5 +1,6 @@
 import { createServerFn } from "@tanstack/react-start";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
+import { serverFnRoute } from "@/lib/error-report-middleware";
 
 /**
  * Delivers the caller's due game reminders as notification rows (and pushes).
@@ -17,8 +18,15 @@ export const flushMyDueGameReminders = createServerFn({ method: "POST" })
     // before they are written, so this and the scheduled run never send one twice.
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
     const { sendDueGameReminders } = await import("@/lib/game-reminders.server");
-    const { sent } = await sendDueGameReminders(supabaseAdmin as never, {
+    const { sent, lost } = await sendDueGameReminders(supabaseAdmin as never, {
       userId: context.userId,
     });
+    if (lost) {
+      // Never due again, so no later run can see it. The scheduled run files its own (runScheduledSweeps).
+      const { reportServerError } = await import("@/lib/error-report.server");
+      await reportServerError(new Error("reminder_lost"), null, "server_fn", {
+        route: serverFnRoute({ name: "flushMyDueGameReminders" }),
+      });
+    }
     return { sent };
   });

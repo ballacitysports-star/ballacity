@@ -1,4 +1,4 @@
-import { formatGameWhen } from "@/lib/format";
+import { formatDatedWhen } from "@/lib/format";
 import type { PublicGameSeo } from "@/lib/city-seo";
 import { ogImageUrl, pageHead } from "@/lib/seo";
 
@@ -37,7 +37,7 @@ export function gamePageHead(gameId: string, seo: PublicGameSeo | null) {
       title: seo.title,
       subtitle: [seo.sport, seo.neighborhood || seo.location].filter(Boolean).join(" • "),
       meta: [
-        formatGameWhen({ date: seo.date }),
+        formatDatedWhen({ date: seo.date }),
         seo.location,
         seo.price ? `$${seo.price}` : "Free",
       ],

@@ -70,8 +70,9 @@ seconds for the answer.
 
 1. Reads the games that start in the next 8 days, soonest first, then those games' reminders, 100
    games at a time; cancelled games are skipped. Every read is paged, so the API's 1000-row cap
-   never cuts one short, and rows left by past games are never read. Reading stops at half the
-   run's time, so there is always time to send; the games not reached are reported.
+   never cuts one short, and rows left by past games are never read. The first page asks for the
+   total, so a read that fits in one page is one request. Reading stops at half the run's time,
+   which leaves time to send; the games not reached are reported.
 2. Finds each reminder's due window: the **smallest** window that has opened and was not sent. A
    player who joins 100 minutes before a game with reminders at 1 day and 2 hours gets one
    reminder, for the 2-hour window; the 1-day window passes with it. A smaller window that opens
@@ -122,10 +123,13 @@ for the next run.
 
 Three more counts appear only when they are not 0, and each makes the run answer 500 with a code,
 so it is filed in the superadmin error view: `failed` (`reminder_write_failed`), a claim or an
-in-app notification that could not be written, tried again on the next run; `lost`
-(`reminder_lost`), a claim that could not be given back after a failed write, so that reminder may
-never be sent; and `unreadGames` (`reminder_reads_incomplete`). An attendance prompt that could
-not be sent counts as `attendancePrompts.failed` (`attendance_prompt_failed`) in the same way.
+in-app notification that could not be written, tried again on the next run (unless the claim went
+through and only its answer was lost); `lost` (`reminder_lost`), a claim that could not be given
+back after a failed write, so that reminder may never be sent; and `unreadGames`
+(`reminder_reads_incomplete`). An attendance prompt that could not be sent counts as
+`attendancePrompts.failed` (`attendance_prompt_failed`) in the same way. The app's own sweep for a
+signed-in player files only `reminder_lost`: the scheduled run tries the rest again, and reports
+them if they still fail.
 
 The server runs in UTC. The push's day and time are formatted in `America/New_York`, the zone the
 app uses for every game time (`src/lib/format.ts`), with no zone label, as on the game page. The

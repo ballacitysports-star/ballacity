@@ -133,9 +133,13 @@ export function leadText(minutesLeft: number): string {
   return `${n(Math.floor(m / 60), "hour")} ${n(m % 60, "minute")}`;
 }
 
-type Res<T> = PromiseLike<{ data: T | null; error: { message: string } | null }>;
+type Res<T> = PromiseLike<{
+  data: T | null;
+  error: { message: string } | null;
+  count?: number | null;
+}>;
 type Q<T> = Res<T> & {
-  select: (c: string) => Q<T>;
+  select: (c: string, o?: { count?: "exact" }) => Q<T>;
   eq: (c: string, v: unknown) => Q<T>;
   in: (c: string, v: readonly unknown[]) => Q<T>;
   gt: (c: string, v: unknown) => Q<T>;
@@ -325,7 +329,8 @@ const MAX_REMINDER_PAGES = 20;
 
 /**
  * The reminders whose game starts in the next 8 days, with those games. Every read is paged, because the API returns at
- * most 1000 rows and says nothing about the rest.
+ * most 1000 rows and says nothing about the rest. The first page asks for the total, so a read that fits in one page is
+ * one request: when the database is slow, each request more is time the run cannot spend sending.
  *
  * The sweep starts from the games, soonest first, and reads only their reminders: rows for past games are never deleted,
  * so reading the reminders first would in time fill the read with them. When `outOfTime` it stops after the games read so
@@ -340,7 +345,7 @@ async function readUpcomingReminders(
       (from, to) =>
         admin
           .from("game_reminders")
-          .select("id, user_id, game_id, offsets, last_sent_offset, updated_at")
+          .select("id, user_id, game_id, offsets, last_sent_offset, updated_at", withTotal(from))
           .in(column, ids)
           .order("id", { ascending: true })
           .range(from, to) as Q<unknown>,
@@ -355,7 +360,7 @@ async function readUpcomingReminders(
       (from, to) => {
         let q = admin
           .from("hosted_games")
-          .select("id, title, date, location, all_day, status, host_id, price")
+          .select("id, title, date, location, all_day, status, host_id, price", withTotal(from))
           .gt("date", new Date(opts.now).toISOString())
           .lt("date", new Date(opts.now + 8 * 86_400_000).toISOString()) as Q<unknown>;
         if (ids) q = q.in("id", ids);
@@ -870,26 +875,28 @@ const MAX_GAME_PAGES = 10;
 /** Reads of one batch's roster; a roster still unread after this many is not decided on (no prompt this run). */
 const MAX_ROSTER_PAGES = 20;
 
+/** Asks the first page of a read for the total number of rows, which readAllPages uses to know when it has them all. */
+const withTotal = (from: number) => (from === 0 ? { count: "exact" as const } : undefined);
+
 /**
  * Every row of a read, page by page (`range`), so the API's row cap never cuts it short silently. `query` must order the
- * rows by a unique key. Stops when a page comes back empty (`complete`), or after `maxPages` pages with the rows read so
- * far (`complete: false`).
+ * rows by a unique key. Stops when a page comes back empty or the rows are as many as the first page's total, if it
+ * asked for one (`complete`), or after `maxPages` pages with the rows read so far (`complete: false`).
  */
 async function readAllPages<T>(
-  query: (
-    from: number,
-    to: number,
-  ) => PromiseLike<{ data: unknown; error: { message: string } | null }>,
+  query: (from: number, to: number) => Res<unknown>,
   maxPages: number,
   what: string,
 ): Promise<{ rows: T[]; complete: boolean }> {
   const rows: T[] = [];
+  let total = Number.POSITIVE_INFINITY;
   for (let page = 0; page < maxPages; page++) {
-    const { data, error } = await query(rows.length, rows.length + READ_PAGE - 1);
+    const { data, error, count } = await query(rows.length, rows.length + READ_PAGE - 1);
     if (error) throw new Error(`${what} read failed: ${error.message}`);
     const got = (data ?? []) as T[];
-    if (got.length === 0) return { rows, complete: true };
     rows.push(...got);
+    if (page === 0 && count != null) total = count;
+    if (got.length === 0 || rows.length >= total) return { rows, complete: true };
   }
   return { rows, complete: false };
 }

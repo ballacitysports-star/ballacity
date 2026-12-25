@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   buildCaption,
   buildGameShare,
@@ -17,6 +17,7 @@ const c = {
 };
 
 describe("social-share", () => {
+  afterEach(() => vi.useRealTimers());
   it("normalizes and dedupes hashtags", () => {
     expect(normalizeHashtags(["#a", "A", "b c", ""])).toEqual(["#a", "#bc"]);
   });
@@ -31,8 +32,7 @@ describe("social-share", () => {
   });
   it("builds game share content with the canonical link and no venue", () => {
     const content = buildGameShare(
-      { id: "g1", title: "Sunday Run", sport: "Flag Football" },
-      "Sun, Oct 25 · 9:00 AM",
+      { id: "g1", title: "Sunday Run", sport: "Flag Football", date: "2026-10-25T13:00:00Z" },
       "https://ballacity.com",
     );
     expect(content.url).toBe("https://ballacity.com/games/g1");
@@ -41,8 +41,19 @@ describe("social-share", () => {
     );
   });
   it("shares a game without a sport tag when none is known", () => {
-    const content = buildGameShare({ id: "g2", title: "Open Gym" }, "Tonight", "https://x.test");
-    expect(buildCaption(content)).toBe("Come play: Open Gym · Tonight\n#BallaCity");
+    const content = buildGameShare(
+      { id: "g2", title: "Open Gym", date: "2026-10-25T04:00:00Z", allDay: true },
+      "https://x.test",
+    );
+    expect(buildCaption(content)).toBe("Come play: Open Gym · Sun, Oct 25 (all day)\n#BallaCity");
+  });
+  it("names the date of a game that is today or tomorrow, because it may be read on a later day", () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-10-24T16:00:00Z")); // Saturday noon in New York
+    const text = (date: string) =>
+      buildGameShare({ id: "g1", title: "Run", date }, "https://x.test").text;
+    expect(text("2026-10-24T22:00:00Z")).toBe("Come play: Run · Sat, Oct 24 · 6:00 PM");
+    expect(text("2026-10-25T22:00:00Z")).toBe("Come play: Run · Sun, Oct 25 · 6:00 PM");
   });
   it("truncates long X text", () => {
     const long = { ...c, text: "a".repeat(500) };

@@ -2,7 +2,8 @@ import { Check, X as XIcon, Lock, DollarSign, Home, ShieldCheck } from "lucide-r
 import { SPORTS, imageFor } from "@/lib/sample-data";
 import { TierChips } from "@/components/sports/TierChips";
 import { AgeRequirementFields } from "@/components/games/AgeRequirementFields";
-import { formatWhenDate } from "@/lib/format";
+import { DEFAULT_TIME_ZONE, formatDay } from "@/lib/datetime";
+import { formatDatedWhen } from "@/lib/format";
 import { gameEndsAt } from "@/lib/game-time";
 import { GamePolicyFields } from "@/components/games/GamePolicyFields";
 import { normalizeGamePolicy, validateGamePolicy, type GamePolicy } from "@/lib/game-policy";
@@ -45,7 +46,7 @@ import { supabase } from "@/integrations/supabase/client";
 import { isAllowedImageMime, MAX_IMAGE_BYTES } from "@/lib/image-validation";
 import { uploadImageFileToBucket } from "@/lib/image-upload";
 import { useBlockedUsersList } from "@/lib/moderation";
-import { Field, formatEndsAt } from "@/components/game-detail/GameDetailBits";
+import { Field } from "@/components/game-detail/GameDetailBits";
 import { readUntilAnswered } from "@/lib/read-retry";
 import { datetimeLocalValue, instantToSave } from "@/lib/datetime-local-value";
 
@@ -575,19 +576,13 @@ export function EditGameModal({
             const targets = (roster ?? [])
               .map((r: { user_id: string }) => String(r.user_id))
               .filter((uid) => uid && uid !== user?.id);
+            // Stored and pushed, and maybe read on a later day: the date, never "Today" or "Tomorrow".
+            const endsAt = formatDatedWhen({ date: new Date(nextEndMs).toISOString() });
             const body = allDayChanged
               ? allDay
-                ? `${title.trim() || game.title} is now an all-day event on ${formatWhenDate(game.date)}.`
-                : `${title.trim() || game.title} now ends at ${formatEndsAt({
-                    ...game,
-                    allDay,
-                    endsAt: new Date(nextEndMs).toISOString(),
-                  } as Game)}.`
-              : `New end time: ${formatEndsAt({
-                  ...game,
-                  allDay,
-                  endsAt: new Date(nextEndMs).toISOString(),
-                } as Game)}.`;
+                ? `${title.trim() || game.title} is now an all-day event on ${formatDay(game.date, DEFAULT_TIME_ZONE)}.`
+                : `${title.trim() || game.title} now ends at ${endsAt}.`
+              : `New end time: ${endsAt}.`;
             await Promise.all(
               targets.map((uid) =>
                 createNotification({
