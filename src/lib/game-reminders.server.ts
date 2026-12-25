@@ -73,13 +73,25 @@ export type ReminderRunSummary = {
   removed: number;
   /** Due reminders left for the next run: past the run's budget or its cap. */
   deferred: number;
-  /** Set when a claim or an in-app notification could not be written; those stay due unless also counted in `lost`. */
+  /**
+   * Set when a claim or an in-app notification could not be written. Those stay due, except one also counted in `lost`
+   * and one whose claim went through with its answer lost.
+   */
   failed?: number;
   /** Set when a claim could not be given back after a failed write: that reminder may never be sent. */
   lost?: number;
   /** Set when the run's reading time ran out: upcoming games, the latest to start, whose reminders were not read. */
   unreadGames?: number;
 };
+
+/** The codes a run's failures are filed under in the superadmin error view; empty when it did all it could. */
+export function reminderRunErrors(run: ReminderRunSummary): string[] {
+  const codes: string[] = [];
+  if (run.failed) codes.push("reminder_write_failed");
+  if (run.lost) codes.push("reminder_lost");
+  if (run.unreadGames) codes.push("reminder_reads_incomplete");
+  return codes;
+}
 
 /**
  * How soon a window that has not opened yet must open to go out with one that has: 15 minutes,
@@ -1139,9 +1151,7 @@ export async function runScheduledSweeps(
     promptHostsForAttendance(admin, { clock, budgetMs: left() }),
   );
   // Counted, not thrown, so the rest of the job still ran: reported all the same, or nobody would know.
-  if (reminders?.failed) errors.push("reminder_write_failed");
-  if (reminders?.lost) errors.push("reminder_lost");
-  if (reminders?.unreadGames) errors.push("reminder_reads_incomplete");
+  if (reminders) errors.push(...reminderRunErrors(reminders));
   if (attendancePrompts?.failed) errors.push("attendance_prompt_failed");
   return { reminders, invitePushes, attendancePrompts, errors };
 }

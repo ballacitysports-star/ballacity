@@ -17,16 +17,17 @@ export const flushMyDueGameReminders = createServerFn({ method: "POST" })
     // The same sweep the scheduler runs (P2-7), limited to the caller. Reminders are claimed
     // before they are written, so this and the scheduled run never send one twice.
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-    const { sendDueGameReminders } = await import("@/lib/game-reminders.server");
-    const { sent, lost } = await sendDueGameReminders(supabaseAdmin as never, {
+    const { reminderRunErrors, sendDueGameReminders } = await import("@/lib/game-reminders.server");
+    const run = await sendDueGameReminders(supabaseAdmin as never, {
       userId: context.userId,
     });
-    if (lost) {
-      // Never due again, so no later run can see it. The scheduled run files its own (runScheduledSweeps).
+    const errors = reminderRunErrors(run);
+    if (errors.length > 0) {
+      // Filed as the scheduled run files its own, which can't see a reminder this one claimed and did not write.
       const { reportServerError } = await import("@/lib/error-report.server");
-      await reportServerError(new Error("reminder_lost"), null, "server_fn", {
+      await reportServerError(new Error(errors.join("; ")), null, "server_fn", {
         route: serverFnRoute({ name: "flushMyDueGameReminders" }),
       });
     }
-    return { sent };
+    return { sent: run.sent };
   });
