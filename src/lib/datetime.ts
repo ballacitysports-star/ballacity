@@ -10,6 +10,7 @@
  * Formatting is deliberately Intl-based with an explicit timeZone, which makes
  * SSR and client output identical (no hydration drift).
  */
+import { allDayLastDay } from "@/lib/all-day";
 
 export const DEFAULT_TIME_ZONE = "America/New_York";
 export const ALL_DAY_MIN = 24 * 60;
@@ -222,21 +223,11 @@ export function whenBounds(when: EventWhen): { start: Date; end: Date } {
   return { start, end };
 }
 
-/** An end up to 6 AM is the night of the day before. */
-const NIGHT_MS = 6 * 60 * MINUTE_MS;
-
-/**
- * The last day of an all-day event, as a date key in `tz`.
- * - Created all-day, it is a number of whole days, 24 hours each, and they are counted from the first one. The end
- *   instant can't tell: it is an hour off after a clock change, and the start can have got a daytime clock time.
- * - Any other length is a timed event made all-day later, which ends on the day, or night, of its end.
- */
-export function allDayLastKey(start: Date, end: Date, tz?: string | null): string {
+/** The last day of an all-day event, as a date key in `tz` (allDayLastDay). */
+function allDayLastKey(start: Date, end: Date, tz?: string | null): string {
   const first = dateKeyInZone(start, tz);
-  const days = (end.getTime() - start.getTime()) / (ALL_DAY_MIN * MINUTE_MS);
-  if (days > 0 && Number.isInteger(days)) return addDaysToKey(first, days - 1);
-  const last = dateKeyInZone(end.getTime() - NIGHT_MS - 1, tz);
-  return last < first ? first : last;
+  const dayOf = (at: number) => daysBetweenKeys(first, dateKeyInZone(at, tz));
+  return addDaysToKey(first, allDayLastDay(start.getTime(), end.getTime(), dayOf));
 }
 
 export function whenDurationMin(when: EventWhen): number {
