@@ -15,7 +15,7 @@ import { failJob, finishJob, touchJob } from "./usage.server";
  * How often a running job says it is alive. ai_reserve_quota stops counting a job whose heartbeat is 15 minutes old, so a
  * long provider call must not leave a live one silent.
  */
-export const JOB_HEARTBEAT_MS = 60_000;
+const JOB_HEARTBEAT_MS = 60_000;
 
 export type AiSessionInput = {
   admin?: any;

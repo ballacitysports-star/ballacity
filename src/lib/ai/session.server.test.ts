@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { JOB_HEARTBEAT_MS, withAiSession } from "./session.server";
+import { withAiSession } from "./session.server";
 
 const { assertAiAllowed, reportServerError } = vi.hoisted(() => ({
   assertAiAllowed: vi.fn(),
@@ -41,7 +41,7 @@ describe("withAiSession keeps its job's heartbeat moving", () => {
     const updates = fakeAdmin();
     let finish!: (v: string) => void;
     const done = run(() => new Promise<string>((resolve) => (finish = resolve)));
-    await vi.advanceTimersByTimeAsync(JOB_HEARTBEAT_MS * 3);
+    await vi.advanceTimersByTimeAsync(3 * 60_000);
     expect(updates).toHaveLength(3);
     for (const u of updates) {
       expect(u).toMatchObject({ table: "ai_generation_jobs", id: "job1" });
@@ -51,7 +51,7 @@ describe("withAiSession keeps its job's heartbeat moving", () => {
     finish("ok");
     await expect(done).resolves.toBe("ok");
     expect(updates.at(-1)).toMatchObject({ status: "succeeded" });
-    await vi.advanceTimersByTimeAsync(JOB_HEARTBEAT_MS * 3);
+    await vi.advanceTimersByTimeAsync(3 * 60_000);
     expect(updates).toHaveLength(4);
     expect(vi.getTimerCount()).toBe(0);
   });
