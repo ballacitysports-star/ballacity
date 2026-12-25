@@ -1,0 +1,71 @@
+// @vitest-environment jsdom
+import type { ComponentType, ReactNode } from "react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+
+/**
+ * The host dashboard's "Share invite link". The text goes to someone else, who may read it on a later day, so it names
+ * the date; the list on the page may still say "Tomorrow". Rendered, with the stores stubbed.
+ */
+const env = vi.hoisted(() => ({
+  auth: { user: { id: "host-1" }, loading: false },
+  games: [
+    {
+      id: "g1",
+      title: "Night Run",
+      date: "2026-12-19T23:00:00.000Z",
+      price: 0,
+      location: null,
+      cancelled_at: null,
+    },
+  ],
+}));
+
+vi.mock("@tanstack/react-router", () => ({
+  createFileRoute: () => (options: Record<string, unknown>) => ({
+    options,
+    useSearch: () => ({ tab: "" }),
+  }),
+  useNavigate: () => vi.fn(),
+  Link: ({ children }: { children: ReactNode }) => <a href="#">{children}</a>,
+}));
+vi.mock("@/lib/seo", () => ({ pageHead: () => ({}) }));
+vi.mock("@/hooks/use-auth", () => ({ useAuth: () => env.auth }));
+vi.mock("@/integrations/supabase/client", () => {
+  const query = {
+    select: () => query,
+    eq: () => query,
+    order: () => query,
+    limit: async () => ({ data: env.games, error: null }),
+  };
+  return { supabase: { from: () => query } };
+});
+vi.mock("@/components/ShareSheet", () => ({
+  ShareSheet: ({ content }: { content: { text: string } }) => <p>Shared: {content.text}</p>,
+}));
+vi.mock("@/components/payments/UnpaidPlayersPanel", () => ({ UnpaidPlayersPanel: () => null }));
+vi.mock("@/components/games/HostGamesCalendar", () => ({ HostGamesCalendar: () => null }));
+
+const { Route } = await import("./host");
+const HostDashboard = (Route as unknown as { options: { component: ComponentType } }).options
+  .component;
+
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-12-18T17:00:00Z")); // Friday noon in New York
+});
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
+
+describe("the host dashboard's shared text", () => {
+  it("names the date of a game that is tomorrow", async () => {
+    render(<HostDashboard />);
+    fireEvent.click(await screen.findByRole("button", { name: /Share invite link/ }));
+    expect(
+      screen.getByText('Shared: Join my game "Night Run" on BallaCity — Sat, Dec 19 · 6:00 PM'),
+    ).toBeTruthy();
+    expect(screen.getByText(/Tomorrow · 6:00 PM/)).toBeTruthy();
+  });
+});

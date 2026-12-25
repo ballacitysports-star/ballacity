@@ -1180,3 +1180,39 @@ describe("EditGameModal: the payment deadline", () => {
     });
   });
 });
+
+/** These notices are stored and pushed, and may be read on a later day, when a "Tomorrow" in them would be wrong. */
+describe("EditGameModal names the date in its notices about a changed end", () => {
+  // Friday noon in New York; the game is on Saturday, 6 to 7 PM.
+  const SATURDAY = { ...(GAME as object), date: "2026-12-19T23:00:00.000Z" };
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-18T17:00:00Z"));
+    env.roster = [{ user_id: "host-1" }, { user_id: "player-1" }];
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it.each([
+    ["a new end time", SATURDAY, "2 h", "New end time: Sat, Dec 19 · 8:00 PM."],
+    [
+      "a game made all-day",
+      SATURDAY,
+      "All-day event",
+      "Friday Night Run is now an all-day event on Sat, Dec 19.",
+    ],
+    [
+      "an all-day game given times",
+      { ...SATURDAY, allDay: true },
+      "All-day event",
+      "Friday Night Run now ends at Sat, Dec 19 · 7:00 PM.",
+    ],
+  ])("%s", async (_n, game, button, body) => {
+    render(modal({ game, settings: SAVED, settingsLoaded: true }));
+    fireEvent.click(screen.getByRole("button", { name: button }));
+    fireEvent.click(screen.getByRole("button", SAVE));
+    await waitFor(() => expect(env.notify).toHaveBeenCalledTimes(1));
+    expect(env.notify.mock.calls[0]![0]).toMatchObject({ user_id: "player-1", body });
+  });
+});
