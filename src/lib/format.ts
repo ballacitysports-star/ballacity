@@ -113,9 +113,11 @@ export function formatDatedWhen(game: WhenLike): string {
   return game.allDay ? `${dayLabel(d)} (all day)` : `${dayLabel(d)} · ${timeLabel(d)}`;
 }
 
-/** An all-day game's dates for stored or sent text: "on Sat, Dec 19", or "from Fri, Dec 18 to Sun, Dec 20". */
-export function formatAllDayDates(game: EndsLike): string {
+/**
+ * An all-day game's first day for stored or sent text: "on Sat, Dec 19", or "starting Fri, Dec 18" when it has more
+ * days. The last one isn't named: it is worked out from the game's length, and a sent message can't be corrected.
+ */
+export function formatAllDayStart(game: EndsLike): string {
   const first = dayLabel(new Date(game.date));
-  const last = dayLabel(lastDay(game));
-  return first === last ? `on ${first}` : `from ${first} to ${last}`;
+  return `${first === dayLabel(lastDay(game)) ? "on" : "starting"} ${first}`;
 }
