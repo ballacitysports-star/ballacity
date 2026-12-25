@@ -128,8 +128,9 @@ through and only its answer was lost); `lost` (`reminder_lost`), a claim that co
 back after a failed write, so that reminder may never be sent; and `unreadGames`
 (`reminder_reads_incomplete`). An attendance prompt that could not be sent counts as
 `attendancePrompts.failed` (`attendance_prompt_failed`) in the same way. The app's own sweep for a
-signed-in player files `reminder_write_failed` and `reminder_lost` too: the scheduled run can't see
-a reminder that sweep claimed and did not write.
+signed-in player files `reminder_write_failed` and `reminder_lost` too, as `flushMyDueGameReminders`
+and also at most once every 30 minutes: the scheduled run can't see a reminder that sweep claimed
+and did not write.
 
 The server runs in UTC. The push's day and time are formatted in `America/New_York`, the zone the
 app uses for every game time (`src/lib/format.ts`), with no zone label, as on the game page. The

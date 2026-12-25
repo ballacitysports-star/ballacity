@@ -29,7 +29,7 @@
  * started but may not be saved.
  */
 import { REPORT_TIMEOUT_MS, reportServerError } from "@/lib/error-report.server";
-import { buildErrorReport, errorMessageOf } from "@/lib/error-report";
+import { buildErrorReport, errorMessageOf, type ServerErrorKind } from "@/lib/error-report";
 import { isRequestAbort } from "@/lib/request-abort";
 
 /** A worker endpoint: the pg_cron job that calls it (its name leads the report) and its path. */
@@ -106,22 +106,27 @@ async function filedSince(fingerprint: string, route: string, since: string): Pr
 
 /**
  * Files one worker failure as "<job>: <what failed>" under the endpoint's path, unless the same failure was filed in
- * the last WORKER_REPORT_EVERY_MS. Never throws.
+ * the last WORKER_REPORT_EVERY_MS. Never throws. The app's own run of a worker's sweep files its failures here too,
+ * with its server function's name and route, as a "server_fn": every open app runs it, so it needs the same limit.
  */
-export async function reportWorkerFailure(worker: WorkerEndpoint, failure: unknown): Promise<void> {
+export async function reportWorkerFailure(
+  worker: WorkerEndpoint,
+  failure: unknown,
+  kind: ServerErrorKind = "ssr",
+): Promise<void> {
   try {
     const what = typeof failure === "string" ? failure : errorMessageOf(failure);
     const message = `${worker.job}: ${what}`;
     // The fingerprint and route the reporter will save, so the check matches the row it would add.
     const { fingerprint, route } = buildErrorReport({
       source: "server",
-      kind: "ssr",
+      kind,
       error: message,
       route: worker.route,
     });
     const since = new Date(Date.now() - WORKER_REPORT_EVERY_MS).toISOString();
     if (route !== null && (await filedSince(fingerprint, route, since))) return;
-    await reportServerError(message, null, "ssr", { route: worker.route });
+    await reportServerError(message, null, kind, { route: worker.route });
   } catch {
     // Reporting must never change what the scheduler gets back.
   }
