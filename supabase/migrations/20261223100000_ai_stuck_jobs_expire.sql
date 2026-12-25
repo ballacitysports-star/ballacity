@@ -5,7 +5,7 @@
 -- 'running'. Nothing else closes it, and every later request was refused with CONCURRENCY_LIMIT.
 --
 -- WHAT. One change to public.ai_reserve_quota: a job counts as running only while its heartbeat is less than 15 minutes
--- old. The longest job allowed is 10 minutes (maxProcessingSeconds), and the app now moves the heartbeat every minute.
+-- old. The longest job, a reel run, stops after 9 minutes, and the app now moves the heartbeat every minute.
 -- The daily and monthly limits are unchanged: a cut-off job's units still count, because its AI calls may have been made.
 -- No row is rewritten, and the signature, owner, search_path and grants stay as they were.
 --
