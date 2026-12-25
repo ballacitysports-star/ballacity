@@ -80,6 +80,9 @@ describe("formatGameEnds: an all-day game ends on its last day", () => {
   it.each([
     ["a Friday to Sunday game", "2026-12-18T05:00:00Z", "2026-12-21T05:00:00Z", "Sun, Dec 20"],
     ["midnight in California", "2026-12-19T08:00:00Z", "2026-12-20T08:00:00Z", "Sat, Dec 19"],
+    ["midnight in Hawaii in summer", "2026-07-11T10:00:00Z", "2026-07-12T10:00:00Z", "Sat, Jul 11"],
+    ["midnight and 90 minutes long", "2026-12-19T05:00:00Z", "2026-12-19T06:30:00Z", "Sat, Dec 19"],
+    ["Friday 6 PM to Sunday 7 AM", "2026-12-18T23:00:00Z", "2026-12-20T12:00:00Z", "Sun, Dec 20"],
     // 24 hours from midnight are 1 AM or 11 PM when the day has 23 or 25 hours.
     [
       "the day the clocks go forward",
@@ -155,7 +158,7 @@ describe("Today and Tomorrow are New York calendar days", () => {
     expect(formatWhen("2027-01-01T17:00:00Z")).toBe("Tomorrow · 12:00 PM");
   });
 
-  it("without building a formatter for each label, which made long lists slow", () => {
+  it("without building a formatter to find the day, which made long lists slow", () => {
     const build = vi.spyOn(Intl, "DateTimeFormat");
     expect(formatWhenDate(new Date().toISOString())).toBe("Today");
     expect(build).not.toHaveBeenCalled();

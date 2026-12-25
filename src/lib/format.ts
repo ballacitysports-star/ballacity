@@ -2,6 +2,8 @@
 // The app is NYC-centric, so we display everything in America/New_York.
 const TZ = "America/New_York";
 const HOUR_MS = 3600_000;
+/** The last midnight in the US: Hawaii's, which is 6 AM in New York in summer. */
+const LATEST_MIDNIGHT_MS = 6 * HOUR_MS;
 
 /** Built once: building a formatter costs far more than using it, and long lists make a label per row. */
 const DAY_PARTS = new Intl.DateTimeFormat("en-US", {
@@ -85,10 +87,10 @@ export function formatGameEnds(game: EndsLike): string {
     }
   }
   if (game.allDay) {
-    // The stored end is the midnight after the last day. Half a day earlier is inside that day, also when the midnight
-    // is another US zone's or a clock change moved it.
+    // The stored end is the midnight after the last day, so an end in the night counts as the day before: the midnight
+    // can also be another US zone's, or an hour off after a clock change.
     if (!Number.isFinite(end)) return formatWhenDate(game.date);
-    return formatWhenDate(new Date(Math.max(start, end - 12 * HOUR_MS)).toISOString());
+    return formatWhenDate(new Date(Math.max(start, end - LATEST_MIDNIGHT_MS - 1)).toISOString());
   }
   if (!Number.isFinite(end)) return game.duration ?? "—";
   return formatWhen(new Date(end).toISOString());

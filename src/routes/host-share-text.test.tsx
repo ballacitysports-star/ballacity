@@ -5,7 +5,8 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 
 /**
  * The host dashboard's "Share invite link". The text goes to someone else, who may read it on a later day, so it names
- * the date; the list on the page may still say "Tomorrow". Rendered, with the stores stubbed.
+ * the date; the list on the page may still say "Tomorrow". Rendered, with the stores stubbed: the stubbed read answers
+ * only the columns it is asked for, as the API does.
  */
 const env = vi.hoisted(() => ({
   auth: { user: { id: "host-1" }, loading: false },
@@ -14,6 +15,16 @@ const env = vi.hoisted(() => ({
       id: "g1",
       title: "Night Run",
       date: "2026-12-19T23:00:00.000Z",
+      all_day: false,
+      price: 0,
+      location: null,
+      cancelled_at: null,
+    },
+    {
+      id: "g2",
+      title: "Open Day",
+      date: "2026-12-19T05:00:00.000Z",
+      all_day: true,
       price: 0,
       location: null,
       cancelled_at: null,
@@ -32,11 +43,15 @@ vi.mock("@tanstack/react-router", () => ({
 vi.mock("@/lib/seo", () => ({ pageHead: () => ({}) }));
 vi.mock("@/hooks/use-auth", () => ({ useAuth: () => env.auth }));
 vi.mock("@/integrations/supabase/client", () => {
+  let columns: string[] = [];
   const query = {
-    select: () => query,
+    select: (list: string) => ((columns = list.split(", ")), query),
     eq: () => query,
     order: () => query,
-    limit: async () => ({ data: env.games, error: null }),
+    limit: async () => ({
+      data: env.games.map((g) => Object.fromEntries(columns.map((c) => [c, g[c as never]]))),
+      error: null,
+    }),
   };
   return { supabase: { from: () => query } };
 });
@@ -60,12 +75,14 @@ afterEach(() => {
 });
 
 describe("the host dashboard's shared text", () => {
-  it("names the date of a game that is tomorrow", async () => {
+  it.each([
+    ["Night Run", "Sat, Dec 19 · 6:00 PM", /Tomorrow · 6:00 PM/],
+    ["Open Day", "Sat, Dec 19 (all day)", /Tomorrow · All day/],
+  ])("names the date of %s, which is tomorrow", async (title, when, onThePage) => {
     render(<HostDashboard />);
-    fireEvent.click(await screen.findByRole("button", { name: /Share invite link/ }));
-    expect(
-      screen.getByText('Shared: Join my game "Night Run" on BallaCity — Sat, Dec 19 · 6:00 PM'),
-    ).toBeTruthy();
-    expect(screen.getByText(/Tomorrow · 6:00 PM/)).toBeTruthy();
+    const row = env.games.findIndex((g) => g.title === title);
+    fireEvent.click((await screen.findAllByRole("button", { name: /Share invite link/ }))[row]!);
+    expect(screen.getByText(`Shared: Join my game "${title}" on BallaCity — ${when}`)).toBeTruthy();
+    expect(screen.getByText(onThePage)).toBeTruthy();
   });
 });
