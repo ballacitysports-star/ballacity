@@ -148,9 +148,12 @@ export function EditOrgScreen({ org }: { org: Org }) {
   const [overrides, setOverrides] = useState<DayOverride[]>(org.availabilityOverrides ?? []);
   const [rules, setRules] = useState<AvailabilityRule[]>(org.availabilityRules ?? []);
   const [timezone, setTimezone] = useState<string>(org.timezone || getBrowserTz());
-  const [cancelCutoff, setCancelCutoff] = useState<number>(normalizeCutoff(org.cancelCutoffMin));
-  const initialRefund = normalizeRefundPolicy(org.refundRule, org.lateRefundPct);
-  const [refund, setRefund] = useState<RefundPolicy>(initialRefund);
+  // Terms the trainer changed on this page. Until then it shows the stored ones and no save writes them, so a page
+  // opened with an older copy never puts old terms back. Once changed, every save writes them, also when switched back.
+  const [newCutoff, setNewCutoff] = useState<number>();
+  const [newRefund, setNewRefund] = useState<RefundPolicy>();
+  const cancelCutoff = newCutoff ?? normalizeCutoff(org.cancelCutoffMin);
+  const refund = newRefund ?? normalizeRefundPolicy(org.refundRule, org.lateRefundPct);
   const [venueAddresses, setVenueAddresses] = useState<string[]>(org.venueAddresses ?? []);
   const [primaryVenue, setPrimaryVenue] = useState<string | null>(org.primaryVenue ?? null);
   const [verifiedVenues, setVerifiedVenues] = useState<Set<string>>(
@@ -489,15 +492,8 @@ export function EditOrgScreen({ org }: { org: Org }) {
       availabilityOverrides: kind === "coach" ? overrides : undefined,
       availabilityRules: kind === "coach" ? rules : undefined,
       timezone: kind === "coach" ? timezone : undefined,
-      // Only written when changed, so saving never depends on the column otherwise.
-      cancelCutoffMin:
-        kind === "coach" && cancelCutoff !== normalizeCutoff(org.cancelCutoffMin)
-          ? cancelCutoff
-          : undefined,
-      ...(kind === "coach" &&
-      (refund.rule !== initialRefund.rule || refund.latePct !== initialRefund.latePct)
-        ? { refundRule: refund.rule, lateRefundPct: refund.latePct }
-        : {}),
+      cancelCutoffMin: newCutoff,
+      ...(newRefund ? { refundRule: newRefund.rule, lateRefundPct: newRefund.latePct } : {}),
       venueAddresses:
         kind === "coach"
           ? venueAddresses.map((a) => a.trim()).filter((a) => a.length > 0)
@@ -555,6 +551,8 @@ export function EditOrgScreen({ org }: { org: Org }) {
       overrides,
       rules,
       timezone,
+      newCutoff,
+      newRefund,
       venueAddresses,
       verifiedVenues: Array.from(verifiedVenues),
       venueGeoMap,
@@ -1190,7 +1188,7 @@ export function EditOrgScreen({ org }: { org: Org }) {
               >
                 <select
                   value={cancelCutoff}
-                  onChange={(e) => setCancelCutoff(Number(e.target.value) || 0)}
+                  onChange={(e) => setNewCutoff(Number(e.target.value) || 0)}
                   className="w-full rounded-xl border border-border bg-background px-3 py-2 text-sm"
                   aria-label="Cancellation cutoff"
                 >
@@ -1209,7 +1207,7 @@ export function EditOrgScreen({ org }: { org: Org }) {
                 <RefundPolicyFields
                   idPrefix="trainer-refund"
                   value={refund}
-                  onChange={setRefund}
+                  onChange={setNewRefund}
                   cutoffMin={cancelCutoff}
                 />
               </Section>
