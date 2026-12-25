@@ -1,6 +1,5 @@
 import { createServerFn } from "@tanstack/react-start";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
-import { serverFnRoute } from "@/lib/error-report-middleware";
 
 /**
  * Delivers the caller's due game reminders as notification rows (and pushes).
@@ -24,10 +23,12 @@ export const flushMyDueGameReminders = createServerFn({ method: "POST" })
     const errors = reminderRunErrors(run);
     if (errors.length > 0) {
       // Filed as the scheduled run files its own, which can't see a reminder this one claimed and did not write.
-      const { reportServerError } = await import("@/lib/error-report.server");
-      await reportServerError(new Error(errors.join("; ")), null, "server_fn", {
-        route: serverFnRoute({ name: "flushMyDueGameReminders" }),
-      });
+      const { reportWorkerFailure } = await import("@/lib/worker-failure-report.server");
+      await reportWorkerFailure(
+        { job: "flushMyDueGameReminders", route: "/_serverFn/flushMyDueGameReminders" },
+        errors.join("; "),
+        "server_fn",
+      );
     }
     return { sent: run.sent };
   });
