@@ -14,7 +14,7 @@ const DAY_PARTS = new Intl.DateTimeFormat("en-US", {
 });
 
 /** The calendar day in the app's zone, counted in days, or NaN for an invalid date. */
-export function dayNumber(at: Date | number): number {
+function dayNumber(at: Date | number): number {
   const d = new Date(at);
   if (Number.isNaN(d.getTime())) return Number.NaN;
   const part: Record<string, number> = {};
