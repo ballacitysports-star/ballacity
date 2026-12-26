@@ -241,6 +241,28 @@ describe("what a failure says (fixed texts only)", () => {
     expect(line).not.toMatch(/jordan|expected content/i);
   });
 
+  it("names /profile's failed guardian check and /onboarding/child's status read, loading or failed", () => {
+    (window as unknown as { __openrun_booted?: unknown }).__openrun_booted = true;
+    // As ErrorState draws them: the title in its own <p>, the description in another.
+    document.body.innerHTML = `
+      <div role="alert"><p>Couldn't load your profile.</p><p>It's usually temporary — try again in a moment.</p></div>
+      <div role="alert"><p>Couldn't check your account.</p><p>It's usually temporary — try again in a moment.</p></div>
+      <p>Checking your account…</p>
+      <p>Couldn't load your profile. Jordan</p>`;
+    const raw = readFirstLoadFacts(sources);
+    expect(raw.states).toEqual([
+      indexOf("Checking your account…"),
+      indexOf("profile guardian check failed"),
+      indexOf("account status check failed"),
+    ]);
+    const line = formatFirstLoad({ kind: "read", content: null, ...raw });
+    expect(line).toContain('loading screen "Checking your account…"');
+    expect(line).toContain(
+      'error state "profile guardian check failed", "account status check failed"',
+    );
+    expect(line).not.toMatch(/jordan|temporary/i);
+  });
+
   it("prints a known path only, a known ready state only, and ignores unknown state indices", () => {
     const line = formatFirstLoad({
       kind: "read",
