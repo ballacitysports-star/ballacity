@@ -68,11 +68,14 @@ seconds for the answer.
 `send-game-reminders` runs the same sweep the app runs for a signed-in player (on load and every
 5 minutes while the app is open). A run:
 
-1. Reads the games that start in the next 8 days, soonest first, then those games' reminders, 100
-   games at a time; cancelled games are skipped. Every read is paged, so the API's 1000-row cap
-   never cuts one short, and rows left by past games are never read. The first page asks for the
-   total, so a read that fits in one page is one request. Reading stops at half the run's time,
-   which leaves time to send; the games not reached are reported.
+1. Reads the games that start in the next 8 days, soonest first, then those games' reminders: 50
+   games a request and six requests at the same time, so 300 games take as long as one. Cancelled
+   games are skipped. Every read is paged, so the API's 1000-row cap never cuts one short, and
+   rows left by past games are never read. The first page asks for the total, so a read that fits
+   in one page is one request. The soonest 300 games' reminders are always read; after half the
+   run's time no more are, to leave time for sending, and the games not reached are reported. The
+   app's own sweep starts from the player's reminders, past ones included, and then reads their
+   games in the same way.
 2. Finds each reminder's due window: the **smallest** window that has opened and was not sent. A
    player who joins 100 minutes before a game with reminders at 1 day and 2 hours gets one
    reminder, for the 2-hour window; the 1-day window passes with it. A smaller window that opens

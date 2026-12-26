@@ -74,6 +74,8 @@ function fakeAdmin(
     failGiveBack?: boolean;
     /** Runs as each read is answered. */
     onRead?: (table: string) => void;
+    /** How long each request takes, on fake timers. */
+    answerMs?: number;
     prefs?: Record<string, unknown>;
     failPrefs?: boolean;
     roster?: Pair[];
@@ -198,7 +200,12 @@ function fakeAdmin(
         delete: () => ((mode = "delete"), q),
         insert: (r: Record<string, unknown>) => ((mode = "insert"), (row = r), q),
         then: (ok: (r: unknown) => unknown, ko?: (e: unknown) => unknown) =>
-          Promise.resolve().then(run).then(ok, ko),
+          (opts.answerMs
+            ? new Promise<void>((answered) => setTimeout(answered, opts.answerMs))
+            : Promise.resolve()
+          )
+            .then(run)
+            .then(ok, ko),
       };
       return q as never;
     },
@@ -899,22 +906,63 @@ describe("the sweep at volume", () => {
     expect((await sendDueGameReminders(admin, { now: NOW, userId: "u1" })).sent).toBe(1);
   });
 
+  // The jobs after the reminders, invitation pushes and attendance prompts, get only the time the reading leaves.
+  it.each([
+    ["the scheduled run", undefined, 1, 1, 200],
+    ["the scheduled run", undefined, 300, 6, 200],
+    ["the scheduled run", undefined, 301, 7, 300],
+    ["a player's own", "u1", 300, 6, 200],
+  ])(
+    "%s (%s) reads %i games in %i lists, in %i ms at 100 ms a request",
+    async (_n, userId, n, lists, ms) => {
+      const { admin, readsOf } = fakeAdmin(
+        Array.from({ length: n }, (_, i) => rem(`r${i}`, "u1", `g${i}`, [120])),
+        Array.from({ length: n }, (_, i) => game(`g${i}`, 2000 + i)),
+        { answerMs: 100 },
+      );
+      vi.useFakeTimers();
+      vi.setSystemTime(NOW);
+      let checked: number | undefined;
+      void sendDueGameReminders(admin, { userId }).then((out) => (checked = out.checked));
+      await vi.advanceTimersByTimeAsync(ms - 1);
+      expect(checked).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(checked).toBe(n);
+      expect(readsOf(userId ? "hosted_games" : "game_reminders")).toBe(lists);
+    },
+  );
+
   it("stops reading at half the budget, sends the soonest games' reminders, and reports the rest", async () => {
     const id = (i: number) => `g${String(i).padStart(3, "0")}`;
-    const games = Array.from({ length: 250 }, (_, i) => game(id(i), 100 + i));
-    const rows = [rem("r1", "u1", id(0), [1440]), rem("r2", "u2", id(249), [1440])];
-    let t = 0;
+    const games = Array.from({ length: 650 }, (_, i) => game(id(i), 100 + i));
+    const rows = [rem("r1", "u1", id(0), [1440]), rem("r2", "u2", id(649), [1440])];
+    // Six lists of 50 games are read at the same time, in 800 ms.
+    let lists = 0;
     const { admin, notifications } = fakeAdmin(rows, games, {
       onRead: (table) => {
-        if (table === "game_reminders") t += 800;
+        if (table === "game_reminders") lists += 1;
+      },
+    });
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(NOW);
+    const out = await runScheduledSweeps(admin, { clock: () => Math.ceil(lists / 6) * 800 });
+    expect(out.reminders).toMatchObject({ sent: 1, unreadGames: 50 });
+    expect(out.errors).toContain("reminder_reads_incomplete");
+    expect(notifications.map((n) => n.user_id)).toEqual(["u1"]);
+  });
+
+  it("still reads the soonest games' reminders when the list of games alone took half the budget", async () => {
+    let t = 0;
+    const { admin } = fakeAdmin([rem("r1", "u1", "g1", [120])], [game("g1", 100)], {
+      onRead: (table) => {
+        if (table === "hosted_games") t += 1600;
       },
     });
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(NOW);
     const out = await runScheduledSweeps(admin, { clock: () => t });
-    expect(out.reminders).toMatchObject({ sent: 1, unreadGames: 50 });
-    expect(out.errors).toContain("reminder_reads_incomplete");
-    expect(notifications.map((n) => n.user_id)).toEqual(["u1"]);
+    expect(out.reminders?.sent).toBe(1);
+    expect(out.errors).not.toContain("reminder_reads_incomplete");
   });
 
   it.each([
