@@ -77,7 +77,7 @@ jobs:
       - name: Make sure psql is available
         run: command -v psql || (sudo apt-get update && sudo apt-get install -y postgresql-client)
 
-      # Downloads the services' images (about 2 GB) and starts them on an empty database with
+      # Downloads the services' images (about 1.2 GB) and starts them on an empty database with
       # this commit's migrations. `pull` fails if any image is missing: `up` alone would go
       # on without Realtime. The start writes the database's address and its freshly made
       # keys to e2e/local-stack/.state/env.sh. They open nothing but these containers, which

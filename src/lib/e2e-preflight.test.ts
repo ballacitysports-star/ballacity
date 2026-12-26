@@ -647,6 +647,14 @@ describe("the run's own database: --local and --local-service", () => {
     ["the hosted run's inputs", "E2E_SUPABASE_URL", url(SANDBOX)],
     ["the hosted run's designation", "E2E_SANDBOX_PROJECT_REF", SANDBOX],
     ["a hosted URL", "VITE_SUPABASE_FUNCTIONS_URL", `${url(SANDBOX)}/functions/v1`],
+    ["a hosted function", "VITE_FUNCTIONS_URL", `https://${SANDBOX}.functions.supabase.co`],
+    [
+      "a hosted database",
+      "SUPABASE_DB_URL",
+      `postgres://postgres.${SANDBOX}@aws-0-us-east-1.pooler.supabase.com:6543/postgres`,
+    ],
+    ["a bare reference", "SUPABASE_PROJECT_REF", SANDBOX],
+    ["a new-style key", "VITE_SUPABASE_ANON_KEY", "sb_publishable_dummy_value"],
     ["production's reference", "E2E_BACKUP_TARGET", `db-of-${PROD}`],
     ["a hosted project's key", "OLD_SUPABASE_KEY", jwt({ role: "anon", ref: OTHER })],
   ])("refuse %s in any variable a target could come from", (_label, name, value) => {

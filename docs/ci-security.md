@@ -3,7 +3,7 @@
 This describes the GitHub Actions setup as of this change. The right-hand column
 says whether a thing is enforced by files in this repository or must be set by the
 repository owner in GitHub. Nothing in the second group is configured by merging
-this change, and none of it has been verified as configured.
+this change. What has been verified is under "Verification status".
 
 There are two E2E workflows. `e2e.yml` runs for every pull request and every push to
 `main`, against a database it starts inside its own runner (`e2e/local-stack`). It gets no
@@ -44,9 +44,11 @@ A skipped sandbox run is **not** a passing remote test. Nothing ran.
    The preflight limits the damage (a run with a production or inconsistent target is
    refused) but not their exposure to such a workflow.
 3. **Deployment branches:** set the Environment to "Selected branches and tags" with `main`
-   as its only entry. Nothing but `main` needs these secrets any more: pull requests run
-   without them. GitHub then refuses them to a workflow on any other branch, whatever its
-   file says. The `if:` in `e2e-sandbox.yml` alone does not, because a branch can change it.
+   as its only entry, but not before this change is on `main`: until then the browser tests of
+   every pull request still run in this Environment, and GitHub would refuse them. Afterwards
+   nothing but `main` needs these secrets. GitHub then refuses them to a workflow on any other
+   branch, whatever its file says. The `if:` in `e2e-sandbox.yml` alone does not, because a
+   branch can change it.
 4. **Prevent self-review** on the Environment: with a single reviewer account, leaving
    it on means that account cannot approve its own run.
 5. **Settings, Actions, General:** set "Require approval for all outside
@@ -86,7 +88,7 @@ to treat Lovable's direct pushes, are in `docs/branch-protection.md`.
 | `Lint`                                | Unit & Lint    | a `react-hooks/rules-of-hooks` hit, or (pull requests) a changed `.ts`, `.tsx`, `.js`, `.mjs`, `.cjs`, `.json` or `.css` file is not Prettier-formatted | Yes. The full `eslint .` step is informational (`continue-on-error`) and does not fail the check.                                                                                                                                                                                     |
 | `Typecheck & build`                   | Unit & Lint    | `tsc --noEmit` reports an error, `vite build` fails, or the production project reference is found in the build output                                   | Yes                                                                                                                                                                                                                                                                                   |
 | `Replay migrations and run SQL tests` | Database tests | a migration does not replay or a SQL test fails                                                                                                         | Yes, once the workflow reports on every pull request (it has no path filter) and has reported on `main` after that change merged. Before that, a pull request that touches no migration never reports it, and a required check that never runs stays "Expected" and blocks the merge. |
-| `Playwright`                          | E2E            | the run's own database does not start, its preflight fails, or any test fails                                                                           | Your decision (`docs/product/open-items.md`): not yet, and to be looked at again after 10 green `main` runs in a row.                                                                                                                                                                 |
+| `Playwright`                          | E2E            | the run's own database does not start, its preflight fails, or any test fails                                                                           | Not yet: after 10 green `main` runs in a row (`docs/product/open-items.md`).                                                                                                                                                                                                          |
 | `E2E smoke`                           | E2E            | any test in `e2e/smoke-set.json` is missing, skipped or failed, or the Playwright job did not produce a sanitized report                                | No, not yet. Require after three consecutive green runs; see `docs/e2e-smoke.md`. The job holds no secrets, no checkout and no token permissions.                                                                                                                                     |
 
 Order matters. A required check that has never reported waits as "Expected" and blocks every
@@ -365,10 +367,10 @@ Playwright's real JSON reporter; and the workflow's static structure.
 
 Verified on GitHub: `e2e.yml` with a database of its own, from its first run on 2026-12-26
 (its public log holds no key, password or hosted project name); and the `e2e-sandbox`
-Environment's secrets and variable, which every earlier run used.
+Environment's secrets and variable, which the runs since 2026-11-04 used.
 
 **Not verified:** `e2e-sandbox.yml` as a workflow of its own, which can only run once it is on
-`main`; the Environment's protection settings, which only an administrator can read; the
+`main`; the Environment's protection settings, which were not read for this change; the
 contents of an artifact downloaded from GitHub; the behavior of a real built bundle under the
 placeholder; and the isolation of the E2E sandbox project from production, which only the
 owner can establish in the Supabase dashboard. Nothing in this document is a guarantee beyond

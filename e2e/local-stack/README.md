@@ -5,7 +5,7 @@ inside a CI runner, instead of the hosted E2E sandbox project. Nothing here cont
 project.
 
 ```sh
-node e2e/local-stack/stack.mjs pull        # images (about 2 GB): once, and after a version change
+node e2e/local-stack/stack.mjs pull        # images (about 1.2 GB, 5.4 GB on disk): once, and after a version change
 node e2e/local-stack/stack.mjs up          # ~35s: fresh database, all migrations, services
 set -a; . e2e/local-stack/.state/env.sh; set +a
 bunx playwright test --trace=off --workers=1          # or a subset, e.g. the smoke set below

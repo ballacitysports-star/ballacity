@@ -197,6 +197,21 @@ function isLocalSupabaseUrl(raw) {
 }
 
 /**
+ * Whether a value belongs to a hosted project: any address of one (API, database, functions,
+ * pooler), its bare reference, or a key that names one or is of the new, unreadable kind. The
+ * run's own database has none of these.
+ */
+function isOfHostedProject(value, productionRefs) {
+  return (
+    /\bsupabase\.(?:co|com|in|net)\b/i.test(value) ||
+    /^[a-z0-9]{20}$/.test(norm(value)) ||
+    /\bsb_(?:publishable|secret)_/i.test(value) ||
+    [...productionRefs].some((ref) => norm(value).includes(ref)) ||
+    Boolean(refFromJwt(value))
+  );
+}
+
+/**
  * The local modes: the step must use the Supabase this run started (e2e/local-stack) and hold
  * nothing of a hosted project. The stack's keys are readable JWTs with a role and no `ref`
  * claim, so a key that cannot be read, or that names a project, is refused.
@@ -228,11 +243,7 @@ function localPreflight(env, productionRefs, withServiceKey) {
     if (blank(value) || !/SUPABASE|^VITE_|^E2E_/i.test(name)) continue;
     if (/^E2E_(SUPABASE|SANDBOX)_/i.test(name)) {
       fail(`${name} must not be set: this job uses no hosted project`);
-    } else if (
-      /\b[a-z0-9]{20}\.supabase\.(?:co|in)\b/i.test(value) ||
-      [...productionRefs].some((ref) => norm(value).includes(ref)) ||
-      refFromJwt(value)
-    ) {
+    } else if (isOfHostedProject(value, productionRefs)) {
       fail(`${name} names a hosted Supabase project`);
     }
   }
