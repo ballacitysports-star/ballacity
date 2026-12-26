@@ -1,3 +1,5 @@
+import { formatDatedWhen, type WhenLike } from "@/lib/format";
+
 /**
  * Share-out helpers: per-platform intent URLs and caption building.
  * User-initiated only — nothing is published on the user's behalf.
@@ -38,16 +40,16 @@ function truncate(s: string, max: number): string {
 
 /**
  * Share-sheet content for a game page: the canonical link and a one-line
- * invitation. The venue is left out on purpose; the link carries it.
+ * invitation. It names the date, because the friend may read it on a later day.
+ * The venue is left out on purpose; the link carries it.
  */
 export function buildGameShare(
-  game: { id: string; title: string; sport?: string },
-  when: string,
+  game: { id: string; title: string; sport?: string } & WhenLike,
   origin: string,
 ): ShareContent {
   return {
     title: game.title,
-    text: `Come play: ${game.title} · ${when}`,
+    text: `Come play: ${game.title} · ${formatDatedWhen(game)}`,
     url: `${origin}/games/${game.id}`,
     hashtags: game.sport ? [game.sport] : [],
   };

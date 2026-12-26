@@ -2,8 +2,8 @@ import { Check, X as XIcon, Lock, DollarSign, Home, ShieldCheck } from "lucide-r
 import { SPORTS, imageFor } from "@/lib/sample-data";
 import { TierChips } from "@/components/sports/TierChips";
 import { AgeRequirementFields } from "@/components/games/AgeRequirementFields";
-import { formatWhenDate } from "@/lib/format";
-import { gameEndsAt } from "@/lib/game-time";
+import { formatAllDayStart, formatDatedWhen } from "@/lib/format";
+import { gameEndsAt, parseDurationMin } from "@/lib/game-time";
 import { GamePolicyFields } from "@/components/games/GamePolicyFields";
 import { normalizeGamePolicy, validateGamePolicy, type GamePolicy } from "@/lib/game-policy";
 import { normalizeRefundPolicy } from "@/lib/refund-policy";
@@ -45,7 +45,7 @@ import { supabase } from "@/integrations/supabase/client";
 import { isAllowedImageMime, MAX_IMAGE_BYTES } from "@/lib/image-validation";
 import { uploadImageFileToBucket } from "@/lib/image-upload";
 import { useBlockedUsersList } from "@/lib/moderation";
-import { Field, formatEndsAt } from "@/components/game-detail/GameDetailBits";
+import { Field } from "@/components/game-detail/GameDetailBits";
 import { readUntilAnswered } from "@/lib/read-retry";
 import { datetimeLocalValue, instantToSave } from "@/lib/datetime-local-value";
 
@@ -167,8 +167,10 @@ export function EditGameModal({
     const pad = (n: number) => String(n).padStart(2, "0");
     return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
   });
+  // The game's length as the form opened, and whether that was an all-day game's.
   const [duration] = useState(game.duration);
-  const [allDay, setAllDay] = useState(!!game.allDay);
+  const [openedAllDay] = useState(!!game.allDay);
+  const [allDay, setAllDay] = useState(openedAllDay);
   const [endLocal, setEndLocal] = useState(() => toLocalInput(gameEndsAt(game)));
   const [maxPlayers, setMaxPlayers] = useState<number>(
     Math.max(2, Math.min(30, Number(game.maxPlayers) || 10)),
@@ -232,6 +234,9 @@ export function EditGameModal({
   // being known while the form is open, they close again, and open on the next read's answer.
   const [paymentOpen, setPaymentOpen] = useState(settingsLoaded);
   const [saving, setSaving] = useState(false);
+  // The game before a save that failed. That save can have landed with only its answer lost, and the page's copy then has
+  // the new schedule: a second try would find nothing new to tell the players.
+  const playersKnow = useRef<Game | null>(null);
   // The settings the open payment fields were last set from, by content. The page reads the settings again (on focus,
   // on a change) and hands the editor a new object each time, which is no reason to drop the host's edits. State, not a
   // ref: Save takes it from the same render as the field values it sends.
@@ -427,7 +432,18 @@ export function EditGameModal({
       }
       const trimmedImage = image.trim();
       const finalImage = trimmedImage || imageFor(sport);
-      const updated = await updateHostedGame(game.id, {
+      const schedule: Schedule = {
+        date: Number.isFinite(new Date(dateLocal).getTime()) ? iso : game.date,
+        duration: nextDurationMin ? `${nextDurationMin} min` : duration.trim() || game.duration,
+        endsAt: allDay ? null : Number.isFinite(endMs) ? new Date(endMs).toISOString() : null,
+        allDay,
+      };
+      // Whole days of an all-day game count from its start (allDayLastDay): 48 hours from Friday 6 PM would end on
+      // Saturday. With a minute less, a timed game made all-day ends on the day its times did, Sunday.
+      const minutes = parseDurationMin(schedule.duration);
+      if (allDay && !openedAllDay && minutes % 1440 === 0) schedule.duration = `${minutes - 1} min`;
+      const before = playersKnow.current ?? game;
+      const changes = {
         title: title.trim() || game.title,
         sport,
         skill,
@@ -436,10 +452,7 @@ export function EditGameModal({
         location: nextLocation,
         neighborhood: neighborhood.trim(),
         ...(venueChanged ? { lat: venue?.lat ?? null, lng: venue?.lng ?? null } : {}),
-        date: Number.isFinite(new Date(dateLocal).getTime()) ? iso : game.date,
-        duration: nextDurationMin ? `${nextDurationMin} min` : duration.trim() || game.duration,
-        endsAt: allDay ? null : Number.isFinite(endMs) ? new Date(endMs).toISOString() : null,
-        allDay,
+        ...schedule,
         maxPlayers: mp,
         minPlayers: Math.min(editPolicy.minPlayers, mp),
         allowWaitlist: editPolicy.allowWaitlist,
@@ -458,13 +471,19 @@ export function EditGameModal({
               teamId: selectedAff?.source === "team" ? selectedAff.id : null,
               orgId: selectedAff?.source === "org" ? selectedAff.id : null,
             }),
-      } as Partial<Game>).catch((err: unknown) => {
-        toast.error(userErrorMessage(err, "Couldn't save your changes. Please try again."));
-        return undefined;
-      });
+      } as Partial<Game>;
+      // A failed save leaves the page on the stored game, not on values nobody else sees. The form keeps what was typed.
+      const updated = await updateHostedGame(game.id, changes, { undoOnError: true }).catch(
+        (err: unknown) => {
+          toast.error(userErrorMessage(err, "Couldn't save your changes. Please try again."));
+          return undefined;
+        },
+      );
       if (!updated) {
+        playersKnow.current = before;
         return;
       }
+      playersKnow.current = null;
 
       // Payment fields still closed (settings unread): the save is the game's own fields, and the settings stay as
       // they are. Nothing about them changed, so the page's copy (unread) stays as it is too.
@@ -559,13 +578,9 @@ export function EditGameModal({
         }
       }
 
-      // Notify confirmed players when the schedule end changed (end time or
-      // all-day toggle) — their plans and calendar invites depend on it.
-      const prevEndMs = gameEndsAt(game);
-      const nextEndMs = allDay ? prevEndMs : Number.isFinite(endMs) ? endMs : prevEndMs;
-      const endChanged = !allDay && nextEndMs !== prevEndMs;
-      const allDayChanged = !!game.allDay !== allDay;
-      if (endChanged || allDayChanged) {
+      // Tell confirmed players when the schedule changed: their plans and calendar invites depend on it.
+      const news = scheduleNews(before, schedule, title.trim() || game.title);
+      if (news) {
         void (async () => {
           try {
             const { data: roster } = await supabase
@@ -575,26 +590,13 @@ export function EditGameModal({
             const targets = (roster ?? [])
               .map((r: { user_id: string }) => String(r.user_id))
               .filter((uid) => uid && uid !== user?.id);
-            const body = allDayChanged
-              ? allDay
-                ? `${title.trim() || game.title} is now an all-day event on ${formatWhenDate(game.date)}.`
-                : `${title.trim() || game.title} now ends at ${formatEndsAt({
-                    ...game,
-                    allDay,
-                    endsAt: new Date(nextEndMs).toISOString(),
-                  } as Game)}.`
-              : `New end time: ${formatEndsAt({
-                  ...game,
-                  allDay,
-                  endsAt: new Date(nextEndMs).toISOString(),
-                } as Game)}.`;
             await Promise.all(
               targets.map((uid) =>
                 createNotification({
                   user_id: uid,
                   type: "game_time_changed",
                   title: `Schedule updated: ${title.trim() || game.title}`,
-                  body,
+                  body: news,
                   link: `/games/${game.id}`,
                 }).catch(() => {}),
               ),
@@ -1188,6 +1190,30 @@ function EditToggle({
       </span>
     </button>
   );
+}
+
+type Schedule = Pick<Game, "date" | "duration" | "allDay"> & { endsAt?: string | null };
+
+/**
+ * What players are told about a changed schedule, or "" when it is the same to the minute. It is stored and pushed, and
+ * maybe read on a later day, so it names the date, never "Today" or "Tomorrow".
+ */
+function scheduleNews(before: Schedule, after: Schedule, title: string): string {
+  if (after.allDay) {
+    // Only a new first day is news. An all-day game's clock time isn't shown, but changing it can move the last day.
+    if (formatDatedWhen(before) === formatDatedWhen(after)) return "";
+    return `${title} is now an all-day event ${formatAllDayStart(after)}.`;
+  }
+  const line = (label: string, was: number, now: number) =>
+    before.allDay || toLocalInput(was) !== toLocalInput(now)
+      ? `New ${label} time: ${formatDatedWhen({ date: new Date(now).toISOString() })}.`
+      : "";
+  return [
+    line("start", new Date(before.date).getTime(), new Date(after.date).getTime()),
+    line("end", gameEndsAt(before), gameEndsAt(after)),
+  ]
+    .filter(Boolean)
+    .join(" ");
 }
 
 /** ms -> value for a <input type="datetime-local"> in local time. */

@@ -9,6 +9,7 @@ export type HostCalendarGame = {
   id: string;
   title: string;
   date: string;
+  all_day?: boolean | null;
   price: number | null;
   location: string | null;
   cancelled_at: string | null;
@@ -45,7 +46,7 @@ function GameCard({ game }: { game: HostCalendarGame }) {
         <div className="min-w-0">
           <div className="truncate text-sm font-semibold">{game.title}</div>
           <div className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-muted-foreground">
-            <span>{formatGameWhen({ date: game.date })}</span>
+            <span>{formatGameWhen({ date: game.date, allDay: game.all_day })}</span>
             {game.location && (
               <span className="inline-flex items-center gap-1 truncate">
                 <MapPin className="h-3 w-3" /> {game.location}

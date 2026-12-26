@@ -10,6 +10,7 @@
  * Formatting is deliberately Intl-based with an explicit timeZone, which makes
  * SSR and client output identical (no hydration drift).
  */
+import { allDayLastDay } from "@/lib/all-day";
 
 export const DEFAULT_TIME_ZONE = "America/New_York";
 export const ALL_DAY_MIN = 24 * 60;
@@ -222,6 +223,13 @@ export function whenBounds(when: EventWhen): { start: Date; end: Date } {
   return { start, end };
 }
 
+/** The last day of an all-day event, as a date key in `tz` (allDayLastDay). */
+function allDayLastKey(start: Date, end: Date, tz?: string | null): string {
+  const first = dateKeyInZone(start, tz);
+  const dayOf = (at: number) => daysBetweenKeys(first, dateKeyInZone(at, tz));
+  return addDaysToKey(first, allDayLastDay(start.getTime(), end.getTime(), dayOf));
+}
+
 export function whenDurationMin(when: EventWhen): number {
   const { start, end } = whenBounds(when);
   return Math.max(1, Math.round((end.getTime() - start.getTime()) / MINUTE_MS));
@@ -230,7 +238,8 @@ export function whenDurationMin(when: EventWhen): number {
 export function whenSpansDays(when: EventWhen): boolean {
   const { start, end } = whenBounds(when);
   const tz = when.timezone;
-  return dateKeyInZone(start, tz) !== dateKeyInZone(when.allDay ? end.getTime() - 1 : end, tz);
+  const last = when.allDay ? allDayLastKey(start, end, tz) : dateKeyInZone(end, tz);
+  return dateKeyInZone(start, tz) !== last;
 }
 
 /** Time players should show up (start minus arrive-early buffer). */
@@ -370,9 +379,8 @@ export function formatEventWhen(
   const zone = opts.withZone === false ? "" : ` ${timeZoneAbbr(start, tz)}`.trimEnd();
 
   if (when.allDay) {
-    const lastDayKey = dateKeyInZone(new Date(end.getTime() - 1), tz);
-    const startKey = dateKeyInZone(start, tz);
-    if (lastDayKey !== startKey) {
+    const lastDayKey = allDayLastKey(start, end, tz);
+    if (lastDayKey !== dateKeyInZone(start, tz)) {
       return `${day} – ${formatDay(zonedTimeToInstant(lastDayKey, "12:00", tz), tz)} · All day`;
     }
     return `${day} · All day`;
@@ -558,13 +566,10 @@ function icsVTimezone(tzid: string, start: Date, end: Date): string[] {
 /** All-day calendar range as YYYYMMDD keys; DTEND is exclusive (spec-required). */
 function allDayRangeKeys(event: CalendarEvent): { start: string; end: string } {
   const { start, end } = whenBounds(event);
-  const startKey = dateKeyInZone(start, event.timezone);
-  // A block that ends exactly at midnight belongs to the previous day.
-  const lastKey = dateKeyInZone(new Date(end.getTime() - 1), event.timezone);
-  const inclusiveLast = lastKey < startKey ? startKey : lastKey;
+  const lastKey = allDayLastKey(start, end, event.timezone);
   return {
-    start: startKey.replace(/-/g, ""),
-    end: addDaysToKey(inclusiveLast, 1).replace(/-/g, ""),
+    start: dateKeyInZone(start, event.timezone).replace(/-/g, ""),
+    end: addDaysToKey(lastKey, 1).replace(/-/g, ""),
   };
 }
 

@@ -27,7 +27,7 @@
  * records each outcome in notification_delivery_log.
  */
 import { guardianLinksInForce } from "@/lib/guardian-links-in-force.server";
-import { formatDatedWhen, formatNotificationWhen } from "@/lib/format";
+import { formatDatedWhen } from "@/lib/format";
 import { gameEndsAt } from "@/lib/game-time";
 import { isAllowedIn, mergeNotifPrefs, type NotifPrefs } from "@/lib/notification-prefs-core";
 import { deliverPush, type PushInput } from "@/lib/push.server";
@@ -433,7 +433,7 @@ export async function sendDueGameReminders(
         type: "game_reminder",
         title,
         body:
-          [formatNotificationWhen(whenFor), game.location ? `Where: ${game.location}` : null]
+          [formatDatedWhen(whenFor), game.location ? `Where: ${game.location}` : null]
             .filter(Boolean)
             .join(" · ") || null,
         link,
