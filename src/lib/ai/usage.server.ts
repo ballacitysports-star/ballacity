@@ -10,6 +10,7 @@
 import { estimateCostCents, type AiConfig, type AiFeature } from "./config";
 import { safeLogValue, toAiError, type AiErrorCode } from "./errors";
 import type { AiTokenUsage } from "./provider";
+import { reportServerError } from "@/lib/error-report.server";
 
 export type UsageOutcome = "ok" | "error" | "blocked" | "quota_denied";
 
@@ -97,10 +98,19 @@ export async function finishJob(
     patch["error_code"] = result.code;
     patch["user_message"] = result.message;
   }
+  // Never fails the feature, but it is reported: until its heartbeat is 15 minutes old, a job left
+  // running counts against the member's limit of jobs at once.
+  let failure: string | null = null;
   try {
-    await admin.from("ai_generation_jobs").update(patch).eq("id", jobId);
-  } catch {
-    /* non-fatal */
+    const { error } = await admin.from("ai_generation_jobs").update(patch).eq("id", jobId);
+    failure = error ? String(error.message) : null;
+  } catch (e) {
+    failure = e instanceof Error ? e.message : String(e);
+  }
+  if (failure !== null) {
+    await reportServerError(new Error(`AI job not closed: ${failure}`), null, "server_fn", {
+      route: "ai-jobs",
+    });
   }
 }
 
