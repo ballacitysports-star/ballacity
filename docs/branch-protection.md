@@ -17,7 +17,7 @@ Create one ruleset on the default branch (Settings, Rules, Rulesets, New branch 
 - [ ] **Require a pull request before merging.**
 - [ ] **Required reviews:** while there is one account, 0 approvals but "Require conversation resolution" and "Dismiss stale approvals" on (GitHub does not count an author's own approval, so 1 would block every change). The day a second reviewer exists: 1 approval, "Require review from Code Owners", "Require approval of the most recent reviewable push".
 - [ ] **Require status checks to pass:** `Unit tests`, `Lint`, `Typecheck & build`, `Replay migrations and run SQL tests` (source: GitHub Actions). Require branches to be up to date before merging.
-- [ ] **Not required yet:** `Playwright`. It runs on a database of its own, needs no secret and no approval, and is stable enough to require once it has passed on 10 `main` runs in a row (your decision of 2026-11-29, `docs/product/open-items.md`).
+- [ ] **Not required yet:** `Playwright`. It runs on a database of its own, needs no secret and no approval, and is stable enough to require once it has passed on 10 `main` runs in a row (a run that a newer merge cancels doesn't count). Your decision of 2026-11-29 also waited for the staging upgrade, which no longer affects this check (`docs/product/open-items.md`).
 - [ ] **Not required yet:** `E2E smoke` (P0-9, the smoke subset of the same run). Require it after three consecutive green runs; preconditions and costs are in `docs/e2e-smoke.md`.
 - [ ] **Never required:** `Playwright (hosted sandbox)`. It runs once a day on `main`, not on pull requests, so a rule that waits for it would block every merge.
 - [ ] Restrict deletions; block force pushes; merge commits only while the stacked privacy branches exist.

@@ -891,7 +891,7 @@ describe("e2e-sandbox.yml: the one workflow that may reach a hosted project", ()
 });
 
 describe("e2e.yml: a database of its own, and nothing else", () => {
-  const { wf, code, stepScript } = workflow("e2e.yml");
+  const { wf, code, stepBlock, stepScript } = workflow("e2e.yml");
 
   it("names no hosted project and waits for no other run", () => {
     expect(wf).not.toMatch(/supabase\.(co|in)\b|e2e-shared-supabase-fixtures/);
@@ -926,6 +926,12 @@ describe("e2e.yml: a database of its own, and nothing else", () => {
     expect(at("Install dependencies")).toBeLessThan(at("Start the database"));
     expect(at("Start the database")).toBeLessThan(at("Build (dev mode)"));
     expect(at("Build (dev mode)")).toBeLessThan(at("Run Playwright tests"));
+  });
+
+  it("shows the services' last lines after a failure, and after the time limit, which counts as cancelled", () => {
+    const step = stepBlock("Show the services' last log lines");
+    expect(step).toContain("\n        if: failure() || cancelled()\n");
+    expect(step).toContain("stack.mjs logs 2>&1 | node .github/ci-redact.mjs --stream");
   });
 });
 

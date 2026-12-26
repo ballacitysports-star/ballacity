@@ -138,10 +138,11 @@ jobs:
           node .github/e2e-preflight.mjs --local-service
           bunx playwright test --trace=off 2>&1 | node .github/ci-redact.mjs --stream
 
-      # What the database's services said last, when anything above failed: the runner and
-      # its containers are gone afterwards.
+      # What the database's services said last, when anything above failed or the time limit
+      # stopped it (GitHub counts that as cancelled): the runner and its containers are gone
+      # afterwards.
       - name: Show the services' last log lines
-        if: failure()
+        if: failure() || cancelled()
         shell: bash
         run: node e2e/local-stack/stack.mjs logs 2>&1 | node .github/ci-redact.mjs --stream
 

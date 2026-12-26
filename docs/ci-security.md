@@ -184,14 +184,14 @@ CODEOWNERS covers the helper as it covers global setup.
 
 `e2e.yml`, with its own database:
 
-| Step                                              | Database values | Payments placeholder | Service role key                                   |
-| ------------------------------------------------- | --------------- | -------------------- | -------------------------------------------------- |
-| Install dependencies, Playwright browsers, psql   | no              | no                   | **no**                                             |
-| Start the database                                | makes them      | no                   | makes it, for this database only                   |
-| Build (dev mode)                                  | yes             | yes                  | **no**: dropped first, and the preflight checks it |
-| Run Playwright tests                              | yes             | yes                  | `SUPABASE_SERVICE_ROLE_KEY`                        |
-| Show the services' last log lines                 | no              | no                   | **no**; only after a failure, through the redactor |
-| Redact report, Summarise, Check smoke set, Upload | no              | no                   | **no**                                             |
+| Step                                              | Database values | Payments placeholder | Service role key                                                 |
+| ------------------------------------------------- | --------------- | -------------------- | ---------------------------------------------------------------- |
+| Install dependencies, Playwright browsers, psql   | no              | no                   | **no**                                                           |
+| Start the database                                | makes them      | no                   | makes it, for this database only                                 |
+| Build (dev mode)                                  | yes             | yes                  | **no**: dropped first, and the preflight checks it               |
+| Run Playwright tests                              | yes             | yes                  | `SUPABASE_SERVICE_ROLE_KEY`                                      |
+| Show the services' last log lines                 | no              | no                   | **no**; only after a failed or stopped run, through the redactor |
+| Redact report, Summarise, Check smoke set, Upload | no              | no                   | **no**                                                           |
 
 The database's start makes a new password, signing secret and keys, and writes them to
 `e2e/local-stack/.state/env.sh`. The two steps that need them read that file themselves, so no
@@ -342,7 +342,9 @@ control, and static assertions on step order, upload path and absence of raw upl
   only run that tries new code on a database that may lack the newest migrations, which is what
   production is until they are applied there. And only it covers the specs that need the
   superadmin fixture (`docs/e2e-test-accounts.md`). No pull request shows its result: look for
-  it in the Actions tab, under E2E sandbox.
+  it in the Actions tab, under E2E sandbox. GitHub also lists it on the `main` commit it ran
+  on, as the check `Playwright (hosted sandbox)`, so a slow or paused sandbox can put a red
+  cross there although the code is fine.
 - Third-party actions (`actions/checkout@v4`, `oven-sh/setup-bun@v2`,
   `actions/upload-artifact@v4`) are pinned to major-version tags, not commit SHAs, and
   `bun-version` is `latest`. The repository has no documented pinning convention, and no
@@ -361,9 +363,13 @@ Verified locally with synthetic data: the preflight, launcher and redactor behav
 Playwright step's real script under `bash -eo pipefail`; the report path through
 Playwright's real JSON reporter; and the workflow's static structure.
 
-**Not verified:** any GitHub Actions run (the runners have never allocated on this
-repository); the `e2e-sandbox` Environment, secrets and variable; the contents of a real
-artifact, trace or log; the behavior of a real built bundle under the placeholder; and the
-isolation of the E2E sandbox project from production, which only the owner can establish in
-the Supabase dashboard. Nothing in this document is a guarantee beyond what these tests
-support.
+Verified on GitHub: `e2e.yml` with a database of its own, from its first run on 2026-12-26
+(its public log holds no key, password or hosted project name); and the `e2e-sandbox`
+Environment's secrets and variable, which every earlier run used.
+
+**Not verified:** `e2e-sandbox.yml` as a workflow of its own, which can only run once it is on
+`main`; the Environment's protection settings, which only an administrator can read; the
+contents of an artifact downloaded from GitHub; the behavior of a real built bundle under the
+placeholder; and the isolation of the E2E sandbox project from production, which only the
+owner can establish in the Supabase dashboard. Nothing in this document is a guarantee beyond
+what these tests and runs support.
