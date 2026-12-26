@@ -4,11 +4,15 @@ import { readdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+// @ts-expect-error plain ESM without types
+import { envExports, localApiKeys } from "../../e2e/local-stack/lib.mjs";
 
 /**
- * Black-box tests of .github/e2e-preflight.mjs, run the way the workflow runs it
- * (`node .github/e2e-preflight.mjs`) with dummy, non-secret values. No network, no
- * Supabase project, no real credential.
+ * Black-box tests of .github/e2e-preflight.mjs, run the way the workflows run it
+ * (`node .github/e2e-preflight.mjs`) with dummy, non-secret values, and of the two
+ * workflows that call it: e2e.yml (every pull request, its own database) and
+ * e2e-sandbox.yml (daily, the hosted sandbox). No network, no Supabase project, no
+ * real credential.
  */
 
 const SANDBOX = "abcdefghijklmnopqrst";
@@ -24,6 +28,11 @@ const url = (ref: string) => `https://${ref}.supabase.co`;
 
 const PUBLISHABLE = jwt({ role: "anon", ref: SANDBOX });
 const SERVICE = jwt({ role: "service_role", ref: SANDBOX });
+
+/** What e2e/local-stack hands a run: a loopback address and keys that name no project. */
+const LOCAL_URL = "http://127.0.0.1:24321";
+const LOCAL_ANON = jwt({ role: "anon", iss: "ballacity-e2e-local" });
+const LOCAL_SERVICE = jwt({ role: "service_role", iss: "ballacity-e2e-local" });
 
 const good = (
   over: Record<string, string | undefined> = {},
@@ -487,17 +496,191 @@ describe("production-seeded variables cannot enter the build (F1)", () => {
     expect(r.code).toBe(0);
   });
 
-  it("the workflow sets the placeholder in the build and in the Playwright step (which starts the server)", () => {
-    const wf = readFileSync(".github/workflows/e2e.yml", "utf8");
-    expect(wf.match(/VITE_PAYMENTS_CLIENT_TOKEN: e2e-payments-disabled/g)?.length).toBe(2);
-  });
+  it.each(["e2e.yml", "e2e-sandbox.yml"])(
+    "%s sets the placeholder in the build and in the Playwright step (which starts the server)",
+    (file) => {
+      const wf = readFileSync(`.github/workflows/${file}`, "utf8");
+      expect(wf.match(/VITE_PAYMENTS_CLIENT_TOKEN: e2e-payments-disabled/g)?.length).toBe(2);
+    },
+  );
 
-  it("covers every variable the real .env.production would seed", () => {
+  it("both workflows cover every variable the real .env.production would seed", () => {
     const names = [...readFileSync(".env.production", "utf8").matchAll(/^\s*([A-Z_]+)\s*=/gm)].map(
       (m) => m[1],
     );
-    const wf = readFileSync(".github/workflows/e2e.yml", "utf8");
-    for (const n of names) expect(wf).toContain(`${n}:`);
+    expect(names.length).toBeGreaterThan(0);
+    const sandbox = readFileSync(".github/workflows/e2e-sandbox.yml", "utf8");
+    for (const n of names) expect(sandbox).toContain(`${n}:`);
+    // e2e.yml takes the Supabase ones from the file the database's start writes.
+    const own = readFileSync(".github/workflows/e2e.yml", "utf8");
+    const written: string = envExports({ apiUrl: LOCAL_URL, keys: localApiKeys("k") });
+    for (const n of names)
+      expect(own.includes(`${n}: `) || written.includes(`export ${n}=`), n).toBe(true);
+  });
+});
+
+describe("the run's own database: --local and --local-service", () => {
+  const localEnv = (over: Record<string, string | undefined> = {}) => ({
+    SUPABASE_URL: LOCAL_URL,
+    VITE_SUPABASE_URL: LOCAL_URL,
+    SUPABASE_PROJECT_ID: "127",
+    VITE_SUPABASE_PROJECT_ID: "127",
+    SUPABASE_PUBLISHABLE_KEY: LOCAL_ANON,
+    VITE_SUPABASE_PUBLISHABLE_KEY: LOCAL_ANON,
+    E2E_BASE_URL: "http://localhost:8080",
+    VITE_PAYMENTS_CLIENT_TOKEN: "e2e-payments-disabled",
+    ...over,
+  });
+  const localServiceEnv = (over: Record<string, string | undefined> = {}) =>
+    localEnv({ SUPABASE_SERVICE_ROLE_KEY: LOCAL_SERVICE, ...over });
+  const refusedInBoth = (over: Record<string, string | undefined>, mention: string) => {
+    expectRefused(localEnv(over), mention, ["--local"]);
+    expectRefused(localServiceEnv(over), mention, ["--local-service"]);
+  };
+
+  it("pass for a Supabase on this machine, and claim no more than that", () => {
+    for (const [env, mode] of [
+      [localEnv(), "--local"],
+      [localServiceEnv(), "--local-service"],
+    ] as const) {
+      const r = run(env, DEFAULT_ROOT, [mode]);
+      expect(r.code, r.out).toBe(0);
+      expect(r.out).toContain("uses a Supabase on this machine and names no hosted project");
+      expect(r.out).not.toContain(LOCAL_URL);
+    }
+  });
+
+  it.each(Object.keys(localEnv()).filter((n) => n.includes("SUPABASE")))(
+    "refuse when %s is unset or blank",
+    (name) => {
+      refusedInBoth({ [name]: undefined }, `${name} is missing`);
+      refusedInBoth({ [name]: " " }, `${name} is missing`);
+    },
+  );
+
+  it.each([
+    ["the sandbox", url(SANDBOX)],
+    ["production", url(PROD)],
+    ["another machine on the network", "http://10.1.2.3:54321"],
+    ["a name that only starts like loopback", "http://127.0.0.1.example.com:54321"],
+    ["a user name in the address", "http://user:secret-word@127.0.0.1:54321"],
+    ["a path", "http://127.0.0.1:54321/elsewhere"],
+    ["a query", "http://127.0.0.1:54321/?to=elsewhere"],
+    ["no URL at all", "127.0.0.1:54321"],
+  ])("refuse a backend that is %s", (_label, value) => {
+    refusedInBoth(
+      { SUPABASE_URL: value, VITE_SUPABASE_URL: value },
+      "SUPABASE_URL is not a Supabase on this machine",
+    );
+  });
+
+  it.each([
+    ["VITE_SUPABASE_URL", "http://127.0.0.1:54399"],
+    ["VITE_SUPABASE_PROJECT_ID", "another-label"],
+    ["VITE_SUPABASE_PUBLISHABLE_KEY", jwt({ role: "anon", iss: "another-stack" })],
+  ])("refuse a browser value that differs from the server's: %s", (name, value) => {
+    refusedInBoth({ [name]: value }, `${name} does not match`);
+  });
+
+  it("refuse a hosted project's reference as the label", () => {
+    refusedInBoth(
+      { SUPABASE_PROJECT_ID: SANDBOX, VITE_SUPABASE_PROJECT_ID: SANDBOX },
+      "SUPABASE_PROJECT_ID looks like a hosted project's reference",
+    );
+  });
+
+  it("refuse a key that names a project, or that cannot be read", () => {
+    const named = jwt({ role: "anon", ref: SANDBOX });
+    refusedInBoth(
+      { SUPABASE_PUBLISHABLE_KEY: named, VITE_SUPABASE_PUBLISHABLE_KEY: named },
+      "SUPABASE_PUBLISHABLE_KEY names a hosted Supabase project",
+    );
+    const opaque = "sb_publishable_dummy_value";
+    refusedInBoth(
+      { SUPABASE_PUBLISHABLE_KEY: opaque, VITE_SUPABASE_PUBLISHABLE_KEY: opaque },
+      "SUPABASE_PUBLISHABLE_KEY is not the local stack's anon key",
+    );
+  });
+
+  it("refuse the service role key where the browser's key belongs", () => {
+    refusedInBoth(
+      {
+        SUPABASE_PUBLISHABLE_KEY: LOCAL_SERVICE,
+        VITE_SUPABASE_PUBLISHABLE_KEY: LOCAL_SERVICE,
+      },
+      "SUPABASE_PUBLISHABLE_KEY is not the local stack's anon key",
+    );
+    expectRefused(
+      localServiceEnv({ VITE_LEAK: LOCAL_SERVICE }),
+      "VITE_LEAK carries the service role key",
+      ["--local-service"],
+    );
+  });
+
+  it("--local refuses the service role key under any name", () => {
+    for (const name of [
+      "SUPABASE_SERVICE_ROLE_KEY",
+      "VITE_SUPABASE_SERVICE_ROLE_KEY",
+      "SUPABASE_SECRET_KEY",
+    ])
+      expectRefused(localEnv({ [name]: LOCAL_SERVICE }), `${name} must not be set in this step`, [
+        "--local",
+      ]);
+  });
+
+  it("--local-service needs the stack's own service role key", () => {
+    expectRefused(localEnv(), "SUPABASE_SERVICE_ROLE_KEY is missing", ["--local-service"]);
+    for (const wrong of [LOCAL_ANON, "sb_secret_dummy_value"])
+      expectRefused(
+        localEnv({ SUPABASE_SERVICE_ROLE_KEY: wrong }),
+        "SUPABASE_SERVICE_ROLE_KEY is not the local stack's service_role key",
+        ["--local-service"],
+      );
+    expectRefused(
+      localEnv({ SUPABASE_SERVICE_ROLE_KEY: jwt({ role: "service_role", ref: PROD }) }),
+      "SUPABASE_SERVICE_ROLE_KEY names a hosted Supabase project",
+      ["--local-service"],
+    );
+  });
+
+  it.each([
+    ["the hosted run's inputs", "E2E_SUPABASE_URL", url(SANDBOX)],
+    ["the hosted run's designation", "E2E_SANDBOX_PROJECT_REF", SANDBOX],
+    ["a hosted URL", "VITE_SUPABASE_FUNCTIONS_URL", `${url(SANDBOX)}/functions/v1`],
+    ["production's reference", "E2E_BACKUP_TARGET", `db-of-${PROD}`],
+    ["a hosted project's key", "OLD_SUPABASE_KEY", jwt({ role: "anon", ref: OTHER })],
+  ])("refuse %s in any variable a target could come from", (_label, name, value) => {
+    refusedInBoth({ [name]: value }, name);
+  });
+
+  it("refuse an app that is not served from this machine", () => {
+    refusedInBoth(
+      { E2E_BASE_URL: "https://staging.example.com" },
+      "E2E_BASE_URL is not a local address",
+    );
+  });
+
+  it("refuse whatever .env.production would fill in, and a live payments key anywhere", () => {
+    const LIVE = "pk_live_dummyvalue1234567890";
+    const root = spacedCheckout({ ".env.production": `VITE_PAYMENTS_CLIENT_TOKEN=${LIVE}\n` });
+    for (const [env, mode] of [
+      [localEnv, "--local"],
+      [localServiceEnv, "--local-service"],
+    ] as const) {
+      for (const [value, why] of [
+        [undefined, "is not set"],
+        ["", "is not set"],
+        [LIVE, "equals the production value"],
+      ] as const) {
+        const r = run(env({ VITE_PAYMENTS_CLIENT_TOKEN: value }), root, [mode]);
+        expect(r.code).toBe(1);
+        expect(r.out).toContain(`VITE_PAYMENTS_CLIENT_TOKEN ${why}`);
+        expect(r.out).not.toContain(LIVE);
+      }
+      const other = run(env({ OTHER_VAR: "sk_live_abc123" }), root, [mode]);
+      expect(other.code).toBe(1);
+      expect(other.out).toContain("OTHER_VAR holds a live payments key");
+    }
   });
 });
 
@@ -514,8 +697,9 @@ describe("the E2E placeholder keeps payments disabled in the app itself", () => 
   });
 });
 
-describe("the workflow gives each step only what it needs", () => {
-  const wf = readFileSync(".github/workflows/e2e.yml", "utf8");
+/** One of the two E2E workflows, with its steps as text and as the script the runner gets. */
+function workflow(file: "e2e.yml" | "e2e-sandbox.yml") {
+  const wf = readFileSync(`.github/workflows/${file}`, "utf8");
   const stepBlock = (name: string) => {
     const start = wf.indexOf(`- name: ${name}`);
     expect(start).toBeGreaterThan(-1);
@@ -524,17 +708,38 @@ describe("the workflow gives each step only what it needs", () => {
     const m = /\n\n? {6}(?:- |#)/.exec(rest);
     return wf.slice(start, m ? start + 5 + m.index : undefined);
   };
+  /** The lines under a step's `run: |`, up to the next key of the step. */
+  const stepScript = (name: string) => {
+    const lines = stepBlock(name).split("\n");
+    const from = lines.findIndex((l) => l.trim() === "run: |") + 1;
+    expect(from).toBeGreaterThan(0);
+    const end = lines.findIndex((l, i) => i >= from && l.trim() !== "" && !/^ {10}/.test(l));
+    return lines
+      .slice(from, end === -1 ? undefined : end)
+      .map((l) => l.replace(/^ {10}/, ""))
+      .join("\n")
+      .trim();
+  };
+  /** Without comments: what the runner acts on. */
+  const code = wf
+    .split("\n")
+    .filter((l) => !l.trim().startsWith("#"))
+    .join("\n");
+  return { wf, code, stepBlock, stepScript };
+}
+
+describe.each(["e2e.yml", "e2e-sandbox.yml"] as const)("%s: every step", (file) => {
+  const { wf, stepBlock } = workflow(file);
   const jobEnv = wf.slice(wf.indexOf("    env:\n"), wf.indexOf("    steps:"));
 
   it("holds no Supabase value at job level", () => {
     expect(jobEnv).not.toMatch(/SUPABASE|secrets\./);
   });
 
-  it("keeps the service role key out of install, build, browsers, summary and upload", () => {
+  it("keeps the service role key out of install, browsers, summary and upload", () => {
     for (const n of [
       "Install dependencies",
       "Install Playwright browsers",
-      "Build (dev mode)",
       "Summarise results",
       "Upload Playwright report",
     ]) {
@@ -604,6 +809,18 @@ describe("the workflow gives each step only what it needs", () => {
     expect(step).not.toMatch(/\|\|\s*(true|:)|continue-on-error|set \+e|tee /);
   });
 
+  it("preflights the same step that receives credentials", () => {
+    const local = file === "e2e.yml";
+    expect(stepBlock("Build (dev mode)")).toContain(
+      `node .github/e2e-preflight.mjs ${local ? "--local" : "--runtime"}\n`,
+    );
+    expect(stepBlock("Run Playwright tests")).toContain(
+      `node .github/e2e-preflight.mjs ${local ? "--local-service" : "--service"}\n`,
+    );
+  });
+});
+
+describe("the service role key inside the Playwright process", () => {
   it("global-setup reads the key only after the guard and removes it (ordering, not import-time)", () => {
     const gs = readFileSync("e2e/global-setup.ts", "utf8");
     const guard = gs.indexOf("assertLaunchedDevServer(config?.webServer)");
@@ -627,25 +844,240 @@ describe("the workflow gives each step only what it needs", () => {
     expect(lib).toContain(`/${re}/i`);
     expect(launcher).toContain(`/${re}/i`);
   });
+});
 
-  it("preflights the same step that receives credentials", () => {
-    expect(stepBlock("Build (dev mode)")).toContain("e2e-preflight.mjs --runtime");
-    expect(stepBlock("Run Playwright tests")).toContain("e2e-preflight.mjs --service");
+describe("e2e-sandbox.yml: the one workflow that may reach a hosted project", () => {
+  const { code, stepBlock } = workflow("e2e-sandbox.yml");
+  const steps = [...code.matchAll(/^ {6}- (?:name|uses): (.+)$/gm)].map((m) => m[1]);
+
+  it("no other workflow reads a secret, a repository variable or an Environment", () => {
+    const others = readdirSync(".github/workflows").filter((f) => f !== "e2e-sandbox.yml");
+    expect(others).toContain("e2e.yml");
+    for (const f of others) {
+      const other = readFileSync(join(".github/workflows", f), "utf8")
+        .split("\n")
+        .filter((l) => !l.trim().startsWith("#"))
+        .join("\n");
+      expect(other, f).not.toMatch(/\bsecrets\b|\bvars\.|^\s*environment:/m);
+    }
+  });
+
+  it("runs main's code only: once a day or by hand, never for a pull request", () => {
+    const on = code.slice(code.indexOf("\non:\n"), code.indexOf("\npermissions:"));
+    expect([...on.matchAll(/^ {2}(\w+):/gm)].map((m) => m[1])).toEqual([
+      "schedule",
+      "workflow_dispatch",
+    ]);
+    expect(code).toContain("\n    if: github.ref == 'refs/heads/main'\n");
+  });
+
+  it("keeps the protected Environment and one run at a time", () => {
+    expect(code).toContain("\n    environment: e2e-sandbox\n");
+    expect(code).toMatch(
+      /\n {4}concurrency:\n {6}group: e2e-shared-supabase-fixtures\n {6}cancel-in-progress: false\n/,
+    );
+  });
+
+  it("verifies the target before it installs or runs anything", () => {
+    expect(steps.slice(0, 2)).toEqual(["actions/checkout@v4", "Verify E2E target (fail closed)"]);
+    expect(stepBlock("Verify E2E target (fail closed)")).toMatch(
+      /run: node \.github\/e2e-preflight\.mjs$/,
+    );
+  });
+
+  it("keeps the service role key out of the build", () => {
+    expect(stepBlock("Build (dev mode)")).not.toMatch(/SERVICE_ROLE/);
   });
 });
 
-describe("the Playwright step's real script: the service-key alias (E)", () => {
-  const wf = readFileSync(".github/workflows/e2e.yml", "utf8");
-  const start = wf.indexOf("- name: Run Playwright tests");
-  const rest = wf.slice(start + 5);
-  const end = /\n\n? {6}(?:- |#)/.exec(rest);
-  const block = wf.slice(start, end ? start + 5 + end.index : undefined);
-  const script = block
-    .slice(block.indexOf("run: |") + "run: |".length)
-    .split("\n")
-    .map((l) => l.replace(/^ {10}/, ""))
-    .join("\n")
-    .trim();
+describe("e2e.yml: a database of its own, and nothing else", () => {
+  const { wf, code, stepScript } = workflow("e2e.yml");
+
+  it("names no hosted project and waits for no other run", () => {
+    expect(wf).not.toMatch(/supabase\.(co|in)\b|e2e-shared-supabase-fixtures/);
+    // One group, per branch: a new push replaces that branch's older run and touches no other.
+    expect(code.match(/\bconcurrency:/g)).toHaveLength(1);
+    expect(code).toMatch(
+      /\nconcurrency:\n {2}group: e2e-\$\{\{ github\.ref \}\}\n {2}cancel-in-progress: true\n/,
+    );
+  });
+
+  it("runs for every pull request, forks and Dependabot included, and for main", () => {
+    expect(code).toContain("\non:\n  pull_request:\n  push:\n    branches: [main]\n");
+    const job = code.slice(code.indexOf("\n  playwright:\n"), code.indexOf("\n    steps:\n"));
+    expect(job).not.toMatch(/^ {4}if:/m);
+  });
+
+  it("no browser test looks for database requests at a hosted address, where these runs send none", () => {
+    const specs = readdirSync("e2e", { recursive: true, encoding: "utf8" }).filter((f) =>
+      f.endsWith(".spec.ts"),
+    );
+    expect(specs.length).toBeGreaterThan(50);
+    for (const f of specs)
+      expect(readFileSync(join("e2e", f), "utf8"), f).not.toMatch(/supabase\\?\.(?:co|in)\b/);
+  });
+
+  it("downloads every image, then starts the database, before the build and the tests", () => {
+    expect(stepScript("Start the database").split("\n")).toEqual([
+      "node e2e/local-stack/stack.mjs pull",
+      "node e2e/local-stack/stack.mjs up",
+    ]);
+    const at = (name: string) => wf.indexOf(`- name: ${name}`);
+    expect(at("Install dependencies")).toBeLessThan(at("Start the database"));
+    expect(at("Start the database")).toBeLessThan(at("Build (dev mode)"));
+    expect(at("Build (dev mode)")).toBeLessThan(at("Run Playwright tests"));
+  });
+});
+
+describe("e2e.yml's real build and Playwright scripts", () => {
+  const { stepScript } = workflow("e2e.yml");
+  const keys = localApiKeys("s".repeat(64)) as { anon: string; serviceRole: string };
+  const LIVE = "pk_live_dummyvalue1234567890";
+  const envFile = (apiUrl: string) => `${envExports({ apiUrl, keys })}\n`;
+
+  /** A checkout with the scripts the steps call and the file the database's start writes. */
+  const checkout = (envSh: string | null) => {
+    const root = spacedCheckout({
+      ".env.production": `SUPABASE_URL=${url(PROD)}\nVITE_PAYMENTS_CLIENT_TOKEN=${LIVE}\n`,
+      ...(envSh === null ? {} : { "e2e/local-stack/.state/env.sh": envSh }),
+    });
+    for (const f of ["ci-redact.mjs", "ci-redact-lib.mjs"])
+      copyFileSync(resolve(".github", f), join(root, ".github", f));
+    // Stands in for `bun` and `bunx`: records what the build or Playwright would have received.
+    const bin = join(root, "bin");
+    mkdirSync(bin);
+    for (const name of ["bun", "bunx"])
+      writeFileSync(
+        join(bin, name),
+        `#!${process.execPath}
+const { writeFileSync } = require("node:fs");
+const privileged = Object.keys(process.env).filter((n) => /SERVICE|SECRET/.test(n));
+writeFileSync("probe.json", JSON.stringify({
+  args: process.argv.slice(2),
+  url: process.env.SUPABASE_URL,
+  browserUrl: process.env.VITE_SUPABASE_URL,
+  privileged,
+}));
+console.log("server said: " + process.env.SUPABASE_SERVICE_ROLE_KEY);
+process.exitCode = Number(process.env.PROBE_EXIT ?? 0);
+`,
+        { mode: 0o755 },
+      );
+    return root;
+  };
+  const execute = (
+    step: "Build (dev mode)" | "Run Playwright tests",
+    root: string,
+    { script = stepScript(step), env = {} }: { script?: string; env?: Record<string, string> } = {},
+  ) => {
+    rmSync(join(root, "probe.json"), { force: true });
+    // GitHub runs a step as `bash -e`, and one with `shell: bash` with pipefail as well.
+    const flags =
+      step === "Build (dev mode)" ? ["-e"] : ["--noprofile", "--norc", "-eo", "pipefail"];
+    const r = spawnSync("bash", [...flags, "-c", script], {
+      cwd: root,
+      env: {
+        PATH: `${join(root, "bin")}:${process.env.PATH ?? ""}`,
+        E2E_BASE_URL: "http://localhost:8080",
+        VITE_PAYMENTS_CLIENT_TOKEN: "e2e-payments-disabled",
+        ...env,
+      },
+      encoding: "utf8",
+      timeout: 60_000,
+    });
+    const probe = join(root, "probe.json");
+    return {
+      code: r.status,
+      out: `${r.stdout}\n${r.stderr}`,
+      started: existsSync(probe) ? JSON.parse(readFileSync(probe, "utf8")) : null,
+    };
+  };
+
+  it("the build gets the run's own database and no privileged key", () => {
+    const r = execute("Build (dev mode)", checkout(envFile(LOCAL_URL)));
+    expect(r.code, r.out).toBe(0);
+    expect(r.started).toEqual({
+      args: ["run", "build:dev"],
+      url: LOCAL_URL,
+      browserUrl: LOCAL_URL,
+      privileged: [],
+    });
+  });
+
+  it("the build does not start while the service role key is still there", () => {
+    const script = stepScript("Build (dev mode)");
+    const without = script
+      .split("\n")
+      .filter((l) => l !== "unset SUPABASE_SERVICE_ROLE_KEY")
+      .join("\n");
+    expect(without).not.toBe(script);
+    const r = execute("Build (dev mode)", checkout(envFile(LOCAL_URL)), { script: without });
+    expect(r.code).toBe(1);
+    expect(r.out).toContain("SUPABASE_SERVICE_ROLE_KEY must not be set in this step");
+    expect(r.started).toBeNull();
+  });
+
+  it("Playwright gets the same database with its service role key, which never reaches the log", () => {
+    const r = execute("Run Playwright tests", checkout(envFile(LOCAL_URL)));
+    expect(r.code, r.out).toBe(0);
+    expect(r.started).toEqual({
+      args: ["playwright", "test", "--trace=off"],
+      url: LOCAL_URL,
+      browserUrl: LOCAL_URL,
+      privileged: ["SUPABASE_SERVICE_ROLE_KEY"],
+    });
+    expect(r.out).not.toContain(keys.serviceRole);
+    expect(r.out).toContain("server said: [REDACTED");
+  });
+
+  it("a failed Playwright run fails the step, through the redactor", () => {
+    const r = execute("Run Playwright tests", checkout(envFile(LOCAL_URL)), {
+      env: { PROBE_EXIT: "3" },
+    });
+    expect(r.code).toBe(3);
+  });
+
+  describe.each(["Build (dev mode)", "Run Playwright tests"] as const)(
+    "%s does not start",
+    (step) => {
+      it("when the database's start left no environment file", () => {
+        const r = execute(step, checkout(null));
+        expect(r.code).not.toBe(0);
+        expect(r.started).toBeNull();
+      });
+
+      it("when the file names a hosted project", () => {
+        for (const ref of [SANDBOX, PROD]) {
+          const r = execute(step, checkout(envFile(url(ref))));
+          expect(r.code).toBe(1);
+          expect(r.out).toContain("SUPABASE_URL is not a Supabase on this machine");
+          expect(r.out).not.toContain(ref);
+          expect(r.started).toBeNull();
+        }
+      });
+
+      it("when a value is missing, so that .env.production would fill it in", () => {
+        const cut = envFile(LOCAL_URL).replace(/^export SUPABASE_URL=.*\n/m, "");
+        const r = execute(step, checkout(cut));
+        expect(r.code).toBe(1);
+        expect(r.out).toContain("SUPABASE_URL is missing");
+        expect(r.started).toBeNull();
+      });
+
+      it("with a live payments token", () => {
+        const r = execute(step, checkout(envFile(LOCAL_URL)), {
+          env: { VITE_PAYMENTS_CLIENT_TOKEN: LIVE },
+        });
+        expect(r.code).toBe(1);
+        expect(r.out).not.toContain(LIVE);
+        expect(r.started).toBeNull();
+      });
+    },
+  );
+});
+
+describe("the sandbox run's real Playwright script: the service-key alias (E)", () => {
+  const script = workflow("e2e-sandbox.yml").stepScript("Run Playwright tests");
 
   const KEY = "SYNTH-OPAQUE-SERVICE-VALUE-0123456789";
   const dir = mkdtempSync(join(tmpdir(), "alias probe "));
@@ -793,6 +1225,7 @@ describe("repository hardening: checkout credentials, ownership, pinning", () =>
       "/playwright.config.ts",
       "/e2e/global-setup.ts",
       "/e2e/helpers/server-fn-warmup.ts",
+      "/e2e/local-stack/",
       "/e2e/safety/",
       "/vite.config.ts",
       "/.env.production",

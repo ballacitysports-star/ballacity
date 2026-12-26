@@ -1,9 +1,11 @@
 # Local Supabase stack for E2E
 
-Runs the Playwright suite against a throwaway Supabase backend in Docker on your machine,
-instead of the shared E2E sandbox project. Nothing here contacts a hosted project.
+Runs the Playwright suite against a throwaway Supabase backend in Docker, on your machine or
+inside a CI runner, instead of the hosted E2E sandbox project. Nothing here contacts a hosted
+project.
 
 ```sh
+node e2e/local-stack/stack.mjs pull        # images (about 2 GB): once, and after a version change
 node e2e/local-stack/stack.mjs up          # ~35s: fresh database, all migrations, services
 set -a; . e2e/local-stack/.state/env.sh; set +a
 bunx playwright test --trace=off --workers=1          # or a subset, e.g. the smoke set below
@@ -22,10 +24,27 @@ node .github/e2e-smoke-gate.mjs results.json e2e/smoke-set.json
 Needs Docker (with Compose v2), `psql` and Node 22 on the host. Stop any dev server on port 8080
 first: Playwright starts its own (see `e2e/safety/dev-server.ts`).
 
+## In CI
+
+`.github/workflows/e2e.yml` starts this stack in the runner for every pull request and every push
+to `main`, so each run has a database of its own with that commit's migrations. It uses two
+commands that are also there for you:
+
+- `node e2e/local-stack/stack.mjs pull` downloads every image the compose file names, three tries
+  each of at most five minutes, and fails if one is missing. `up` alone goes on without Realtime
+  when its image is not there.
+- `node e2e/local-stack/stack.mjs logs` prints the last 40 lines each service and the gateway
+  wrote. CI does it when a run failed, because the runner is gone afterwards.
+
+The image versions are pinned in `docker-compose.yml`, so a run does not change until someone
+changes them. They can differ from what the hosted platform runs. That is one reason for the daily
+`.github/workflows/e2e-sandbox.yml`, which runs the same suite against the hosted sandbox.
+
 ## Slow auth (reproducing the hosted sandbox)
 
-The shared hosted sandbox answers `GET /auth/v1/user` in 1-8 s under load, so specs that pass
-against this fast local stack can still race the app in CI. Set `E2E_LOCAL_AUTH_LATENCY_MS` when
+The hosted sandbox answers `GET /auth/v1/user` in 1-8 s under load, so specs that pass against
+this fast local stack can still race the app there (and a slow phone connection can race it in
+real use). Set `E2E_LOCAL_AUTH_LATENCY_MS` when
 starting the gateway to make it hold the calls the app makes to learn or renew who is signed in
 (`GET /auth/v1/user` and the refresh-token grant) before forwarding them:
 
@@ -45,12 +64,16 @@ so set it on the gateway, not on `playwright test`; `.state/gateway.log` says wh
 
 | Service  | Image                          | Port (127.0.0.1 only) | Notes                                       |
 | -------- | ------------------------------ | --------------------- | ------------------------------------------- |
-| gateway  | `gateway.mjs` on the host      | 54321                 | the `SUPABASE_URL` the app and suite use    |
-| Postgres | `supabase/postgres:17.6.1.003` | 54322                 | real auth/storage schemas and API roles     |
-| Auth     | `supabase/gotrue:v2.180.0`     | 54331                 | email sign-up autoconfirmed, no mail sent   |
-| REST     | `postgrest/postgrest:v13.0.7`  | 54332                 |                                             |
-| Realtime | `supabase/realtime:v2.51.11`   | 54333                 | optional: skipped if the image is not local |
-| Storage  | `supabase/storage-api:v1.28.0` | 54334                 | required: files live inside the container   |
+| gateway  | `gateway.mjs` on the host      | 24321                 | the `SUPABASE_URL` the app and suite use    |
+| Postgres | `supabase/postgres:17.6.1.003` | 24322                 | real auth/storage schemas and API roles     |
+| Auth     | `supabase/gotrue:v2.180.0`     | 24331                 | email sign-up autoconfirmed, no mail sent   |
+| REST     | `postgrest/postgrest:v14.5`    | 24332                 | `PostgrestVersion` in the generated types   |
+| Realtime | `supabase/realtime:v2.51.11`   | 24333                 | optional: skipped if the image is not local |
+| Storage  | `supabase/storage-api:v1.28.0` | 24334                 | required: files live inside the container   |
+
+The ports are not the Supabase CLI's (54321 and up). Those lie in the range Linux takes ports from for
+outgoing connections, and a connection the migrations just closed could still hold the one a service
+needs ("address already in use").
 
 `up` brings them up in the order the schema needs: Postgres, then Auth (it migrates `auth`),
 Realtime (creates `realtime.messages`) and Storage (migrates `storage`), then the repository's
@@ -173,4 +196,5 @@ npm run test:realauth        # vitest -c vitest.realauth.config.ts; needs psql o
 
 `handover-browser-seed.itest.ts` makes a managed adult and a pending handover and writes the link to `.state/handover-browser.json`
 for `e2e/managed-handover-real-auth.spec.ts` (a spec never holds the service-role key; global setup removes it), which skips when
-the file or the local stack is missing (CI's Playwright job collects it and shows it as one skipped test).
+the file or the local stack is missing (CI starts the stack but does not run the seed, so the Playwright job shows it as one
+skipped test).
