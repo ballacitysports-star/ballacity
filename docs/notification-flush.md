@@ -97,6 +97,7 @@ seconds for the answer.
 
    If the roster, the requests, the payment settings or the guardian links cannot be read, the
    run fails without sending or deleting anything, and the reminders stay due.
+
 5. Goes through the reminders in order until the run has taken 3 seconds. For each, it claims
    it (so the scheduler and the app, or two runs, send it once; the claim passes the larger
    windows too) and writes the in-app notification: `<game> starts in <time left>`, worded from
@@ -141,7 +142,13 @@ held reminder keeps the title worded when it was due ("starts in 2 hours").
 
 For each queued row that is due (up to 50 per call), oldest first:
 
-1. Claims it. If another call got there first, it is skipped.
+1. Claims it. If another call got there first, it is skipped. If the claim itself fails (the
+   update answers with an error, a network failure or a gateway 502/504 included, or the call
+   throws), the row is not sent and nothing else is
+   written to it: it stays queued and due, and the next call takes it again (`claimFailed`, below).
+   The call then goes on with the rest of the batch in the same run, and sends each row only after
+   that row's own claim succeeds. (Before `claimFailed` was added, a claim that threw ended the
+   call, and the rest of the batch waited for the next run.)
 2. Checks the recipient's settings **now**, not as they were when queued:
    - guardian switched notifications off: the row is `cancelled`, nothing is sent;
    - still inside a quiet window (or the window moved): the row waits for the new time;
@@ -163,20 +170,44 @@ For each queued row that is due (up to 50 per call), oldest first:
   "retrying": 0,
   "failed": 0,
   "skipped": 0,
+  "claimFailed": 0,
   "overdue": 0,
   "unsettled": 0
 }
 ```
 
-`unsettled` counts rows whose status write failed (a sent row's is tried twice). They stay
-queued and a later call takes them again, so a sent one can be pushed twice. Any of them makes
-the call answer `500` with these counts and the error `settle_failed`.
+- `skipped` counts rows another call claimed first (two schedulers, or a call that overlapped the
+  last one), or whose claim answered with no rows and no error. That call handles them; it is not
+  a failure. Nothing is sent for a skipped row.
+- `claimFailed` counts rows whose claim failed: the update answered with an error or threw. They
+  were not sent and nothing else was written to them; they stay queued and due, and the next call
+  takes them again. Any failed claim, an error answer or a throw, may already have been applied
+  with its answer lost: supabase-js returns a network failure as an error answer, and a `502` or
+  `504` can come after the database applied the update. Such a row has one more attempt, is still
+  queued and due, and is taken again by the next call. The attempt is not given back, because that
+  write could undo another call's winning claim and let a third call send the row twice. A failed
+  claim does not end the call: the rest of the batch is handled in the same run, each row only
+  after its own claim succeeds (before `claimFailed` was added, a claim that threw ended the call;
+  see step 1 above).
+- `overdue` counts queued rows more than an hour past due (a count only, not capped). It is
+  `null`, never 0, when the count could not be read (an error answer, a throw, or an answer
+  whose count is missing or not a whole number).
+- `unsettled` counts rows whose status write failed (a sent row's is tried twice). They stay
+  queued and a later call takes them again, so a sent one can be pushed twice.
+
+A call with any `unsettled`, any `claimFailed`, or `overdue: null` answers `500` with these counts
+and `"ok": false`. Its `error` names each failure that applies, in this order, joined by `; `:
+`settle_failed`, `claim_failed`, `overdue_read_failed` (for example
+`"settle_failed; claim_failed"`). The rows the call did handle stay handled. The caller is pg_cron
+through pg_net, which does not retry: the next call is the next 5-minute run, so a `500` adds no
+calls, and a row whose claim failed was not sent, so taking it again sends it once.
 
 Alert when `overdue` is above 0 on consecutive calls (queued rows more than an
-hour past due: the scheduler or the provider is down), when `failed` rises, or
-when the call stops arriving. A `401` means the secret is wrong; `500` carries
-the error text. A `500` is also filed in the superadmin error view as
-`flush-held-notifications: <error>` (scrubbed), under the endpoint's path, the
+hour past due: the scheduler or the provider is down), when `overdue` is `null`
+(the count is unknown, not 0; the call answers `500`), when `claimFailed` or
+`failed` rises, or when the call stops arriving. A `401` means the secret is
+wrong; `500` carries the error text. A `500` is also filed in the superadmin
+error view as `flush-held-notifications: <error>` (scrubbed), under the endpoint's path, the
 same error at most once every 30 minutes; a `401` and a call that works are
 not. `send-game-reminders` does the same for `/api/public/reminders/run`: one
 row per failed run, `send-game-reminders: <error>`, where `<error>` lists each
