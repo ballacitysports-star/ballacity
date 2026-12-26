@@ -47,6 +47,9 @@ export const Route = createFileRoute("/teams/$teamId/edit")({
     if (!org) throw notFound();
     return org;
   },
+  // Keep no copy for the next visit. The form starts from this data, so an old copy would bring back details that were
+  // replaced since, and the next save would store them again.
+  gcTime: 0,
 });
 
 function EditOrg() {
