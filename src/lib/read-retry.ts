@@ -1,5 +1,6 @@
 /**
- * Retry timing for a read a page cannot do without (the game page's join policy and its game lookup).
+ * Retry timing for a read a page cannot do without (for example the game page's join policy and its game lookup, and
+ * the payment pages' reads).
  *
  * A failed read is never taken as an answer ("Request Spot", "Game not found"): one dropped connection or busy
  * database used to leave the page on the wrong answer until a reload. Instead it is tried until it answers, for as long
@@ -39,10 +40,11 @@
  * shorter pauses after its first three failures and a try at an online or shown-again event. At most
  * READ_TRIES_IN_FLIGHT (3) are out at once, and once it has answered it sends none.
  * "Out" counts the tries read-retry tracks. A cancelled try's request ends only if its read passes the AbortSignal on to
- * the request: a read that ignores the signal keeps its HTTP request open after the try is cancelled, until the request
- * answers or the connection drops. Some callers' reads ignore it (the payment-setup and payments pages, EditGameModal
- * and use-editor-settings-read), so in an outage of lost requests each of those reads can leave one more request open
- * every 16 s.
+ * the request: a read that ignored the signal would keep its HTTP request open after the try is cancelled, until the
+ * request answered or the connection dropped, so in an outage of lost requests it could leave one more request open
+ * every 16 s. Every caller's read passes the signal on to its request. The session read a request may wait for first
+ * (supabase.auth.getSession: in getCurrentUserId, use-feed-prefs-sync's token check and supabase-js's own read of the
+ * access token) takes none.
  */
 export const READ_RETRY_FIRST_MS = 1_000;
 export const READ_RETRY_MAX_MS = 8_000;

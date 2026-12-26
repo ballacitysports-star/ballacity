@@ -21,7 +21,7 @@ const env = vi.hoisted(() => ({
   updateGame: vi.fn(async (_id: string, _patch: unknown): Promise<unknown> => ({ id: "g1" })),
   saved: vi.fn((_row: unknown) => undefined),
   unknown: vi.fn(() => undefined),
-  listMethods: vi.fn(async (): Promise<unknown[]> => []),
+  listMethods: vi.fn(async (_signal?: AbortSignal): Promise<unknown[]> => []),
   // The game's roster, as the end-time notice reads it (game_participants), and the notices it sends.
   roster: [] as { user_id: string }[],
   notify: vi.fn(async (_n: Record<string, unknown>): Promise<unknown> => undefined),
@@ -88,7 +88,8 @@ vi.mock("sonner", () => ({ toast: { error: vi.fn(), success: vi.fn(), info: vi.f
 const { EditGameModal } = await import("@/components/game-detail/EditGameModal");
 const { act } = await import("@testing-library/react");
 const { toast } = await import("sonner");
-const { READ_RETRY_FIRST_MS } = await import("@/lib/read-retry");
+const { READ_RETRY_FIRST_MS, READ_TRY_FIRST_DEADLINE_MS, READ_TRY_MAX_DEADLINE_MS } =
+  await import("@/lib/read-retry");
 
 const REPLACED =
   "This game's payment settings were just saved somewhere else, so the form now shows them. Your other changes are kept.";
@@ -858,6 +859,19 @@ describe("EditGameModal: the host's payment methods", () => {
     expect(screen.queryByText("No payment methods yet")).toBeNull();
     await advance(0);
     expect(screen.getByText("No payment methods yet")).toBeTruthy();
+  });
+
+  it("cancels the request of each try that is let go, and the one still out when the editor closes", async () => {
+    // Each try hands its request its AbortSignal (src/lib/read-retry.ts). While every request is lost, tries start at
+    // 0, 8 and 24 s, and the one at 40 s lets the third go.
+    vi.useFakeTimers();
+    env.listMethods.mockImplementation(() => new Promise(() => {}));
+    const { unmount } = render(modal({ settings: SAVED, settingsLoaded: true }));
+    await advance(READ_TRY_FIRST_DEADLINE_MS + 2 * READ_TRY_MAX_DEADLINE_MS);
+    const cancelled = () => env.listMethods.mock.calls.map(([signal]) => signal?.aborted);
+    expect(cancelled()).toEqual([false, false, true, false]);
+    unmount();
+    expect(cancelled()).toEqual([true, true, true, true]);
   });
 });
 

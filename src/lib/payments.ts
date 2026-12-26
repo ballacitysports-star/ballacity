@@ -216,15 +216,18 @@ export function resolvePaymentDeepLink(
  * The signed-in host's payment methods. A read that could not tell who is signed in (getCurrentUserId answers null when
  * the session read fails) throws rather than answer "no methods", so a page shows it is trying again, not "No payment
  * methods yet".
+ * `signal` cancels the request (a readUntilAnswered try that is no longer wanted): a cancelled read throws like any
+ * other failure, never answers "no methods". The session read before it (getCurrentUserId) takes no signal.
  */
-export async function listMyPaymentMethods(): Promise<PaymentMethod[]> {
+export async function listMyPaymentMethods(signal?: AbortSignal): Promise<PaymentMethod[]> {
   const userId = await getCurrentUserId();
   if (!userId) throw new Error("Sign in to see your payment methods.");
-  const { data, error } = await supabase
+  const call = supabase
     .from("host_payment_methods")
     .select("*")
     .eq("host_id", userId)
     .order("created_at", { ascending: true });
+  const { data, error } = await (signal ? call.abortSignal(signal) : call);
   if (error) throw error;
   return (data ?? []) as PaymentMethod[];
 }
@@ -288,15 +291,14 @@ export type HostPayPalAccount = {
  * The signed-in host's PayPal connection; null when they have none. Payment setup offers "Connect PayPal" on null, and
  * connecting writes over the saved connection, so a read that could not tell who is signed in (getCurrentUserId answers
  * null when the session read fails) throws rather than answer "not connected".
+ * `signal` cancels the request (a readUntilAnswered try that is no longer wanted): a cancelled read throws like any
+ * other failure, never answers "not connected". The session read before it (getCurrentUserId) takes no signal.
  */
-export async function getMyPayPalAccount(): Promise<HostPayPalAccount | null> {
+export async function getMyPayPalAccount(signal?: AbortSignal): Promise<HostPayPalAccount | null> {
   const userId = await getCurrentUserId();
   if (!userId) throw new Error("Sign in to connect PayPal.");
-  const { data, error } = await supabase
-    .from("host_paypal_accounts")
-    .select("*")
-    .eq("host_id", userId)
-    .maybeSingle();
+  const call = supabase.from("host_paypal_accounts").select("*").eq("host_id", userId);
+  const { data, error } = await (signal ? call.abortSignal(signal) : call).maybeSingle();
   if (error) throw error;
   return (data as HostPayPalAccount) ?? null;
 }
@@ -327,14 +329,22 @@ export async function disconnectMyPayPalAccount() {
 }
 
 // ----- Game settings -----
-export async function getGamePaymentSettings(gameId: string): Promise<GamePaymentSettings | null> {
-  const { data, error } = await supabase
+/**
+ * The newest settings row for the game that this viewer may read; null when there is none (no row, or row level
+ * security hides it). `signal` cancels the request (a readUntilAnswered try that is no longer wanted): a cancelled read
+ * throws like any other failure, never answers "no settings".
+ */
+export async function getGamePaymentSettings(
+  gameId: string,
+  signal?: AbortSignal,
+): Promise<GamePaymentSettings | null> {
+  const call = supabase
     .from("game_payment_settings")
     .select("*")
     .eq("game_id", gameId)
     .order("created_at", { ascending: false })
-    .limit(1)
-    .maybeSingle();
+    .limit(1);
+  const { data, error } = await (signal ? call.abortSignal(signal) : call).maybeSingle();
   if (error) throw error;
   return (data as GamePaymentSettings) ?? null;
 }
@@ -436,18 +446,21 @@ export async function getGamePaymentTerms(gameId: string): Promise<GamePaymentTe
  * The signed-in host's settings row for a game; null when they have none. The payment setup form starts from it and
  * saves every field back, so a read that could not tell who is signed in (getCurrentUserId answers null when the
  * session read fails) throws rather than answer "no settings".
+ * `signal` cancels the request (a readUntilAnswered try that is no longer wanted): a cancelled read throws like any
+ * other failure, never answers "no settings". The session read before it (getCurrentUserId) takes no signal.
  */
 export async function getMyGamePaymentSettings(
   gameId: string,
+  signal?: AbortSignal,
 ): Promise<GamePaymentSettings | null> {
   const userId = await getCurrentUserId();
   if (!userId) throw new Error("Sign in to configure payments.");
-  const { data, error } = await supabase
+  const call = supabase
     .from("game_payment_settings")
     .select("*")
     .eq("game_id", gameId)
-    .eq("host_id", userId)
-    .maybeSingle();
+    .eq("host_id", userId);
+  const { data, error } = await (signal ? call.abortSignal(signal) : call).maybeSingle();
   if (error) throw error;
   return (data as GamePaymentSettings) ?? null;
 }

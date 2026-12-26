@@ -237,7 +237,7 @@ function MethodsPanel() {
       });
   useEffect(() => {
     const stop = readUntilAnswered(
-      () => listMyPaymentMethods(),
+      (signal) => listMyPaymentMethods(signal),
       (m) => {
         setMethods(m);
         setMethodsRead("read");
