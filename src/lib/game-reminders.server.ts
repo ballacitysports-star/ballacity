@@ -73,7 +73,25 @@ export type ReminderRunSummary = {
   removed: number;
   /** Due reminders left for the next run: past the run's budget or its cap. */
   deferred: number;
+  /**
+   * Set when a claim or an in-app notification could not be written. Those stay due, except one also counted in `lost`
+   * and one whose claim went through with its answer lost.
+   */
+  failed?: number;
+  /** Set when a claim could not be given back after a failed write: that reminder may never be sent. */
+  lost?: number;
+  /** Set when the run's reading time ran out: upcoming games, the latest to start, whose reminders were not read. */
+  unreadGames?: number;
 };
+
+/** The codes a run's failures are filed under in the superadmin error view; empty when it did all it could. */
+export function reminderRunErrors(run: ReminderRunSummary): string[] {
+  const codes: string[] = [];
+  if (run.failed) codes.push("reminder_write_failed");
+  if (run.lost) codes.push("reminder_lost");
+  if (run.unreadGames) codes.push("reminder_reads_incomplete");
+  return codes;
+}
 
 /**
  * How soon a window that has not opened yet must open to go out with one that has: 15 minutes,
@@ -127,9 +145,13 @@ export function leadText(minutesLeft: number): string {
   return `${n(Math.floor(m / 60), "hour")} ${n(m % 60, "minute")}`;
 }
 
-type Res<T> = PromiseLike<{ data: T | null; error: { message: string } | null }>;
+type Res<T> = PromiseLike<{
+  data: T | null;
+  error: { message: string } | null;
+  count?: number | null;
+}>;
 type Q<T> = Res<T> & {
-  select: (c: string) => Q<T>;
+  select: (c: string, o?: { count?: "exact" }) => Q<T>;
   eq: (c: string, v: unknown) => Q<T>;
   in: (c: string, v: readonly unknown[]) => Q<T>;
   gt: (c: string, v: unknown) => Q<T>;
@@ -312,6 +334,85 @@ async function settleWithLimit<T>(
   return results;
 }
 
+/** Game ids in one `.in()` list, which travels in the request's URL. */
+const GAME_IDS_PER_READ = 100;
+/** Reads of READ_PAGE rows one list may take before the run gives up on it. */
+const MAX_REMINDER_PAGES = 20;
+
+/**
+ * The reminders whose game starts in the next 8 days, with those games. Every read is paged, because the API returns at
+ * most 1000 rows and says nothing about the rest. The first page asks for the total, so a read that fits in one page is
+ * one request: when the database is slow, each request more is time the run cannot spend sending.
+ *
+ * The sweep starts from the games, soonest first, and reads only their reminders: rows for past games are never deleted,
+ * so reading the reminders first would in time fill the read with them. When `outOfTime` it stops after the games read so
+ * far (`unreadGames` counts the rest), which leaves time to send. One player's flush starts from their own rows.
+ */
+async function readUpcomingReminders(
+  admin: ReminderAdmin,
+  opts: { userId?: string; now: number; outOfTime: () => boolean },
+): Promise<{ reminders: ReminderRow[]; games: ReminderGame[]; unreadGames: number }> {
+  const readReminders = async (column: "user_id" | "game_id", ids: string[]) => {
+    const { rows, complete } = await readAllPages<ReminderRow>(
+      (from, to) =>
+        admin
+          .from("game_reminders")
+          .select("id, user_id, game_id, offsets, last_sent_offset, updated_at", withTotal(from))
+          .in(column, ids)
+          .order("id", { ascending: true })
+          .range(from, to) as Q<unknown>,
+      MAX_REMINDER_PAGES,
+      "reminder",
+    );
+    if (!complete) throw new Error("reminder read failed: too many rows");
+    return rows.filter((r) => (r.offsets ?? []).length > 0);
+  };
+  const readGames = async (ids?: string[]) => {
+    const { rows, complete } = await readAllPages<ReminderGame>(
+      (from, to) => {
+        let q = admin
+          .from("hosted_games")
+          .select("id, title, date, location, all_day, status, host_id, price", withTotal(from))
+          .gt("date", new Date(opts.now).toISOString())
+          .lt("date", new Date(opts.now + 8 * 86_400_000).toISOString()) as Q<unknown>;
+        if (ids) q = q.in("id", ids);
+        return q
+          .order("date", { ascending: true })
+          .order("id", { ascending: true })
+          .range(from, to);
+      },
+      MAX_REMINDER_PAGES,
+      "game",
+    );
+    if (!complete) throw new Error("game read failed: too many rows");
+    return rows.filter((g) => g.status !== "cancelled");
+  };
+
+  const reminders: ReminderRow[] = [];
+  const games: ReminderGame[] = [];
+  if (opts.userId) {
+    reminders.push(...(await readReminders("user_id", [opts.userId])));
+    const ids = [...new Set(reminders.map((r) => r.game_id))];
+    for (let i = 0; i < ids.length; i += GAME_IDS_PER_READ) {
+      games.push(...(await readGames(ids.slice(i, i + GAME_IDS_PER_READ))));
+    }
+    return { reminders, games, unreadGames: 0 };
+  }
+  games.push(...(await readGames()));
+  let read = 0;
+  while (read < games.length && (read === 0 || !opts.outOfTime())) {
+    const chunk = games.slice(read, read + GAME_IDS_PER_READ);
+    reminders.push(
+      ...(await readReminders(
+        "game_id",
+        chunk.map((g) => String(g.id)),
+      )),
+    );
+    read += chunk.length;
+  }
+  return { reminders, games, unreadGames: games.length - read };
+}
+
 /**
  * Sends due reminders. `userId` limits it to one player (their own flush); without it, the
  * sweep covers every player with an upcoming game in the next 8 days (the longest lead offered
@@ -322,7 +423,6 @@ export async function sendDueGameReminders(
   opts: {
     userId?: string;
     now?: number;
-    limit?: number;
     clock?: () => number;
     budgetMs?: number;
     maxDue?: number;
@@ -333,24 +433,13 @@ export async function sendDueGameReminders(
   const now = opts.now ?? Date.now();
   const summary: ReminderRunSummary = { sent: 0, checked: 0, pushed: 0, removed: 0, deferred: 0 };
 
-  let q = admin
-    .from("game_reminders")
-    .select("id, user_id, game_id, offsets, last_sent_offset, updated_at") as Q<unknown>;
-  if (opts.userId) q = q.eq("user_id", opts.userId);
-  const { data: rows, error } = await q.limit(opts.limit ?? 2000);
-  if (error) throw new Error(error.message);
-  const reminders = ((rows ?? []) as ReminderRow[]).filter((r) => (r.offsets ?? []).length > 0);
-  if (reminders.length === 0) return summary;
-
-  const gameIds = [...new Set(reminders.map((r) => r.game_id))];
-  const { data: games, error: gErr } = await (admin
-    .from("hosted_games")
-    .select("id, title, date, location, all_day, status, host_id, price")
-    .in("id", gameIds)
-    .gt("date", new Date(now).toISOString())
-    .lt("date", new Date(now + 8 * 86_400_000).toISOString()) as Q<unknown>);
-  if (gErr) throw new Error(gErr.message);
-  const byId = new Map(((games ?? []) as ReminderGame[]).map((g) => [String(g.id), g]));
+  const { reminders, games, unreadGames } = await readUpcomingReminders(admin, {
+    userId: opts.userId,
+    now,
+    outOfTime: () => clock() - startedAt >= (opts.budgetMs ?? RUN_BUDGET_MS) / 2,
+  });
+  if (unreadGames > 0) summary.unreadGames = unreadGames;
+  const byId = new Map(games.map((g) => [String(g.id), g]));
 
   type Due = { r: ReminderRow; game: ReminderGame; startMs: number; offset: number };
   const due: Due[] = [];
@@ -419,7 +508,13 @@ export async function sendDueGameReminders(
       .or(`last_sent_offset.is.null,last_sent_offset.gt.${offset}`)
       .select("id") as Q<unknown>;
     const { data: claimed, error: cErr } = await claim;
-    if (cErr || !Array.isArray(claimed) || claimed.length === 0) continue;
+    if (cErr) {
+      console.warn("[reminders] claim failed", cErr.message);
+      summary.failed = (summary.failed ?? 0) + 1;
+      continue;
+    }
+    // No row: another caller claimed it first.
+    if (!Array.isArray(claimed) || claimed.length === 0) continue;
 
     // Worded from the minutes actually left, not from the window.
     const title = `${game.title} starts in ${leadText((startMs - now) / 60000)}`;
@@ -440,11 +535,17 @@ export async function sendDueGameReminders(
       })
       .select("id") as Q<unknown>);
     if (insErr) {
+      console.warn("[reminders] notification not written", insErr.message);
+      summary.failed = (summary.failed ?? 0) + 1;
       // Give the claim back so the next run tries again.
-      await admin
+      const { error: backErr } = await (admin
         .from("game_reminders")
         .update({ last_sent_offset: r.last_sent_offset })
-        .eq("id", r.id);
+        .eq("id", r.id) as Q<unknown>);
+      if (backErr) {
+        console.warn("[reminders] claim not given back", backErr.message);
+        summary.lost = (summary.lost ?? 0) + 1;
+      }
       continue;
     }
     summary.sent += 1;
@@ -786,26 +887,28 @@ const MAX_GAME_PAGES = 10;
 /** Reads of one batch's roster; a roster still unread after this many is not decided on (no prompt this run). */
 const MAX_ROSTER_PAGES = 20;
 
+/** Asks the first page of a read for the total number of rows, which readAllPages uses to know when it has them all. */
+const withTotal = (from: number) => (from === 0 ? { count: "exact" as const } : undefined);
+
 /**
  * Every row of a read, page by page (`range`), so the API's row cap never cuts it short silently. `query` must order the
- * rows by a unique key. Stops when a page comes back empty (`complete`), or after `maxPages` pages with the rows read so
- * far (`complete: false`).
+ * rows by a unique key. Stops when a page comes back empty or the rows are as many as the first page's total, if it
+ * asked for one (`complete`), or after `maxPages` pages with the rows read so far (`complete: false`).
  */
 async function readAllPages<T>(
-  query: (
-    from: number,
-    to: number,
-  ) => PromiseLike<{ data: unknown; error: { message: string } | null }>,
+  query: (from: number, to: number) => Res<unknown>,
   maxPages: number,
   what: string,
 ): Promise<{ rows: T[]; complete: boolean }> {
   const rows: T[] = [];
+  let total = Number.POSITIVE_INFINITY;
   for (let page = 0; page < maxPages; page++) {
-    const { data, error } = await query(rows.length, rows.length + READ_PAGE - 1);
+    const { data, error, count } = await query(rows.length, rows.length + READ_PAGE - 1);
     if (error) throw new Error(`${what} read failed: ${error.message}`);
     const got = (data ?? []) as T[];
-    if (got.length === 0) return { rows, complete: true };
     rows.push(...got);
+    if (page === 0 && count != null) total = count;
+    if (got.length === 0 || rows.length >= total) return { rows, complete: true };
   }
   return { rows, complete: false };
 }
@@ -841,6 +944,8 @@ export type AttendancePromptSummary = {
   pushed: number;
   /** Games in the prompt window left for the next run (past the run's budget or cap), checked or not. */
   deferred: number;
+  /** Set when a prompt could not be sent; the next run tries it again. */
+  failed?: number;
 };
 
 /**
@@ -974,6 +1079,7 @@ export async function promptHostsForAttendance(
       });
       if (pErr) {
         console.warn("[attendance-prompt] prompt not sent; the next run tries again", pErr.message);
+        summary.failed = (summary.failed ?? 0) + 1;
         continue;
       }
       if (noticeId == null) continue;
@@ -1007,7 +1113,7 @@ export type ScheduledSweepResult = {
   reminders: ReminderRunSummary | null;
   invitePushes: InvitePushSummary | null;
   attendancePrompts: AttendancePromptSummary | null;
-  /** One message per job that failed; the others still ran. */
+  /** One message per job that failed, or that could not write or read everything it should; the others still ran. */
   errors: string[];
 };
 
@@ -1044,5 +1150,8 @@ export async function runScheduledSweeps(
   const attendancePrompts = await attempt(() =>
     promptHostsForAttendance(admin, { clock, budgetMs: left() }),
   );
+  // Counted, not thrown, so the rest of the job still ran: reported all the same, or nobody would know.
+  if (reminders) errors.push(...reminderRunErrors(reminders));
+  if (attendancePrompts?.failed) errors.push("attendance_prompt_failed");
   return { reminders, invitePushes, attendancePrompts, errors };
 }

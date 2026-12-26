@@ -1254,6 +1254,14 @@ describe("runScheduledSweeps: one run, one budget (WP 5.4 / 5.6)", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it("reports an attendance prompt that could not be sent", async () => {
+    const t = inviteDb(tables(), { failRpc: "send_attendance_prompt" });
+    const result = await runScheduledSweeps(t.admin);
+    expect(result.attendancePrompts).toMatchObject({ prompted: 0, failed: 1 });
+    expect(result.errors).toEqual(["attendance_prompt_failed"]);
+    expect(result.invitePushes).toMatchObject({ pushed: 1 });
+  });
+
   it("one job failing does not stop the others, and the run reports it", async () => {
     const t = inviteDb(tables(), { failRpc: "invite_pushes_allowed" });
     const result = await runScheduledSweeps(t.admin);
