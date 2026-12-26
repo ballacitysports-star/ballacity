@@ -693,10 +693,9 @@ function GamesPanel() {
                         games with your user ID as host. It also creates any missing
                         payment-settings rows.
                       </p>
-                      <p className="text-destructive font-medium">
-                        Warning: if any game already has a different host in the database, this will{" "}
-                        <strong>overwrite</strong> that ownership and permanently transfer host
-                        controls to you.
+                      <p>
+                        A game that already has a different host in the database stays with that
+                        host.
                       </p>
                       <p>
                         Tip: click "Preview (dry run)" first to see exactly which games will change.
