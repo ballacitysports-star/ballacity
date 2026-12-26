@@ -256,15 +256,20 @@ function ReportCard({ report, onDone }: { report: ModerationReport; onDone: () =
       toast.success("Report updated");
       onDone();
     },
-    onError: (e: unknown) =>
-      toast.error(moderationErrorMessage(e, "Couldn't update the report. Please try again.")),
+    onError: (e: unknown) => {
+      toast.error(moderationErrorMessage(e, "Couldn't update the report. Please try again."));
+      // Reload after a refusal too, as an action does, so the card shows the report as it is now (gone, say).
+      onDone();
+    },
   });
 
   const actionMutation = useMutation({
     mutationFn: (action: "warn" | "remove_content" | "suspend" | "ban" | "restore") =>
       actionFn({ data: { reportId: report.id, action, reason: notes } }),
     onSuccess: (res: any) => {
-      toast.success(res?.summary ?? "Action applied");
+      // A Warn whose notice to the member went unsent is a warning, not a success.
+      if (res?.notified === false) toast.warning(res.summary);
+      else toast.success(res?.summary ?? "Action applied");
       onDone();
     },
     onError: (e: unknown) => {

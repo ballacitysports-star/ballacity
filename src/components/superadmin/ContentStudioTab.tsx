@@ -1419,7 +1419,8 @@ function PublishedSection({ data }: { data: Overview }) {
                     "Publishing failed."}{" "}
                   ({a.error_code})
                 </p>
-                {a.error_message && (
+                {/* Only the provider's own text goes under its label: READ_FAILED is our read, and its words are above. */}
+                {a.error_message && a.error_code !== "READ_FAILED" && (
                   <details className="mt-0.5 text-muted-foreground">
                     <summary className="cursor-pointer">Facebook's details</summary>
                     <p className="break-words">{a.error_message}</p>
