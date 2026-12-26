@@ -5,36 +5,39 @@ import { validateVenueList } from "./venue-address";
 import { requireAccountType } from "./account-type-guard";
 import { cleanStaffAvatars } from "./inline-image-metadata";
 
+// No field has a `.default()`. Zod would also fill it in for a field that a
+// patch leaves out, so saving a new name would reset the rest of the row. A new
+// row gets the column defaults.
 const TeamShape = z.object({
   id: z.string().min(1).max(200),
   kind: z.enum(["team", "coach"]),
   name: z.string().min(1).max(120),
   handle: z.string().min(1).max(60),
-  tagline: z.string().max(200).default(""),
-  city: z.string().max(200).default(""),
+  tagline: z.string().max(200).optional(),
+  city: z.string().max(200).optional(),
   founded: z.number().int().nullable().optional(),
-  sports: z.array(z.string()).default([]),
-  bio: z.string().max(4000).default(""),
-  achievements: z.array(z.string()).default([]),
-  accent: z.string().max(20).default("#a3ff12"),
-  avatar: z.string().max(2048).default(""),
+  sports: z.array(z.string()).optional(),
+  bio: z.string().max(4000).optional(),
+  achievements: z.array(z.string()).optional(),
+  accent: z.string().max(20).optional(),
+  avatar: z.string().max(2048).optional(),
   /** Uploaded logo; `avatar` then holds only the initials. */
   avatar_url: z.string().max(2048).nullable().optional(),
-  cover: z.string().max(2000).default(""),
+  cover: z.string().max(2000).optional(),
   league: z.string().max(200).nullable().optional(),
   home_court: z.string().max(200).nullable().optional(),
-  wins: z.number().int().min(0).default(0),
-  losses: z.number().int().min(0).default(0),
-  staff: z.array(z.object({ name: z.string(), role: z.string(), avatar: z.string() })).default([]),
-  credentials: z.array(z.string()).default([]),
+  wins: z.number().int().min(0).optional(),
+  losses: z.number().int().min(0).optional(),
+  staff: z.array(z.object({ name: z.string(), role: z.string(), avatar: z.string() })).optional(),
+  credentials: z.array(z.string()).optional(),
   rate_per_hour: z.number().int().nullable().optional(),
-  skill_min: z.number().int().min(1).max(5).default(1),
-  skill_max: z.number().int().min(1).max(5).default(5),
+  skill_min: z.number().int().min(1).max(5).optional(),
+  skill_max: z.number().int().min(1).max(5).optional(),
   format: z.string().max(120).nullable().optional(),
-  formats: z.array(z.string().max(120)).default([]),
-  venues: z.array(z.string().max(60)).default([]),
-  venue_addresses: z.array(z.string()).default([]),
-  verified_venues: z.array(z.string()).default([]),
+  formats: z.array(z.string().max(120)).optional(),
+  venues: z.array(z.string().max(60)).optional(),
+  venue_addresses: z.array(z.string()).optional(),
+  verified_venues: z.array(z.string()).optional(),
   venue_geo: z
     .array(
       z.object({
@@ -44,20 +47,18 @@ const TeamShape = z.object({
         lng: z.number().min(-180).max(180),
       }),
     )
-    .default([]),
+    .optional(),
   primary_venue: z.string().max(300).nullable().optional(),
   cadence: z.string().max(60).nullable().optional(),
-  cadences: z.array(z.string().max(60)).default([]),
+  cadences: z.array(z.string().max(60)).optional(),
   positions_needed: z
     .record(z.string(), z.record(z.string(), z.number().int().min(0).max(30)))
-    .default({}),
+    .optional(),
   rating_system: z.enum(["NTRP", "DUPR", "UTR", "PACE", "SELF"]).nullable().optional(),
   rating_min: z.string().max(20).nullable().optional(),
   rating_max: z.string().max(20).nullable().optional(),
-  distances: z.array(z.string().max(40)).default([]),
-  session_types: z.array(z.string().max(40)).default([]),
-  // No `.default()` on these four: on a partial patch it could reset the stored
-  // value, and inserts fall back to the column default.
+  distances: z.array(z.string().max(40)).optional(),
+  session_types: z.array(z.string().max(40)).optional(),
   age_groups: z.array(z.enum(["youth", "teen", "adult"])).optional(),
   cancel_cutoff_min: z.number().int().min(0).max(10080).optional(),
   refund_rule: z.enum(["until_cutoff", "before_start", "none"]).optional(),
@@ -72,7 +73,7 @@ const TeamShape = z.object({
         venue: z.string().max(300).optional(),
       }),
     )
-    .default([]),
+    .optional(),
   availability_overrides: z
     .array(
       z.object({
@@ -89,7 +90,7 @@ const TeamShape = z.object({
           .optional(),
       }),
     )
-    .default([]),
+    .optional(),
   availability_rules: z
     .array(
       z.object({
@@ -113,7 +114,7 @@ const TeamShape = z.object({
           .optional(),
       }),
     )
-    .default([]),
+    .optional(),
 });
 
 function refineVenues(
