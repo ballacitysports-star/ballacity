@@ -20,6 +20,42 @@ type Props = Pick<AutosaveState, "status" | "reason" | "error" | "savedAt" | "re
   className?: string;
 };
 
+/**
+ * A refused or failed save, said where it can't scroll out of view (a page's fixed footer). The inline
+ * {@link SaveStatus} sits at the top of a long form, out of sight of the field being edited, and a change that was not
+ * saved is lost on leaving. Renders nothing otherwise.
+ */
+export function NotSavedBanner({
+  status,
+  reason,
+  error,
+  retry,
+  className = "",
+}: Pick<AutosaveState, "status" | "reason" | "error" | "retry"> & { className?: string }) {
+  if (status !== "invalid" && status !== "error") return null;
+  return (
+    <div
+      role="alert"
+      className={`flex items-center gap-2 rounded-2xl border border-coral/40 bg-surface px-4 py-2.5 text-sm font-semibold text-coral ${className}`}
+    >
+      <TriangleAlert className="h-4 w-4 shrink-0" aria-hidden />
+      <span className="min-w-0 flex-1">
+        Not saved —{" "}
+        {status === "invalid" ? (reason ?? "fix the errors above") : (error ?? "please try again")}
+      </span>
+      {status === "error" && (
+        <button
+          type="button"
+          onClick={() => void retry()}
+          className="shrink-0 font-bold underline underline-offset-2"
+        >
+          Retry
+        </button>
+      )}
+    </div>
+  );
+}
+
 /** Subtle inline auto-save indicator. Renders nothing while idle. */
 export function SaveStatus({
   status,
