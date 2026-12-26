@@ -56,9 +56,12 @@ const TeamShape = z.object({
   rating_max: z.string().max(20).nullable().optional(),
   distances: z.array(z.string().max(40)).default([]),
   session_types: z.array(z.string().max(40)).default([]),
-  // No `.default()`: on a partial patch it could reset the stored value, and
-  // inserts fall back to the column default.
+  // No `.default()` on these four: on a partial patch it could reset the stored
+  // value, and inserts fall back to the column default.
   age_groups: z.array(z.enum(["youth", "teen", "adult"])).optional(),
+  cancel_cutoff_min: z.number().int().min(0).max(10080).optional(),
+  refund_rule: z.enum(["until_cutoff", "before_start", "none"]).optional(),
+  late_refund_pct: z.number().int().min(0).max(100).optional(),
   timezone: z.string().max(60).optional(),
   availability_slots: z
     .array(
@@ -132,6 +135,7 @@ function refineVenues(
 
 export const TeamInput = TeamShape.superRefine(refineVenues);
 export const TeamPatch = TeamShape.partial().extend({ id: z.string() }).superRefine(refineVenues);
+export type TeamPatchField = keyof z.input<typeof TeamPatch>;
 
 /**
  * Strip fields that aren't real DB columns before writing to Supabase, and

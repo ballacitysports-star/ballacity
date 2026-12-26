@@ -11,7 +11,13 @@ import {
 import { supabase } from "@/integrations/supabase/client";
 import { liveChannel, onLive } from "@/lib/realtime-channel";
 import { trackIdentity, type SeenIdentity } from "@/lib/auth-identity";
-import { createTeam, deleteTeam, listTeams, updateTeam } from "./teams.functions";
+import {
+  createTeam,
+  deleteTeam,
+  listTeams,
+  updateTeam,
+  type TeamPatchField,
+} from "./teams.functions";
 import { normalizeCutoff } from "@/lib/cancel-window";
 
 type TeamRow = {
@@ -71,6 +77,7 @@ const listeners = new Set<() => void>();
 let version = 0;
 let hydratePromise: Promise<void> | null = null;
 let currentUserId: string | null = null;
+let joinLiveTeams: ((token: string) => void) | null = null;
 
 function emit() {
   version++;
@@ -278,6 +285,7 @@ export async function hydrateOrgs(): Promise<void> {
         if (hydratePromise === attempt) hydratePromise = null;
         return;
       }
+      joinLiveTeams?.(token);
       // Send the session's token with the call ourselves. This load can start while the app
       // is still booting (the auth client announces the stored session as SIGNED_IN at
       // startup), before TanStack Start has installed the global middleware that attaches it
@@ -328,8 +336,10 @@ if (typeof window !== "undefined") {
 
   // Realtime: reflect inserts/updates/deletes from any client instantly. teams is in the
   // supabase_realtime publication, so the join can wait until its changes are live.
-  liveChannel("public:teams")
-    .on("postgres_changes", { event: "*", schema: "public", table: "teams" }, (payload) => {
+  const channel = liveChannel("public:teams").on(
+    "postgres_changes",
+    { event: "*", schema: "public", table: "teams" },
+    (payload) => {
       // A signed-out visitor only ever gets a few public columns, never a whole row.
       if (!currentUserId) return;
       if (payload.eventType === "DELETE") {
@@ -347,20 +357,28 @@ if (typeof window !== "undefined") {
       if (!row?.id) return;
       mergeRow(row);
       emit();
-    })
+    },
+  );
+  // The first load as a signed-in user joins the channel, with that session's token. Joined any earlier, it would get
+  // a signed-out visitor's few columns for as long as the page is open, since realtime-js doesn't pass a new token to
+  // a channel that is still joining, and every change would reset the rest of that team in the store to defaults.
+  joinLiveTeams = (token) => {
+    joinLiveTeams = null;
+    void supabase.realtime?.setAuth(token);
     // A team list answered before the changes were live, or a change made while the channel was
     // down, would otherwise be missed until the next identity change. So on every SUBSCRIBED,
     // the first included, read the list again: hydrateOrgs is memoized, so clear it first, as an
     // identity change does. This also covers a first load still in flight, since its call may
     // have been sent before the changes were live. Signed out there is nothing to re-read, and
     // signing in loads the list anyway.
-    .subscribe(
+    channel.subscribe(
       onLive(() => {
         if (!currentUserId) return;
         hydratePromise = null;
         void hydrateOrgs();
       }),
     );
+  };
 }
 
 export async function addOrg(org: Org): Promise<Org> {
@@ -410,8 +428,8 @@ export async function updateOrg(
     emit();
   }
 
-  // Only send DB-mapped fields
-  const mapped: Record<string, unknown> = { id };
+  // Only send DB-mapped fields, and only ones TeamPatch lists: updateTeam drops any other without an error.
+  const mapped: { [K in TeamPatchField]?: unknown } = { id };
   if (patch.name !== undefined) mapped.name = patch.name;
   if (patch.handle !== undefined) mapped.handle = patch.handle;
   if (patch.tagline !== undefined) mapped.tagline = patch.tagline;
