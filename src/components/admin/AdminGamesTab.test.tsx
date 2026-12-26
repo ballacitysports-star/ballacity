@@ -128,6 +128,19 @@ describe("/admin Games tab host backfill", () => {
     expect(toast.error).not.toHaveBeenCalled();
   });
 
+  // The dialog used to warn that the run overwrites another host's ownership. It doesn't: the run doesn't claim such a
+  // game, and the database refuses a write over one (hosted_games' update policy).
+  it("asks before it runs, and says another host's game stays with that host", async () => {
+    await openGamesTab();
+    fireEvent.click(screen.getByRole("button", { name: "Run host backfill now" }));
+    const dialog = await screen.findByRole("alertdialog");
+    expect(dialog.textContent).toContain(
+      "A game that already has a different host in the database stays with that host.",
+    );
+    expect(dialog.textContent).not.toMatch(/overwrite|transfer/i);
+    expect(runMigration).not.toHaveBeenCalled();
+  });
+
   it("lists the games that couldn't be checked in the preview", async () => {
     runMigration.mockResolvedValue(
       result({
