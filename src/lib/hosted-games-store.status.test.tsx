@@ -37,7 +37,11 @@ beforeEach(() => {
   h.result = { data: null, error: { message: "offline" } };
   localStorage.clear();
 });
-afterEach(() => vi.useRealTimers());
+afterEach(() => {
+  // No retry or deadline set up by a store loaded here outlives its test: the store's teardown as the page goes away.
+  window.dispatchEvent(new Event("pagehide"));
+  vi.useRealTimers();
+});
 
 describe("hosted games load status", () => {
   it("starts as loading, then reports a failed first load instead of staying silent", async () => {
@@ -77,17 +81,19 @@ describe("hosted games load status", () => {
   });
 
   it("retries by itself once the pause has passed", async () => {
+    vi.useFakeTimers();
     const store = await load();
-    const { result, rerender } = renderHook(() => ({
+    const { result } = renderHook(() => ({
       status: store.useHostedGamesStatus(),
       games: store.useHostedGames(),
     }));
-    await waitFor(() => expect(result.current.status).toBe("error"));
+    await act(async () => vi.advanceTimersByTimeAsync(0));
+    expect(result.current.status).toBe("error");
     h.result = { data: [], error: null };
-    vi.useFakeTimers({ toFake: ["Date"] });
-    vi.setSystemTime(Date.now() + 16_000);
-    rerender();
-    vi.useRealTimers();
-    await waitFor(() => expect(result.current.status).toBe("ready"));
+    await act(async () => vi.advanceTimersByTimeAsync(store.HOSTED_GAMES_RETRY_FIRST_MS - 1));
+    expect(h.fetches).toBe(1);
+    await act(async () => vi.advanceTimersByTimeAsync(1));
+    expect(h.fetches).toBe(2);
+    expect(result.current.status).toBe("ready");
   });
 });

@@ -331,6 +331,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  // No retry or deadline set up by a store loaded here outlives its test: the store's teardown as the page goes away.
+  window.dispatchEvent(new Event("pagehide"));
   vi.useRealTimers();
 });
 

@@ -266,8 +266,9 @@ and again whenever the count is lost later (a full read that left the game out) 
 read by id. Past it the check reads as failed: the "We couldn't check…" card with Retry (for the manual-claim check, the
 manual-methods card with Retry, PayPal beside it as before), never a payment option, a handle or the proof form. The
 count is also 'error' at once when nothing still out can bring it (the store's load failed, or finished without it, and
-the read by id settled without it). A store whose load failed still reports the failure while its own re-load after its
-15 s pause is out, so the count can read 'error' then, though that re-load may still bring it.
+the read by id settled without it). A store whose load failed still reports the failure while its own retry is out, and
+so does a full read still out past its 10 s deadline (the store's full read, below), so the count can read 'error' then,
+though that read may still bring it.
 
 A guardian check's previous answer for the same viewer stands in while a new request's answer loads for one stretch only
 (`useWindowClosed`, src/hooks/use-wait-deadline.ts): from when it first stood in until the first of the new answer, a
@@ -284,12 +285,37 @@ deadline, as on main. The deadline and the one-stretch rule cover a check with n
 reads are not given up: an answer that comes after the deadline is used and the card moves on. Retry sends a new
 guardian request (react-query cancels and aborts the one still out first; without that, a refetch with nothing loaded
 would wait on the same request), reads the game's row by id again, and reads the hosted-games store again
-(`retryHostedGames`) while the store reports its load failed. That can be beside a full read still out: after a failure
-the store sends its own re-load once its 15 s pause has passed (on the next read of the store) and still reports the
-failure while that is out, so a Retry then sends a second full read beside it, as main's Retry does. Two full reads of
-the store can be out at once that way, and on an auth change while the first load is out, so the store drops an answer
-older than one it already applied, and only the newest read's failure says the load failed, and not once an earlier
-read has loaded the store.
+(`retryHostedGames`) while the store reports its load failed. That can be beside a full read still out: a full read past
+its 10 s deadline reports the failure and is still waited for, and the store still reports the failure while the retry
+it sends by itself after a failure (below) is out, so a Retry then sends a second full read beside it, as main's Retry
+does. Two full reads of the store can be out at once that way, and on an auth change while the first load is out, so
+the store drops an answer older than one it already applied, and only the newest read's failure says the load failed,
+and not once an earlier read has loaded the store.
+
+**The store's full read: its deadline and its retry (2026-12-18, branch claude/hosted-games-read-deadline;
+hosted-games-store.ts, `ensureDbHydrated`).** Each full read the store sends for its load has a 10 s deadline
+(`HOSTED_GAMES_READ_DEADLINE_MS`): unanswered by then, the store reports 'error' (the feed's Try again, and the roster
+count above) but does not give the read up. A late answer is used and the store reports ready, and no retry goes beside
+a read still out. Once the newest full read fails, the store sets up one retry: while it is set up, a read of the store
+sends nothing, and the status stays 'error', also while the retry is out (no flicker back to loading). While the browser
+says it is online, the retry waits 2 s (`HOSTED_GAMES_RETRY_FIRST_MS`), then twice as long each time it waits again, up
+to 60 s (`HOSTED_GAMES_RETRY_MAX_MS`), and goes at that time if a screen that reads the list of games is shown
+(`useHostedGames`: the feed, the map and the pay page among others). A page that only reads the status or live counts
+(`useHostedGamesStatus`, `useHostedGameJoined`) keeps no retries going. While the browser says it is offline, when the
+read fails or when the retry's time comes, the retry waits for the browser's `online` event instead, and that event
+sends it if a screen that reads the list is shown. With none shown when the retry's time comes while online, or on that
+`online` event, nothing goes and nothing stays set up: nothing then holds the next full read back, and the next screen
+to read the list sends it at once, also if the browser has gone offline since. Try again (`retryHostedGames`, which the
+pay page's Retry also calls) and a change of identity (`startNewIdentity`) drop a retry set up, a wait for `online`
+included, and send the next full read at once. Try again waits for the store's read of the session this tab holds when
+one is out, and a change of identity that an auth event naming a user started waits for the one it started (a reset or a
+sign-out meanwhile drops that wait and sends at once). The pauses start over after either of these, after a success, and
+when the page goes away (pagehide, unless the browser keeps the page in its back/forward cache), which also drops the
+retry and the deadline. A change of identity also drops the previous identity's deadline, and the new identity's read
+gets its own. When a read sent before Try again or before a change of identity fails, or one sent before a change of
+identity answers, that cancels neither the newer read's deadline nor its retry. When the new identity's read waits for
+the store's read of the session this tab holds (an auth event naming a user this tab may not hold), that wait has no
+deadline of its own: the deadline starts when the full read goes.
 
 The store's order rule (hosted-games-store.ts, `readsSent`). Every read of the store, a full read or a read by id,
 takes its number from one counter when it is sent, and for each game the read sent later wins, whichever answers
