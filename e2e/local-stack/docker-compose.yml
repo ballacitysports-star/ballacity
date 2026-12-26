@@ -33,7 +33,7 @@ services:
       # Runs after the image's migrations: the schema Realtime keeps its own tables in.
       - ./realtime.sql:/docker-entrypoint-initdb.d/migrations/99-realtime.sql:ro
     ports:
-      - "127.0.0.1:${LOCAL_DB_PORT:-54322}:5432"
+      - "127.0.0.1:${LOCAL_DB_PORT:-24322}:5432"
     healthcheck:
       test: ["CMD", "pg_isready", "-U", "postgres", "-h", "localhost"]
       interval: 2s
@@ -80,10 +80,10 @@ services:
       GOTRUE_SECURITY_REFRESH_TOKEN_ROTATION_ENABLED: "true"
       GOTRUE_SECURITY_REFRESH_TOKEN_REUSE_INTERVAL: "10"
     ports:
-      - "127.0.0.1:${LOCAL_AUTH_PORT:-54331}:9999"
+      - "127.0.0.1:${LOCAL_AUTH_PORT:-24331}:9999"
 
   rest:
-    image: postgrest/postgrest:v13.0.7
+    image: postgrest/postgrest:v14.5
     depends_on:
       db:
         condition: service_healthy
@@ -98,7 +98,7 @@ services:
       PGRST_APP_SETTINGS_JWT_EXP: "3600"
       PGRST_DB_MAX_ROWS: "1000"
     ports:
-      - "127.0.0.1:${LOCAL_REST_PORT:-54332}:3000"
+      - "127.0.0.1:${LOCAL_REST_PORT:-24332}:3000"
 
   # Optional: started only when the image is present (stack.mjs checks). Without it the
   # suite's realtime specs cannot pass; everything else still runs.
@@ -132,7 +132,7 @@ services:
       # IPv6 (stack.mjs writes it). Hosts whose kernel has no IPv6 cannot start it otherwise.
       - ./.state/realtime-runtime.exs:/app/releases/2.51.11/runtime.exs:ro
     ports:
-      - "127.0.0.1:${LOCAL_REALTIME_PORT:-54333}:4000"
+      - "127.0.0.1:${LOCAL_REALTIME_PORT:-24333}:4000"
 
   # Optional, like realtime: started only when the image is present. It migrates the storage
   # schema to what the hosted platform has (the postgres image's own copy is older), which the
@@ -158,4 +158,4 @@ services:
       GLOBAL_S3_BUCKET: stub
       ENABLE_IMAGE_TRANSFORMATION: "false"
     ports:
-      - "127.0.0.1:${LOCAL_STORAGE_PORT:-54334}:5000"
+      - "127.0.0.1:${LOCAL_STORAGE_PORT:-24334}:5000"

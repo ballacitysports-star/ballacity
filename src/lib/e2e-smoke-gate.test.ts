@@ -177,15 +177,19 @@ describe("the CLI", () => {
   });
 });
 
+/** A workflow's `Check smoke set` step. */
+function gateStepOf(wf: string) {
+  const start = wf.indexOf("- name: Check smoke set");
+  expect(start).toBeGreaterThan(-1);
+  const rest = wf.slice(start + 5);
+  const m = /\n\n? {6}(?:- |#)/.exec(rest);
+  return wf.slice(start, m ? start + 5 + m.index : undefined);
+}
+
 describe("the workflow wiring", () => {
   const wf = readFileSync(".github/workflows/e2e.yml", "utf8");
   const smokeJob = wf.slice(wf.indexOf("\n  smoke:\n"));
-  const gateStep = (() => {
-    const start = wf.indexOf("- name: Check smoke set");
-    const rest = wf.slice(start + 5);
-    const m = /\n\n? {6}(?:- |#)/.exec(rest);
-    return wf.slice(start, m ? start + 5 + m.index : undefined);
-  })();
+  const gateStep = gateStepOf(wf);
 
   it("judges the sanitized report only, after redaction, and records success last", () => {
     expect(gateStep).toContain("id: smoke");
@@ -217,5 +221,18 @@ describe("the workflow wiring", () => {
     expect(smokeJob).toContain('if [ "$SMOKE" = "passed" ]; then');
     expect(smokeJob).toMatch(/exit 1\s*$/);
     expect(smokeJob).not.toMatch(/secrets\.|environment:|actions\/checkout|SUPABASE/);
+  });
+});
+
+describe("the daily sandbox run", () => {
+  it("fails when the smoke set did not pass, so a run that skipped most specs is not green", () => {
+    const wf = readFileSync(".github/workflows/e2e-sandbox.yml", "utf8");
+    expect(gateStepOf(wf).split("\n").slice(1)).toEqual([
+      "        if: always() && steps.redact.outputs.sanitized == 'true'",
+      "        run: node .github/e2e-smoke-gate.mjs ci-sanitized/results.json e2e/smoke-set.json",
+    ]);
+    expect(wf.indexOf("- name: Check smoke set")).toBeGreaterThan(
+      wf.indexOf("- name: Redact report"),
+    );
   });
 });

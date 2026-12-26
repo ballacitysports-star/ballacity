@@ -1,5 +1,14 @@
 name: E2E
 
+# The Playwright suite, against a database of its own.
+#
+# Every run starts a throwaway Supabase inside its runner (e2e/local-stack: Postgres, Auth,
+# REST, Realtime and Storage in Docker, with this commit's migrations) and deletes it with
+# the runner. So runs share nothing: they do not wait for each other, cannot slow each other
+# down and always start from the same data. No secret is involved, so pull requests from
+# forks and from Dependabot run the suite like any other.
+#
+# The hosted sandbox has its own, daily run: e2e-sandbox.yml.
 on:
   pull_request:
   push:
@@ -10,10 +19,8 @@ on:
 permissions:
   contents: read
 
-# Two levels, because they solve different problems.
-#
-# Workflow level, keyed on the ref: a new push to the same branch cancels the
-# run it superseded. That is the usual "don't test stale code" saving.
+# A new push to the same branch cancels the run it superseded. That is the usual "don't
+# test stale code" saving; runs of different branches do not affect each other.
 concurrency:
   group: e2e-${{ github.ref }}
   cancel-in-progress: true
@@ -21,67 +28,11 @@ concurrency:
 jobs:
   playwright:
     name: Playwright
-    # This is the only job in the repository that receives the E2E_* secrets.
-    #
-    # `environment: e2e-sandbox` scopes them to a protected GitHub Environment, so a
-    # pull request that edits this file to drop the line gets no environment secrets,
-    # and one that keeps it waits for the Environment's required reviewers. The
-    # Environment, its reviewers, its secrets and its E2E_SANDBOX_PROJECT_REF
-    # variable are configured in GitHub settings, not here: see docs/ci-security.md.
-    #
-    # Approval is not the safety control. The first step below refuses to continue
-    # unless the target is consistent, designated and not production, so an
-    # unconfigured or mis-configured run stops before anything is built or started.
-    # Without it, empty secrets would fall through vite.config.ts to the production
-    # backend.
-    environment: e2e-sandbox
-    # Fail closed on who may run it. Only pushes to main and pull requests from
-    # THIS repository by someone other than Dependabot qualify. Fork pull requests
-    # never receive secrets anyway (this workflow uses pull_request, never
-    # pull_request_target); the condition makes that explicit and also skips the job
-    # so it does not fail noisily. A SKIPPED job is not a passing remote E2E test:
-    # nothing was run.
-    if: >-
-      github.event_name == 'push' ||
-      (github.event_name == 'pull_request' &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      github.event.pull_request.user.login != 'dependabot[bot]' &&
-      github.actor != 'dependabot[bot]')
-    # Job level, keyed on nothing: only one E2E job in the repository executes
-    # at a time, whatever ref it is on.
-    #
-    # The ref-keyed group above cannot do this. A PR's run and main's run sit
-    # in different groups, so they never serialise against each other — and
-    # merging a PR fires both at once, seconds apart. Runs 58/59 started 5s
-    # apart, 56/57 53s apart, and 68/69 overlapped for 23 minutes.
-    #
-    # They share one Supabase project and the same handful of fixture
-    # accounts, so an overlap is two suites signing the same users in and out,
-    # writing the same rows and cancelling each other's sessions. That is why
-    # the suite has looked non-deterministic: run 68 failed 79 tests during a
-    # 23-minute overlap, while run 70 — essentially alone — failed far fewer,
-    # with the code between them differing by one CSS rule.
-    #
-    # cancel-in-progress is false here on purpose: a queued run must wait for
-    # the database, not kill whoever holds it. GitHub keeps at most one run
-    # pending per group and drops the older pending one, so this serialises
-    # without building a backlog.
-    concurrency:
-      group: e2e-shared-supabase-fixtures
-      cancel-in-progress: false
     runs-on: ubuntu-latest
-    # Single-worker by design (see playwright.config.ts): many specs share the
-    # same few fixture accounts and parallel runs would race on them.
-    #
-    # Raised 20 -> 40 once before, for a run that was believed to have the
-    # fixture accounts signed in. It did not — seeding had never actually
-    # succeeded, so ~168 specs auto-skipped for want of a session and the suite
-    # finished in about seven minutes while looking healthy.
-    #
-    # Seeding works now, so those specs execute for the first time and the suite
-    # takes far longer: run 91 reached spec 152 of 197 in 38 minutes before this
-    # ceiling killed it, which also destroyed the JSON report and with it any
-    # view of what actually failed. 75 leaves room to finish and still report.
+    # Single-worker by design (see playwright.config.ts): many specs share the same few
+    # fixture accounts and two at once would race on them. The suite takes about 20
+    # minutes and the steps before it a few more. A run killed by this ceiling loses its
+    # report, and with it any view of what failed, so it leaves plenty of room.
     timeout-minutes: 75
     # Read by the `E2E smoke` job below. It is "passed" only when the smoke gate step
     # ran and exited 0; anything else (failed, skipped, cancelled) leaves it empty.
@@ -92,24 +43,13 @@ jobs:
       # sandbox-only path baked into playwright.config.ts.
       PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH: ""
       E2E_BASE_URL: http://localhost:8080
-      # No Supabase value lives at job level. Each step below that needs one declares
-      # exactly the ones it needs, and re-runs the preflight on those very values first,
-      # so what is validated is what the process receives. See docs/ci-security.md.
+      # No Supabase value lives at job level. Each step below that needs one loads the
+      # file the database's start wrote, and runs the preflight on those very values
+      # first, so what is validated is what the process receives. See docs/ci-security.md.
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-
-      # First, before install, build, dev server, browser or any fixture write.
-      # Prints check names only, never a value. See .github/e2e-preflight.mjs.
-      - name: Verify E2E target (fail closed)
-        env:
-          E2E_SUPABASE_URL: ${{ secrets.E2E_SUPABASE_URL }}
-          E2E_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.E2E_SUPABASE_PUBLISHABLE_KEY }}
-          E2E_SUPABASE_PROJECT_ID: ${{ secrets.E2E_SUPABASE_PROJECT_ID }}
-          E2E_SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.E2E_SUPABASE_SERVICE_ROLE_KEY }}
-          E2E_SANDBOX_PROJECT_REF: ${{ vars.E2E_SANDBOX_PROJECT_REF }}
-        run: node .github/e2e-preflight.mjs
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
@@ -134,51 +74,51 @@ jobs:
           echo "::warning title=E2E::Installing system packages for Playwright failed or took over 5 minutes (apt mirror?). Installing the browser alone; the runner image already has its libraries."
           bunx playwright install chromium
 
-      # Node's default old-space limit is sized from the machine's memory, and
-      # on a GitHub runner that lands around 2 GB. The bundle outgrew it — every
-      # E2E run since #50 died here with "Reached heap limit ... JavaScript heap
-      # out of memory" and SIGABRT (exit 134), before a single test ran, on main
-      # and on pull requests alike.
-      #
-      # Reproduced locally by capping the heap at the same 2 GB, which fails
-      # identically, and confirmed fixed at 4096. Runners have 16 GB, so this is
+      - name: Make sure psql is available
+        run: command -v psql || (sudo apt-get update && sudo apt-get install -y postgresql-client)
+
+      # Downloads the services' images (about 2 GB) and starts them on an empty database with
+      # this commit's migrations. `pull` fails if any image is missing: `up` alone would go
+      # on without Realtime. The start writes the database's address and its freshly made
+      # keys to e2e/local-stack/.state/env.sh. They open nothing but these containers, which
+      # listen on the runner's loopback address only.
+      - name: Start the database
+        run: |
+          node e2e/local-stack/stack.mjs pull
+          node e2e/local-stack/stack.mjs up
+
+      # Node's default old-space limit is sized from the machine's memory, and on a GitHub
+      # runner that lands around 2 GB. The bundle outgrew it: the build dies with "Reached
+      # heap limit ... JavaScript heap out of memory". Runners have 16 GB, so 4096 is
       # comfortable rather than generous.
-      # Browser-facing values only: no service role key reaches the build.
+      #
+      # Browser-facing values only: the service role key is dropped before the build, and
+      # the preflight refuses to go on if it is still there under any name.
+      #
       # VITE_PAYMENTS_CLIENT_TOKEN is set on purpose: vite.config.ts fills any unset or empty
       # variable from .env.production, which holds a LIVE Stripe key. The placeholder is not
       # a pk_* key, so the build reads as payments-not-configured and never loads Stripe.
+      # The same file would fill in the production backend for a Supabase value that is
+      # missing, which is why the preflight runs first.
       - name: Build (dev mode)
         run: |
-          node .github/e2e-preflight.mjs --runtime
+          . e2e/local-stack/.state/env.sh
+          unset SUPABASE_SERVICE_ROLE_KEY
+          node .github/e2e-preflight.mjs --local
           bun run build:dev
         env:
           NODE_OPTIONS: --max-old-space-size=4096
-          E2E_SUPABASE_URL: ${{ secrets.E2E_SUPABASE_URL }}
-          E2E_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.E2E_SUPABASE_PUBLISHABLE_KEY }}
-          E2E_SUPABASE_PROJECT_ID: ${{ secrets.E2E_SUPABASE_PROJECT_ID }}
-          E2E_SANDBOX_PROJECT_REF: ${{ vars.E2E_SANDBOX_PROJECT_REF }}
-          VITE_SUPABASE_URL: ${{ secrets.E2E_SUPABASE_URL }}
-          VITE_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.E2E_SUPABASE_PUBLISHABLE_KEY }}
-          VITE_SUPABASE_PROJECT_ID: ${{ secrets.E2E_SUPABASE_PROJECT_ID }}
           VITE_PAYMENTS_CLIENT_TOKEN: e2e-payments-disabled
-          SUPABASE_URL: ${{ secrets.E2E_SUPABASE_URL }}
-          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.E2E_SUPABASE_PUBLISHABLE_KEY }}
-          SUPABASE_PROJECT_ID: ${{ secrets.E2E_SUPABASE_PROJECT_ID }}
 
       # Playwright starts the dev server itself (playwright.config.ts `webServer`, built by
       # e2e/safety/dev-server.ts) from the verified environment, and refuses to adopt one
       # that is already running, so there is no separate start or stop step.
       #
-      # This is the one step that holds the service role key, and that is a technical
-      # requirement: the app's server functions build an admin client from it, global setup
-      # seeds the fixture accounts with it, and the guard checks its claims. It reaches the
-      # dev server through the launcher's inherited environment (never the serialized
-      # config), and global setup removes it from the Playwright process after reading it.
-      #
-      # E2E_SUPABASE_SERVICE_ROLE_KEY exists only so the preflight can compare the two
-      # copies. It is unset right after the preflight, before Playwright starts, so neither
-      # name reaches a spec worker or its children. Do not move the unset before the
-      # preflight.
+      # This is the one step that runs with the service role key, and that is a technical
+      # requirement: the app's server functions build an admin client from it, and global
+      # setup seeds the fixture accounts with it. It reaches the dev server through the
+      # launcher's inherited environment (never the serialized config), and global setup
+      # removes it from the Playwright process after reading it.
       #
       # --trace=off: traces record network requests and DOM snapshots, and the fixture
       # user's session is injected into the page, so a trace would carry that user's
@@ -192,23 +132,19 @@ jobs:
       - name: Run Playwright tests
         shell: bash
         env:
-          E2E_SUPABASE_URL: ${{ secrets.E2E_SUPABASE_URL }}
-          E2E_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.E2E_SUPABASE_PUBLISHABLE_KEY }}
-          E2E_SUPABASE_PROJECT_ID: ${{ secrets.E2E_SUPABASE_PROJECT_ID }}
-          E2E_SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.E2E_SUPABASE_SERVICE_ROLE_KEY }}
-          E2E_SANDBOX_PROJECT_REF: ${{ vars.E2E_SANDBOX_PROJECT_REF }}
-          VITE_SUPABASE_URL: ${{ secrets.E2E_SUPABASE_URL }}
-          VITE_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.E2E_SUPABASE_PUBLISHABLE_KEY }}
-          VITE_SUPABASE_PROJECT_ID: ${{ secrets.E2E_SUPABASE_PROJECT_ID }}
           VITE_PAYMENTS_CLIENT_TOKEN: e2e-payments-disabled
-          SUPABASE_URL: ${{ secrets.E2E_SUPABASE_URL }}
-          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.E2E_SUPABASE_PUBLISHABLE_KEY }}
-          SUPABASE_PROJECT_ID: ${{ secrets.E2E_SUPABASE_PROJECT_ID }}
-          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.E2E_SUPABASE_SERVICE_ROLE_KEY }}
         run: |
-          node .github/e2e-preflight.mjs --service
-          unset E2E_SUPABASE_SERVICE_ROLE_KEY
+          . e2e/local-stack/.state/env.sh
+          node .github/e2e-preflight.mjs --local-service
           bunx playwright test --trace=off 2>&1 | node .github/ci-redact.mjs --stream
+
+      # What the database's services said last, when anything above failed or the time limit
+      # stopped it (GitHub counts that as cancelled): the runner and its containers are gone
+      # afterwards.
+      - name: Show the services' last log lines
+        if: failure() || cancelled()
+        shell: bash
+        run: node e2e/local-stack/stack.mjs logs 2>&1 | node .github/ci-redact.mjs --stream
 
       # The JSON report holds error messages. It is sanitized into a DIFFERENT file; the
       # raw report is never an upload candidate. The `sanitized` output is set only after
@@ -291,9 +227,8 @@ jobs:
   # optional. It runs nothing itself: the Playwright job above runs the whole suite once
   # and its "Check smoke set" step judges the smoke subset from the sanitized report.
   #
-  # Fail closed. `always()` makes this job report even when Playwright failed, was
-  # cancelled by the shared sandbox queue, or was skipped (fork or Dependabot pull
-  # request); in every one of those cases the smoke set did not pass, so this fails.
+  # Fail closed. `always()` makes this job report even when Playwright failed or was
+  # cancelled; in both cases the smoke set did not pass, so this fails.
   # It has no checkout, no secrets, no environment and no token permissions.
   smoke:
     name: E2E smoke

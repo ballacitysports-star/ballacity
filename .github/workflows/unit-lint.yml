@@ -15,11 +15,10 @@ concurrency:
   group: unit-lint-${{ github.ref }}
   cancel-in-progress: true
 
-# Deliberately no Supabase secrets here. Specs named *.integration.test.ts skip
-# themselves when no backend credentials are present, so this workflow only runs
-# the self-contained tests and can never read or write a real database. The
-# integration specs are exercised by the E2E workflow, which owns the shared
-# fixture project.
+# Deliberately no Supabase secrets here. The *.integration.test.ts specs that need
+# a backend skip themselves when no credentials are present, so this workflow only
+# runs the self-contained tests and can never read or write a real database. No
+# workflow runs those specs.
 jobs:
   test:
     name: Unit tests

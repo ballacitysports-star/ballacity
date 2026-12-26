@@ -5,26 +5,33 @@ says whether a thing is enforced by files in this repository or must be set by t
 repository owner in GitHub. Nothing in the second group is configured by merging
 this change, and none of it has been verified as configured.
 
+There are two E2E workflows. `e2e.yml` runs for every pull request and every push to
+`main`, against a database it starts inside its own runner (`e2e/local-stack`). It gets no
+secret. `e2e-sandbox.yml` runs the same suite against the hosted sandbox once a day, or
+when someone starts it by hand, from `main` only. It is the only workflow with secrets.
+
 ## Enforced by files in the repository
 
-| Control                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | Where                                  |
-| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------- |
-| Every workflow has an explicit token scope: `contents: read`, or `{}` for the runner probe                                                                                                                                                                                                                                                                                                                                                                                      | `.github/workflows/*.yml`              |
-| `preserve-artifact.yml` keeps `contents: write` and `actions: read`, which it needs to re-publish an artifact as a Release. It runs only on manual dispatch and is reviewed separately.                                                                                                                                                                                                                                                                                         | `preserve-artifact.yml`                |
-| No workflow uses `pull_request_target` or `workflow_run`, so pull requests from forks never receive secrets                                                                                                                                                                                                                                                                                                                                                                     | all workflows                          |
-| Only the E2E job references secrets (`E2E_SUPABASE_URL`, `E2E_SUPABASE_PUBLISHABLE_KEY`, `E2E_SUPABASE_PROJECT_ID`, `E2E_SUPABASE_SERVICE_ROLE_KEY`)                                                                                                                                                                                                                                                                                                                            | `e2e.yml`                              |
-| The E2E job declares `environment: e2e-sandbox` and runs only for pushes to `main` and for same-repository, non-Dependabot pull requests                                                                                                                                                                                                                                                                                                                                        | `e2e.yml`                              |
-| The first step of the E2E job (`.github/e2e-preflight.mjs`) refuses to continue unless all four `E2E_*` secrets and the `E2E_SANDBOX_PROJECT_REF` variable are present, name one project consistently (URL host, project id, designation, and any readable key claim), and that project is not a production reference. It prints check names only, never a value, and makes no network call. Without it, empty secrets fall through `vite.config.ts` to the production backend. | `.github/e2e-preflight.mjs`, `e2e.yml` |
-| Review is requested from the owner for workflows, the Playwright config, E2E global setup and its server-function warm-up helper, `e2e/safety/` and `supabase/config*.toml`, `vite.config.ts`, `.env.production`, `package.json` and `bun.lock`                                                                                                                                                                                                                                 | `.github/CODEOWNERS`                   |
-| Every `actions/checkout` step sets `persist-credentials: false`, so the job token is not left in the workspace's git config for later steps, dependency install scripts or spec code. No workflow runs an authenticated git operation after checkout (a test checks this). The checkout step itself still authenticates its own fetch, including the full-history fetch the lint job needs.                                                                                     | `.github/workflows/*.yml`              |
+| Control                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | Where                                          |
+| ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------- |
+| Every workflow has an explicit token scope: `contents: read`, or `{}` for the runner probe                                                                                                                                                                                                                                                                                                                                                                                          | `.github/workflows/*.yml`                      |
+| `preserve-artifact.yml` keeps `contents: write` and `actions: read`, which it needs to re-publish an artifact as a Release. It runs only on manual dispatch and is reviewed separately.                                                                                                                                                                                                                                                                                             | `preserve-artifact.yml`                        |
+| No workflow uses `pull_request_target` or `workflow_run`, so pull requests from forks never receive secrets                                                                                                                                                                                                                                                                                                                                                                         | all workflows                                  |
+| Only the sandbox run references secrets (`E2E_SUPABASE_URL`, `E2E_SUPABASE_PUBLISHABLE_KEY`, `E2E_SUPABASE_PROJECT_ID`, `E2E_SUPABASE_SERVICE_ROLE_KEY`). A test checks that no other workflow names a secret, a repository variable or an Environment                                                                                                                                                                                                                              | `e2e-sandbox.yml`                              |
+| The sandbox run declares `environment: e2e-sandbox`, has no pull request or push trigger, and is skipped on any branch but `main`                                                                                                                                                                                                                                                                                                                                                   | `e2e-sandbox.yml`                              |
+| Every pull request and every push to `main` runs the suite against a database started inside its own runner, with keys made for that run. The build and the Playwright step first check that they hold that database's values and nothing of a hosted project (`--local`, `--local-service`)                                                                                                                                                                                        | `e2e.yml`, `.github/e2e-preflight.mjs`         |
+| The first step of the sandbox run (`.github/e2e-preflight.mjs`) refuses to continue unless all four `E2E_*` secrets and the `E2E_SANDBOX_PROJECT_REF` variable are present, name one project consistently (URL host, project id, designation, and any readable key claim), and that project is not a production reference. It prints check names only, never a value, and makes no network call. Without it, empty secrets fall through `vite.config.ts` to the production backend. | `.github/e2e-preflight.mjs`, `e2e-sandbox.yml` |
+| Review is requested from the owner for workflows, the Playwright config, E2E global setup and its server-function warm-up helper, `e2e/local-stack/`, `e2e/safety/` and `supabase/config*.toml`, `vite.config.ts`, `.env.production`, `package.json` and `bun.lock`                                                                                                                                                                                                                 | `.github/CODEOWNERS`                           |
+| Every `actions/checkout` step sets `persist-credentials: false`, so the job token is not left in the workspace's git config for later steps, dependency install scripts or spec code. No workflow runs an authenticated git operation after checkout (a test checks this). The checkout step itself still authenticates its own fetch, including the full-history fetch the lint job needs.                                                                                         | `.github/workflows/*.yml`                      |
 
-A skipped E2E job is **not** a passing remote test. Nothing ran.
+A skipped sandbox run is **not** a passing remote test. Nothing ran.
 
 ## Must be configured by the repository owner (not done by this change)
 
 1. **Create the Environment `e2e-sandbox`** (Settings, Environments) and add required
-   reviewers. Only after the sandbox project and the secret mapping have been
-   independently verified in the Supabase dashboard:
+   reviewers if you want to approve each sandbox run yourself. Only after the sandbox
+   project and the secret mapping have been independently verified in the Supabase
+   dashboard:
    - add the four `E2E_*` secrets as **Environment** secrets, and
    - add the Environment **variable** `E2E_SANDBOX_PROJECT_REF` (not a secret) set to
      that project's reference. This is your explicit designation. The preflight
@@ -32,13 +39,14 @@ A skipped E2E job is **not** a passing remote test. Nothing ran.
      made it. It does not prove the project is isolated; you do.
 2. **Delete the repository-level `E2E_*` secrets** once the Environment copies exist.
    Environment scoping only protects secrets that live in the Environment. If
-   repository-level copies remain, a pull request that removes `environment:` from
-   `e2e.yml` can still read them. No file in this repository can prevent that; only
-   removing them does. The preflight limits the damage (a run with a production or
-   inconsistent target is refused) but not their exposure to such a workflow.
-3. **Deployment branches:** probably leave unrestricted. For pull request runs GitHub
-   evaluates `refs/pull/N/merge`, which a "protected branches only" rule may reject.
-   Check this when configuring.
+   repository-level copies remain, a branch whose workflow names no `environment:` can
+   still read them. No file in this repository can prevent that; only removing them does.
+   The preflight limits the damage (a run with a production or inconsistent target is
+   refused) but not their exposure to such a workflow.
+3. **Deployment branches:** set the Environment to "Selected branches and tags" with `main`
+   as its only entry. Nothing but `main` needs these secrets any more: pull requests run
+   without them. GitHub then refuses them to a workflow on any other branch, whatever its
+   file says. The `if:` in `e2e-sandbox.yml` alone does not, because a branch can change it.
 4. **Prevent self-review** on the Environment: with a single reviewer account, leaving
    it on means that account cannot approve its own run.
 5. **Settings, Actions, General:** set "Require approval for all outside
@@ -57,7 +65,7 @@ A skipped E2E job is **not** a passing remote test. Nothing ran.
    account these rules block every change to the covered paths. They need a second
    reviewer (a second account or a team). Until one exists, leave "Require review from
    Code Owners" off and treat CODEOWNERS as a notification. The Environment's "Prevent
-   self-review" (item 4) is the matching control for the E2E job. The login in
+   self-review" (item 4) is the matching control for the sandbox run. The login in
    `.github/CODEOWNERS` is the repository owner's; if a team should own these paths
    instead, the owner replaces it there.
 7. **Supabase GitHub integration:** confirm which project it targets and whether it
@@ -78,7 +86,7 @@ to treat Lovable's direct pushes, are in `docs/branch-protection.md`.
 | `Lint`                                | Unit & Lint    | a `react-hooks/rules-of-hooks` hit, or (pull requests) a changed `.ts`, `.tsx`, `.js`, `.mjs`, `.cjs`, `.json` or `.css` file is not Prettier-formatted | Yes. The full `eslint .` step is informational (`continue-on-error`) and does not fail the check.                                                                                                                                                                                     |
 | `Typecheck & build`                   | Unit & Lint    | `tsc --noEmit` reports an error, `vite build` fails, or the production project reference is found in the build output                                   | Yes                                                                                                                                                                                                                                                                                   |
 | `Replay migrations and run SQL tests` | Database tests | a migration does not replay or a SQL test fails                                                                                                         | Yes, once the workflow reports on every pull request (it has no path filter) and has reported on `main` after that change merged. Before that, a pull request that touches no migration never reports it, and a required check that never runs stays "Expected" and blocks the merge. |
-| `Playwright`                          | E2E            | the target preflight, then any test, fails                                                                                                              | No, not yet. It currently stops at the preflight until the owner designates a verified sandbox (`E2E_SANDBOX_PROJECT_REF`). A skipped run is not a pass.                                                                                                                              |
+| `Playwright`                          | E2E            | the run's own database does not start, its preflight fails, or any test fails                                                                           | Your decision (`docs/product/open-items.md`): not yet, and to be looked at again after 10 green `main` runs in a row.                                                                                                                                                                 |
 | `E2E smoke`                           | E2E            | any test in `e2e/smoke-set.json` is missing, skipped or failed, or the Playwright job did not produce a sanitized report                                | No, not yet. Require after three consecutive green runs; see `docs/e2e-smoke.md`. The job holds no secrets, no checkout and no token permissions.                                                                                                                                     |
 
 Order matters. A required check that has never reported waits as "Expected" and blocks every
@@ -93,37 +101,39 @@ The artifact is not uploaded or deployed.
 
 ## What approval does to checks
 
-With required reviewers on `e2e-sandbox`, the E2E job pauses in "waiting" on every
-same-repository pull request and every push to `main` until a reviewer approves. If
-E2E is a required check, merges wait for that approval. Fork and Dependabot pull
-requests skip the job. `Unit & Lint` and `Database tests` use no secrets and are
-unaffected.
-
-Approving a run executes that pull request's version of the guard
-(`e2e/safety/**`, `playwright.config.ts`). Review those files, which CODEOWNERS
-asks the owner to do, before approving.
+With required reviewers on `e2e-sandbox`, the daily sandbox run (and one started by hand)
+pauses in "waiting" until a reviewer approves. Nothing else waits: `E2E`, `Unit & Lint` and
+`Database tests` use no secrets and no Environment, so an approval never holds up a merge.
 
 ## Events: what runs, skips or waits
 
-| Event                             | `Unit & Lint`, `Database tests`                          | `E2E`                                                        |
-| --------------------------------- | -------------------------------------------------------- | ------------------------------------------------------------ |
-| Push to `main`                    | run                                                      | waits for Environment approval, then the preflight must pass |
-| Pull request from this repository | run                                                      | waits for Environment approval, then the preflight must pass |
-| Pull request from a fork          | run after outside-collaborator approval, with no secrets | skipped                                                      |
-| Dependabot pull request           | run                                                      | skipped                                                      |
-| Any other event                   | per workflow                                             | skipped                                                      |
+| Event                                | `Unit & Lint`, `Database tests`                          | `E2E`                                        | `E2E sandbox`                                                              |
+| ------------------------------------ | -------------------------------------------------------- | -------------------------------------------- | -------------------------------------------------------------------------- |
+| Push to `main`                       | run                                                      | run                                          | no                                                                         |
+| Pull request from this repository    | run                                                      | run                                          | no                                                                         |
+| Pull request from a fork             | run after outside-collaborator approval, with no secrets | run after the same approval, with no secrets | no                                                                         |
+| Dependabot pull request              | run                                                      | run                                          | no                                                                         |
+| Daily schedule, or by hand on `main` | no                                                       | no                                           | waits for Environment approval if one is set, then the preflight must pass |
+| By hand on another branch            | no                                                       | no                                           | skipped                                                                    |
 
-A skipped E2E job is not a passing remote test. If E2E is a required status check,
-the approval wait blocks merges until a reviewer approves.
+A skipped sandbox run is not a passing remote test.
+
+A pull request from a fork runs its own version of the suite, as it does for the unit
+tests. It gets a read-only token, no secret, and a database that exists only in its own
+runner.
 
 ## Relationship to the E2E target guard
 
-Two independent checks stand in front of the sandbox, and both are in this change:
+Two independent checks stand in front of the sandbox:
 the CI preflight (`.github/e2e-preflight*.mjs`, which needs the owner's
 `E2E_SANDBOX_PROJECT_REF`) and the Playwright guard (`e2e/safety/**`, which has its own
 hardcoded sandbox allowlist and production block list). **Both must name the same
 project.** If they differ, the run is refused by whichever sees the mismatch. Changing
 the guard's allowlist is a code change that CODEOWNERS routes to the owner.
+
+The same two stand in front of the run's own database: the preflight's local modes, then
+the guard, which accepts a target as local only when every URL is a loopback address and
+no value names a hosted project.
 
 ## Validation contract and credential scope
 
@@ -133,20 +143,27 @@ argument or unexpected error exits nonzero. It reads the repository files that n
 production relative to its own location, so it does not depend on the working directory
 or on spaces in the path. It prints check names only.
 
-| Mode          | Used by         | Requires                                                                                                               | Refuses                                                                                                         |
-| ------------- | --------------- | ---------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| _(none)_ gate | first step      | all five `E2E_*` inputs                                                                                                | missing, malformed, inconsistent or production target; wrong key role; same key twice; non-local `E2E_BASE_URL` |
-| `--runtime`   | build           | the `E2E_*` inputs except the service key, plus `SUPABASE_*` and `VITE_SUPABASE_*` URL, project id and publishable key | any of those six differing from the validated `E2E_*` value; the service key under any name                     |
-| `--service`   | Playwright step | as `--runtime` plus `SUPABASE_SERVICE_ROLE_KEY`, equal to the validated one                                            | a differing service key; the service key in any `VITE_*` variable                                               |
+| Mode              | Used by                      | Requires                                                                                                               | Refuses                                                                                                                                                                                                                                                                                      |
+| ----------------- | ---------------------------- | ---------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| _(none)_ gate     | sandbox run, first step      | all five `E2E_*` inputs                                                                                                | missing, malformed, inconsistent or production target; wrong key role; same key twice; non-local `E2E_BASE_URL`                                                                                                                                                                              |
+| `--runtime`       | sandbox run, build           | the `E2E_*` inputs except the service key, plus `SUPABASE_*` and `VITE_SUPABASE_*` URL, project id and publishable key | any of those six differing from the validated `E2E_*` value; the service key under any name                                                                                                                                                                                                  |
+| `--service`       | sandbox run, Playwright step | as `--runtime` plus `SUPABASE_SERVICE_ROLE_KEY`, equal to the validated one                                            | a differing service key; the service key in any `VITE_*` variable                                                                                                                                                                                                                            |
+| `--local`         | `e2e.yml`, build             | `SUPABASE_*` and `VITE_SUPABASE_*` URL, project label and anon key of a Supabase on this machine                       | a URL that is not plain `http` on a loopback address; browser values that differ from the server's; a key that cannot be read or names a project; any `E2E_SUPABASE_*`/`E2E_SANDBOX_*` input; a hosted project in any `SUPABASE`, `VITE_` or `E2E_` variable; the service key under any name |
+| `--local-service` | `e2e.yml`, Playwright step   | as `--local` plus that database's `SUPABASE_SERVICE_ROLE_KEY`                                                          | as `--local`, but the service key only in a `VITE_*` variable                                                                                                                                                                                                                                |
 
-In `--runtime` and `--service` the preflight also requires every variable that
+In every mode but the gate the preflight also requires every variable that
 `.env.production` would seed to be set to something else, and refuses a live
 `pk_`/`sk_`/`rk_` key under any name (case-insensitive, anywhere in the value, never
 printed). Each step that receives credentials runs the preflight on those very values
 first, so the validated values are the values the process gets. Nothing is set at job
 level except `E2E_BASE_URL` and the Chromium path.
 
-### The job, step by step
+The local modes matter although no secret is at stake. `vite.config.ts` fills every variable
+that is unset or empty from `.env.production`, so a step that ran without the database's
+values would build and serve the app against production. Without those values both steps stop
+before the build, the server or a browser starts.
+
+### The jobs, step by step
 
 The Playwright step starts the dev server itself (`webServer` in `playwright.config.ts`,
 built by `e2e/safety/dev-server.ts`). There are no separate server start or stop steps:
@@ -165,21 +182,40 @@ request. The warm-up has a 3-minute deadline and stops after three failed reques
 row. It changes nothing in the guard, the launcher or the environment allowlist, and
 CODEOWNERS covers the helper as it covers global setup.
 
-| Step                                      | Browser-facing values | Payments placeholder | Service role key                                                                                       |
-| ----------------------------------------- | --------------------- | -------------------- | ------------------------------------------------------------------------------------------------------ |
-| Verify E2E target                         | `E2E_*`               | no                   | `E2E_` alias only (first-party script, before install)                                                 |
-| Install dependencies, Playwright browsers | no                    | no                   | **no**                                                                                                 |
-| Build (dev mode)                          | yes                   | yes                  | **no**                                                                                                 |
-| Run Playwright tests                      | yes                   | yes                  | `SUPABASE_SERVICE_ROLE_KEY` (and the `E2E_` alias only until the preflight in the same script is done) |
-| Redact report, Summarise, Upload          | no                    | no                   | **no**                                                                                                 |
+`e2e.yml`, with its own database:
+
+| Step                                              | Database values | Payments placeholder | Service role key                                                 |
+| ------------------------------------------------- | --------------- | -------------------- | ---------------------------------------------------------------- |
+| Install dependencies, Playwright browsers, psql   | no              | no                   | **no**                                                           |
+| Start the database                                | makes them      | no                   | makes it, for this database only                                 |
+| Build (dev mode)                                  | yes             | yes                  | **no**: dropped first, and the preflight checks it               |
+| Run Playwright tests                              | yes             | yes                  | `SUPABASE_SERVICE_ROLE_KEY`                                      |
+| Show the services' last log lines                 | no              | no                   | **no**; only after a failed or stopped run, through the redactor |
+| Redact report, Summarise, Check smoke set, Upload | no              | no                   | **no**                                                           |
+
+The database's start makes a new password, signing secret and keys, and writes them to
+`e2e/local-stack/.state/env.sh`. The two steps that need them read that file themselves, so no
+other step has them in its environment. They open nothing but containers that listen on the
+runner's loopback address and are deleted with the runner.
+
+`e2e-sandbox.yml`, against the hosted sandbox:
+
+| Step                                              | Browser-facing values | Payments placeholder | Service role key                                                                                       |
+| ------------------------------------------------- | --------------------- | -------------------- | ------------------------------------------------------------------------------------------------------ |
+| Verify E2E target                                 | `E2E_*`               | no                   | `E2E_` alias only (first-party script, before install)                                                 |
+| Install dependencies, Playwright browsers         | no                    | no                   | **no**                                                                                                 |
+| Build (dev mode)                                  | yes                   | yes                  | **no**                                                                                                 |
+| Run Playwright tests                              | yes                   | yes                  | `SUPABASE_SERVICE_ROLE_KEY` (and the `E2E_` alias only until the preflight in the same script is done) |
+| Redact report, Summarise, Check smoke set, Upload | no                    | no                   | **no**                                                                                                 |
 
 ### Where the service role key goes, and where it does not
 
-1. **Preflight.** The Playwright step receives the key as both `SUPABASE_SERVICE_ROLE_KEY`
+1. **Preflight.** In the sandbox run the Playwright step receives the key as both `SUPABASE_SERVICE_ROLE_KEY`
    and `E2E_SUPABASE_SERVICE_ROLE_KEY`; the preflight compares them. The script then runs
    `unset E2E_SUPABASE_SERVICE_ROLE_KEY` before Playwright starts, so the alias never
    reaches the Playwright process, a spec worker or a child process.
-   Unsetting before the preflight would defeat the comparison.
+   Unsetting before the preflight would defeat the comparison. `e2e.yml` has no such
+   second copy: its key comes from the file the database's start wrote.
 2. **Guard.** `playwright.config.ts` runs the target guard at config load, and
    `e2e/global-setup.ts` runs it again as its first statement. Both see the key and check
    its claims.
@@ -298,8 +334,17 @@ control, and static assertions on step order, upload path and absence of raw upl
   half into `e2e/seed-fixtures.ts`, run it as a step with the key, and leave sign-in
   (publishable key only) in global setup.
 - A job skipped by its `if:` reports as skipped, and a skipped required check is treated as
-  passing by branch protection. Do not rely on this job as a required check without
-  accepting that.
+  passing by branch protection. The two `E2E` checks have no such condition (`E2E smoke`
+  always reports). The sandbox run does, so never make it a required check.
+- The run's own database uses the image versions pinned in
+  `e2e/local-stack/docker-compose.yml` and applies every migration of the commit under test.
+  The hosted platform can differ in both. The daily sandbox run is there to notice. It is the
+  only run that tries new code on a database that may lack the newest migrations, which is what
+  production is until they are applied there. And only it covers the specs that need the
+  superadmin fixture (`docs/e2e-test-accounts.md`). No pull request shows its result: look for
+  it in the Actions tab, under E2E sandbox. GitHub also lists it on the `main` commit it ran
+  on, as the check `Playwright (hosted sandbox)`, so a slow or paused sandbox can put a red
+  cross there although the code is fine.
 - Third-party actions (`actions/checkout@v4`, `oven-sh/setup-bun@v2`,
   `actions/upload-artifact@v4`) are pinned to major-version tags, not commit SHAs, and
   `bun-version` is `latest`. The repository has no documented pinning convention, and no
@@ -309,8 +354,8 @@ control, and static assertions on step order, upload path and absence of raw upl
   those SHAs with a comment naming the tag, and set `bun-version` to the exact release that
   produced `bun.lock` (the repository records no Bun version: `package.json` has no
   `packageManager` or `engines`, and no `.bun-version` file exists). Until then a compromised
-  or moved tag would run in these jobs. The E2E job exposes secrets only to steps that
-  reference them, and none of the third-party action steps do.
+  or moved tag would run in these jobs. The sandbox run exposes secrets only to steps
+  that reference them, and none of the third-party action steps do.
 
 ## Verification status
 
@@ -318,9 +363,13 @@ Verified locally with synthetic data: the preflight, launcher and redactor behav
 Playwright step's real script under `bash -eo pipefail`; the report path through
 Playwright's real JSON reporter; and the workflow's static structure.
 
-**Not verified:** any GitHub Actions run (the runners have never allocated on this
-repository); the `e2e-sandbox` Environment, secrets and variable; the contents of a real
-artifact, trace or log; the behavior of a real built bundle under the placeholder; and the
-isolation of the E2E sandbox project from production, which only the owner can establish in
-the Supabase dashboard. Nothing in this document is a guarantee beyond what these tests
-support.
+Verified on GitHub: `e2e.yml` with a database of its own, from its first run on 2026-12-26
+(its public log holds no key, password or hosted project name); and the `e2e-sandbox`
+Environment's secrets and variable, which every earlier run used.
+
+**Not verified:** `e2e-sandbox.yml` as a workflow of its own, which can only run once it is on
+`main`; the Environment's protection settings, which only an administrator can read; the
+contents of an artifact downloaded from GitHub; the behavior of a real built bundle under the
+placeholder; and the isolation of the E2E sandbox project from production, which only the
+owner can establish in the Supabase dashboard. Nothing in this document is a guarantee beyond
+what these tests and runs support.

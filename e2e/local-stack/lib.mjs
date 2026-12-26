@@ -47,6 +47,25 @@ export function localApiKeys(jwtSecret, nowSec = Math.floor(Date.now() / 1000)) 
   };
 }
 
+/** The images a compose file names, in its order: what `stack.mjs pull` fetches. */
+export function composeImages(composeText) {
+  return [...composeText.matchAll(/^\s+image:\s*["']?([^\s"'#]+)/gm)].map((m) => m[1]);
+}
+
+/**
+ * Runs `attempt` until it returns null, at most `tries` times with `pause` in between. Returns
+ * null, or the reason the last attempt gave.
+ */
+export async function retry(attempt, { tries, pause }) {
+  let why = null;
+  for (let i = 1; i <= tries; i++) {
+    if (i > 1) await pause();
+    why = await attempt();
+    if (why === null) return null;
+  }
+  return why;
+}
+
 /** Auth endpoints that Supabase's gateway serves without an API key (browser redirects). */
 const OPEN_AUTH_PATHS = new Set(["/verify", "/callback", "/authorize"]);
 

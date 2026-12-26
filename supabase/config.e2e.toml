@@ -10,8 +10,10 @@
 #
 #   supabase link --project-ref qkukefvzwlyusvspablz
 #
-# CI never reads this file. The E2E workflow (.github/workflows/e2e.yml) gets
-# its target project from repository secrets (E2E_SUPABASE_URL,
-# E2E_SUPABASE_PROJECT_ID, E2E_SUPABASE_PUBLISHABLE_KEY,
-# E2E_SUPABASE_SERVICE_ROLE_KEY) and does not use the Supabase CLI at all.
+# CI never reads this file. The E2E workflow (.github/workflows/e2e.yml) starts a
+# database of its own and uses no hosted project. The daily sandbox run
+# (.github/workflows/e2e-sandbox.yml) gets its target project from the secrets of
+# the e2e-sandbox Environment (E2E_SUPABASE_URL, E2E_SUPABASE_PROJECT_ID,
+# E2E_SUPABASE_PUBLISHABLE_KEY, E2E_SUPABASE_SERVICE_ROLE_KEY). Neither uses the
+# Supabase CLI.
 project_id = "qkukefvzwlyusvspablz"

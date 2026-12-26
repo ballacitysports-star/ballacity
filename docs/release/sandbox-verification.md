@@ -29,7 +29,7 @@ Production reference (for comparison): `cpqihhcqeivbgxqbzatv`. Designated sandbo
 
 13. Settings, Environments, `e2e-sandbox`: add the four `E2E_*` secrets from the sandbox (URL, publishable key, project id, service-role key) as **Environment** secrets; add required reviewers; delete any repository-level `E2E_*` secrets.
 14. **Last**, add the Environment variable `E2E_SANDBOX_PROJECT_REF` = the verified reference. The preflight (`.github/e2e-preflight.mjs`) refuses to run unless the variable, the URL host, the project id and any readable key claim agree and none is a production reference.
-15. Do not make `Playwright` a required check until it passes repeatedly against the verified sandbox.
+15. `Playwright` does not use this Environment: it runs on a database of its own, and `docs/branch-protection.md` says when to make it a required check. Never require `Playwright (hosted sandbox)`: it runs once a day, so a rule that waits for it would block every merge.
 
 ## 5. What to send back
 
@@ -69,4 +69,6 @@ Open items, none blocking:
   record the four versions in that table, or those tools will try to apply them again (and fail on objects that exist).
 - Compute is **Nano**, the size that went unhealthy under the E2E suite's load on 2026-11-12 (batch 6). A larger size is
   the owner's call.
-- A required reviewer on `e2e-sandbox` was being set up; once saved, every E2E run waits for an approval click.
+- A required reviewer on `e2e-sandbox` was being set up; once saved, every E2E run waits for an approval click. (Later
+  change: pull requests and `main` run on a database of their own, so only the daily sandbox run,
+  `.github/workflows/e2e-sandbox.yml`, still uses this Environment and would wait.)
