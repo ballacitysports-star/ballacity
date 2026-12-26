@@ -169,12 +169,14 @@ export function ChildrenActivitySection() {
       </p>
       <GuardianVideoUploadDialog className="mt-3" />
 
-      {q.isLoading ? (
+      {/* "No linked children yet" is for a read that answered with none. Before an answer (offline included) the
+          section is loading, and after a failed read it offers Try again; a failed refresh keeps the activity. */}
+      {!q.data && !q.isError ? (
         <div className="mt-6 space-y-3" role="status" aria-label="Loading activity">
           <Skeleton className="h-16 w-full rounded-xl" />
           <Skeleton className="h-16 w-full rounded-xl" />
         </div>
-      ) : q.error ? (
+      ) : !q.data ? (
         <div
           className="mt-6 rounded-2xl border border-destructive/40 bg-surface p-4 text-sm"
           role="alert"

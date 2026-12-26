@@ -297,6 +297,9 @@ export type BlockedUser = {
   blockedAt: string;
 };
 
+/** The block list's words for a read that failed. */
+export const BLOCKED_LIST_LOAD_FAILED_MESSAGE = "Couldn't load your blocked accounts.";
+
 type BlockedProfileRow = {
   blocked_id: string;
   blocked_at: string;
@@ -343,10 +346,12 @@ export async function fetchBlockedUsers(viewerId: string): Promise<BlockedUser[]
   if (error) throw error;
   const ids = (data ?? []).map((r) => r.blocked_id);
   if (ids.length === 0) return [];
-  const { data: profiles } = await supabase
+  const { data: profiles, error: profilesError } = await supabase
     .from("profiles")
     .select("id, display_name, username, avatar_url, avatar_initials")
     .in("id", ids);
+  // A failed read is an error, not every account shown as "Blocked account".
+  if (profilesError) throw new Error(BLOCKED_LIST_LOAD_FAILED_MESSAGE);
   const byId = new Map((profiles ?? []).map((p) => [p.id, p]));
   return (data ?? []).map((r) => {
     const p = byId.get(r.blocked_id);
@@ -382,8 +387,10 @@ export function useBlockedUsersList() {
   });
 
   return {
-    users: query.data ?? [],
-    loading: query.isLoading,
+    /** Undefined until the read answers (also while paused offline): no answer is not "nobody blocked". */
+    users: query.data,
+    isError: query.isError,
+    refetch: query.refetch,
     unblock: (id: string) => unblock.mutateAsync(id),
     unblocking: unblock.isPending,
   };

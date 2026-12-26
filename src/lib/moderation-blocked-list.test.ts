@@ -36,7 +36,7 @@ vi.mock("@/integrations/supabase/client", () => {
 });
 vi.mock("@/hooks/use-auth", () => ({ useAuth: () => ({ user: null }) }));
 
-const { fetchBlockedUsers } = await import("@/lib/moderation");
+const { BLOCKED_LIST_LOAD_FAILED_MESSAGE, fetchBlockedUsers } = await import("@/lib/moderation");
 
 beforeEach(() => {
   h.rpc = null;
@@ -119,6 +119,26 @@ describe("fetchBlockedUsers", () => {
     };
     const users = await fetchBlockedUsers("alice");
     expect(users.map((u) => u.displayName)).toEqual(["Bob"]);
+    expect(h.calls).toEqual(["rpc:my_blocked_profiles", "user_blocks", "profiles"]);
+  });
+
+  it("fails with fixed words, not an unnamed list, when the profiles read fails", async () => {
+    h.rpc = { data: null, error: { code: "PGRST202", message: "Could not find the function" } };
+    h.tables.user_blocks = {
+      data: [{ blocked_id: "bob", created_at: "2026-11-02T00:00:00Z" }],
+      error: null,
+    };
+    h.tables.profiles = {
+      data: null,
+      error: { code: "42501", message: "permission denied for table profiles" },
+    };
+    const failure = await fetchBlockedUsers("alice").then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect(failure).toBeInstanceOf(Error);
+    expect((failure as Error).message).toBe(BLOCKED_LIST_LOAD_FAILED_MESSAGE);
+    expect(BLOCKED_LIST_LOAD_FAILED_MESSAGE).toBe("Couldn't load your blocked accounts.");
     expect(h.calls).toEqual(["rpc:my_blocked_profiles", "user_blocks", "profiles"]);
   });
 

@@ -6,6 +6,7 @@ import { toast } from "sonner";
 import { userErrorMessage } from "@/lib/user-error";
 import { pageHead } from "@/lib/seo";
 import { Button } from "@/components/ui/button";
+import { ErrorState } from "@/components/ui/error-state";
 import { UserAvatarById } from "@/components/UserAvatar";
 import { useBlockedUsersList } from "@/lib/moderation";
 
@@ -23,7 +24,7 @@ export const Route = createFileRoute("/account/blocked")({
 });
 
 function BlockedUsersPage() {
-  const { users, loading, unblock, unblocking } = useBlockedUsersList();
+  const { users, isError, refetch, unblock, unblocking } = useBlockedUsersList();
 
   async function handleUnblock(id: string, name: string) {
     try {
@@ -44,10 +45,20 @@ function BlockedUsersPage() {
           you. You won't see their invites either.
         </p>
 
-        {loading ? (
-          <div className="flex items-center gap-2 py-10 text-sm text-muted-foreground">
-            <Loader2 className="h-4 w-4 animate-spin" /> Loading…
-          </div>
+        {!users ? (
+          // "You haven't blocked anyone" is for a read that answered with none; a failed read offers Try again.
+          isError ? (
+            <ErrorState
+              className="rounded-lg px-4 py-5"
+              title="Couldn't load your blocked accounts."
+              description="It's usually temporary — try again in a moment."
+              onRetry={() => void refetch()}
+            />
+          ) : (
+            <div className="flex items-center gap-2 py-10 text-sm text-muted-foreground">
+              <Loader2 className="h-4 w-4 animate-spin" /> Loading…
+            </div>
+          )
         ) : users.length === 0 ? (
           <div className="rounded-2xl border border-border bg-surface p-8 text-center">
             <ShieldOff className="mx-auto mb-3 h-8 w-8 text-muted-foreground" />

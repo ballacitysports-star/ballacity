@@ -2,6 +2,7 @@ import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import { normalizeCutoff } from "@/lib/cancel-window";
+import { errorInsteadOf } from "@/lib/error-report";
 
 export type ChildTeam = {
   teamId: string;
@@ -82,6 +83,12 @@ export type TeamUpdate = {
 };
 
 /**
+ * What listChildrenActivity throws when a read fails (errorInsteadOf): words, never the database's text. A failed read
+ * is not "No upcoming games.", "Not on a team yet.", an unsigned waiver or an invitation a block suppressed.
+ */
+const ACTIVITY_READ_FAILED = "Couldn't load your children's activity. Please try again.";
+
+/**
  * Teams and games for the caller's linked children only. The child list comes
  * from the guardian-scoped `guardian_children_overview` RPC (as the caller),
  * so the privileged reads below are restricted to children this guardian is
@@ -91,7 +98,7 @@ export const listChildrenActivity = createServerFn({ method: "GET" })
   .middleware([requireSupabaseAuth])
   .handler(async ({ context }): Promise<ChildActivity[]> => {
     const { data: rows, error } = await context.supabase.rpc("guardian_children_overview");
-    if (error) throw new Error(error.message);
+    if (error) throw errorInsteadOf(error, ACTIVITY_READ_FAILED);
     const kids = (rows ?? []) as unknown as {
       child_user_id: string;
       display_name: string | null;
@@ -113,12 +120,15 @@ export const listChildrenActivity = createServerFn({ method: "GET" })
         .in("player_id", ids)
         .in("status", ["pending", "approved"]),
     ]);
+    const rosterFailed = tm.error ?? gp.error ?? jr.error;
+    if (rosterFailed) throw errorInsteadOf(rosterFailed, ACTIVITY_READ_FAILED);
     const inv = await supabaseAdmin
       .from("team_invites")
       .select("id,team_id,invitee_id,role,status,created_at,guardian_approved_at")
       .in("invitee_id", ids)
       .order("created_at", { ascending: false })
       .limit(50);
+    if (inv.error) throw errorInsteadOf(inv.error, ACTIVITY_READ_FAILED);
     // An invitation written while a block stood between the manager and the child does not exist
     // for the child or their guardians (team_invite_suppressions); this read bypasses the policy
     // that hides it, so it leaves it out here.
@@ -128,7 +138,14 @@ export const listChildrenActivity = createServerFn({ method: "GET" })
           .from("team_invite_suppressions")
           .select("invite_id")
           .in("invite_id", invIds)
-      : { data: [] as { invite_id: string }[] };
+      : { data: [] as { invite_id: string }[], error: null };
+    // A failed read is never "none held": it would show the suppressed invitations.
+    if (held.error || !Array.isArray(held.data)) {
+      throw errorInsteadOf(
+        held.error ?? new Error("team_invite_suppressions: no rows"),
+        ACTIVITY_READ_FAILED,
+      );
+    }
     const heldIds = new Set((held.data ?? []).map((r) => r.invite_id));
     const invites = (inv.data ?? []).filter((r) => !heldIds.has(r.id));
     const memberTeamIds = [...new Set((tm.data ?? []).map((r) => r.team_id))];
@@ -140,7 +157,7 @@ export const listChildrenActivity = createServerFn({ method: "GET" })
             .select("id,team_id,title,version,content")
             .in("team_id", teamIds)
             .eq("published", true)
-        : Promise.resolve({ data: [] as never[] }),
+        : Promise.resolve({ data: [] as never[], error: null }),
       supabaseAdmin
         .from("team_waiver_signatures")
         .select("waiver_id,signer_user_id,signed_by,signed_at")
@@ -155,13 +172,16 @@ export const listChildrenActivity = createServerFn({ method: "GET" })
             .eq("moderation_status", "approved")
             .order("created_at", { ascending: false })
             .limit(30)
-        : Promise.resolve({ data: [] as never[] }),
+        : Promise.resolve({ data: [] as never[], error: null }),
     ]);
+    const teamReadFailed = wv.error ?? sg.error ?? posts.error;
+    if (teamReadFailed) throw errorInsteadOf(teamReadFailed, ACTIVITY_READ_FAILED);
     const rs = await supabaseAdmin
       .from("tryout_rsvps")
       .select("id,post_id,team_id,user_id,status")
       .in("user_id", ids)
       .neq("status", "cancelled");
+    if (rs.error) throw errorInsteadOf(rs.error, ACTIVITY_READ_FAILED);
     const rsvps = (rs.data ?? []) as {
       id: string;
       post_id: string;
@@ -174,7 +194,7 @@ export const listChildrenActivity = createServerFn({ method: "GET" })
             .from("team_posts")
             .select("*")
             .in("id", [...new Set(rsvps.map((r) => r.post_id))])
-        : Promise.resolve({ data: [] as never[] }),
+        : Promise.resolve({ data: [] as never[], error: null }),
       rsvps.length
         ? supabaseAdmin
             .from("tryout_evaluations")
@@ -183,8 +203,10 @@ export const listChildrenActivity = createServerFn({ method: "GET" })
               "rsvp_id",
               rsvps.map((r) => r.id),
             )
-        : Promise.resolve({ data: [] as never[] }),
+        : Promise.resolve({ data: [] as never[], error: null }),
     ]);
+    const tryoutReadFailed = tp.error ?? ev.error;
+    if (tryoutReadFailed) throw errorInsteadOf(tryoutReadFailed, ACTIVITY_READ_FAILED);
     for (const r of rsvps) if (!teamIds.includes(r.team_id)) teamIds.push(r.team_id);
     const postById = new Map(
       (
@@ -218,11 +240,13 @@ export const listChildrenActivity = createServerFn({ method: "GET" })
     const [teams, games] = await Promise.all([
       teamIds.length
         ? supabaseAdmin.from("teams").select("id,name").in("id", teamIds)
-        : Promise.resolve({ data: [] as { id: string; name: string }[] }),
+        : Promise.resolve({ data: [] as { id: string; name: string }[], error: null }),
       gameIds.length
         ? supabaseAdmin.from("hosted_games").select("*").in("id", gameIds)
-        : Promise.resolve({ data: [] as never[] }),
+        : Promise.resolve({ data: [] as never[], error: null }),
     ]);
+    const nameReadFailed = teams.error ?? games.error;
+    if (nameReadFailed) throw errorInsteadOf(nameReadFailed, ACTIVITY_READ_FAILED);
     const teamName = new Map((teams.data ?? []).map((t) => [t.id, t.name]));
     const gameById = new Map(
       (

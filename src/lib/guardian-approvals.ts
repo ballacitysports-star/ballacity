@@ -9,6 +9,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { useMyChildren } from "@/lib/child-safety";
 import { isGuardianOnlyRequest } from "@/lib/guarded-open-join";
+import { isMissingRelationError } from "@/lib/managed-children";
 import { errorCode, userErrorMessage } from "@/lib/user-error";
 
 export type GuardianTeamInvite = {
@@ -64,7 +65,13 @@ export function guardianApprovalError(e: unknown): string {
 }
 
 export function useGuardianApprovals() {
-  const { children, isLoading: childrenLoading } = useMyChildren();
+  const {
+    children,
+    data: childrenAnswer,
+    isLoading: childrenLoading,
+    isError: childrenFailed,
+    refetch: refetchChildren,
+  } = useMyChildren();
   const ids = children.map((c) => c.childUserId).sort();
   const names = new Map(children.map((c) => [c.childUserId, c.displayName]));
 
@@ -99,42 +106,47 @@ export function useGuardianApprovals() {
       const [teams, games] = await Promise.all([
         teamIds.length
           ? supabase.from("teams").select("id, name").in("id", teamIds)
-          : Promise.resolve({ data: [] as { id: string; name: string }[] }),
+          : Promise.resolve({ data: [] as { id: string; name: string }[], error: null }),
         gameIds.length
           ? supabase.from("hosted_games").select("id, title, date").in("id", gameIds)
-          : Promise.resolve({ data: [] as { id: string; title: string; date: string }[] }),
+          : Promise.resolve({
+              data: [] as { id: string; title: string; date: string }[],
+              error: null,
+            }),
       ]);
+      // A failed read is an error, not "A team" or "A game": the guardian decides knowing which one. A row the read
+      // answered without (not visible to the guardian) keeps the generic name.
+      if (teams.error) throw teams.error;
+      if (games.error) throw games.error;
       // A request sent to the guardian alone is only theirs to answer while the game stays open; the public join
-      // policy says whether it still is (the host may have turned approval on since).
+      // policy says whether it still is (the host may have turned approval on since). A failed policy read is an
+      // error: guessing either way could tell the guardian the wrong thing about who else has to agree.
       const guardianOnlyGames = [
         ...new Set((req.data ?? []).filter(isGuardianOnlyRequest).map((r) => r.game_id)),
       ];
       const openGames = new Set<string>();
       await Promise.all(
         guardianOnlyGames.map(async (id) => {
-          const { data } = await supabase.rpc("get_game_join_policy", { _game_id: id });
+          const { data, error } = await supabase.rpc("get_game_join_policy", { _game_id: id });
+          if (error) throw error;
           const row = Array.isArray(data) ? data[0] : data;
           if (row && row.requires_approval === false) openGames.add(id);
         }),
       );
       // A child the host removed from an open game asks the host to let them back (20261202100000): the host answers
       // that request as well. A guardian in force reads their child's removals ("Guardians see their children's
-      // removals"). Best effort: a failed read, or no table yet, leaves the request as the guardian's alone.
+      // removals"). No table yet (the migration not applied) means no removals. Any other failed read is an error: it
+      // would show a request the host must also agree to as the guardian's alone.
       const removed = new Set<string>();
       if (openGames.size > 0) {
-        try {
-          const { data: rm, error: rmErr } = await supabase
-            .from("game_removals" as never)
-            .select("game_id, user_id")
-            .in("game_id", [...openGames])
-            .in("user_id", ids);
-          if (!rmErr) {
-            for (const x of (rm ?? []) as { game_id: string; user_id: string }[]) {
-              removed.add(`${x.game_id}:${x.user_id}`);
-            }
-          }
-        } catch {
-          // Left as the guardian's alone.
+        const { data: rm, error: rmErr } = await supabase
+          .from("game_removals" as never)
+          .select("game_id, user_id")
+          .in("game_id", [...openGames])
+          .in("user_id", ids);
+        if (rmErr && !isMissingRelationError(rmErr)) throw rmErr;
+        for (const x of (rm ?? []) as { game_id: string; user_id: string }[]) {
+          removed.add(`${x.game_id}:${x.user_id}`);
         }
       }
       const teamName = new Map((teams.data ?? []).map((t) => [t.id, t.name]));
@@ -174,11 +186,20 @@ export function useGuardianApprovals() {
   });
 
   return {
+    /** The read's answer; undefined until it answers (also while paused offline), which is not "nothing waiting". */
+    data: query.data,
     invites: query.data?.invites ?? [],
     requests: query.data?.requests ?? [],
     isLoading: childrenLoading || (ids.length > 0 && query.isLoading),
     hasChildren: ids.length > 0,
+    /** The children read answered (none included). Until it does (also while paused offline), no children is unknown. */
+    childrenAnswered: childrenAnswer !== undefined,
+    /** The children read failed with no answer held. */
+    childrenError: childrenFailed && childrenAnswer === undefined,
+    refetchChildren,
+    isError: query.isError,
     error: query.error,
+    refetch: query.refetch,
   };
 }
 

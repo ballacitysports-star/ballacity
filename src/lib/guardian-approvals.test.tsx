@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { renderHook, waitFor } from "@testing-library/react";
+import { QueryClient, QueryClientProvider, onlineManager } from "@tanstack/react-query";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { userErrorMessage } from "@/lib/user-error";
 
 /**
@@ -63,10 +63,25 @@ const rows = {
     },
   ],
   game_removals: [{ game_id: "g-removed", user_id: "kid" }],
-  team_invites: [],
-  teams: [],
+  team_invites: [
+    {
+      id: "i1",
+      team_id: "t1",
+      invitee_id: "kid",
+      role: "player",
+      message: null,
+      expires_at: "2099-01-01T00:00:00Z",
+      created_at: "2026-10-26T09:00:00Z",
+    },
+  ],
+  teams: [{ id: "t1", name: "Hawks" }],
   hosted_games: [{ id: "g1", title: "Pickup", date: "2026-10-30T18:00:00Z" }],
 } as Record<string, unknown[]>;
+
+/** A table whose read fails, with the error it answers. */
+const failing: Record<string, unknown> = {};
+/** The join-policy read's error, when it fails. */
+let policyError: unknown = null;
 
 function builder(table: string) {
   const chain: Record<string, unknown> = {};
@@ -81,7 +96,11 @@ function builder(table: string) {
     return chain;
   };
   chain.then = (resolve: (v: unknown) => unknown) =>
-    resolve({ data: rows[table] ?? [], error: null });
+    resolve(
+      failing[table]
+        ? { data: null, error: failing[table] }
+        : { data: rows[table] ?? [], error: null },
+    );
   return chain;
 }
 
@@ -91,6 +110,7 @@ vi.mock("@/integrations/supabase/client", () => ({
     from: (t: string) => builder(t),
     rpc: (name: string, args: { _game_id: string }) => {
       policyCalls.push([name, args]);
+      if (policyError) return Promise.resolve({ data: null, error: policyError });
       return Promise.resolve({
         data: [{ requires_approval: args._game_id !== "g-open" && args._game_id !== "g-removed" }],
         error: null,
@@ -98,12 +118,17 @@ vi.mock("@/integrations/supabase/client", () => ({
     },
   },
 }));
-vi.mock("@/lib/child-safety", () => ({
-  useMyChildren: () => ({
+const kids = vi.hoisted(() => ({
+  /** What useMyChildren answers; a test may replace it. */
+  state: {
     children: [{ childUserId: "kid", displayName: "Kid" }],
+    data: [{ childUserId: "kid", displayName: "Kid" }] as unknown[] | undefined,
     isLoading: false,
-  }),
+    isError: false,
+    refetch: () => Promise.resolve(),
+  },
 }));
+vi.mock("@/lib/child-safety", () => ({ useMyChildren: () => kids.state }));
 
 const { guardianApprovalError, useGuardianApprovals } = await import("./guardian-approvals");
 
@@ -111,6 +136,15 @@ function wrapper({ children }: { children: ReactNode }) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return <QueryClientProvider client={client}>{children}</QueryClientProvider>;
 }
+
+const KIDS_ANSWERED = { ...kids.state };
+
+afterEach(() => {
+  kids.state = { ...KIDS_ANSWERED };
+  for (const t of Object.keys(failing)) delete failing[t];
+  policyError = null;
+  onlineManager.setOnline(true);
+});
 
 describe("useGuardianApprovals", () => {
   it("lists requests the host already approved, and says so", async () => {
@@ -143,6 +177,65 @@ describe("useGuardianApprovals", () => {
   });
 });
 
+describe("useGuardianApprovals: an answer, never a guess", () => {
+  const RAW = { code: "42501", message: "permission denied for table teams" };
+
+  it("names the team and the game from the answer", async () => {
+    const { result } = renderHook(() => useGuardianApprovals(), { wrapper });
+    await waitFor(() => expect(result.current.data).toBeDefined());
+    expect(result.current.invites.map((i) => [i.id, i.teamName])).toEqual([["i1", "Hawks"]]);
+    expect(result.current.requests.find((r) => r.id === "r-waiting")?.gameTitle).toBe("Pickup");
+    expect(result.current.isError).toBe(false);
+  });
+
+  it("reports a failed children read as an error only while no children answer is held", async () => {
+    kids.state = { ...KIDS_ANSWERED, children: [], data: undefined, isError: true };
+    const failed = renderHook(() => useGuardianApprovals(), { wrapper });
+    expect(failed.result.current.childrenAnswered).toBe(false);
+    expect(failed.result.current.childrenError).toBe(true);
+    failed.unmount();
+
+    // A later children refresh failed, but the earlier answer is still held: not an error.
+    kids.state = { ...KIDS_ANSWERED, isError: true };
+    const held = renderHook(() => useGuardianApprovals(), { wrapper });
+    expect(held.result.current.childrenAnswered).toBe(true);
+    expect(held.result.current.childrenError).toBe(false);
+  });
+
+  it("has no answer while offline before the first one, which is not an empty list", async () => {
+    onlineManager.setOnline(false);
+    const { result } = renderHook(() => useGuardianApprovals(), { wrapper });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(result.current.data).toBeUndefined();
+    expect(result.current.isError).toBe(false);
+    expect(result.current.hasChildren).toBe(true);
+  });
+
+  it.each(["team_invites", "join_requests", "teams", "hosted_games"])(
+    "a failed %s read is an error, not an empty list or a generic name",
+    async (table) => {
+      failing[table] = RAW;
+      const { result } = renderHook(() => useGuardianApprovals(), { wrapper });
+      await waitFor(() => expect(result.current.isError).toBe(true));
+      expect(result.current.data).toBeUndefined();
+      expect(result.current.error).toBe(RAW);
+      expect(result.current.invites).toEqual([]);
+      expect(result.current.requests).toEqual([]);
+    },
+  );
+
+  it("a failed join-policy read is an error: no request is shown as the guardian's answer alone", async () => {
+    const policyRaw = { code: "PGRST301", message: "JWT expired" };
+    policyError = policyRaw;
+    const { result } = renderHook(() => useGuardianApprovals(), { wrapper });
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    expect(result.current.data).toBeUndefined();
+    expect(result.current.error).toBe(policyRaw);
+  });
+});
+
 describe("a child the host removed from an open game (20261202100000)", () => {
   it("is not the guardian's answer alone: the host has to agree too", async () => {
     const { result } = renderHook(() => useGuardianApprovals(), { wrapper });
@@ -155,6 +248,32 @@ describe("a child the host removed from an open game (20261202100000)", () => {
       ["r-now-queue", false],
     ]);
   });
+
+  it("a failed removals read is an error, never the request shown as the guardian's answer alone", async () => {
+    const removalsRaw = { code: "42501", message: "permission denied for table game_removals" };
+    failing.game_removals = removalsRaw;
+    const { result } = renderHook(() => useGuardianApprovals(), { wrapper });
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    expect(result.current.data).toBeUndefined();
+    expect(result.current.error).toBe(removalsRaw);
+  });
+
+  it.each(["PGRST205", "42P01"])(
+    "no removals table yet (%s) means no removals: the open game stays the guardian's answer alone",
+    async (code) => {
+      failing.game_removals = { code, message: "relation public.game_removals does not exist" };
+      const { result } = renderHook(() => useGuardianApprovals(), { wrapper });
+      await waitFor(() => expect(result.current.data).toBeDefined());
+      expect(result.current.isError).toBe(false);
+      expect(result.current.requests.map((r) => [r.id, r.guardianOnly, r.removedByHost])).toEqual([
+        ["r-waiting", false, false],
+        ["r-host-yes", false, false],
+        ["r-open", true, false],
+        ["r-removed", true, false],
+        ["r-now-queue", false, false],
+      ]);
+    },
+  );
 });
 
 describe("guardianApprovalError", () => {
