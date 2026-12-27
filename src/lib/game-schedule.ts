@@ -40,7 +40,8 @@ export type ScheduleEntry = {
   allDay?: boolean;
 };
 
-export const MAX_SCHEDULE_DAYS = 60;
+/** One game per day, and a host can have at most 50 upcoming games (migration 20261227120000). */
+export const MAX_SCHEDULE_DAYS = 50;
 export const DEFAULT_GAME_TIME = "18:00";
 export { ALL_DAY_MIN, DEFAULT_DURATION_MIN };
 
@@ -199,7 +200,7 @@ export function applyTimeToAll(
 /** Human summary shown under the builder. */
 export function formatScheduleSummary(entries: ScheduleEntry[]): string {
   const list = normalizeSchedule(entries);
-  if (list.length === 0) return "Pick the days you want to host (up to 60).";
+  if (list.length === 0) return `Pick the days you want to host (up to ${MAX_SCHEDULE_DAYS}).`;
   const parts = list.map((e) =>
     e.allDay
       ? `${formatShortDate(e.date)} · all day`

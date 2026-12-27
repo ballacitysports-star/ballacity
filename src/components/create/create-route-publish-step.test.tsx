@@ -11,12 +11,17 @@ import { endDialogExit, holdDialogExitAnimation } from "@/components/ui/hold-dia
  * Checks the route's own wiring, which PublishStepDialog.test.tsx does not reach: an
  * invalid form never opens the step and focuses the first problem (opening More options
  * for one hidden there); the host acknowledgment is never pre-checked and is asked again
- * on every open; nothing is published without it; and publishing records it per game.
+ * on every open; nothing is published without it; publishing records it per game; and at
+ * the limit of upcoming games the host reads why, and no day is published twice.
  */
 
 const nav = vi.fn();
 const addHostedGame = vi.fn(async (_: unknown) => ({ id: "game-1" }));
 const recordSafetyAck = vi.fn(async (_: unknown) => {});
+const rpc = vi.fn(async (_fn: string, _args: unknown): Promise<unknown> => ({
+  data: null,
+  error: null,
+}));
 const saveSettings = vi.fn(async (_input: unknown, _readFrom: unknown): Promise<unknown> => ({
   kind: "written",
   row: {},
@@ -102,7 +107,9 @@ vi.mock("@/lib/payments", () => ({
 }));
 vi.mock("@/lib/analytics", () => ({ trackEvent: () => {}, trackTaskError: () => {} }));
 vi.mock("@/lib/nav-analytics", () => ({ trackOpenCreate: () => {} }));
-vi.mock("@/integrations/supabase/client", () => ({ supabase: {} }));
+vi.mock("@/integrations/supabase/client", () => ({
+  supabase: { rpc: (fn: string, args: unknown) => rpc(fn, args) },
+}));
 vi.mock("@/lib/host-snapshot", () => ({
   resolveHostSnapshot: async () => ({ name: "Sam Host", username: "sam", avatar: "SH" }),
 }));
@@ -111,6 +118,7 @@ vi.mock("sonner", () => ({
 }));
 
 import { Route } from "@/routes/_tabs.create";
+import { formatShortDate, toDateKey } from "@/lib/game-schedule";
 import { toast } from "sonner";
 
 const Page = (Route as unknown as { options: { component: () => ReactElement } }).options.component;
@@ -131,12 +139,24 @@ const hostAckBox = () => screen.getByRole("checkbox");
 const publishButton = () =>
   screen.getByRole("button", { name: /^(publish game|acknowledge to publish)$/i });
 
-async function openPublishStep() {
+async function openPublishStep(fillInWhen?: () => void) {
   renderCreate();
   await screen.findByRole("button", { name: /^review and publish$/i });
   fireEvent.change(venueBox(), { target: { value: "Rucker Park, 155th St" } });
+  fillInWhen?.();
   submit();
   await waitFor(() => expect(publishStep()).not.toBeNull());
+}
+
+/** "Multiple days", with the first days of next month picked. */
+function pickDays(count: number) {
+  fireEvent.click(screen.getByRole("button", { name: "Multiple days" }));
+  fireEvent.click(screen.getByRole("button", { name: "Next month" }));
+  const now = new Date();
+  for (let day = 1; day <= count; day++) {
+    const key = toDateKey(new Date(now.getFullYear(), now.getMonth() + 1, day));
+    fireEvent.click(screen.getByRole("button", { name: formatShortDate(key) }));
+  }
 }
 
 beforeEach(() => {
@@ -270,5 +290,77 @@ describe("Host a game: the Publish step", () => {
         "Your game was saved, but its approval and fee settings weren't. Check them on the game page.",
       ),
     );
+  });
+});
+
+describe("Host a game: at the limit of upcoming games", () => {
+  /** The refusal as PostgREST answers it (migration 20261227120000): its code is in HINT. */
+  const LIMIT = {
+    code: "22023",
+    hint: "HOST_GAME_LIMIT",
+    message:
+      "You can have up to 50 upcoming games at a time. Cancel one, or wait until one has been played.",
+  };
+  const publishedDays = () => addHostedGame.mock.calls.map(([g]) => (g as { date: string }).date);
+
+  it("part-way through several days: says how many were published and why, then sends only the other days", async () => {
+    await openPublishStep(() => pickDays(4));
+    expect(screen.getByTestId("publish-summary").textContent).toContain("4 days");
+    addHostedGame
+      .mockResolvedValueOnce({ id: "game-1" })
+      .mockResolvedValueOnce({ id: "game-2" })
+      .mockRejectedValueOnce(LIMIT);
+    fireEvent.click(hostAckBox());
+    fireEvent.click(publishButton());
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith(
+        `Only 2 of 4 games were published. ${LIMIT.message} Check your hosted games before trying again.`,
+      ),
+    );
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(nav).toHaveBeenCalledWith({ to: "/games/$gameId", params: { gameId: "game-1" } });
+    const [first, second, refused] = publishedDays();
+
+    // Pressed again before the game page opens, now with room: the two published days are not sent again.
+    await waitFor(() => expect((publishButton() as HTMLButtonElement).disabled).toBe(false));
+    expect(screen.getByTestId("publish-summary").textContent).toContain("2 days");
+    fireEvent.click(publishButton());
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith("Created 2 games"));
+    const again = publishedDays().slice(3);
+    expect(again).toHaveLength(2);
+    expect(again[0]).toBe(refused);
+    expect(again).not.toContain(first);
+    expect(again).not.toContain(second);
+  });
+
+  it("the first game refused: says why, and nothing opens", async () => {
+    await openPublishStep();
+    addHostedGame.mockRejectedValueOnce(LIMIT);
+    fireEvent.click(hostAckBox());
+    fireEvent.click(publishButton());
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith(`Couldn't publish your game. ${LIMIT.message}`),
+    );
+    expect(nav).not.toHaveBeenCalled();
+    expect(recordSafetyAck).not.toHaveBeenCalled();
+    expect(publishStep()).not.toBeNull();
+  });
+
+  it("published, but no room for its next dates: says why it doesn't repeat", async () => {
+    await openPublishStep(() => fireEvent.click(screen.getByRole("radio", { name: "Every week" })));
+    rpc.mockResolvedValueOnce({ data: null, error: LIMIT });
+    fireEvent.click(hostAckBox());
+    fireEvent.click(publishButton());
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith(
+        `Game published, but it couldn't be set to repeat. ${LIMIT.message}`,
+      ),
+    );
+    expect(rpc).toHaveBeenCalledWith("game_series_start", {
+      _game: "game-1",
+      _freq: "weekly",
+      _until: null,
+    });
+    expect(toast.success).toHaveBeenCalledWith("Game published");
   });
 });

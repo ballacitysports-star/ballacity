@@ -797,7 +797,9 @@ function Create() {
     } catch (err) {
       if (createdCount > 0 && firstGameId) {
         // Some dates are already live; trying again would duplicate them, so no retry advice here: only a
-        // catalog sentence for why the rest failed, when there is one.
+        // catalog sentence for why the rest failed, when there is one. Only the days not published stay picked, so
+        // pressing Publish again before the game page opens doesn't publish a day twice.
+        setSchedule((days) => normalizeSchedule(days).slice(createdCount));
         const why = knownErrorMessage(err);
         toast.error(
           `Only ${createdCount} of ${totalPlans} games were published.${why ? ` ${why}` : ""} Check your hosted games before trying again.`,

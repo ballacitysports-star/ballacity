@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
+import { USER_ERROR_MESSAGES } from "@/lib/user-error";
 import {
+  MAX_SCHEDULE_DAYS,
+  addDaysToKey,
   applyTimeToAll,
   defaultEndTime,
   entryDurationMin,
@@ -15,6 +18,7 @@ import {
   validateWhenRange,
   whenRangeDurationMin,
   whenRangeToPlan,
+  type ScheduleEntry,
   type WhenRange,
 } from "./game-schedule";
 
@@ -94,6 +98,18 @@ describe("game-schedule", () => {
     expect(formatScheduleSummary([{ date: "2030-05-01", time: "18:00" }])).toContain(
       "Creates 1 game",
     );
+  });
+
+  it("offers as many days as a host can have upcoming games, and says how many", () => {
+    expect(USER_ERROR_MESSAGES.HOST_GAME_LIMIT).toContain(
+      `up to ${MAX_SCHEDULE_DAYS} upcoming games`,
+    );
+    expect(formatScheduleSummary([])).toContain(`(up to ${MAX_SCHEDULE_DAYS})`);
+    let picked: ScheduleEntry[] = [];
+    for (let i = 0; i <= MAX_SCHEDULE_DAYS; i++) {
+      picked = toggleScheduleDate(picked, addDaysToKey("2030-05-01", i));
+    }
+    expect(picked).toHaveLength(MAX_SCHEDULE_DAYS);
   });
 });
 

@@ -21,6 +21,8 @@ per date, but nothing kept a run going. `hosted_games.rrule` existed and was nev
   - It keeps the same local time across daylight-saving changes, and it copies the payment settings.
   - It never copies players, requests, payments or a cancellation.
   - A date is never created twice.
+  - A host can have 50 upcoming games at a time (`20261227120000_host_upcoming_games_limit`). At the limit the job adds the
+    dates that fit and the others on a later day; the limit never ends a series.
 - **The host is checked again** every time dates are created: not suspended, and either an adult (no team) or still owner,
   manager or coach of the team. Age and guardian locks are checked again by the insert triggers. If the host no longer qualifies,
   the series ends.
