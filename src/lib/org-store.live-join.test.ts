@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
  * only the columns `anon` may read, and the store resets the others to defaults. These tests run the real supabase-js
  * client against a stand-in server that sends each join the columns its token may read. As in a browser, the
  * connection opens before the stored session has been read, and the server answers a join only after that. Like
- * Supabase, it leaves the longer values out of a change that is too large.
+ * Supabase, it leaves the longer values out of a change that is too large. The stored rows can be read from it too.
  */
 
 const SESSION_READ_MS = 20;
@@ -33,6 +33,10 @@ const state = vi.hoisted(() => ({
   client: undefined as undefined | ReturnType<typeof openClient>,
   storedUser: null as string | null,
   listTeams: vi.fn(async (_opts?: unknown) => [] as unknown[]),
+  updateTeam: vi.fn(),
+  /** What the teams table holds, and the answers to reads of single rows from it. */
+  stored: [] as Array<Record<string, unknown>>,
+  answers: [] as unknown[],
   /** The token each join of the channel carried. */
   joinedWith: [] as Array<string | undefined>,
   /** Sends a changed row to the channel, once a join has been answered. */
@@ -41,7 +45,7 @@ const state = vi.hoisted(() => ({
 
 vi.mock("./teams.functions", () => ({
   createTeam: vi.fn(),
-  updateTeam: vi.fn(),
+  updateTeam: state.updateTeam,
   deleteTeam: vi.fn(),
   listTeams: state.listTeams,
 }));
@@ -101,6 +105,19 @@ class StandInSocket {
   }
 }
 
+/** The rows that a read's filters fit, as the database's API answers it. */
+function readStored(query: URLSearchParams): Response {
+  const rows = state.stored.filter((row) =>
+    [...query].every(([column, filter]) => {
+      if (column === "select") return true;
+      const [, is, value] = filter.match(/^(eq|neq)\.(.*)$/)!;
+      return (row[column] === value) === (is === "eq");
+    }),
+  );
+  state.answers.push(rows);
+  return Response.json(rows);
+}
+
 function openClient() {
   const stored = new Map<string, string>();
   if (state.storedUser) stored.set("session", JSON.stringify(sessionOf(state.storedUser)));
@@ -118,8 +135,10 @@ function openClient() {
       },
     },
     global: {
-      // setSession asks the auth server whose token it was given.
-      fetch: async (_url, init) => {
+      fetch: async (url, init) => {
+        const { pathname, searchParams } = new URL(String(url));
+        if (pathname === "/rest/v1/teams") return readStored(searchParams);
+        // setSession asks the auth server whose token it was given.
         const token = new Headers(init?.headers).get("authorization") ?? "";
         return Response.json({ id: JSON.parse(atob(token.split(".")[1])).sub });
       },
@@ -133,6 +152,9 @@ beforeEach(() => {
   state.storedUser = null;
   state.listTeams.mockReset();
   state.listTeams.mockResolvedValue([TRAINER]);
+  state.updateTeam.mockReset();
+  state.stored = [];
+  state.answers = [];
   state.joinedWith = [];
   state.change = undefined;
   vi.resetModules();
@@ -191,16 +213,20 @@ describe("a live change of a trainer's row", () => {
 describe("a live change that is too large to arrive whole", () => {
   const bio = "Two nights a week in the winter league, and open runs on Sundays all year round.";
   const photo = `data:image/jpeg;base64,${"A".repeat(MOST_BYTES)}`;
-  const before = { ...TRAINER, id: "t-1", kind: "team", bio };
+  const before = { ...TRAINER, id: "t-1", kind: "team", bio, staff: [], updated_at: "10:00" };
   const after = {
     ...before,
     tagline: "Second line",
+    bio: `${bio} New players are welcome.`,
     staff: [{ name: "Dana Lee", role: "Head Coach", avatar: photo }],
+    updated_at: "10:01",
   };
+  const details = ({ tagline, bio, staff }: typeof after) => ({ tagline, bio, staff });
 
   const loadStore = async () => {
     state.storedUser = "u-1";
-    state.listTeams.mockResolvedValue([before]);
+    state.stored = [before];
+    state.listTeams.mockImplementation(async () => state.stored);
     const store = await import("./org-store");
     await store.hydrateOrgs();
     await joined();
@@ -208,37 +234,61 @@ describe("a live change that is too large to arrive whole", () => {
     await store.hydrateOrgs();
     return store;
   };
+  const change = (row: typeof after) => {
+    state.stored = [row, ...state.stored.filter((other) => other.id !== row.id)];
+    state.change?.(row);
+  };
 
-  it("leaves the team's details alone, and its editor opens with the stored ones", async () => {
+  it("shows what came and keeps the rest, and the editor opens with what is stored", async () => {
     const { getOrgById, ensureOrgForEditing } = await loadStore();
 
-    state.listTeams.mockResolvedValue([after]);
-    state.change?.(after);
-    expect(getOrgById("t-1")).toMatchObject({ tagline: "First line", bio, staff: [] });
-    expect(await ensureOrgForEditing("t-1")).toMatchObject({
-      tagline: "Second line",
-      bio,
-      staff: after.staff,
-    });
+    change(after);
+    expect(getOrgById("t-1")).toMatchObject({ tagline: "Second line", bio, staff: [] });
+    // The next one too: what is kept is still there.
+    change({ ...after, tagline: "Third line", updated_at: "10:02" });
+    expect(getOrgById("t-1")).toMatchObject({ tagline: "Third line", bio, staff: [] });
+
+    const opened = await ensureOrgForEditing("t-1");
+    expect(opened).toMatchObject({ ...details(after), tagline: "Third line" });
+    expect(getOrgById("t-1")).toMatchObject({ ...details(after), tagline: "Third line" });
   });
 
-  it("keeps the editor closed when the stored details can't be read", async () => {
-    const { ensureOrgForEditing } = await loadStore();
-    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+  it("shows a new team as far as it came, and its editor opens with what is stored", async () => {
+    const { getOrgById, ensureOrgForEditing } = await loadStore();
 
-    state.listTeams.mockRejectedValue(new Error("no connection"));
-    state.change?.(after);
-    await expect(ensureOrgForEditing("t-1")).rejects.toThrow("could not be read");
-    logged.mockRestore();
+    change({ ...after, id: "t-2", handle: "team2" });
+    expect(getOrgById("t-2")).toMatchObject({ name: "Coach", tagline: "Second line", staff: [] });
+    expect(await ensureOrgForEditing("t-2")).toMatchObject(details(after));
   });
 
-  it("has a new team read with the list when its page is opened", async () => {
-    const { getOrgById, ensureOrgById } = await loadStore();
+  it("isn't taken for what is stored when it is an earlier one that comes late", async () => {
+    const { updateOrg, ensureOrgForEditing } = await loadStore();
+    const last = { ...after, tagline: "Third line", updated_at: "10:02" };
+    state.stored = [last];
+    state.updateTeam.mockResolvedValue(last);
 
-    const added = { ...after, id: "t-2", handle: "team2" };
-    state.listTeams.mockResolvedValue([added, before]);
-    state.change?.(added);
-    expect(getOrgById("t-2")).toBeUndefined();
-    expect(await ensureOrgById("t-2")).toMatchObject({ bio, staff: after.staff });
+    await updateOrg("t-1", { tagline: "Third line" });
+    await wait(0);
+    state.change?.(after);
+    expect(await ensureOrgForEditing("t-1")).toMatchObject(details(last));
+  });
+
+  it("changes nothing when it was saved here, and the editor doesn't fetch the page again", async () => {
+    const { getOrgById, updateOrg, ensureOrgForEditing } = await loadStore();
+    let answer = (_row: unknown) => {};
+    state.updateTeam.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+
+    // It can come before the save's answer and after it.
+    const saving = updateOrg("t-1", details(after));
+    change(after);
+    expect(getOrgById("t-1")).toMatchObject(details(after));
+    answer(after);
+    await saving;
+    await wait(0);
+    change(after);
+    expect(getOrgById("t-1")).toMatchObject(details(after));
+
+    expect(await ensureOrgForEditing("t-1")).toMatchObject(details(after));
+    expect(state.answers).toEqual([[]]);
   });
 });

@@ -18,7 +18,7 @@ vi.mock("@/integrations/supabase/client", () => ({
   },
 }));
 
-import { ensureOrgForEditing, updateOrg } from "./org-store";
+import { updateOrg } from "./org-store";
 import { ORGS, type Org } from "./sample-data";
 
 const photo = `data:image/heic;base64,${btoa("ftypheic GPS")}`;
@@ -91,29 +91,5 @@ describe("updateOrg", () => {
     });
     expect(saved.staff).toEqual([{ name: "Ana Diaz", role: "Coach", avatar: "AD" }]);
     expect(ORGS[0]!.staff).toEqual([{ name: "Ana Diaz", role: "Coach", avatar: "AD" }]);
-  });
-});
-
-describe("ensureOrgForEditing", () => {
-  const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
-
-  it.each([
-    ["first", 0, 1],
-    ["second", 1, 0],
-  ])("waits for both saves of a page when the %s is answered first", async (_, early, late) => {
-    const answers: Array<(stored: unknown) => void> = [];
-    server.updateTeam.mockImplementation(() => new Promise((resolve) => answers.push(resolve)));
-    void updateOrg("t-1", { tagline: "One" });
-    void updateOrg("t-1", { tagline: "Two" });
-    answers[early]!(row({ tagline: "Two" }));
-    await settle();
-
-    const opened = vi.fn();
-    const opening = ensureOrgForEditing("t-1").finally(opened);
-    await settle();
-    expect(opened).not.toHaveBeenCalled();
-
-    answers[late]!(row({ tagline: "Two", bio: "As stored" }));
-    expect(await opening).toMatchObject({ tagline: "Two", bio: "As stored" });
   });
 });

@@ -69,7 +69,11 @@ type TeamRow = {
   cancel_cutoff_min?: number | null;
   refund_rule?: string | null;
   late_refund_pct?: number | null;
+  updated_at?: string;
 };
+/** Every column of a TeamRow. The editors store what they were given, so one left out here would be emptied. */
+const TEAM_ROW_COLUMNS =
+  "id,owner_id,kind,name,handle,tagline,city,founded,sports,bio,achievements,accent,avatar,avatar_url,cover,league,home_court,wins,losses,staff,credentials,rate_per_hour,skill_min,skill_max,followers,verified,format,formats,venues,venue_addresses,venue_geo,primary_venue,cadence,cadences,positions_needed,rating_system,rating_min,rating_max,distances,session_types,age_groups,availability_slots,availability_overrides,availability_rules,timezone,cancel_cutoff_min,refund_rule,late_refund_pct,updated_at";
 
 const myOrgIds = new Set<string>();
 const ownerByOrgId = new Map<string, string | null>();
@@ -80,8 +84,11 @@ let currentUserId: string | null = null;
 let joinLiveTeams: ((token: string) => void) | null = null;
 /** Each page's saves that are still waiting for an answer. */
 const savesUnderWay = new Map<string, Promise<void>>();
-/** Pages whose last live change came without its longer values, so what is held here is older than what is stored. */
-const cutOffChanges = new Set<string>();
+/**
+ * The row each page here was made from. `updated_at` is only in it while the page is that stored row exactly. A page
+ * that shows a save still under way has no row.
+ */
+const rowOf = new WeakMap<Org, TeamRow>();
 
 function emit() {
   version++;
@@ -234,12 +241,13 @@ function orgToInsert(org: Org) {
 
 function mergeRow(row: TeamRow) {
   const org = rowToOrg(row);
-  cutOffChanges.delete(row.id);
   ownerByOrgId.set(row.id, row.owner_id);
   if (currentUserId && row.owner_id === currentUserId) myOrgIds.add(row.id);
   const idx = ORGS.findIndex((o) => o.id === org.id);
-  if (idx === -1) ORGS.unshift(org);
-  else ORGS[idx] = { ...ORGS[idx], ...org };
+  const page = idx === -1 ? org : { ...ORGS[idx], ...org };
+  if (idx === -1) ORGS.unshift(page);
+  else ORGS[idx] = page;
+  rowOf.set(page, row);
 }
 
 /**
@@ -358,15 +366,16 @@ if (typeof window !== "undefined") {
         emit();
         return;
       }
-      const row = payload.new as TeamRow | null;
+      let row = payload.new as TeamRow | null;
       if (!row?.id) return;
       // Supabase leaves every value over 64 bytes out of a change larger than 1 MB, which one staff photo can reach,
-      // and says so in `errors`. Merged, it would blank those details here. Keep the older copy, and let the next
-      // screen that needs the list read it again.
+      // and says so in `errors`. Keep those values as they are here. The page is then not what is stored, so its row
+      // goes without `updated_at`. A change saved from here is left alone: the save's answer brings the whole row.
       if (payload.errors?.length) {
-        cutOffChanges.add(row.id);
-        hydratePromise = null;
-        return;
+        const page = getOrgById(row.id);
+        const held = page && rowOf.get(page);
+        if (savesUnderWay.has(row.id) || held?.updated_at === row.updated_at) return;
+        row = { ...held, ...row, updated_at: undefined };
       }
       mergeRow(row);
       emit();
@@ -574,8 +583,8 @@ export async function ensureOrgById(id: string): Promise<Org | undefined> {
 }
 
 /**
- * The page as its editor starts from it: what is stored, not what this device has sent. While a save is under way the
- * copy here holds the sent values, which may still be refused, and lacks the fields the editor left out of them.
+ * The page as its editor starts from it: what is stored now. The copy here can be older, after an answer or a live
+ * change that got lost for example, and the editor would store it again: every save sends nearly all fields.
  */
 export async function ensureOrgForEditing(id: string): Promise<Org | undefined> {
   while (savesUnderWay.has(id)) {
@@ -583,11 +592,24 @@ export async function ensureOrgForEditing(id: string): Promise<Org | undefined> 
     // What was typed during that save goes out right after it. Look again once that save has started.
     await new Promise((resolve) => setTimeout(resolve));
   }
-  if (cutOffChanges.has(id)) {
-    await hydrateOrgs();
-    if (cutOffChanges.has(id)) throw new Error("The stored page could not be read");
+  const page = await ensureOrgById(id);
+  // A signed-out visitor may not read whole rows.
+  if (!currentUserId) return page;
+  // Ask for the stored row even if the page isn't here: the list can fail to load. The answer is empty when the row is
+  // still the one this page was made from.
+  const held = page && rowOf.get(page)?.updated_at;
+  let stored = supabase.from("teams").select(TEAM_ROW_COLUMNS).eq("id", id);
+  if (held) stored = stored.neq("updated_at", held);
+  const { data: row, error } = await stored.maybeSingle();
+  if (error) throw new Error(error.message);
+  if (!row) return held ? page : undefined;
+  // Unless something else has changed or removed the copy here in the meantime.
+  if (getOrgById(id) === page) {
+    mergeRow(row);
+    emit();
   }
-  return ensureOrgById(id);
+  // Doesn't compile if TEAM_ROW_COLUMNS lacks a column.
+  return rowToOrg(row satisfies Record<keyof TeamRow, unknown>);
 }
 
 /** Returns the auth.users id of the trainer/team owner, if known locally. */
