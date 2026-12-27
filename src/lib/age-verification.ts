@@ -240,9 +240,12 @@ export function useMyAgeStatus(enabled = true) {
 export function useSubmitBirthday() {
   const submit = useServerFn(submitMyBirthday);
   const qc = useQueryClient();
+  const cached = () => qc.getQueryCache().find({ queryKey: AGE_STATUS_KEY });
   return async (iso: string): Promise<AgeStatus> => {
+    const before = cached();
     const result = await submit({ data: { dateOfBirth: iso } });
-    qc.setQueryData(AGE_STATUS_KEY, result);
+    // The key names no member: once the entry was dropped with this one, the answer is nobody's.
+    if (cached() === before) qc.setQueryData(AGE_STATUS_KEY, result);
     await qc.invalidateQueries({ queryKey: AGE_STATUS_KEY });
     return result;
   };

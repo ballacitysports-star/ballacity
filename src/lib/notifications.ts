@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { supabase } from "@/integrations/supabase/client";
 import { liveChannel, onLive } from "@/lib/realtime-channel";
 import { useAuth } from "@/hooks/use-auth";
-import { isAllowed } from "@/lib/notification-prefs";
+import { isAllowed, readNotifPrefsForAlerts } from "@/lib/notification-prefs";
 import { openDeepLink } from "@/lib/deep-links";
 
 export type Notification = {
@@ -330,6 +330,7 @@ export function useNotificationPush() {
   const { user } = useAuth();
   useEffect(() => {
     if (!user) return;
+    const stopPrefsRead = readNotifPrefsForAlerts(user.id);
     let active = true;
     // Track grouped message counts per conversation (resets on unmount/page reload)
     const messageGroups = new Map<string, number>();
@@ -419,6 +420,7 @@ export function useNotificationPush() {
       .subscribe();
     return () => {
       active = false;
+      stopPrefsRead();
       supabase.removeChannel(channel);
     };
   }, [user?.id]);

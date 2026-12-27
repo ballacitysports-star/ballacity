@@ -8,6 +8,8 @@
  * store re-hydrates from the database on the next page load. A store that also
  * holds that state in memory registers with `onPerUserReset` to forget it then
  * too, so it cannot write it back into the saved copy (the hosted-games store).
+ * So does the cache of signed media URLs (use-media-url.ts), which are
+ * per-viewer credentials.
  *
  * `openrun.blockedUsers.v1` is deliberately absent. Nothing reads it any more (a
  * host's Block now records an account block in the database), but it is the only
@@ -22,6 +24,17 @@ export const PER_USER_STORAGE_KEYS = [
 ] as const;
 
 const resetListeners = new Set<() => void>();
+const goneListeners = new Set<() => void>();
+
+function run(listeners: Set<() => void>) {
+  for (const listener of listeners) {
+    try {
+      listener();
+    } catch {
+      /* one store failing does not keep the others */
+    }
+  }
+}
 
 /** Run `listener` on every resetPerUserClientState, after the saved copies are removed. */
 export function onPerUserReset(listener: () => void): () => void {
@@ -29,6 +42,21 @@ export function onPerUserReset(listener: () => void): () => void {
   return () => {
     resetListeners.delete(listener);
   };
+}
+
+/**
+ * Run `forget` whenever the person this tab loaded for is gone: a sign-out from any screen or tab,
+ * a session that ended by itself, or another account taking over. Unlike resetPerUserClientState,
+ * which only some of those call, this follows the auth events (followLoadedData). So it is for what
+ * a store loaded, never for what a sign-in still has to read, such as the pending signup answers.
+ */
+export function onPersonGone(forget: () => void): void {
+  goneListeners.add(forget);
+}
+
+/** Have every store that registered with `onPersonGone` forget what it loaded. */
+export function forgetLoadedData(): void {
+  run(goneListeners);
 }
 
 export async function resetPerUserClientState(): Promise<void> {
@@ -40,18 +68,5 @@ export async function resetPerUserClientState(): Promise<void> {
       /* storage unavailable */
     }
   }
-  for (const listener of resetListeners) {
-    try {
-      listener();
-    } catch {
-      /* one store failing does not keep the others */
-    }
-  }
-  // Signed media URLs are per-viewer credentials.
-  try {
-    const { clearMediaUrlCache } = await import("@/hooks/use-media-url");
-    clearMediaUrlCache();
-  } catch {
-    /* ignore */
-  }
+  run(resetListeners);
 }

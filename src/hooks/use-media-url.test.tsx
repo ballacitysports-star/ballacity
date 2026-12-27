@@ -10,6 +10,8 @@ import { renderHook, waitFor } from "@testing-library/react";
 
 const signCalls: { bucket: string; path: string; ttl: number }[] = [];
 let signResult: { signedUrl: string } | null = { signedUrl: "https://x/signed?token=fresh" };
+/** While set, a signature waits for it: one asked for that has not come back yet. */
+let signHold: Promise<void> | null = null;
 const publicSignerCalls: string[] = [];
 let publicSignerResult: string | null = null;
 
@@ -19,8 +21,10 @@ vi.mock("@/integrations/supabase/client", () => ({
       from: (bucket: string) => ({
         createSignedUrl: async (path: string, ttl: number) => {
           signCalls.push({ bucket, path, ttl });
-          return signResult
-            ? { data: signResult, error: null }
+          const result = signResult;
+          if (signHold) await signHold;
+          return result
+            ? { data: result, error: null }
             : { data: null, error: new Error("denied") };
         },
       }),
@@ -37,11 +41,13 @@ vi.mock("@/lib/media-urls.functions", () => ({
 
 const { useMediaUrl, clearMediaUrlCache } = await import("@/hooks/use-media-url");
 const { MEDIA_SIGNED_URL_TTL_SECONDS } = await import("@/lib/media-refs");
+const { forgetLoadedData, resetPerUserClientState } = await import("@/lib/per-user-state");
 
 beforeEach(() => {
   signCalls.length = 0;
   publicSignerCalls.length = 0;
   signResult = { signedUrl: "https://x/signed?token=fresh" };
+  signHold = null;
   publicSignerResult = null;
   clearMediaUrlCache();
 });
@@ -91,5 +97,42 @@ describe("useMediaUrl", () => {
     await waitFor(() => expect(signCalls).toHaveLength(1));
     expect(result.current).toBeNull();
     expect(publicSignerCalls).toHaveLength(0);
+  });
+});
+
+describe("once the signed-in person is gone from this tab", () => {
+  const REF = "storage://game-covers/u1/c.png";
+
+  it("a file is signed again for the next one", async () => {
+    const before = renderHook(() => useMediaUrl(REF));
+    await waitFor(() => expect(before.result.current).toBe("https://x/signed?token=fresh"));
+    before.unmount();
+    forgetLoadedData();
+    signResult = { signedUrl: "https://x/signed?token=next" };
+    const after = renderHook(() => useMediaUrl(REF));
+    expect(after.result.current).toBeNull();
+    await waitFor(() => expect(after.result.current).toBe("https://x/signed?token=next"));
+    expect(signCalls).toHaveLength(2);
+    after.unmount();
+
+    // The Sign out button and a profile switch reset the per-user state themselves too.
+    await resetPerUserClientState();
+    expect(renderHook(() => useMediaUrl(REF)).result.current).toBeNull();
+    await waitFor(() => expect(signCalls).toHaveLength(3));
+  });
+
+  it("a signature that comes back only then is neither shown nor kept", async () => {
+    let answer!: () => void;
+    signHold = new Promise<void>((r) => (answer = r));
+    const onScreen = renderHook(() => useMediaUrl(REF));
+    await waitFor(() => expect(signCalls).toHaveLength(1));
+    forgetLoadedData();
+    signHold = null;
+    signResult = { signedUrl: "https://x/signed?token=next" };
+    answer();
+    await waitFor(() => expect(onScreen.result.current).toBe("https://x/signed?token=next"));
+    const later = renderHook(() => useMediaUrl(REF));
+    expect(later.result.current).toBe("https://x/signed?token=next");
+    expect(signCalls).toHaveLength(2);
   });
 });

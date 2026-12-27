@@ -24,7 +24,7 @@ import { SwipeNavigator } from "@/components/navigation/SwipeNavigator";
 import { ClientOnly } from "@tanstack/react-router";
 import { supabase } from "@/integrations/supabase/client";
 import { getCurrentUserId } from "@/lib/current-user-id";
-import { trackIdentity, type SeenIdentity } from "@/lib/auth-identity";
+import { followLoadedData } from "@/lib/loaded-data";
 import { Toaster } from "@/components/ui/sonner";
 import { followSignedInUser } from "@/lib/hosted-games-store";
 import { useAuth } from "@/hooks/use-auth";
@@ -32,7 +32,7 @@ import { useNotificationPush } from "@/lib/notifications";
 import { useGameReminderFlush } from "@/lib/game-reminders";
 import { useOneSignal } from "@/lib/onesignal";
 import { logAuthGateDecision, readStoredSupabaseSession } from "@/lib/authgate-log";
-import { clearLastVisited, rememberLastVisited } from "@/lib/last-visited";
+import { rememberLastVisited } from "@/lib/last-visited";
 import { sanitizeNextPath } from "@/lib/safe-next-path";
 import {
   type AccountType,
@@ -926,27 +926,10 @@ function RootComponent() {
 
     // On every page, also one that shows no games: a sign-out must drop the previous person's games from this browser.
     followSignedInUser();
-    // The identity this tab last reacted to (undefined until the first event).
-    let seenIdentity: SeenIdentity = undefined;
+    // What this tab has loaded is dropped, reloaded or kept as the signed-in person changes.
+    const onIdentityEvent = followLoadedData(queryClient, router);
     const { data: sub } = supabase.auth.onAuthStateChange((event, session) => {
-      // Only react to identity transitions. TOKEN_REFRESHED / INITIAL_SESSION
-      // fire on every mount and every ~hour of tab focus — invalidating on
-      // those thrashes the router and can 401-storm protected queries. The
-      // same goes for SIGNED_IN with the user already signed in: supabase-js
-      // re-emits it whenever a tab opens or becomes visible, and broadcasts it
-      // to every other tab, so each new tab reloaded every query everywhere.
-      // INITIAL_SESSION only records who is signed in, without reloading.
-      const step = trackIdentity(seenIdentity, event, session);
-      seenIdentity = step.seen;
-      if (step.changed) {
-        router.invalidate();
-        if (event !== "SIGNED_OUT") {
-          queryClient.invalidateQueries();
-        } else {
-          // Don't leak the previous user's history into the next session.
-          clearLastVisited();
-        }
-      }
+      onIdentityEvent(event, session);
       // The sign-in follow-up below runs on every SIGNED_IN, as before, not
       // only on an identity change: an OAuth return can arrive as a SIGNED_IN
       // for the member this tab already knows (from INITIAL_SESSION), and it

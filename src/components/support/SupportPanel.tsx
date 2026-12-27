@@ -13,6 +13,7 @@ import {
 import {
   appendSupportMessage,
   clearSupportConversation,
+  getSupportState,
   newSupportMessageId,
   setSupportTopic,
   useSupportState,
@@ -159,8 +160,11 @@ export function SupportPanel({
     setSupportTopic(null);
     appendSupportMessage({ id: newSupportMessageId(), role: "user", text });
     setPending(true);
+    const { ownerId } = getSupportState();
     try {
       const reply = await ask({ data: { message: text, history } });
+      // Someone else is signed in by now: the conversation this answers is gone.
+      if (getSupportState().ownerId !== ownerId) return;
       appendSupportMessage({
         id: newSupportMessageId(),
         role: "assistant",

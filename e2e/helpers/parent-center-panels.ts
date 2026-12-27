@@ -27,9 +27,7 @@ const PARENT_CENTER_PANEL_READS: Record<string, unknown> = {
  * Why: E2E runs against the Vite dev server over HTTP/1.1, and Chromium opens at most 6 connections to it. Each of
  * these reads holds one while the dev server waits on the sandbox, and with a child's panel open about a dozen of them
  * are in flight at once (with the root layout's background calls, see answerBackgroundServerFns). Whatever the page
- * asks for next waits behind them: the switch into a managed child's own startManagedSession call, and then, after
- * verifyOtp's SIGNED_IN has re-fetched every query, the dynamic import of three dev modules the Parent Center has not
- * loaded (resetPerUserClientState), which the switch awaits before it navigates.
+ * asks for next waits behind them, the switch into a managed child's own startManagedSession call too.
  *
  * Only requests sent from /parent itself (by their Referer) are answered, and only these exports, matched by bounded
  * name. Never answered, because they are what a Parent Center spec proves: listMyChildren (the roster),

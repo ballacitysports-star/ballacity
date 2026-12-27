@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { supabase } from "@/integrations/supabase/client";
 import { toAppPath } from "@/lib/deep-links";
+import { onPersonGone } from "@/lib/per-user-state";
 import { prefetchUserAvatars } from "@/lib/user-avatars";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -40,9 +41,19 @@ const convCache = new Map<string, string | null>();
 const convListeners = new Set<() => void>();
 let convQueue = new Set<string>();
 let convTimer: ReturnType<typeof setTimeout> | null = null;
+/** Goes up when the person is gone, so an answer asked for them is not kept for the next one. */
+let convClears = 0;
+
+// "The other participant" depends on who asks.
+onPersonGone(() => {
+  convClears += 1;
+  convCache.clear();
+  convQueue.clear();
+});
 
 async function flushConvs() {
   convTimer = null;
+  const asked = convClears;
   const ids = Array.from(convQueue);
   convQueue = new Set();
   if (!ids.length) return;
@@ -52,6 +63,7 @@ async function flushConvs() {
     .from("conversation_participants" as any)
     .select("conversation_id, user_id")
     .in("conversation_id", ids);
+  if (asked !== convClears) return;
   const rows = (data ?? []) as unknown as Array<{ conversation_id: string; user_id: string }>;
   ids.forEach((id) => {
     const other = rows.find((r) => r.conversation_id === id && r.user_id !== me);

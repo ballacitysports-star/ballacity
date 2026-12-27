@@ -414,6 +414,13 @@ first: an answer never replaces what a read sent after it has already put in the
   makes them reload as B (every read goes out as the session in storage) while remembering A, so a real sign-in as A
   afterwards is no change there: `org-store` keeps what it read as B, and the root query cache is not invalidated,
   until their next counted change. This is the sequence review round 3 fixed for the hosted games store.
+- Changed 2026-12-27 for the root query cache, which the two bullets above describe as it was (branch
+  claude/sign-out-clears-loaded-data; `trackLoadedData` in src/lib/auth-identity.ts, `followLoadedData` in
+  src/lib/loaded-data.ts). A SIGNED_OUT, and any event naming another user than the signed-in one it has seen
+  (TOKEN_REFRESHED too), drops what the tab had loaded, answers still on their way included, and what is on screen loads
+  again. From signed out it keeps the `trackIdentity` rule and reloads behind what is shown. It still takes the event's
+  user as the identity seen. An event that changes the app's signed-in user from one member to another also makes
+  `useManagedSessionWatcher` load the page anew, which empties `org-store` and the query cache.
 
 **Late answers (2026-12-02, branch claude/pay-entry-late-answers).** The deadlines above say when the page shows its
 Retry, not when it stops listening. Every entry read now keeps its answer however late it comes, as the guardian checks,
