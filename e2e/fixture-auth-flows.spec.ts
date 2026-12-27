@@ -95,6 +95,28 @@ test("signing out clears the session and protected routes redirect back to /auth
   await expect(page.getByText("Sample preview.")).toBeVisible({ timeout: 20_000 });
 });
 
+test("a sign-out on a page that shows no games drops the saved games too", async ({ page }) => {
+  await signInAs(page, "player");
+  await page.goto("/settings", { waitUntil: "domcontentloaded" });
+  await expect(page.getByRole("button", { name: /^Sign out$/ })).toBeVisible({ timeout: 20_000 });
+
+  // The browser keeps a copy of the games this member could read, private ones too. The Sign out button clears it
+  // itself (resetPerUserClientState). Other sign-outs do not, such as the one after deleting the account, so the
+  // hosted-games store has to follow them on every page (followSignedInUser in src/routes/__root.tsx).
+  const KEY = "openrun.hostedGames.v1";
+  await page.evaluate(async (key) => {
+    const game = { id: "e2e-private-game", hostUserId: "someone", title: "Private", joined: 1 };
+    window.localStorage.setItem(key, JSON.stringify([game]));
+    const mod = await import("/src/integrations/supabase/client.ts");
+    await mod.supabase.auth.signOut({ scope: "local" });
+  }, KEY);
+  await expect
+    .poll(() => page.evaluate((key) => window.localStorage.getItem(key) ?? "", KEY), {
+      timeout: 10_000,
+    })
+    .not.toContain("e2e-private-game");
+});
+
 test("two fixture accounts hold independent sessions side by side", async ({ browser }) => {
   const one = await browser.newContext();
   const two = await browser.newContext();

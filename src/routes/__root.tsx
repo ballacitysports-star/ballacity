@@ -26,7 +26,7 @@ import { supabase } from "@/integrations/supabase/client";
 import { getCurrentUserId } from "@/lib/current-user-id";
 import { trackIdentity, type SeenIdentity } from "@/lib/auth-identity";
 import { Toaster } from "@/components/ui/sonner";
-import { runLegacyHostMigration } from "@/lib/legacy-host-migration";
+import { followSignedInUser } from "@/lib/hosted-games-store";
 import { useAuth } from "@/hooks/use-auth";
 import { useNotificationPush } from "@/lib/notifications";
 import { useGameReminderFlush } from "@/lib/game-reminders";
@@ -924,10 +924,8 @@ function RootComponent() {
       rememberLastVisited(router.state.location.href);
     });
 
-    // Run once on mount for already-signed-in users.
-    void getCurrentUserId().then((id) => {
-      if (id) runLegacyHostMigration(id);
-    });
+    // On every page, also one that shows no games: a sign-out must drop the previous person's games from this browser.
+    followSignedInUser();
     // The identity this tab last reacted to (undefined until the first event).
     let seenIdentity: SeenIdentity = undefined;
     const { data: sub } = supabase.auth.onAuthStateChange((event, session) => {
@@ -954,7 +952,6 @@ function RootComponent() {
       // for the member this tab already knows (from INITIAL_SESSION), and it
       // must still reach the account-type check and the saved `next`.
       if ((event === "SIGNED_IN" || event === "USER_UPDATED") && session?.user) {
-        runLegacyHostMigration(session.user.id);
         // Consume the OAuth `next` stashed by the sign-in button (kept out
         // of `redirect_uri` because it must stay a public same-origin URL).
         const consumeSavedNext = () => {
