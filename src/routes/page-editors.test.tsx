@@ -361,6 +361,10 @@ describe.each(PAGES)("the $kind editor", { timeout: 25_000 }, (page) => {
     await app.leave();
     await app.reopen();
     expect((await taglineField()).value).toBe("Old line");
+
+    // A message in a file of its own couldn't be fetched without a signal: it has to come with the form.
+    const [formsFile] = page.editor.options.codeSplitGroupings ?? [];
+    expect(formsFile).toEqual(["component", "errorComponent", "notFoundComponent"]);
   });
 
   it("keeps the open form when Back is pressed before another page has loaded", async () => {

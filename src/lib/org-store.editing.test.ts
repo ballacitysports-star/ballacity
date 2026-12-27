@@ -19,6 +19,8 @@ const h = vi.hoisted(() => ({
   hold: null as Promise<void> | null,
   /** While set, a read of one page fails with this. */
   error: null as { message: string } | null,
+  /** What the last read of one page can be stopped with. */
+  stop: null as AbortSignal | null,
   live: (_payload: unknown): void => {},
 }));
 
@@ -48,7 +50,7 @@ vi.mock("@/integrations/supabase/client", () => {
           select: () => read,
           eq: (column: string, value: unknown) => (filters.push((r) => r[column] === value), read),
           neq: (column: string, value: unknown) => (filters.push((r) => r[column] !== value), read),
-          abortSignal: () => read,
+          abortSignal: (signal: AbortSignal) => ((h.stop = signal), read),
           maybeSingle: async () => {
             const row = h.stored.find((r) => filters.every((fits) => fits(r)));
             await h.hold;
@@ -99,6 +101,7 @@ beforeEach(() => {
   h.updateTeam.mockReset();
   h.hold = null;
   h.error = null;
+  h.stop = null;
   vi.resetModules();
 });
 
@@ -174,16 +177,21 @@ describe("ensureOrgForEditing", () => {
   it.each([
     ["save", 30_000, /still being saved/],
     ["read", 60_000, /^Couldn't open/],
-  ])("gives up when a %s gets no answer", async (what, ms, sentence) => {
+  ])("gives up when a %s gets no answer, but not too early", async (what, ms, sentence) => {
     const { updateOrg, ensureOrgForEditing } = await loadStore();
     if (what === "read") holdReads();
     h.updateTeam.mockReturnValue(new Promise(() => {}));
     if (what === "save") void updateOrg("t-1", { tagline: "Second line" });
 
     vi.useFakeTimers();
-    const shown = ensureOrgForEditing("t-1").catch((e) => userErrorMessage(e, "Couldn't open"));
-    await vi.advanceTimersByTimeAsync(ms);
-    expect(await shown).toMatch(sentence);
+    let shown = "";
+    void ensureOrgForEditing("t-1").catch((e) => (shown = userErrorMessage(e, "Couldn't open")));
+    await vi.advanceTimersByTimeAsync(ms - 1);
+    expect(shown).toBe("");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(shown).toMatch(sentence);
+    // It would go on downloading, for nobody.
+    if (what === "read") expect(h.stop?.aborted).toBe(true);
   });
 
   it.each([
