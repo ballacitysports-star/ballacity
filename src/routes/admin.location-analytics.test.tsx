@@ -21,21 +21,6 @@ vi.mock("@tanstack/react-router", () => ({
 }));
 vi.mock("@tanstack/react-start", () => ({ useServerFn: (fn: unknown) => fn }));
 vi.mock("@/lib/admin.functions", () => ({ adminCheck: (a: unknown) => adminCheck(a) }));
-vi.mock("recharts", () => {
-  const Pass = ({ children }: { children?: ReactNode }) => <div>{children}</div>;
-  return {
-    LineChart: Pass,
-    Line: Pass,
-    XAxis: Pass,
-    YAxis: Pass,
-    CartesianGrid: Pass,
-    Tooltip: Pass,
-    Legend: Pass,
-    ResponsiveContainer: Pass,
-    BarChart: Pass,
-    Bar: Pass,
-  };
-});
 vi.mock("@/integrations/supabase/client", () => {
   const q: Record<string, unknown> = {};
   q.select = () => q;
@@ -105,6 +90,8 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   onlineManager.setOnline(true);
+  vi.useRealTimers();
+  vi.restoreAllMocks();
 });
 
 function expectNoCounts() {
@@ -190,5 +177,47 @@ describe("/admin/location-analytics denial events", () => {
     expect(screen.getAllByText("No events.").length).toBe(3);
     expect(screen.queryByRole("alert")).toBeNull();
     expect(screen.queryByText("Loading…")).toBeNull();
+  });
+
+  it("charts the reasons per day, the reasons and the browsers", async () => {
+    // jsdom lays nothing out, and a chart without room draws nothing.
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(552);
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(0, 0, 552, 238),
+    );
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+    // The clock stands still on the day of the events, also when this runs at midnight.
+    vi.setSystemTime(event.created_at);
+    readEvents.mockResolvedValue(
+      answered([
+        event,
+        { ...event, id: "e2" },
+        { ...event, id: "e3", reason: "timeout", user_agent: "Mozilla/5.0 Firefox/121.0" },
+      ]),
+    );
+    show();
+    const card = async (title: string) =>
+      (await screen.findByText(title)).parentElement!.nextElementSibling!;
+    const names = (el: Element) =>
+      [...el.querySelectorAll("svg text")].map((t) => t.textContent).filter((t) => /\D/.test(t!));
+
+    const days = await card("Denials over time by reason");
+    expect(names(days)).toHaveLength(30);
+    expect(names(days).at(-1)).toBe(event.created_at.slice(5, 10));
+    // One line for each of the seven reasons.
+    expect(days.querySelectorAll("path[stroke-width='2']")).toHaveLength(7);
+    // The last day, today, is on the plot's right edge.
+    fireEvent.mouseMove(days.querySelector("svg")!, { clientX: 44 + 500, clientY: 60 });
+    expect(screen.getByText("permission_blocked : 2")).toBeTruthy();
+    expect(screen.getByText("timeout : 1")).toBeTruthy();
+    expect(screen.getByText("unsupported : 0")).toBeTruthy();
+
+    const reasons = await card("Totals by reason");
+    expect(names(reasons)).toEqual(["permission_blocked", "timeout"]);
+    expect(reasons.querySelector("svg text")!.getAttribute("transform")).toContain("rotate");
+    expect(reasons.querySelectorAll("rect")).toHaveLength(2);
+    const browsers = await card("Totals by browser");
+    expect(names(browsers).sort()).toEqual(["Chrome", "Firefox"]);
+    expect(browsers.querySelectorAll("rect")).toHaveLength(2);
   });
 });

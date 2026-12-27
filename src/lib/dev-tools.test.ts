@@ -33,6 +33,10 @@ describe("developer tools are development-only", () => {
     it(`${file} is gated in beforeLoad`, () => {
       expect(read(file)).toMatch(/beforeLoad:\s*requireDevTools/);
     });
+
+    it(`${file} leaves its screen out of a production build`, () => {
+      expect(read(file)).toMatch(/component: devToolsEnabled\(\) \? \w+ : undefined/);
+    });
   }
 
   it("the 404 page links to the route doctor only in development builds", () => {
