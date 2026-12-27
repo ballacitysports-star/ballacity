@@ -486,10 +486,10 @@ async function fetchAll(): Promise<boolean> {
   if (sentAt < newestFullReadApplied) return true;
   newestFullReadApplied = sentAt;
   const games = keepLaterChanges((data as DbRow[] | null)?.map(rowToGame) ?? [], since, sentAt);
-  // Preserve any unclaimed local-only games (no hostUserId, not in DB) as pending.
+  // Keep the games only this device holds (no hostUserId, not in the database): this copy is the only one.
   const dbIds = new Set(games.map((g) => g.id));
-  const pending = cache.filter((g) => !dbIds.has(g.id) && !g.hostUserId);
-  cache = [...games, ...pending];
+  const deviceOnly = cache.filter((g) => !dbIds.has(g.id) && !g.hostUserId);
+  cache = [...games, ...deviceOnly];
   emit();
   return true;
 }
@@ -724,8 +724,8 @@ function joinAsCurrentSession() {
  * previous identity, so none of them applies: a full read is dropped (fetchAll), a read by id answers no game and
  * caches nothing (readHostedGame), and a failed delete puts nothing back (deleteHostedGame). With `forgetGames` (the
  * previous identity was signed in) the games it read are dropped from the cache, the feed and this browser's saved copy
- * at once, and none counts as read by id any more (useHostedGameJoined); only games hosted on this device that no
- * account holds yet stay, as a full read keeps them. Nothing else can then write that identity's games back into the
+ * at once, and none counts as read by id any more (useHostedGameJoined); only the games no account holds stay, which
+ * this device alone has, as a full read keeps them. Nothing else can then write that identity's games back into the
  * saved copy, also from another tab that a reset in this one cleared it for, nor leave them there if the new read
  * fails. With `forgetGames` the store reports loading until the new identity's full read answers, fails or passes its
  * deadline (HOSTED_GAMES_READ_DEADLINE_MS). That full read goes at once, or with `heldSession` once the read of the
@@ -791,10 +791,22 @@ async function readHeldUser(): Promise<string | null> {
 // it (trackIdentity), and that change forgets the games read meanwhile.
 const HELD_SESSION_UNKNOWN = "held-session-unknown";
 
-// Re-hydrate when auth state changes so newly signed-in users pull DB rows.
-// A SIGNED_IN for the user already loaded (re-emitted whenever any tab opens
-// or becomes visible) changes nothing, so it does not reload.
-if (typeof window !== "undefined") {
+let followingSignedInUser = false;
+
+/**
+ * Follow who is signed in, once per page load. A change re-hydrates, so newly signed-in users pull DB rows, and drops
+ * the games the previous person could read (startNewIdentity), private ones included, from this browser's saved copy
+ * too (STORAGE_KEY). A SIGNED_IN for the user already loaded (re-emitted whenever any tab opens or becomes visible)
+ * changes nothing, so it does not reload.
+ *
+ * This file calls it when it loads. The root route calls it as well, so that every page loads this file and a sign-out
+ * on a page that shows no games still empties the saved copy: not every sign-out goes through resetPerUserClientState.
+ * A plain `import` of this file there would not do. package.json declares that no file here has side effects, so a
+ * build may leave out an import that nothing is used from.
+ */
+export function followSignedInUser(): void {
+  if (followingSignedInUser || typeof window === "undefined") return;
+  followingSignedInUser = true;
   let seenIdentity: SeenIdentity = undefined;
   supabase.auth.onAuthStateChange((event, session) => {
     const before = seenIdentity;
@@ -861,6 +873,7 @@ if (typeof window !== "undefined") {
     clearReadDeadline();
   });
 }
+followSignedInUser();
 
 // ---------- Public API ----------
 
@@ -1295,31 +1308,6 @@ export async function deleteHostedGame(id: string): Promise<void> {
     }
     throw err;
   }
-}
-
-/** List locally-hosted games that have no hostUserId yet. */
-export function listUnclaimedHostedGames(): Game[] {
-  loadLocal();
-  return cache.filter((g) => !g.hostUserId);
-}
-
-/** Stamp a single locally-hosted game with the given user id, and push to DB. */
-export function claimHostedGame(gameId: string, userId: string): void {
-  loadLocal();
-  if (!userId) return;
-  const target = cache.find((g) => g.id === gameId);
-  if (!target || target.hostUserId) return;
-  const updated: Game = { ...target, hostUserId: userId };
-  cache = cache.map((g) => (g.id === gameId ? updated : g));
-  emit();
-
-  // Upsert into DB so it survives storage wipes.
-  supabase
-    .from("hosted_games")
-    .upsert(gameToInsertRow(updated), { onConflict: "id" })
-    .then(() => {
-      /* noop */
-    });
 }
 
 /**

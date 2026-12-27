@@ -21,26 +21,6 @@ import { Button } from "@/components/ui/button";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Badge } from "@/components/ui/badge";
 import { ErrorState } from "@/components/ui/error-state";
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-  AlertDialogTrigger,
-} from "@/components/ui/alert-dialog";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
-import type { PlanEntry, MigrationResult } from "@/lib/legacy-host-migration";
 import { toast } from "sonner";
 import { getLegalConsentStats } from "@/lib/legal-consent.functions";
 import { LEGAL_DOCUMENT_LIST, effectiveVersion } from "@/lib/legal-documents";
@@ -603,236 +583,35 @@ function ReviewsPanel() {
   );
 }
 
-function actionLabel(a: PlanEntry["action"]) {
-  if (a === "claim-new-settings")
-    return { text: "Will claim (new settings row)", variant: "default" as const };
-  if (a === "claim-matching-settings")
-    return { text: "Will claim (settings already yours)", variant: "secondary" as const };
-  return { text: "Skip — owned by another host", variant: "outline" as const };
-}
-
 function GamesPanel() {
   const list = useServerFn(adminListGames);
   const { data, isError, refetch } = useQuery({
     queryKey: ["admin-games"],
     queryFn: () => list({}),
   });
-  const [confirmOpen, setConfirmOpen] = useState(false);
-  const [previewOpen, setPreviewOpen] = useState(false);
-  const [preview, setPreview] = useState<MigrationResult | null>(null);
-
-  const runMigration = async (dryRun: boolean) => {
-    const { data: s } = await supabase.auth.getUser();
-    if (!s.user) throw new Error("Sign in required");
-    const { runLegacyHostMigration } = await import("@/lib/legacy-host-migration");
-    return runLegacyHostMigration(s.user.id, { force: true, dryRun });
-  };
-
-  const dryRunMut = useMutation({
-    mutationFn: () => runMigration(true),
-    onSuccess: (res) => {
-      setPreview(res);
-      setPreviewOpen(true);
-    },
-    onError: (e: Error) => toast.error(staffErrorMessage(e, "Couldn't preview the backfill.")),
-  });
-  const backfill = useMutation({
-    mutationFn: () => runMigration(false),
-    onSuccess: (res) => {
-      setConfirmOpen(false);
-      setPreviewOpen(false);
-      // Not "complete" while a game could not be checked: it stays unclaimed until a run that reaches it.
-      if (res.failed.length) {
-        toast.error(
-          `Claimed ${res.claimed} of ${res.scanned}; ${res.failed.length} couldn't be checked. Try again.`,
-        );
-      } else {
-        toast.success(`Backfill complete — claimed ${res.claimed}/${res.scanned} local games`);
-      }
-    },
-    onError: (e: Error) => toast.error(staffErrorMessage(e, "Couldn't run the backfill.")),
-  });
-
   if (!data)
     return isError ? (
       <ListReadFailed title="Couldn't load the games." onRetry={() => void refetch()} />
     ) : (
       <p className="text-sm text-muted-foreground p-4">Loading…</p>
     );
-  const willClaim = preview?.plan.filter((p) => p.action !== "skip-other-host") ?? [];
-  const willSkip = preview?.plan.filter((p) => p.action === "skip-other-host") ?? [];
-  const couldNotCheck = preview?.failed ?? [];
-
   return (
-    <div className="space-y-4">
-      <Card>
-        <CardHeader>
-          <CardTitle className="text-base flex items-center justify-between gap-3 flex-wrap">
-            <span>Host backfill (this device)</span>
-            <div className="flex gap-2">
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={() => dryRunMut.mutate()}
-                disabled={dryRunMut.isPending}
-              >
-                {dryRunMut.isPending ? "Scanning…" : "Preview (dry run)"}
-              </Button>
-              <AlertDialog open={confirmOpen} onOpenChange={setConfirmOpen}>
-                <AlertDialogTrigger asChild>
-                  <Button size="sm" disabled={backfill.isPending}>
-                    {backfill.isPending ? "Running…" : "Run host backfill now"}
-                  </Button>
-                </AlertDialogTrigger>
-                <AlertDialogContent>
-                  <AlertDialogHeader>
-                    <AlertDialogTitle>Run host backfill?</AlertDialogTitle>
-                    <AlertDialogDescription className="space-y-2">
-                      <p>
-                        This will scan every locally-hosted game on this device and stamp unclaimed
-                        games with your user ID as host. It also creates any missing
-                        payment-settings rows.
-                      </p>
-                      <p className="text-destructive font-medium">
-                        Warning: if any game already has a different host in the database, this will{" "}
-                        <strong>overwrite</strong> that ownership and permanently transfer host
-                        controls to you.
-                      </p>
-                      <p>
-                        Tip: click "Preview (dry run)" first to see exactly which games will change.
-                      </p>
-                    </AlertDialogDescription>
-                  </AlertDialogHeader>
-                  <AlertDialogFooter>
-                    <AlertDialogCancel onClick={() => setConfirmOpen(false)}>
-                      Cancel
-                    </AlertDialogCancel>
-                    <AlertDialogAction
-                      onClick={() => backfill.mutate()}
-                      disabled={backfill.isPending}
-                    >
-                      {backfill.isPending ? "Running…" : "Run backfill"}
-                    </AlertDialogAction>
-                  </AlertDialogFooter>
-                </AlertDialogContent>
-              </AlertDialog>
+    <Card>
+      <CardHeader>
+        <CardTitle>Games with payment settings ({data.games.length})</CardTitle>
+      </CardHeader>
+      <CardContent className="space-y-2 text-sm">
+        {data.games.map((g: any) => (
+          <div key={g.id} className="border rounded-md p-3">
+            <div className="font-medium">Game {g.game_id}</div>
+            <div className="text-xs text-muted-foreground">
+              Host {g.host_id?.slice(0, 8)}… · fee ${Number(g.entry_fee).toFixed(2)} · approval:{" "}
+              {g.requires_approval ? "yes" : "no"}
             </div>
-          </CardTitle>
-        </CardHeader>
-        <CardContent className="text-xs text-muted-foreground">
-          Locally-hosted games live in each user's browser. "Preview" shows the exact plan without
-          writing anything. "Run backfill" stamps unclaimed games on this device with your user id
-          and creates any missing payment-settings rows.
-        </CardContent>
-      </Card>
-
-      <Dialog open={previewOpen} onOpenChange={setPreviewOpen}>
-        <DialogContent className="max-w-2xl">
-          <DialogHeader>
-            <DialogTitle>Backfill preview (dry run)</DialogTitle>
-            <DialogDescription>
-              Scanned {preview?.scanned ?? 0} local games. {willClaim.length} would be claimed,{" "}
-              {willSkip.length} would be skipped. Nothing has been written.
-              {couldNotCheck.length
-                ? ` ${couldNotCheck.length} couldn't be checked. Try again.`
-                : ""}
-            </DialogDescription>
-          </DialogHeader>
-          <div className="max-h-[50vh] overflow-y-auto space-y-2">
-            {couldNotCheck.map((f) => (
-              <div key={f.gameId} className="border rounded-md p-3 text-sm space-y-1">
-                <div className="flex items-center justify-between gap-2 flex-wrap">
-                  <div className="font-medium truncate">{f.title}</div>
-                  <Badge variant="destructive">Couldn't check</Badge>
-                </div>
-                <div className="text-xs text-muted-foreground font-mono break-all">
-                  id: {f.gameId}
-                </div>
-              </div>
-            ))}
-            {preview?.plan.length ? (
-              preview.plan.map((p) => {
-                const label = actionLabel(p.action);
-                return (
-                  <div key={p.gameId} className="border rounded-md p-3 text-sm space-y-1">
-                    <div className="flex items-center justify-between gap-2 flex-wrap">
-                      <div className="font-medium truncate">{p.title}</div>
-                      <Badge variant={label.variant}>{label.text}</Badge>
-                    </div>
-                    <div className="text-xs text-muted-foreground font-mono break-all">
-                      id: {p.gameId}
-                    </div>
-                    <div className="text-xs">
-                      <div>
-                        local hostUserId:{" "}
-                        <span className="font-mono">{p.currentHostUserId ?? "—"}</span>
-                        {p.newHostUserId !== p.currentHostUserId && (
-                          <>
-                            {" "}
-                            →{" "}
-                            <span className="font-mono text-foreground font-medium">
-                              {p.newHostUserId ?? "—"}
-                            </span>
-                          </>
-                        )}
-                      </div>
-                      <div>
-                        settings.host_id:{" "}
-                        <span className="font-mono">{p.currentSettingsHostId ?? "—"}</span>
-                        {p.newSettingsHostId !== p.currentSettingsHostId && (
-                          <>
-                            {" "}
-                            →{" "}
-                            <span className="font-mono text-foreground font-medium">
-                              {p.newSettingsHostId ?? "—"}
-                            </span>
-                          </>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                );
-              })
-            ) : couldNotCheck.length ? null : (
-              <p className="text-sm text-muted-foreground">
-                No unclaimed local games on this device.
-              </p>
-            )}
           </div>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setPreviewOpen(false)}>
-              Close
-            </Button>
-            <Button
-              onClick={() => {
-                setPreviewOpen(false);
-                setConfirmOpen(true);
-              }}
-              disabled={!willClaim.length}
-            >
-              Proceed to run…
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
-      <Card>
-        <CardHeader>
-          <CardTitle>Games with payment settings ({data.games.length})</CardTitle>
-        </CardHeader>
-        <CardContent className="space-y-2 text-sm">
-          {data.games.map((g: any) => (
-            <div key={g.id} className="border rounded-md p-3">
-              <div className="font-medium">Game {g.game_id}</div>
-              <div className="text-xs text-muted-foreground">
-                Host {g.host_id?.slice(0, 8)}… · fee ${Number(g.entry_fee).toFixed(2)} · approval:{" "}
-                {g.requires_approval ? "yes" : "no"}
-              </div>
-            </div>
-          ))}
-          {!data.games.length && <p className="text-muted-foreground">No paid games yet</p>}
-        </CardContent>
-      </Card>
-    </div>
+        ))}
+        {!data.games.length && <p className="text-muted-foreground">No paid games yet</p>}
+      </CardContent>
+    </Card>
   );
 }

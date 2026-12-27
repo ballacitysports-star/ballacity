@@ -195,7 +195,7 @@ const PANELS: Panel[] = [
       ],
     },
     shown: "Game game-42",
-    writes: ["Preview (dry run)", "Run host backfill now"],
+    writes: [],
   },
   {
     tab: "Legal",
