@@ -342,11 +342,10 @@ control, and static assertions on step order, upload path and absence of raw upl
   `e2e/local-stack/docker-compose.yml` and applies every migration of the commit under test.
   The hosted platform can differ in both. The daily sandbox run is there to notice. It is the
   only run that tries new code on a database that may lack the newest migrations, which is what
-  production is until they are applied there. And only it covers the specs that need the
-  superadmin fixture (`docs/e2e-test-accounts.md`). No pull request shows its result: look for
-  it in the Actions tab, under E2E sandbox. GitHub also lists it on the `main` commit it ran
-  on, as the check `Playwright (hosted sandbox)`, so a slow or paused sandbox can put a red
-  cross there although the code is fine.
+  production is until they are applied there. No pull request shows its result: look for it in
+  the Actions tab, under E2E sandbox. GitHub also lists it on the `main` commit it ran on, as
+  the check `Playwright (hosted sandbox)`, so a slow or paused sandbox can put a red cross
+  there although the code is fine.
 - Third-party actions (`actions/checkout@v4`, `oven-sh/setup-bun@v2`,
   `actions/upload-artifact@v4`) are pinned to major-version tags, not commit SHAs, and
   `bun-version` is `latest`. The repository has no documented pinning convention, and no

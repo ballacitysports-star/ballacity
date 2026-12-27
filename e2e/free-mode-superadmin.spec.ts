@@ -7,9 +7,9 @@ import { superadminFixtureExpected } from "./helpers/superadmin-fixture";
  * E2E: §17 SuperAdmin journey.
  *
  * Signs in as the superadmin fixture (SUPERADMIN_TEST_ACCOUNT), which
- * e2e/global-setup.ts seeds and grants the role on the E2E sandbox only. Runs
- * whenever the backend is the sandbox; skipped elsewhere, since a local stack
- * has no such account.
+ * e2e/global-setup.ts seeds and grants the role on the E2E sandbox and on the
+ * throwaway database of e2e/local-stack only. Runs on those two; skipped
+ * elsewhere, since another local Supabase has no such account.
  *
  * Neither test writes a setting. The second clicks the Platform Free Mode
  * switch, which only opens the confirmation while free mode is on (switching
@@ -24,7 +24,7 @@ import { superadminFixtureExpected } from "./helpers/superadmin-fixture";
 
 test.skip(
   !superadminFixtureExpected(process.env),
-  "The superadmin fixture exists on the E2E sandbox only.",
+  "The superadmin fixture exists on the E2E sandbox and the throwaway test database only.",
 );
 
 /** The console's Monetization tab. */

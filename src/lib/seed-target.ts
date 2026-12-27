@@ -38,9 +38,10 @@ export function seedTargetRefusal(supabaseUrl: string | undefined): string | nul
 
 /**
  * Whether the seed may also create the superadmin fixture (SUPERADMIN_TEST_ACCOUNT) at `supabaseUrl`. Owner decision
- * 2026-11-29: that account, whose password is in source, exists on the E2E sandbox only. So this is narrower than
- * seedTargetRefusal: a local Supabase may get the other fixtures but not this one, and production, an unknown project
- * and a missing URL are refused as before.
+ * 2026-11-29: that account, whose password is in source, exists on the E2E sandbox. The decision of 2026-12-27 added
+ * the throwaway database of e2e/local-stack, but a URL cannot tell that one from any other local Supabase, so this seed
+ * leaves it to e2e/global-setup.ts, which can. So this is narrower than seedTargetRefusal: a local Supabase may get the
+ * other fixtures but not this one, and production, an unknown project and a missing URL are refused as before.
  */
 export function superadminFixtureAllowed(supabaseUrl: string | undefined): boolean {
   const target = supabaseUrl?.trim() ? seedTarget(supabaseUrl) : null;

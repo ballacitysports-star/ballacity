@@ -18,6 +18,7 @@
 /playwright.config.ts      @ballacitysports-star
 /e2e/global-setup.ts       @ballacitysports-star
 /e2e/helpers/server-fn-warmup.ts @ballacitysports-star
+/e2e/helpers/superadmin-fixture.ts @ballacitysports-star
 /e2e/safety/               @ballacitysports-star
 /e2e/local-stack/          @ballacitysports-star
 /supabase/config*.toml     @ballacitysports-star

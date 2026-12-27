@@ -129,6 +129,23 @@ export function refFromJwt(token: string): string | null {
   return null;
 }
 
+/** What e2e/local-stack/stack.mjs names as the issuer of the API keys it mints (LOCAL_KEY_ISSUER in its lib.mjs). */
+export const LOCAL_STACK_KEY_ISSUER = "ballacity-e2e-local";
+
+/**
+ * True when an API key says that e2e/local-stack/stack.mjs minted it for `role`. The signature is not checked here:
+ * the stack signs its keys with a secret it makes up on every start, so only the backend of that start, whose database
+ * is thrown away, accepts one. A loopback URL says less than that. It can also be a developer's own `supabase start`,
+ * whose data stays, or a proxy in front of a hosted project.
+ */
+export function mintedByLocalStack(
+  key: string | undefined,
+  role: "anon" | "service_role",
+): boolean {
+  const p = present(key) ? decodePayload(key) : null;
+  return p !== null && p.iss === LOCAL_STACK_KEY_ISSUER && p.role === role && !("ref" in p);
+}
+
 /** `sb-<ref>-auth-token` -> `<ref>`. */
 export function refFromStorageKey(key: string): string | null {
   const m = /^sb-([a-z0-9]{20})-auth-token$/i.exec(key.trim());

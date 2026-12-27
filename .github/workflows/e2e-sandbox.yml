@@ -5,9 +5,8 @@ name: E2E sandbox
 # Pull requests and pushes to main do not come here: e2e.yml gives each of them its own
 # database, so runs no longer share this project, wait for each other or slow each other
 # down. This run stays because it shows what a database started inside the runner cannot:
-# the hosted Auth, REST, Realtime and Storage versions, the migrations that are applied
-# there, and the superadmin fixture, which exists on the sandbox only
-# (docs/e2e-test-accounts.md).
+# the hosted Auth, REST, Realtime and Storage versions, and the migrations that are applied
+# there.
 #
 # Once a day, and from the Actions tab whenever it is wanted. Every day, because no other run
 # tries new code on a database that may lack the newest migrations, and because Supabase

@@ -305,6 +305,7 @@ and duplicate the security model.
 **Committed but needs a live project** — `e2e/free-mode-user-journey.spec.ts`
 and `e2e/free-mode-superadmin.spec.ts` cover the §17 adult, minor and SuperAdmin
 journeys. Run with `bun run test:e2e`. The superadmin spec signs in as the
-superadmin fixture, which exists on the E2E sandbox only (see
-docs/e2e-test-accounts.md), and skips on any other backend. The journey spec
+superadmin fixture, which exists on the E2E sandbox and on the throwaway
+database of e2e/local-stack only (see docs/e2e-test-accounts.md), and skips on
+any other backend. The journey spec
 skips cleanly without credentials.
