@@ -29,18 +29,12 @@ type AdminClient = (typeof import("@/integrations/supabase/client.server"))["sup
  * (latest payment settings, else the game's listed price) and the host's
  * connected merchant id. Null when the game doesn't exist.
  *
- * With `failOnReadError` (starting a checkout) a read that fails throws PAYMENT_CHECK_FAILED_MESSAGE, so a failure is
- * never priced at the game's price, "Game not found." or "hasn't connected PayPal". The capture calls it without, as
- * before (a failed read there fails the order, or refunds a capture an earlier attempt made): nothing retries an order
- * the capture leaves as it was.
+ * A read that fails throws PAYMENT_CHECK_FAILED_MESSAGE, so a failure is never priced at the game's price, "Game not
+ * found." or "hasn't connected PayPal", and at the capture it is never taken for a changed price.
  */
-async function quoteGamePayPalFee(
-  admin: AdminClient,
-  gameId: string,
-  opts: { failOnReadError?: boolean } = {},
-) {
+async function quoteGamePayPalFee(admin: AdminClient, gameId: string) {
   const check = (error: unknown) => {
-    if (error && opts.failOnReadError) throw errorInsteadOf(error, PAYMENT_CHECK_FAILED_MESSAGE);
+    if (error) throw errorInsteadOf(error, PAYMENT_CHECK_FAILED_MESSAGE);
   };
   // Money goes to the game's payee (its host, or a minor host's payment manager), and only the payee's settings count.
   const { data: payeeRaw, error: payeeError } = await admin.rpc(
@@ -434,7 +428,7 @@ export const createGamePayPalOrder = createServerFn({ method: "POST" })
 
     // Pricing is read with server privileges so it matches what capture recomputes.
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-    const quote = await quoteGamePayPalFee(supabaseAdmin, data.gameId, { failOnReadError: true });
+    const quote = await quoteGamePayPalFee(supabaseAdmin, data.gameId);
     if (!quote) throw new Error("Game not found.");
     if (quote.hostId === context.userId) throw new Error("You host this game.");
     if (quote.amountCents <= 0) throw new Error("This game is free — no payment needed.");
@@ -501,8 +495,15 @@ export const captureGamePayPalOrder = createServerFn({ method: "POST" })
     if (order.status === "captured_unrecorded") throw new Error(PAYMENT_UNRECORDED_MESSAGE);
     if (!CAPTURABLE.includes(order.status)) throw new Error(ORDER_NOT_CAPTURABLE_MESSAGE);
 
-    // Re-price from the game rather than trusting the stored order row.
-    const quote = await quoteGamePayPalFee(supabaseAdmin, order.game_id);
+    // Re-price from the game rather than trusting the stored order row. A price that could not be read (`unpriced`) is
+    // not a price that changed: it neither fails the order nor refunds a capture, see below.
+    let quote: Awaited<ReturnType<typeof quoteGamePayPalFee>> = null;
+    let unpriced: unknown = null;
+    try {
+      quote = await quoteGamePayPalFee(supabaseAdmin, order.game_id);
+    } catch (e) {
+      unpriced = e ?? new Error(PAYMENT_CHECK_FAILED_MESSAGE);
+    }
     const expected = {
       amountCents: order.amount_cents,
       currency: "USD",
@@ -531,6 +532,8 @@ export const captureGamePayPalOrder = createServerFn({ method: "POST" })
     // never marked failed or told it wasn't charged: it is held, its capture read, checked against the order and the
     // payment rules, then recorded or refunded below.
     const alreadyCaptured = pending.status === "COMPLETED" || !!pending.captureId;
+    // Nothing was taken and the price could not be checked: the order stays as it is, and the player can try again.
+    if (unpriced && !alreadyCaptured) throw unpriced;
     if (
       !alreadyCaptured &&
       (!orderMatchesGame ||
@@ -648,6 +651,18 @@ export const captureGamePayPalOrder = createServerFn({ method: "POST" })
       ...result,
       payeeMerchantId: result.payeeMerchantId ?? pending.payeeMerchantId,
     };
+
+    // Captured by an earlier attempt, and something it has to be checked against could not be read: the order is held
+    // with its capture id (other orders for the game are refused meanwhile) and reported. Nothing is refunded or
+    // recorded on a guess. Nothing re-checks a held order by itself, so the player is told support settles it.
+    const holdLateCapture = async (tag: string): Promise<never> => {
+      if (!(await moveOrder(supabaseAdmin, data.orderId, "capturing", { capture_id: captureId }))) {
+        await reportPaymentProblem("capture_id_not_saved", data.orderId);
+      }
+      await reportPaymentProblem(tag, data.orderId);
+      throw new Error(PAYMENT_HELD_FOR_SUPPORT_MESSAGE);
+    };
+    if (unpriced) return holdLateCapture("late_capture_price_unchecked");
     if (
       !orderMatchesGame ||
       !paypal.paypalPaymentMatches(captured, { ...expected, status: "COMPLETED" })
@@ -659,20 +674,12 @@ export const captureGamePayPalOrder = createServerFn({ method: "POST" })
     if (alreadyCaptured) {
       // Captured by an earlier attempt: the payment rules are asked now, before anything is recorded, since they may
       // have changed since (a host's block or rejection, another payment). A refusal gives the money back. When the
-      // check itself fails the order is held with its capture id (other orders for the game refused meanwhile) and
-      // reported; nothing is refunded or recorded on a guess.
+      // check itself fails the order is held.
       try {
         await assertPaymentPreconditions(context.supabase, order.game_id);
       } catch (refusal) {
         if (refusal instanceof Error && refusal.message === PAYMENT_CHECK_FAILED_MESSAGE) {
-          if (
-            !(await moveOrder(supabaseAdmin, data.orderId, "capturing", { capture_id: captureId }))
-          ) {
-            await reportPaymentProblem("capture_id_not_saved", data.orderId);
-          }
-          await reportPaymentProblem("late_capture_rules_unchecked", data.orderId);
-          // Nothing re-checks a held order by itself, so the player is told support settles it.
-          throw new Error(PAYMENT_HELD_FOR_SUPPORT_MESSAGE);
+          return holdLateCapture("late_capture_rules_unchecked");
         }
         return refundUnrecorded(
           supabaseAdmin,
