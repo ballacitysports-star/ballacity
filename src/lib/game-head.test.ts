@@ -134,6 +134,24 @@ describe("signed-out metadata for an eligible adult-only game", () => {
     const image = head.meta.find((m) => m.property === "og:image")!.content;
     expect(decodeURIComponent(image)).toContain("Lacrosse");
   });
+
+  it("names the date on the share card, which chat apps keep, never Today or Tomorrow", () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date("2026-12-18T17:00:00Z")); // Friday noon in New York
+      const seo = { ...signedOutResponse({ min_age: 18, max_age: null }).seo! };
+      const card = (date: string, allDay = false) => {
+        const { meta } = gamePageHead("g1", { ...seo, date, allDay });
+        const image = meta.find((m) => m.property === "og:image")!.content;
+        return new URL(image).searchParams.get("meta");
+      };
+      expect(card("2026-12-18T23:00:00Z")).toContain("Fri, Dec 18 · 6:00 PM");
+      expect(card("2026-12-19T23:00:00Z")).toContain("Sat, Dec 19 · 6:00 PM");
+      expect(card("2026-12-19T05:00:00Z", true)).toContain("Sat, Dec 19 (all day)");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("loadGameSeoWithin", () => {

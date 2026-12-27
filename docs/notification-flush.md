@@ -120,7 +120,8 @@ for the next run.
 
 The server runs in UTC. The push's day and time are formatted in `America/New_York`, the zone the
 app uses for every game time (`src/lib/format.ts`), with no zone label, as on the game page. The
-in-app reminder's body still uses the app's relative line ("Today · 6:00 PM").
+in-app reminder's body uses the same dated line, because it is stored and may be read on a later
+day.
 
 A reminder reaches a phone while the app is closed only when the player has a push subscription
 on it; without one, the log row says `no_subscribers`. A push sent straight away that fails is not

@@ -2,6 +2,8 @@
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { datetimeLocalValue } from "@/lib/datetime-local-value";
+import { formatGameEnds } from "@/lib/format";
 
 /**
  * The host's game editor starts its payment fields from the game's settings row and Save sends every one of them back
@@ -1191,6 +1193,209 @@ describe("EditGameModal: the payment deadline", () => {
     await waitFor(() => expect(env.write).toHaveBeenCalledTimes(1));
     expect(env.write.mock.calls[0]![0]).toMatchObject({
       payment_deadline: "2030-11-03T06:30:00.000Z",
+    });
+  });
+});
+
+/** These notices are stored and pushed, and may be read on a later day, when a "Tomorrow" in them would be wrong. */
+describe("EditGameModal tells players about a changed schedule, by its dates", () => {
+  // Friday noon in New York. The timed game is on Saturday, 6 to 7 PM.
+  const TIMED = { ...(GAME as object), date: "2026-12-19T23:00:00.000Z" };
+  const ALL_DAY = {
+    ...TIMED,
+    allDay: true,
+    date: "2026-12-19T05:00:00.000Z",
+    duration: "1440 min",
+  };
+  type Edit = { start?: string; end?: string; toggle?: boolean };
+  const close = vi.fn();
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-18T17:00:00Z"));
+    env.roster = [{ user_id: "host-1" }, { user_id: "player-1" }];
+    close.mockClear();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const editor = (game: object) =>
+    modal({ game, settings: SAVED, settingsLoaded: true, onClose: close });
+  const edit = ({ start, end, toggle }: Edit) => {
+    const [startField, endField] = document.querySelectorAll('input[type="datetime-local"]');
+    if (toggle) fireEvent.click(screen.getByRole("button", { name: "All-day event" }));
+    if (start) fireEvent.change(startField!, { target: { value: datetimeLocalValue(start) } });
+    if (end) fireEvent.change(endField!, { target: { value: datetimeLocalValue(end) } });
+  };
+  /** Saves, waits for the editor to close, and gives a notice time to go out. */
+  const save = async () => {
+    fireEvent.click(screen.getByRole("button", SAVE));
+    await waitFor(() => expect(close).toHaveBeenCalled());
+    await new Promise((done) => setTimeout(done, 0));
+  };
+  const sent = () => env.notify.mock.calls.map(([n]) => [n["user_id"], n["body"]]);
+
+  it.each<[string, object, Edit, string]>([
+    ["a new end", TIMED, { end: "2026-12-20T01:00:00Z" }, "New end time: Sat, Dec 19 · 8:00 PM."],
+    [
+      "a new start",
+      TIMED,
+      { start: "2026-12-19T22:00:00Z" },
+      "New start time: Sat, Dec 19 · 5:00 PM.",
+    ],
+    [
+      "another day",
+      TIMED,
+      { start: "2026-12-20T23:00:00Z", end: "2026-12-21T00:00:00Z" },
+      "New start time: Sun, Dec 20 · 6:00 PM. New end time: Sun, Dec 20 · 7:00 PM.",
+    ],
+    [
+      "a game made all-day",
+      TIMED,
+      { toggle: true },
+      "Friday Night Run is now an all-day event on Sat, Dec 19.",
+    ],
+    [
+      "a game made all-day and moved in one save",
+      TIMED,
+      { toggle: true, start: "2026-12-20T23:00:00Z" },
+      "Friday Night Run is now an all-day event on Sun, Dec 20.",
+    ],
+    [
+      "another day for an all-day game",
+      ALL_DAY,
+      { start: "2026-12-20T05:00:00Z" },
+      "Friday Night Run is now an all-day event on Sun, Dec 20.",
+    ],
+    [
+      "other days for a longer all-day game",
+      { ...ALL_DAY, duration: "4320 min" },
+      { start: "2026-12-25T05:00:00Z" },
+      "Friday Night Run is now an all-day event starting Fri, Dec 25.",
+    ],
+    [
+      "an all-day game given times",
+      { ...TIMED, allDay: true },
+      { toggle: true },
+      "New start time: Sat, Dec 19 · 6:00 PM. New end time: Sat, Dec 19 · 7:00 PM.",
+    ],
+  ])("%s", async (_n, game, change, body) => {
+    render(editor(game));
+    edit(change);
+    await save();
+    expect(sent()).toEqual([["player-1", body]]);
+  });
+
+  // An all-day game of 48 hours is two days, but from Friday 6 PM they are on three: a minute less keeps Sunday.
+  it.each<[string, string, string, string]>([
+    ["an evening", "60 min", "60 min", "Today"],
+    ["Friday 6 PM to Saturday 6 PM", "24 h", "1439 min", "Tomorrow"],
+    ["Friday 6 PM to Sunday 6 PM", "2880 min", "2879 min", "Sun, Dec 20"],
+    ["Friday 6 PM to Sunday 5 PM", "2820 min", "2820 min", "Sun, Dec 20"],
+  ])("keeps the days of %s made all-day, however often it is saved", async (_n, was, is, ends) => {
+    const game = { ...TIMED, date: "2026-12-18T23:00:00.000Z", duration: was };
+    const view = render(editor(game));
+    // The first save stores the game but not its payment settings, so the form stays open on the stored game.
+    env.write.mockRejectedValueOnce(new Error("Failed to fetch"));
+    edit({ toggle: true });
+    fireEvent.click(screen.getByRole("button", SAVE));
+    await waitFor(() => expect(sent()).toHaveLength(1));
+    const saved = { ...game, allDay: true, duration: is };
+    expect(formatGameEnds(saved)).toBe(ends);
+    view.rerender(editor(saved));
+    await waitFor(() =>
+      expect(screen.getByRole<HTMLButtonElement>("button", SAVE).disabled).toBe(false),
+    );
+    await save();
+    const stored = env.updateGame.mock.calls.map(([, p]) => (p as { duration?: string }).duration);
+    expect(stored.filter(Boolean)).toEqual([is, is]);
+    const day = `${ends === "Today" ? "on" : "starting"} Fri, Dec 18`;
+    expect(sent()).toEqual([["player-1", `Friday Night Run is now an all-day event ${day}.`]]);
+  });
+
+  it.each([
+    ["an all-day game", ALL_DAY],
+    ["a timed game of 48 hours", { ...TIMED, duration: "2880 min" }],
+  ])("keeps the length of %s", async (_n, game) => {
+    render(editor(game));
+    await save();
+    expect(env.updateGame.mock.calls[0]![1]).toMatchObject({ duration: game.duration });
+  });
+
+  it.each<[string, object, Edit]>([
+    ["the times are the same", { ...TIMED, date: "2026-12-19T23:00:30.000Z" }, {}],
+    ["the day is the same", ALL_DAY, {}],
+    ["only an all-day game's clock time changes", ALL_DAY, { start: "2026-12-19T14:00:00Z" }],
+    [
+      "only the clock time of a Friday 6 PM to Saturday 2 PM game made all-day changes",
+      { ...TIMED, allDay: true, date: "2026-12-18T23:00:00.000Z", duration: "1200 min" },
+      { start: "2026-12-18T05:00:00Z" },
+    ],
+  ])("says nothing when %s", async (_n, game, change) => {
+    render(editor(game));
+    edit(change);
+    await save();
+    expect(sent()).toEqual([]);
+  });
+
+  // The page goes back to the stored game (undoOnError), which has the new schedule when only the save's answer was lost.
+  describe("when the first save fails", () => {
+    const failFirst = async (game: object, change: Edit, stored: object) => {
+      const view = render(editor(game));
+      env.updateGame.mockRejectedValueOnce(new Error("Failed to fetch"));
+      edit(change);
+      fireEvent.click(screen.getByRole("button", SAVE));
+      await waitFor(() => expect(toast.error).toHaveBeenCalled());
+      expect(env.updateGame).toHaveBeenCalledWith("g1", expect.anything(), { undoOnError: true });
+      view.rerender(editor({ ...game, ...stored }));
+      await waitFor(() =>
+        expect(screen.getByRole<HTMLButtonElement>("button", SAVE).disabled).toBe(false),
+      );
+    };
+    const END = "2026-12-20T01:00:00.000Z";
+    const MOVED = "2026-12-20T05:00:00.000Z";
+
+    it.each<[string, object, Edit, object, string]>([
+      ["a new end", TIMED, { end: END }, {}, "New end time: Sat, Dec 19 · 8:00 PM."],
+      [
+        "a new end whose save landed",
+        TIMED,
+        { end: END },
+        { endsAt: END },
+        "New end time: Sat, Dec 19 · 8:00 PM.",
+      ],
+      [
+        "another day whose save landed, for an all-day game",
+        ALL_DAY,
+        { start: MOVED },
+        { date: MOVED },
+        "Friday Night Run is now an all-day event on Sun, Dec 20.",
+      ],
+    ])("still tells them about %s on the next try", async (_n, game, change, stored, body) => {
+      await failFirst(game, change, stored);
+      expect(sent()).toEqual([]);
+      await save();
+      expect(sent()).toEqual([["player-1", body]]);
+    });
+
+    it("tells them once when the next try saves the game but not its payment settings", async () => {
+      await failFirst(TIMED, { end: END }, { endsAt: END });
+      env.write.mockRejectedValueOnce(new Error("Failed to fetch"));
+      fireEvent.click(screen.getByRole("button", SAVE));
+      await waitFor(() => expect(sent()).toHaveLength(1));
+      await waitFor(() =>
+        expect(screen.getByRole<HTMLButtonElement>("button", SAVE).disabled).toBe(false),
+      );
+      expect(close).not.toHaveBeenCalled();
+      await save();
+      expect(sent()).toHaveLength(1);
+    });
+
+    it("says nothing when the host puts the day back", async () => {
+      await failFirst(ALL_DAY, { start: MOVED }, { date: MOVED });
+      edit({ start: "2026-12-19T05:00:00Z" });
+      await save();
+      expect(sent()).toEqual([]);
     });
   });
 });

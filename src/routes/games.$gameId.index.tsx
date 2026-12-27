@@ -1765,11 +1765,7 @@ function GameDetail() {
 
       {shareOpen && !game.isPrivate && (
         <ShareSheet
-          content={buildGameShare(
-            game,
-            game.allDay ? formatWhenDate(game.date) : formatGameWhen(game),
-            window.location.origin,
-          )}
+          content={buildGameShare(game, window.location.origin)}
           open
           onOpenChange={setShareOpen}
         />

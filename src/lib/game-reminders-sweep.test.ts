@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readdirSync, readFileSync } from "node:fs";
-import { formatDatedWhen, formatNotificationWhen } from "./format";
+import { formatDatedWhen } from "./format";
 import {
   dueOffset,
   leadText,
@@ -717,16 +717,14 @@ describe("sendDueGameReminders pushes reminders to phones (P2-7)", () => {
     await sendDueGameReminders(admin, { now: NOW });
     const [push] = pushes();
     const when = { date: inMinutes(100), allDay: false };
-    expect(notifications[0].body).toBe(
-      `${formatNotificationWhen(when)} · Where: Rucker Park, W 155th St`,
-    );
+    expect(notifications[0].body).toBe(`${formatDatedWhen(when)} · Where: Rucker Park, W 155th St`);
     expect(push.body).toBe(formatDatedWhen(when));
     expect(JSON.stringify(push)).not.toMatch(/Rucker|155th|Where/);
   });
 
-  it("names the weekday and date on the lock screen, never Today or Tomorrow, in New York time", async () => {
+  it("names the weekday and date in the stored reminder and on the lock screen, never Today or Tomorrow, in New York time", async () => {
     // Sunday Nov 8, 7:30 PM in New York (00:30 UTC on the 9th): the server's day is already
-    // Monday, so the relative wording said "Today" for a game on Monday evening.
+    // Monday. A stored "Tomorrow" would also be wrong once Monday comes.
     vi.useFakeTimers({ toFake: ["Date"] });
     const evening = Date.parse("2026-11-09T00:30:00Z");
     vi.setSystemTime(evening);
@@ -735,7 +733,7 @@ describe("sendDueGameReminders pushes reminders to phones (P2-7)", () => {
       rem("r2", "u1", "g2", [10080]),
       rem("r3", "u1", "g3", [10080]),
     ];
-    const { admin } = fakeAdmin(reminders, [
+    const { admin, notifications } = fakeAdmin(reminders, [
       { id: "g1", title: "Run", date: "2026-11-09T23:00:00Z", location: null, all_day: false },
       // An all-day game is stored as midnight in New York.
       { id: "g2", title: "Camp", date: "2026-11-10T05:00:00Z", location: null, all_day: true },
@@ -743,11 +741,9 @@ describe("sendDueGameReminders pushes reminders to phones (P2-7)", () => {
       { id: "g3", title: "Late run", date: "2026-11-11T03:00:00Z", location: null, all_day: false },
     ]);
     await sendDueGameReminders(admin, { now: evening });
-    expect(pushes().map((p) => p.body)).toEqual([
-      "Mon, Nov 9 · 6:00 PM",
-      "Tue, Nov 10 (all day)",
-      "Tue, Nov 10 · 10:00 PM",
-    ]);
+    const expected = ["Mon, Nov 9 · 6:00 PM", "Tue, Nov 10 (all day)", "Tue, Nov 10 · 10:00 PM"];
+    expect(pushes().map((p) => p.body)).toEqual(expected);
+    expect(notifications.map((n) => n.body)).toEqual(expected);
     expect(
       pushes()
         .map((p) => p.body)
