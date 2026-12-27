@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, renderHook } from "@testing-library/react";
 
 /**
@@ -32,6 +32,7 @@ vi.mock("@/integrations/supabase/client", () => ({
         }),
         select: vi.fn(() => q),
         eq: vi.fn(() => q),
+        abortSignal: vi.fn(() => q),
         maybeSingle: vi.fn(async () => {
           db.reads += 1;
           if (db.readHold) await db.readHold;
@@ -52,12 +53,15 @@ import {
   hydrateNotifPrefsFromBackend,
   isAllowed,
   isLockedChannel,
+  readNotifPrefsForAlerts,
   resetNotifPrefsHydration,
   setNotifPref,
   setNotifPrefs,
   useHydrateNotifPrefs,
   type NotifCategory,
 } from "./notification-prefs";
+import { forgetLoadedData } from "./per-user-state";
+import { READ_RETRY_FIRST_MS } from "./read-retry";
 
 const ALL_CATEGORIES = NOTIF_CATEGORIES;
 const USER = "user-1";
@@ -391,6 +395,167 @@ describe("reading the saved settings", () => {
     resetNotifPrefsHydration();
     await expect(setNotifPref("gameReminders", "push", false)).rejects.toThrow();
     expect(db.upserts).toEqual([]);
+  });
+});
+
+describe("once the member is gone from this tab", () => {
+  it("the next one starts from the defaults, not from the settings read for the member before", async () => {
+    await readAs({ data: { prefs: { messages: { inApp: false, push: false } } }, error: null });
+    window.localStorage.setItem("openrun.notifPrefs.v2", "{}");
+    expect(isAllowed("message", "inApp")).toBe(false);
+
+    forgetLoadedData();
+    expect(isAllowed("message", "inApp")).toBe(true);
+    expect(window.localStorage.getItem("openrun.notifPrefs.v3")).toBeNull();
+    expect(window.localStorage.getItem("openrun.notifPrefs.v2")).toBeNull();
+    // A member with no saved settings yet: this device's are saved for them.
+    db.read = { data: null, error: null };
+    db.upserts = [];
+    await hydrateNotifPrefsFromBackend("user-2");
+    expect(db.upserts).toEqual([{ user_id: "user-2", prefs: DEFAULT_NOTIF_PREFS }]);
+  });
+
+  it("settings that answer only then are not kept", async () => {
+    resetNotifPrefsHydration();
+    let answer!: () => void;
+    db.readHold = new Promise<void>((r) => (answer = r));
+    db.read = { data: { prefs: { messages: { inApp: false, push: false } } }, error: null };
+    const read = hydrateNotifPrefsFromBackend(USER);
+    forgetLoadedData();
+    answer();
+    await read;
+    expect(getNotifPrefs()).toEqual(DEFAULT_NOTIF_PREFS);
+    expect(window.localStorage.getItem("openrun.notifPrefs.v3")).toBeNull();
+  });
+
+  it("no settings are saved for them when the answer is only then that they have none", async () => {
+    resetNotifPrefsHydration();
+    let answer!: () => void;
+    db.readHold = new Promise<void>((r) => (answer = r));
+    db.read = { data: null, error: null };
+    const read = hydrateNotifPrefsFromBackend(USER);
+    forgetLoadedData();
+    answer();
+    await read;
+    expect(db.upserts).toEqual([]);
+  });
+});
+
+describe("the alerts every page shows", () => {
+  const saved = (on: boolean) => ({
+    data: { prefs: { messages: { inApp: on, push: on } } },
+    error: null,
+  });
+  const allowed = () => (["inApp", "push"] as const).map((c) => isAllowed("message", c));
+  const settle = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
+  /** Reads are held until the returned function lets them answer what `db.read` holds then. */
+  const holdReads = () => {
+    let answer!: () => void;
+    db.readHold = new Promise<void>((r) => (answer = r));
+    return async () => {
+      answer();
+      await settle();
+    };
+  };
+  /** A page load: nothing is read yet, and this device keeps the copy it has. */
+  const newPage = async (copy: ReturnType<typeof saved>) => {
+    await readAs(copy);
+    resetNotifPrefsHydration();
+    db.reads = 0;
+  };
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    forgetLoadedData();
+    db.read = saved(false);
+  });
+  afterEach(() => {
+    forgetLoadedData();
+    vi.useRealTimers();
+  });
+
+  it("leave out what the member turned off, once they are back after a sign-out", async () => {
+    expect(allowed()).toEqual([true, true]);
+    readNotifPrefsForAlerts(USER);
+    await settle();
+    expect(allowed()).toEqual([false, false]);
+    expect(db.upserts).toEqual([]);
+  });
+
+  it("go by this device's copy, then by what was changed on another device", async () => {
+    await newPage(saved(false));
+    db.read = saved(true);
+    const answer = holdReads();
+    readNotifPrefsForAlerts(USER);
+    await settle();
+    expect(allowed()).toEqual([false, false]);
+    await answer();
+    expect(allowed()).toEqual([true, true]);
+  });
+
+  it("keep this device's copy, and save nothing, for a member with no saved settings", async () => {
+    await newPage(saved(false));
+    db.read = { data: null, error: null };
+    readNotifPrefsForAlerts(USER);
+    await settle();
+    expect(allowed()).toEqual([false, false]);
+    expect(db.upserts).toEqual([]);
+  });
+
+  it("try again until the settings are read, then ask no more", async () => {
+    db.read = { data: null, error: RAW };
+    readNotifPrefsForAlerts(USER);
+    await settle();
+    expect(allowed()).toEqual([true, true]);
+    db.read = saved(false);
+    await settle(READ_RETRY_FIRST_MS);
+    expect(allowed()).toEqual([false, false]);
+    await settle(60_000);
+    expect(db.reads).toBe(2);
+  });
+
+  it("leave a switch changed meanwhile as it is", async () => {
+    const answer = holdReads();
+    const { readHold } = db;
+    readNotifPrefsForAlerts(USER);
+    db.readHold = null;
+    await hydrateNotifPrefsFromBackend(USER);
+    await setNotifPref("messages", "inApp", true);
+    db.readHold = readHold;
+    await answer();
+    expect(allowed()).toEqual([true, false]);
+  });
+
+  it("still learn the settings when a screen with the switches could not", async () => {
+    const answer = holdReads();
+    const { readHold } = db;
+    readNotifPrefsForAlerts(USER);
+    db.readHold = null;
+    db.read = { data: null, error: RAW };
+    await hydrateNotifPrefsFromBackend(USER);
+    db.readHold = readHold;
+    db.read = saved(false);
+    await answer();
+    expect(allowed()).toEqual([false, false]);
+  });
+
+  it("keep no answer for a member who is gone, and don't ask again for them", async () => {
+    const answer = holdReads();
+    readNotifPrefsForAlerts(USER);
+    await settle();
+    forgetLoadedData();
+    await answer();
+    expect(allowed()).toEqual([true, true]);
+    expect(window.localStorage.getItem("openrun.notifPrefs.v3")).toBeNull();
+
+    db.readHold = null;
+    db.read = { data: null, error: RAW };
+    readNotifPrefsForAlerts(USER);
+    await settle();
+    forgetLoadedData();
+    const { reads } = db;
+    await settle(60_000);
+    expect(db.reads).toBe(reads);
   });
 });
 

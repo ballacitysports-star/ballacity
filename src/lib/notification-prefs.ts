@@ -10,6 +10,8 @@ import {
   type NotifChannel,
   type NotifPrefs,
 } from "@/lib/notification-prefs-core";
+import { onPersonGone } from "@/lib/per-user-state";
+import { readUntilAnswered } from "@/lib/read-retry";
 
 /**
  * Notification preferences — one canonical set of categories for the whole app.
@@ -221,6 +223,8 @@ export async function hydrateNotifPrefsFromBackend(userId: string) {
       .eq("user_id", userId)
       .maybeSingle();
     if (error) throw error;
+    // The member is gone: nothing is saved for them either.
+    if (gen !== loadGen) return;
     const prefs = (data as { prefs?: Record<string, unknown> } | null)?.prefs;
     let saved: NotifPrefs;
     if (prefs) {
@@ -245,6 +249,48 @@ export function resetNotifPrefsHydration() {
   pending = [];
   setLoad(null, "loading");
 }
+
+/** Stops the alerts' read below, also between its tries. */
+let stopAlertsRead = () => {};
+
+/**
+ * Reads the member's saved settings for the alerts that pop up on every page. They go by this device's copy until then,
+ * and it may have none (a new device, or the member came back after a sign-out) or an old one (they changed a switch on
+ * another device). Only that: the switches have their own read (`useHydrateNotifPrefs`), whose answer is the newer one,
+ * and nothing is saved for a member who has no saved settings. Returns what stops it.
+ */
+export function readNotifPrefsForAlerts(userId: string): () => void {
+  stopAlertsRead = readUntilAnswered(
+    async (signal) => {
+      const { data, error } = await supabase
+        .from("notification_preferences" as never)
+        .select("prefs")
+        .eq("user_id", userId)
+        .abortSignal(signal)
+        .maybeSingle();
+      if (error) throw error;
+      return (data as { prefs?: Record<string, unknown> } | null)?.prefs;
+    },
+    (prefs) => {
+      if (prefs && !stored) commit(mergeNotifPrefs(prefs));
+    },
+  );
+  return stopAlertsRead;
+}
+
+// The settings read for one member are neither the next one's nor what a member with no saved
+// settings starts from: this device keeps no copy of them.
+onPersonGone(() => {
+  snap = JSON.stringify(DEFAULT_NOTIF_PREFS);
+  try {
+    window.localStorage.removeItem(KEY);
+    window.localStorage.removeItem(LEGACY_KEY);
+  } catch {
+    /* ignore */
+  }
+  stopAlertsRead();
+  resetNotifPrefsHydration();
+});
 
 export function useNotifPrefs(): NotifPrefs {
   const s = useSyncExternalStore(subscribe, getSnapshot, () => JSON.stringify(DEFAULT_NOTIF_PREFS));

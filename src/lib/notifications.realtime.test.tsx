@@ -13,6 +13,8 @@ const rt = vi.hoisted(() => ({
   // Answers for the count queries, in the order they are sent; each resolves when the test says.
   pending: [] as ((count: number) => void)[],
   user: { id: "me" } as { id: string } | null,
+  /** Whose alert settings were asked for, and whose read was stopped, in order. */
+  settings: [] as string[],
 }));
 
 vi.mock("@/integrations/supabase/client", () => {
@@ -42,7 +44,13 @@ vi.mock("@/integrations/supabase/client", () => {
   };
 });
 vi.mock("@/hooks/use-auth", () => ({ useAuth: () => ({ user: rt.user }) }));
-vi.mock("@/lib/notification-prefs", () => ({ isAllowed: () => true }));
+vi.mock("@/lib/notification-prefs", () => ({
+  isAllowed: () => true,
+  readNotifPrefsForAlerts: (userId: string) => {
+    rt.settings.push(`read ${userId}`);
+    return () => void rt.settings.push(`stop ${userId}`);
+  },
+}));
 vi.mock("@/lib/deep-links", () => ({ openDeepLink: () => {} }));
 vi.mock("@/lib/onesignal", () => ({ optInOneSignalPush: vi.fn() }));
 
@@ -67,6 +75,7 @@ beforeEach(() => {
   rt.opened.length = 0;
   rt.pending.length = 0;
   rt.user = { id: "me" };
+  rt.settings.length = 0;
 });
 afterEach(() => cleanup());
 
@@ -125,5 +134,15 @@ describe("useNotificationPush", () => {
     expect(push.options).toStrictEqual(WAIT);
     expect(push.subscribeArgs).toEqual([]);
     expect(rt.pending).toHaveLength(0);
+  });
+
+  it("goes by the settings of whoever is signed in", () => {
+    const hook = renderHook(() => useNotificationPush());
+    expect(rt.settings).toEqual(["read me"]);
+    rt.user = null;
+    hook.rerender();
+    rt.user = { id: "someone-else" };
+    hook.rerender();
+    expect(rt.settings).toEqual(["read me", "stop me", "read someone-else"]);
   });
 });

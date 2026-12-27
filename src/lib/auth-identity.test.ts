@@ -4,6 +4,7 @@ import {
   identityAfter,
   isIdentityChange,
   trackIdentity,
+  trackLoadedData,
   type SeenIdentity,
 } from "@/lib/auth-identity";
 
@@ -127,5 +128,72 @@ describe("isIdentityChange", () => {
   it("remembers null after a sign-out and the user id otherwise", () => {
     expect(identityAfter("SIGNED_OUT", session("a"))).toBeNull();
     expect(identityAfter("SIGNED_IN", session("a"))).toBe("a");
+  });
+});
+
+describe("trackLoadedData", () => {
+  /** What the page does with its data for each event in turn. */
+  function answers(events: Array<[AuthChangeEvent, Session | null]>) {
+    let seen: SeenIdentity = undefined;
+    return events.map(([event, s]) => {
+      const step = trackLoadedData(seen, event, s);
+      seen = step.seen;
+      return step.loaded;
+    });
+  }
+
+  it("drops on every sign-out, also when no event has named anyone yet", () => {
+    for (const previous of ["a", null, undefined]) {
+      expect(trackLoadedData(previous, "SIGNED_OUT", null)).toEqual({ loaded: "drop", seen: null });
+    }
+  });
+
+  it("drops when an event names another account than the one last seen, whichever event it is", () => {
+    for (const event of [
+      "SIGNED_IN",
+      "USER_UPDATED",
+      "TOKEN_REFRESHED",
+      "PASSWORD_RECOVERY",
+      "INITIAL_SESSION",
+    ] as const) {
+      expect(trackLoadedData("a", event, session("b")), event).toEqual({
+        loaded: "drop",
+        seen: "b",
+      });
+    }
+    // Once: the events that follow name the account it now knows.
+    expect(
+      answers([
+        ["INITIAL_SESSION", session("guardian")],
+        ["SIGNED_IN", session("child")],
+        ["SIGNED_IN", session("child")],
+        ["TOKEN_REFRESHED", session("child")],
+      ]),
+    ).toEqual(["keep", "drop", "keep", "keep"]);
+  });
+
+  it("keeps everything while the same person stays signed in", () => {
+    expect(
+      answers([
+        ["INITIAL_SESSION", session("a")],
+        ["SIGNED_IN", session("a")],
+        ["TOKEN_REFRESHED", session("a")],
+        ["PASSWORD_RECOVERY", session("a")],
+        ["SIGNED_IN", session("a")],
+      ]),
+    ).toEqual(["keep", "keep", "keep", "keep", "keep"]);
+  });
+
+  it("only reloads for a sign-in with nobody before it, and for a change to the same member's record", () => {
+    expect(answers([["SIGNED_IN", session("a")]])).toEqual(["reload"]);
+    expect(
+      answers([
+        ["INITIAL_SESSION", null],
+        ["SIGNED_IN", session("a")],
+        ["USER_UPDATED", session("a")],
+        ["SIGNED_OUT", null],
+        ["SIGNED_IN", session("b")],
+      ]),
+    ).toEqual(["keep", "reload", "reload", "drop", "reload"]);
   });
 });
