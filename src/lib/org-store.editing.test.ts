@@ -176,7 +176,7 @@ describe("ensureOrgForEditing", () => {
 
   it.each([
     ["save", 30_000, /still being saved/],
-    ["read", 60_000, /^Couldn't open/],
+    ["read", 300_000, /^Couldn't open/],
   ])("gives up when a %s gets no answer, but not too early", async (what, ms, sentence) => {
     const { updateOrg, ensureOrgForEditing } = await loadStore();
     if (what === "read") holdReads();

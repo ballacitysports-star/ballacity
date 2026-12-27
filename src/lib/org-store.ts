@@ -87,11 +87,12 @@ let joinLiveTeams: ((token: string) => void) | null = null;
 /** Each page's writes that still wait for an answer: its creation, its saves, its deletion. */
 const writesUnderWay = new Map<string, Promise<void>>();
 /**
- * How long an editor waits for the answer to a write, and then for the page itself. A lost answer never comes. The write
- * goes on meanwhile, but a read that was given up starts over the next time, and its photos can be megabytes.
+ * How long an editor waits for the answer to a write, and then for the page itself: a lost answer never comes. The write
+ * goes on after that, but a read that is given up starts over the next time. So it gets long enough to bring several
+ * large photos over a slow connection.
  */
 const WRITE_WAIT_MS = 30_000;
-const READ_WAIT_MS = 60_000;
+const READ_WAIT_MS = 300_000;
 /**
  * The row each page here was made from. `updated_at` is only in it while the page is that stored row exactly. A page
  * that shows a save still under way has no row.
@@ -393,7 +394,7 @@ if (typeof window !== "undefined") {
   );
   // The first load as a signed-in user joins the channel, with that session's token. Joined any earlier, it would get
   // a signed-out visitor's few columns for as long as the page is open, since realtime-js doesn't pass a new token to
-  // a channel that is still joining, and every change would reset the rest of that team in the store to defaults.
+  // a channel that is still joining, and the rest of each change would be missing here.
   joinLiveTeams = (token) => {
     joinLiveTeams = null;
     void supabase.realtime?.setAuth(token);

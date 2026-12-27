@@ -3,8 +3,8 @@ import { createClient } from "@supabase/supabase-js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 /**
- * What a live change does to the team list depends on who the public:teams channel joined as: a visitor's join gets
- * only the columns `anon` may read, and the store resets the others to defaults. These tests run the real supabase-js
+ * What a live change brings to the team list depends on who the public:teams channel joined as: a visitor's join gets
+ * only the columns `anon` may read, and the rest of each change is missing. These tests run the real supabase-js
  * client against a stand-in server that sends each join the columns its token may read. As in a browser, the
  * connection opens before the stored session has been read, and the server answers a join only after that. Like
  * Supabase, it leaves the longer values out of a change that is too large. The stored rows can be read from it too.
