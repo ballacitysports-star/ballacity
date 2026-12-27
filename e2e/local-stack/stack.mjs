@@ -6,6 +6,8 @@
 //   node e2e/local-stack/stack.mjs env     print the `export` lines for the running stack
 //   node e2e/local-stack/stack.mjs gateway restart only the gateway (keeps the database), e.g.
 //                                          to change E2E_LOCAL_AUTH_LATENCY_MS
+//   node e2e/local-stack/stack.mjs pull    download every image `up` uses; fails if one is missing
+//   node e2e/local-stack/stack.mjs logs    print the last lines each service wrote
 //
 // `up` always starts from an empty database: it removes any previous stack, generates a new
 // JWT secret and database password, mints anon and service_role keys from that secret, and
@@ -33,7 +35,14 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { migrationOrder } from "../../scripts/migration-order.mjs";
 import { dedupeMigrations } from "../../scripts/migration-twins.mjs";
-import { envExports, generateSecrets, localApiKeys, parseAuthLatency } from "./lib.mjs";
+import {
+  composeImages,
+  envExports,
+  generateSecrets,
+  localApiKeys,
+  parseAuthLatency,
+  retry,
+} from "./lib.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, "../..");
@@ -41,7 +50,10 @@ const stateDir = join(here, ".state");
 const composeFile = join(here, "docker-compose.yml");
 const composeEnv = join(stateDir, "compose.env");
 
-const PORTS = { api: 54321, db: 54322, auth: 54331, rest: 54332, realtime: 54333, storage: 54334 };
+// Below 32768 on purpose. Linux gives outgoing connections a port from there up and keeps it taken
+// for a minute after they close. The migrations alone make over 400 connections, so a service on
+// such a port would now and then not start: "address already in use".
+const PORTS = { api: 24321, db: 24322, auth: 24331, rest: 24332, realtime: 24333, storage: 24334 };
 const API_URL = `http://127.0.0.1:${PORTS.api}`;
 const SITE_URL = "http://localhost:8080";
 const IMAGES = {
@@ -108,6 +120,69 @@ async function waitFor(what, check, timeoutMs = 120_000) {
 async function httpOk(url, init) {
   const res = await fetch(url, init);
   return res.ok ? true : `${url} -> ${res.status}`;
+}
+
+function requireDocker() {
+  if (run("docker", ["info"]).status !== 0)
+    die("Docker is not reachable. Start dockerd and retry.");
+}
+
+/** A download that stalls is stopped after this long, so it gets its next try. */
+const PULL_LIMIT_MIN = 5;
+
+/** Resolves to null, or to why the image could not be downloaded. */
+function pullImage(image) {
+  return new Promise((done) => {
+    const child = spawn("docker", ["pull", "--quiet", image], {
+      stdio: ["ignore", "ignore", "pipe"],
+      timeout: PULL_LIMIT_MIN * 60_000,
+      killSignal: "SIGKILL",
+    });
+    let stderr = "";
+    child.stderr.setEncoding("utf8").on("data", (chunk) => (stderr += chunk));
+    child.on("error", (e) => done(`${image}: ${e.message}`));
+    child.on("close", (code, signal) => {
+      if (code === 0) return done(null);
+      const why = signal ? `not there after ${PULL_LIMIT_MIN} minutes` : stderr.trim();
+      done(`${image}: ${why || `docker pull exited ${code}`}`);
+    });
+  });
+}
+
+/**
+ * Downloads every image the compose file names, the ones `up` can do without included, and fails
+ * unless all of them are there. CI runs it first, so a run never goes on without Realtime. Each
+ * image gets three tries: a registry can fail for a moment.
+ */
+async function pull() {
+  requireDocker();
+  const images = composeImages(readFileSync(composeFile, "utf8"));
+  if (images.length === 0) die("docker-compose.yml names no image.");
+  log(`Downloading ${images.length} images.`);
+  const started = Date.now();
+  const reasons = await Promise.all(
+    images.map((image) => retry(() => pullImage(image), { tries: 3, pause: () => sleep(10_000) })),
+  );
+  const failed = reasons.filter((why) => why !== null);
+  if (failed.length > 0) die("Could not download every image.", failed.join("\n"));
+  log(`Downloaded ${images.length} images in ${((Date.now() - started) / 1000).toFixed(1)}s.`);
+}
+
+/** The last lines each service and the gateway wrote, for a run nobody can look at afterwards. */
+function logs() {
+  const print = (name, text) => {
+    const lines = text.trimEnd().split("\n").slice(-40).join("\n");
+    console.log(`=== ${name}\n${lines || "(nothing)"}\n`);
+  };
+  const profiles = ["realtime", "storage"];
+  for (const service of ["db", "auth", "rest", ...profiles]) {
+    const r = compose(["logs", "--no-color", "--no-log-prefix", "--tail", "40", service], {
+      profiles,
+    });
+    print(service, `${r.stdout ?? ""}${r.stderr ?? ""}`);
+  }
+  const gatewayLog = join(stateDir, "gateway.log");
+  print("gateway", existsSync(gatewayLog) ? readFileSync(gatewayLog, "utf8") : "");
 }
 
 function readState() {
@@ -224,8 +299,7 @@ async function restartGateway() {
 }
 
 async function up() {
-  if (run("docker", ["info"]).status !== 0)
-    die("Docker is not reachable. Start dockerd and retry.");
+  requireDocker();
   if (run("psql", ["--version"]).status !== 0) die("psql is not on the PATH.");
 
   if (existsSync(stateDir) || compose(["ps", "-q"]).stdout?.trim()) {
@@ -377,11 +451,13 @@ const cmd = process.argv[2];
 if (cmd === "up") await up();
 else if (cmd === "down") down();
 else if (cmd === "gateway") await restartGateway();
+else if (cmd === "pull") await pull();
+else if (cmd === "logs") logs();
 else if (cmd === "env") {
   const f = join(stateDir, "env.sh");
   if (!existsSync(f)) die("The stack is not running (no .state/env.sh). Run `up` first.");
   process.stdout.write(readFileSync(f, "utf8"));
 } else {
-  console.error("usage: node e2e/local-stack/stack.mjs up|down|env|gateway");
+  console.error("usage: node e2e/local-stack/stack.mjs up|down|env|gateway|pull|logs");
   process.exit(2);
 }

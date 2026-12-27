@@ -52,7 +52,7 @@ export class E2eTargetError extends Error {
         "",
         "To run E2E, point BOTH the test process and the dev server at one of:",
         "  1. A local Supabase (`node e2e/local-stack/stack.mjs up`, or `supabase start`):",
-        "     SUPABASE_URL / VITE_SUPABASE_URL=http://127.0.0.1:54321 with that stack's local keys.",
+        "     SUPABASE_URL / VITE_SUPABASE_URL=http://127.0.0.1:<its port> with that stack's local keys.",
         "  2. The designated E2E sandbox project: set SUPABASE_URL, VITE_SUPABASE_URL,",
         "     SUPABASE_PROJECT_ID, VITE_SUPABASE_PROJECT_ID and the matching publishable key",
         "     (and, to seed fixtures, the service-role key) for that project, and serve the",

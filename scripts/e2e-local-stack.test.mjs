@@ -2,11 +2,13 @@
 // gateway that stands in for Supabase's Kong. No Docker here: the gateway is exercised against
 // stub upstreams on ephemeral loopback ports.
 import { createHmac } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { connect } from "node:net";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { startGateway } from "../e2e/local-stack/gateway.mjs";
 import {
+  composeImages,
   drawLatencyMs,
   envExports,
   generateSecrets,
@@ -15,6 +17,7 @@ import {
   localApiKeys,
   mintJwt,
   parseAuthLatency,
+  retry,
   routeRequest,
 } from "../e2e/local-stack/lib.mjs";
 import { buildDevServerSpec } from "../e2e/safety/dev-server";
@@ -83,6 +86,97 @@ describe("the environment the stack prints", () => {
   it("is still refused when pointed anywhere but loopback", () => {
     const remote = { ...env, SUPABASE_URL: "http://10.1.2.3:54321" };
     expect(resolveE2eTarget(remote).ok).toBe(false);
+  });
+});
+
+const read = (name) => readFileSync(new URL(`../e2e/local-stack/${name}`, import.meta.url), "utf8");
+
+describe("the ports the stack listens on", () => {
+  const [, list] = /^const PORTS = \{([^}]*)\}/m.exec(read("stack.mjs"));
+  const ports = Object.fromEntries(
+    [...list.matchAll(/(\w+): (\d+)/g)].map(([, name, port]) => [name, Number(port)]),
+  );
+
+  it("are never one that Linux gives to an outgoing connection (32768 and up)", () => {
+    expect(Object.keys(ports)).toEqual(["api", "db", "auth", "rest", "realtime", "storage"]);
+    for (const [name, port] of Object.entries(ports)) {
+      expect(port, name).toBeGreaterThan(1023);
+      expect(port, name).toBeLessThan(32768);
+    }
+  });
+
+  it("are the same in the compose file, the seed helper and the README", () => {
+    for (const [name, port] of Object.entries(ports)) {
+      expect(read("README.md")).toMatch(new RegExp(`^\\|[^\\n]*\\| ${port} +\\|`, "m"));
+      if (name === "api") continue; // the gateway runs on the host
+      expect(read("docker-compose.yml")).toContain(
+        `"127.0.0.1:\${LOCAL_${name.toUpperCase()}_PORT:-${port}}:`,
+      );
+    }
+    expect(read("handover-seed.ts")).toContain(`|| "${ports.db}"`);
+  });
+});
+
+describe("the images `pull` downloads before a CI run", () => {
+  const images = composeImages(read("docker-compose.yml"));
+
+  it("are every service's, each at a fixed version", () => {
+    expect(images.map((i) => i.replace(/:.*/, ""))).toEqual([
+      "supabase/postgres",
+      "supabase/gotrue",
+      "postgrest/postgrest",
+      "supabase/realtime",
+      "supabase/storage-api",
+    ]);
+    for (const i of images) expect(i).toMatch(/:v?\d+\.\d+/);
+  });
+
+  it("are the ones `up` looks for, so it never goes on without a service that was downloaded", () => {
+    const named = [...read("stack.mjs").matchAll(/"((?:supabase|postgrest)\/[\w-]+:[^"]+)"/g)];
+    expect(named.length).toBeGreaterThanOrEqual(2);
+    for (const [, image] of named) expect(images).toContain(image);
+    // The path Realtime's config is read from and mounted at carries its version too.
+    const [, version] = /supabase\/realtime:v([\d.]+)/.exec(images.join(" "));
+    for (const f of ["stack.mjs", "docker-compose.yml"])
+      expect(read(f)).toContain(`/app/releases/${version}/runtime.exs`);
+  });
+
+  it("are the ones the README lists", () => {
+    for (const i of images) expect(read("README.md")).toContain(`\`${i}\``);
+  });
+
+  it("are read whatever the quoting, and only from image lines", () => {
+    expect(
+      composeImages(
+        "# image: no/comment:1\nservices:\n  a:\n    image: 'x/a:1' # note\n    build: x/b:2",
+      ),
+    ).toEqual(["x/a:1"]);
+  });
+});
+
+describe("retry", () => {
+  const run = async (answers) => {
+    const events = [];
+    const result = await retry(
+      async () => {
+        events.push("try");
+        return answers.shift();
+      },
+      { tries: 3, pause: async () => events.push("pause") },
+    );
+    return { result, events: events.join(" ") };
+  };
+
+  it("stops at the first success", async () => {
+    expect(await run([null])).toEqual({ result: null, events: "try" });
+    expect(await run(["busy", null])).toEqual({ result: null, events: "try pause try" });
+  });
+
+  it("gives up after the last try, with that try's reason", async () => {
+    expect(await run(["busy", "busy", "gone", null])).toEqual({
+      result: "gone",
+      events: "try pause try pause try",
+    });
   });
 });
 

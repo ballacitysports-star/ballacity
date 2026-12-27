@@ -76,20 +76,31 @@ journal entry or snapshot to `drizzle/migrations/` for it.
 ## E2E tests
 
 The Playwright suite does **not** read `supabase/config.toml` and does not use
-the Supabase CLI. `.github/workflows/e2e.yml` and `e2e/global-setup.ts` take
-their target project entirely from environment variables / repository secrets:
+the Supabase CLI. It takes its target entirely from environment variables.
+
+For pull requests and `main`, CI starts a throwaway Supabase in Docker inside the
+runner and needs no secret (`.github/workflows/e2e.yml`, `e2e/local-stack/README.md`).
+The daily run against the hosted sandbox (`.github/workflows/e2e-sandbox.yml`) takes
+its target from the secrets of the `e2e-sandbox` Environment:
 
 - `E2E_SUPABASE_URL`
 - `E2E_SUPABASE_PROJECT_ID`
 - `E2E_SUPABASE_PUBLISHABLE_KEY`
-- `E2E_SUPABASE_SERVICE_ROLE_KEY` (optional; lets global setup seed fixtures)
+- `E2E_SUPABASE_SERVICE_ROLE_KEY`
 
-Run the suite locally with those values exported as `SUPABASE_*` /
-`VITE_SUPABASE_*` (see `.env.example`):
+and from its variable `E2E_SANDBOX_PROJECT_REF`, which names the same project (`docs/ci-security.md`).
+
+Run the suite on your machine against the same throwaway Supabase as CI:
 
 ```sh
-bun run test:e2e
+node e2e/local-stack/stack.mjs pull   # downloads the images: once, and after a version change
+node e2e/local-stack/stack.mjs up
+set -a; . e2e/local-stack/.state/env.sh; set +a
+bunx playwright test --trace=off --workers=1
 ```
+
+To run it against the sandbox instead, export that project's values as `SUPABASE_*` /
+`VITE_SUPABASE_*` (see `.env.example`).
 
 ## Using the E2E project from the CLI
 

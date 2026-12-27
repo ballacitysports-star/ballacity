@@ -44,9 +44,13 @@ else. It exists so that `e2e/superadmin-funnel.spec.ts` and
   Neither writes a setting; `free-mode-superadmin` checks free mode is on
   before it clicks the switch, because that click would save a setting if free
   mode were off.
+- **When they run in CI.** Only in the daily run against the hosted sandbox
+  (`.github/workflows/e2e-sandbox.yml`, also startable by hand). Pull requests and
+  `main` run on a database of their own, which is a local stack, so there these
+  three tests skip.
 - **First run.** The account appears on the sandbox the first time
   `global-setup` runs there with `SUPABASE_SERVICE_ROLE_KEY` set (the CI E2E
-  job), or when an admin runs `seedTestAccounts` against the sandbox. Until
+  sandbox run), or when an admin runs `seedTestAccounts` against the sandbox. Until
   then the superadmin specs fail at sign-in on the sandbox.
 - **Removing it.** Delete the account in the sandbox's Auth users; its
   `user_roles` row goes with it (`ON DELETE CASCADE`). Remove

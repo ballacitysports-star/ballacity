@@ -13,7 +13,8 @@ import { requireLocalTarget } from "./local-stack/local-only";
  * holds the service-role key (global-setup removes it from the environment on purpose), so the accounts are made first by
  * `npx vitest run -c vitest.realauth.config.ts e2e/local-stack/handover-browser-seed.itest.ts`, which writes the link to
  * `.state/handover-browser.json`; this spec reads that file once and deletes it (the link is spent by the run). Anywhere else
- * (CI against the hosted sandbox) or without that file, every test here skips and says why.
+ * (the daily CI run against the hosted sandbox) or without that file (every other CI run: it starts the stack but not the
+ * seed), every test here skips and says why.
  *
  * The email cannot be sent here (it goes through Lovable's mail API and the local stack has no mail catcher), so the seed
  * starts the handover with the database call the app's server makes and this spec opens the link it would have mailed. The other

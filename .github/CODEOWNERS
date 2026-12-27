@@ -19,6 +19,7 @@
 /e2e/global-setup.ts       @ballacitysports-star
 /e2e/helpers/server-fn-warmup.ts @ballacitysports-star
 /e2e/safety/               @ballacitysports-star
+/e2e/local-stack/          @ballacitysports-star
 /supabase/config*.toml     @ballacitysports-star
 /.github/CODEOWNERS        @ballacitysports-star
 # Build and dependency configuration decide what runs in CI and what the bundle contains.
