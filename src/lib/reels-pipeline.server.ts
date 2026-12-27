@@ -27,9 +27,10 @@ import { AiError } from "@/lib/ai/errors";
 import { loadClipLimits } from "@/lib/ai/upload-limits.server";
 import type { ChildSafetyFlag } from "@/lib/ai/moderation.server";
 import { errorInsteadOf } from "@/lib/error-report";
+import { REEL_MAX_ATTEMPTS } from "@/lib/recaps";
 import { REEL_MEDIA_COLUMNS, type ReelMedia } from "@/lib/reel-media-paths";
 
-export const MAX_ATTEMPTS = 3;
+export const MAX_ATTEMPTS = REEL_MAX_ATTEMPTS;
 export const STUCK_AFTER_MS = 10 * 60 * 1000;
 export const BATCH_SIZE = 5;
 
@@ -1112,7 +1113,7 @@ export async function processReel(
         user_id: reel.user_id,
         type: "reel_failed",
         title: "Recap generation failed",
-        body: `We couldn't finish "${reel.title}". Try generating it again.`,
+        body: `We couldn't finish "${reel.title}". Try uploading it again.`,
         link: reel.game_id ? `/reels?game=${reel.game_id}` : "/reels",
       });
     }

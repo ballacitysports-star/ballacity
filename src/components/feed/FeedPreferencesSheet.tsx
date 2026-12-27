@@ -10,14 +10,13 @@ import {
   setFeedPrefs,
   useMyProfile,
   useDistanceUnit,
-  DEFAULT_FILTERS,
   type DistanceUnitPref,
   type FeedMineFilter,
   type FeedMoneyFilter,
 } from "@/lib/user-prefs-store";
-import { markSportChoice } from "@/lib/default-sports";
 import {
   applyView,
+  clearFilters,
   filterSnapshot,
   makeViewId,
   suggestViewName,
@@ -195,14 +194,13 @@ export function FeedPreferencesBody() {
   /** Any filter edit drops the "unchanged saved view" link unless it matches again. */
   const patch = (p: Partial<typeof prefs>) => setFeedPrefs({ ...prefs, ...p });
 
-  const toggleSport = (s: Sport) => {
-    markSportChoice("feed");
-    return patch({
+  const toggleSport = (s: Sport) =>
+    patch({
       preferredSports: prefs.preferredSports.includes(s)
         ? prefs.preferredSports.filter((x) => x !== s)
         : [...prefs.preferredSports, s],
+      sportsPicked: true,
     });
-  };
 
   const toggleSection = (k: keyof typeof sections) => {
     const next = { ...sections, [k]: !sections[k] };
@@ -349,7 +347,7 @@ export function FeedPreferencesBody() {
       </FilterSection>
 
       <button
-        onClick={() => setFeedPrefs({ ...prefs, ...DEFAULT_FILTERS, activeViewId: null })}
+        onClick={() => setFeedPrefs(clearFilters(prefs))}
         className="mt-2 w-full rounded-full border border-border bg-surface px-4 py-2.5 text-xs font-bold text-coral"
       >
         Clear all filters

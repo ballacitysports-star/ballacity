@@ -5,7 +5,9 @@ import {
   normalizeGamePolicy,
   validateGamePolicy,
   gamePolicyLines,
+  gamePolicyTeaser,
   HOST_ACK_ITEMS,
+  type GamePolicy,
 } from "./game-policy";
 
 describe("game policy", () => {
@@ -52,6 +54,55 @@ describe("game policy", () => {
   it("covers the eight host acknowledgment topics", () => {
     expect(HOST_ACK_ITEMS).toHaveLength(8);
     expect(new Set(HOST_ACK_ITEMS.map((i) => i.id)).size).toBe(8);
+  });
+});
+
+describe("the words of a cancellation policy and the game's cutoff", () => {
+  const game = (cancellationPolicy: string, cancelCutoffMin: number, cancellationNotes = "") => {
+    const policy = normalizeGamePolicy({
+      cancellationPolicy: cancellationPolicy as GamePolicy["cancellationPolicy"],
+      cancelCutoffMin,
+      cancellationNotes,
+    });
+    const line = gamePolicyLines(policy).find((l) => l.id === "cancellation")!.value;
+    return { teaser: gamePolicyTeaser(policy), line };
+  };
+
+  it("Flexible names its 2 hours, in the preset and on the game page", () => {
+    const { short, text, cutoffMin } = CANCELLATION_POLICIES[0];
+    expect(cutoffMin).toBe(120);
+    expect(short).toBe("Cancel up to 2 hours ahead");
+    expect(text).toContain("up to 2 hours before start without it counting as late");
+    expect(game("flexible", 120).teaser).toContain("Cancel up to 2 hours ahead");
+    expect(game("flexible", 120).line).toBe(text);
+  });
+
+  it("names the game's own cutoff when the host changed it apart from the policy", () => {
+    expect(game("flexible", 1440).teaser).toContain("Cancel up to 1 day ahead");
+    expect(game("flexible", 1440).line).toContain("up to 1 day before start");
+    expect(game("standard", 360).teaser).toContain("Cancel up to 6 hours ahead");
+    expect(game("standard", 360).line).toContain("up to 6 hours before start");
+    expect(game("standard", 360).line).not.toContain("24 hours");
+    // A paid game states its refund rule on its own line; only Flexible speaks of refunds here.
+    expect(game("standard", 360).line).not.toContain("Refunds");
+  });
+
+  it("says anytime only when no cancellation counts as late", () => {
+    expect(game("flexible", 0).teaser).toContain("Cancel anytime");
+    expect(game("flexible", 0).line).toContain("any time before start");
+    for (const cutoff of [60, 120, 1440]) {
+      expect(game("flexible", cutoff).teaser).not.toMatch(/any ?time/i);
+      expect(game("flexible", cutoff).line).not.toMatch(/any ?time/i);
+    }
+  });
+
+  it("leaves a policy that names no time, and the host's own words, as they are", () => {
+    expect(game("strict", 60).teaser).toContain("No late cancels");
+    expect(game("strict", 60).line).toContain("Spots are committed once approved");
+    expect(game("custom", 60, "Text me first.").teaser).toContain("Host's own policy");
+    expect(game("custom", 60, "Text me first.").line).toBe("Text me first.");
+    expect(game("custom", 60).line).toContain("up to 1 hour before start");
+    expect(game("flexible", 60, "Text me first.").line).toMatch(/1 hour .* Text me first\.$/);
   });
 });
 

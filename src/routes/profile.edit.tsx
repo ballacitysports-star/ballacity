@@ -127,9 +127,12 @@ function EditProfile() {
   const markDirty = () => setIsDirty(true);
 
   const [preferredSports, setPreferredSports] = useState<Sport[]>(prefs.preferredSports);
+  /** The feed's sports were changed on this screen, so they are the person's own from the next save on. */
+  const feedSportsPicked = useRef(false);
 
   const toggleSport = (s: Sport) => {
     markDirty();
+    feedSportsPicked.current = true;
     setPreferredSports((prev) => (prev.includes(s) ? prev.filter((x) => x !== s) : [...prev, s]));
   };
 
@@ -253,6 +256,7 @@ function EditProfile() {
     await setFeedPrefsWhileClientHolds(profileUser.id, (current) => ({
       ...current,
       preferredSports,
+      ...(feedSportsPicked.current ? { sportsPicked: true as const } : {}),
       maxDistanceMi: searchRadiusMi,
     }));
 
@@ -370,6 +374,7 @@ function EditProfile() {
 
   const reset = () => {
     markDirty();
+    feedSportsPicked.current = true;
     setPreferredSports(DEFAULT_PREFS.preferredSports);
   };
 

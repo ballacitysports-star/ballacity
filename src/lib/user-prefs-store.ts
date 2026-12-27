@@ -107,6 +107,12 @@ export type FeedPrefs = FeedFilterSnapshot & {
   sections: FeedSectionToggles;
   savedViews: FeedView[];
   activeViewId: string | null;
+  /**
+   * The person picked `preferredSports` themselves (in the feed, its filters, a saved view or the profile editor;
+   * "All sports" is a pick too), so the profile's sports never replace them, on any device. Absent while the feed still
+   * follows the profile. It is optional, and not in DEFAULT_PREFS, so a copy stored without it stays readable.
+   */
+  sportsPicked?: true;
 };
 
 export const DEFAULT_FILTERS: FeedFilterSnapshot = {
@@ -182,6 +188,7 @@ export function normalizeFeedPrefs(raw: unknown): FeedPrefs {
     sections,
     savedViews,
     activeViewId: typeof parsed.activeViewId === "string" ? parsed.activeViewId : null,
+    ...(parsed.sportsPicked === true ? { sportsPicked: true as const } : {}),
   };
 }
 

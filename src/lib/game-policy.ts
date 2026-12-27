@@ -20,6 +20,7 @@ import {
   type RefundTerms,
 } from "@/lib/refund-policy";
 import { DEFAULT_CANCEL_CUTOFF_MIN, normalizeCutoff } from "@/lib/cancel-window";
+import { cutoffAmountLabel } from "@/lib/live-status";
 
 export { LEGAL_REVIEW_LABEL, SAFETY_ACK_VERSION };
 
@@ -93,14 +94,30 @@ export const HOST_ACK_DISCLAIMER =
 // Cancellation policy
 // ---------------------------------------------------------------------------
 
+/** What a cutoff means for a player: cancelling after it counts as late. */
+function dropOutWords(cutoffMin: number) {
+  const ahead = cutoffAmountLabel(cutoffMin);
+  return {
+    short: ahead ? `Cancel up to ${ahead} ahead` : "Cancel anytime",
+    text: `Players can drop out ${
+      ahead ? `up to ${ahead} before start without it counting as late` : "any time before start"
+    }.`,
+  };
+}
+
+/** The words of "Flexible" with this cutoff. */
+function flexibleWords(cutoffMin: number) {
+  const { short, text } = dropOutWords(cutoffMin);
+  return { short, text: `${text} Refunds, if a fee was paid, are at the host's discretion.` };
+}
+
 export const CANCELLATION_POLICIES = [
   {
     id: "flexible",
     label: "Flexible",
-    short: "Cancel anytime",
     /** Cancellation cutoff (minutes before start) this preset sets. */
     cutoffMin: 120 as number | null,
-    text: "Players can drop out any time before start. Refunds, if a fee was paid, are at the host's discretion.",
+    ...flexibleWords(120),
   },
   {
     id: "standard",
@@ -138,15 +155,28 @@ export function cancellationPolicyMeta(id: string | null | undefined) {
   return found ?? CANCELLATION_POLICIES[0];
 }
 
+/**
+ * The policy's words for a game. "Flexible" and "Standard" name their cutoff, and the host can change the cutoff apart
+ * from the policy: the words then name the game's own, which decides what counts as late.
+ */
+function cancellationWords(policy: string | null | undefined, cutoffMin: number) {
+  const meta = cancellationPolicyMeta(policy);
+  if (meta.id === "flexible") return flexibleWords(cutoffMin);
+  if (meta.id === "standard" && cutoffMin !== meta.cutoffMin) return dropOutWords(cutoffMin);
+  return meta;
+}
+
 /** Player-facing sentence for a game's cancellation policy. */
 export function describeCancellationPolicy(input: {
   policy?: string | null;
   notes?: string | null;
+  cutoffMin?: number | null;
 }): string {
-  const meta = cancellationPolicyMeta(input.policy);
+  const cutoff = normalizeCutoff(input.cutoffMin);
   const notes = (input.notes ?? "").trim();
-  if (meta.id === "custom") return notes || CANCELLATION_POLICIES[0].text;
-  return notes ? `${meta.text} ${notes}` : meta.text;
+  if (input.policy === "custom") return notes || flexibleWords(cutoff).text;
+  const { text } = cancellationWords(input.policy, cutoff);
+  return notes ? `${text} ${notes}` : text;
 }
 
 // ---------------------------------------------------------------------------
@@ -357,6 +387,7 @@ export function gamePolicyLines(
     value: describeCancellationPolicy({
       policy: policy.cancellationPolicy,
       notes: policy.cancellationNotes,
+      cutoffMin: policy.cancelCutoffMin,
     }),
   });
 
@@ -424,7 +455,7 @@ export function gamePolicyTeaser(policy: GamePolicy): string {
   const bits: string[] = [];
   bits.push(policy.entryFee > 0 ? `$${formatMoney(policy.entryFee)} entry` : "Free");
   bits.push(policy.requiresApproval ? "Host approval" : "Instant join");
-  bits.push(cancellationPolicyMeta(policy.cancellationPolicy).short);
+  bits.push(cancellationWords(policy.cancellationPolicy, policy.cancelCutoffMin).short);
   return bits.join(" · ");
 }
 

@@ -1,5 +1,11 @@
 import { useEffect, useRef } from "react";
-import { useMyProfileState } from "@/lib/user-prefs-store";
+import type { Sport } from "@/lib/sample-data";
+import {
+  getFeedPrefsSnapshot,
+  setFeedPrefs,
+  useFeedPrefs,
+  useMyProfileState,
+} from "@/lib/user-prefs-store";
 
 /**
  * The viewer's favorite sports, straight from their profile.
@@ -39,12 +45,28 @@ export function hasSportChoice(key: string): boolean {
   }
 }
 
+/**
+ * Whether an earlier build marked a pick for the feed on this device, removing the mark. That build kept it only here;
+ * now it is kept with the feed's sports themselves (`FeedPrefs.sportsPicked`).
+ */
+export function takeFeedSportMark(): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    const marked = window.localStorage.getItem(OVERRIDE_PREFIX + "feed") === "1";
+    if (marked) window.localStorage.removeItem(OVERRIDE_PREFIX + "feed");
+    return marked;
+  } catch {
+    return false;
+  }
+}
+
 const sameSports = (a: string[], b: string[]) =>
   a.length === b.length && a.every((v, i) => v === b[i]);
 
 /**
  * Keep a screen's sport filter defaulted to the viewer's profile sports until
- * they choose for themselves (tracked via `markSportChoice`).
+ * they choose for themselves: `picked`, for a screen that keeps that with the
+ * filter itself (the feed), else this device's mark (`markSportChoice`).
  *
  * Unlike a one-shot seed, this re-applies when the profile loads late or the
  * viewer edits their favorite sports.
@@ -54,8 +76,14 @@ export function useProfileSportDefault(
   {
     ready,
     current,
+    picked,
     apply,
-  }: { ready: boolean; current: string[]; apply: (sports: string[]) => void },
+  }: {
+    ready: boolean;
+    current: string[];
+    picked?: boolean;
+    apply: (sports: string[]) => void;
+  },
 ) {
   const { sports, loaded } = useDefaultSports();
   const lastAppliedRef = useRef<string | null>(null);
@@ -63,7 +91,7 @@ export function useProfileSportDefault(
   useEffect(() => {
     if (!ready || !loaded) return;
     if (sports.length === 0) return;
-    if (hasSportChoice(key)) return;
+    if (picked ?? hasSportChoice(key)) return;
     const signature = sports.join("|");
     if (lastAppliedRef.current === signature) return;
     if (sameSports(current, sports)) {
@@ -74,5 +102,22 @@ export function useProfileSportDefault(
     apply(sports);
     // `current`/`apply` intentionally read at effect time only.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ready, loaded, key, sports.join("|")]);
+  }, [ready, loaded, key, picked, sports.join("|")]);
+}
+
+/**
+ * The feed's sports follow the viewer's profile until they pick their own (`FeedPrefs.sportsPicked`).
+ *
+ * `answered`: the account's saved feed preferences have been read. Until then a pick made on another device is not
+ * known here, and a default set over it would be saved to the account in its place.
+ */
+export function useFeedSportDefault(answered: boolean) {
+  const prefs = useFeedPrefs();
+  useProfileSportDefault("feed", {
+    ready: answered,
+    current: prefs.preferredSports,
+    picked: prefs.sportsPicked === true,
+    apply: (sports) =>
+      setFeedPrefs({ ...getFeedPrefsSnapshot(), preferredSports: sports as Sport[] }),
+  });
 }
