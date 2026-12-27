@@ -115,11 +115,12 @@ const FAILURE_BEHIND = new WeakMap<object, unknown>();
 /**
  * An Error with words for the member (`message`) that a server function throws in place of `failure`, a database or
  * network error the member must not read. The server-function reporter (error-report-middleware.ts) classifies and
- * records `failure` as if it had been thrown; the browser only ever gets `message`.
+ * records `failure` as if it had been thrown; the browser only ever gets `message`. Where `failure` is such an error
+ * itself, the failure behind that one is kept: words thrown in place of other words don't hide it.
  */
 export function errorInsteadOf(failure: unknown, message: string): Error {
   const error = new Error(message);
-  FAILURE_BEHIND.set(error, failure);
+  FAILURE_BEHIND.set(error, failureBehind(failure));
   return error;
 }
 

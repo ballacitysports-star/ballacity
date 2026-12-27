@@ -1,4 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { errorInsteadOf, failureBehind } from "@/lib/error-report";
+import { isReportableServerFnError } from "@/lib/error-report-middleware";
+import { AI_ERROR_MESSAGES, AiError } from "./errors";
 import { withAiSession } from "./session.server";
 
 const { assertAiAllowed, reportServerError } = vi.hoisted(() => ({
@@ -63,6 +66,44 @@ describe("withAiSession keeps its job's heartbeat moving", () => {
     expect(updates[0]).toMatchObject({ status: "failed" });
     expect(vi.getTimerCount()).toBe(0);
   });
+});
+
+describe("a failure", () => {
+  const database = new Error("permission denied for table highlight_reels");
+  /** What reportServerFnError asks of an error a server function threw. */
+  const reported = (error: unknown) => isReportableServerFnError(failureBehind(error));
+  const failing = {
+    "inside the work": (e: Error) => {
+      fakeAdmin();
+      return run(() => Promise.reject(e));
+    },
+    "in the gate": (e: Error) => {
+      assertAiAllowed.mockRejectedValue(e);
+      return run(async () => "ok");
+    },
+  };
+
+  it.each(Object.entries(failing))(
+    "of the database %s reaches the error reports, and the member reads only the AI's own words",
+    async (_where, fail) => {
+      // Also when the code that met it put words of its own in its place.
+      for (const thrown of [database, errorInsteadOf(database, "Couldn't save the hold.")]) {
+        const error = await fail(thrown).catch((e: unknown) => e);
+        expect(error).toEqual(new Error(AI_ERROR_MESSAGES.PROVIDER_ERROR));
+        expect(failureBehind(error)).toBe(database);
+        expect(reported(error)).toBe(true);
+      }
+    },
+  );
+
+  it.each(Object.entries(failing))(
+    "the AI layer names itself %s is an answer, not a report",
+    async (_where, fail) => {
+      const error = await fail(new AiError("QUOTA_EXCEEDED")).catch((e: unknown) => e);
+      expect(error).toEqual(new Error(AI_ERROR_MESSAGES.QUOTA_EXCEEDED));
+      expect(reported(error)).toBe(false);
+    },
+  );
 });
 
 describe("a job that cannot be closed", () => {

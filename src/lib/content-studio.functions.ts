@@ -417,19 +417,13 @@ export const generateStudioDraftWithAi = createServerFn({ method: "POST" })
     if (source.status === "dismissed") throw new Error("This source was dismissed.");
 
     const { generateStudioDraft } = await import("@/lib/content-studio.server");
-    const { toAiError } = await import("@/lib/ai/errors");
-    let draft;
-    try {
-      draft = await generateStudioDraft(admin, {
-        userId: context.userId,
-        kind: data.kind,
-        source,
-        notes: data.notes,
-      });
-    } catch (e) {
-      // Only the user-safe message leaves the server; provider detail stays here.
-      throw new Error(toAiError(e).userMessage);
-    }
+    // What it throws is in words for the reader already, and keeps the failure for the error report (withAiSession).
+    const draft = await generateStudioDraft(admin, {
+      userId: context.userId,
+      kind: data.kind,
+      source,
+      notes: data.notes,
+    });
 
     const { data: row, error } = await admin
       .from("content_drafts")

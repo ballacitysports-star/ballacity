@@ -3,9 +3,11 @@
  * work with a reserved job row, then closes the job out either way.
  *
  * Errors leave as user-safe text (`AiError.userMessage`) — raw provider bodies
- * and stack traces never reach a client.
+ * and stack traces never reach a client. The error report still names what
+ * failed, for example a database write inside the work (errorInsteadOf).
  */
 
+import { errorInsteadOf } from "@/lib/error-report";
 import type { AiFeature } from "./config";
 import { AiError, toAiError } from "./errors";
 import { assertAiAllowed, type AiSession } from "./gate.server";
@@ -45,7 +47,7 @@ export async function withAiSession<T>(
   } catch (e) {
     const err = toAiError(e);
     // Denials are typed; the client sees only the friendly message.
-    throw new Error(err.userMessage);
+    throw errorInsteadOf(e, err.userMessage);
   }
 
   const heartbeat = setInterval(
@@ -59,7 +61,7 @@ export async function withAiSession<T>(
   } catch (e) {
     const err = e instanceof AiError ? e : toAiError(e);
     await failJob(session.admin, session.jobId, err);
-    throw new Error(err.userMessage);
+    throw errorInsteadOf(e, err.userMessage);
   } finally {
     clearInterval(heartbeat);
   }
