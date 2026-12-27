@@ -20,6 +20,9 @@ import { resetPerUserClientState } from "@/lib/per-user-state";
  */
 export const PARKED_GUARDIAN_KEY = "openrun:guardian-session";
 
+/** When this page started, on the clock `restoredAt` is written with. */
+const PAGE_STARTED_AT = Date.now();
+
 /**
  * True while this tab is itself swapping identities. The swap changes the
  * signed-in user, which is exactly what useManagedSessionWatcher reloads other
@@ -64,6 +67,8 @@ export type ParkedGuardianSession = {
   childUserId: string;
   childName: string;
   parkedAt: string;
+  /** Only on the copy switchBackToGuardian leaves for the next page: when it put them back. */
+  restoredAt?: string;
 };
 
 export function readParkedGuardianSession(): ParkedGuardianSession | null {
@@ -146,6 +151,18 @@ export function takeParkedGuardianSession(): ParkedGuardianSession | null {
 }
 
 /**
+ * Drop the copy switchBackToGuardian left, once a page has that guardian signed in. Only a page that
+ * was opened since: the one that switched can still lose them again until it is gone, and another tab
+ * that was open already hears of them right away. And only that copy: a session parked for a switch
+ * into a child (another tab may be in the middle of one) stays.
+ */
+export function dropRestoredGuardianSession(signedInUserId: string): void {
+  const parked = readParkedGuardianSession();
+  if (!parked?.restoredAt || parked.guardianUserId !== signedInUserId) return;
+  if (PAGE_STARTED_AT >= Date.parse(parked.restoredAt)) clearParked();
+}
+
+/**
  * Return to the guardian. Signs the child's session out (revoking it) and
  * restores the parked guardian session. If that session can no longer be
  * refreshed — for example another tab rotated it — the guardian signs in
@@ -154,6 +171,15 @@ export function takeParkedGuardianSession(): ParkedGuardianSession | null {
  * The parked session is taken off the device before anything is signed out,
  * so nothing that watches for "signed out with a parked guardian" can start a
  * second restore in the middle of this one.
+ *
+ * Once the guardian is back, a copy is parked again for the page that opens
+ * next. A check of the child's sign-in (supabase.auth.getUser) that was already
+ * on its way can still be answered "session not found" here, and supabase-js
+ * then removes the stored session without looking whose it is: the guardian
+ * landed on the sign-in page. This page's requests end with it, so the next one
+ * drops the copy when it has the guardian signed in, and otherwise switches
+ * back once more (useManagedSessionWatcher). Once: that second time leaves no
+ * copy, so a session that will not stay ends at the sign-in page.
  */
 export async function switchBackToGuardian(): Promise<void> {
   // Ends in a navigation on every path, so the flag is never reset here.
@@ -163,11 +189,24 @@ export async function switchBackToGuardian(): Promise<void> {
   await resetPerUserClientState();
 
   if (parked) {
-    const { error } = await supabase.auth.setSession({
+    const { data, error } = await supabase.auth.setSession({
       access_token: parked.accessToken,
       refresh_token: parked.refreshToken,
     });
     if (!error) {
+      if (data.session && !parked.restoredAt) {
+        try {
+          writeParked({
+            ...parked,
+            // Refreshed on the way if the parked ones had expired.
+            accessToken: data.session.access_token,
+            refreshToken: data.session.refresh_token,
+            restoredAt: new Date().toISOString(),
+          });
+        } catch {
+          /* storage unavailable: go on without the copy */
+        }
+      }
       window.location.assign("/parent");
       return;
     }

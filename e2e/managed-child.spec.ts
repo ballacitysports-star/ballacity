@@ -19,6 +19,7 @@ import {
 } from "./helpers/managed-child-fallback";
 import { answerParentCenterPanels } from "./helpers/parent-center-panels";
 import { RequestLog, describeStuckPage } from "./helpers/wait-diagnostics";
+import { resolveE2eTarget } from "./safety/target-guard";
 
 /**
  * A parent adds a child who has no email or password (a "managed child"),
@@ -414,6 +415,83 @@ test.describe("managed child, end to end", () => {
     }
   }
 
+  /** Who the browser has stored as signed in (supabase-js's own copy), or null. */
+  const storedUserId = (page: Page) =>
+    page.evaluate(() => {
+      const key = Object.keys(localStorage).find((k) => /^sb-.*-auth-token$/.test(k));
+      const raw = key ? localStorage.getItem(key) : null;
+      return raw ? ((JSON.parse(raw) as { user?: { id?: string } }).user?.id ?? null) : null;
+    });
+
+  /**
+   * Tap "Back to …" while a check of who is signed in, sent as the child, is still on its way, and have it answered just
+   * after the guardian is back. By then the child's session has ended, so the answer is "session not found", and
+   * supabase-js drops the stored session on it without looking whose it is. The sandbox run of 2026-12-27 met this by
+   * chance: the guardian landed on /auth. The page that opens next has to put them back (src/lib/managed-session.ts).
+   */
+  async function switchBackWithALateCheck(page: Page) {
+    const childId = await storedUserId(page);
+    // A second tab, without the app, reads the storage both share: while the next page of the first one is held, the
+    // first one runs on but Playwright's evaluate() there never answers.
+    const reader = await page.context().newPage();
+    const CHECK = "**/auth/v1/user";
+    const isParentPage = (url: URL) => url.pathname === "/parent";
+    let sent = () => {};
+    const checkSent = new Promise<void>((resolve) => (sent = resolve));
+    let answer = () => {};
+    const answerCheck = new Promise<void>((resolve) => (answer = resolve));
+    let openParent = () => {};
+    const parentMayOpen = new Promise<void>((resolve) => (openParent = resolve));
+    let lateStatus = 0;
+    let holding = false;
+    try {
+      await reader.goto("/robots.txt");
+      await page.route(CHECK, async (route) => {
+        if (holding) return route.continue();
+        holding = true;
+        sent();
+        await answerCheck;
+        const response = await route.fetch();
+        lateStatus = response.status();
+        await route.fulfill({ response });
+      });
+      await page.route(isParentPage, async (route) => {
+        if (route.request().isNavigationRequest()) await parentMayOpen;
+        await route.continue();
+      });
+      await page.evaluate(async () => {
+        const mod = await import("/src/integrations/supabase/client.ts");
+        void mod.supabase.auth.getUser();
+      });
+      await checkSent;
+
+      const parentAsked = page.waitForRequest(
+        (r) => r.isNavigationRequest() && isParentPage(new URL(r.url())),
+      );
+      await page.getByRole("button", { name: /^back to /i }).click();
+      await parentAsked;
+      const back = await storedUserId(reader);
+      expect(back, "the guardian should be stored as signed in").not.toBeNull();
+      expect(back).not.toBe(childId);
+      answer();
+      await expect
+        .poll(() => storedUserId(reader), {
+          message:
+            "the late answer should drop the stored guardian; if a supabase-js update stopped that, see managed-session.switch-back.test.ts",
+          timeout: 20_000,
+        })
+        .toBeNull();
+      expect(lateStatus).toBe(403);
+    } finally {
+      // Whatever went wrong, the cleanup after it has to be able to open /parent.
+      answer();
+      openParent();
+      await page.unroute(isParentPage);
+      await page.unroute(CHECK);
+      await reader.close();
+    }
+  }
+
   test("add, switch in, switch back, delete", async ({ page, baseURL }) => {
     // This journey is a chain of full page loads and two identity switches
     // (sign in, /parent, /players/add, /parent, into the child's /profile,
@@ -422,10 +500,11 @@ test.describe("managed child, end to end", () => {
     // the session on every load, the root gate's age and account-type checks
     // verify the token on the server, and switching back re-checks the
     // guardian's session. Those calls take 1-8 s on a loaded sandbox. Measured:
-    // ~15-20 s against the fast local stack, 21-37 s on CI's sandbox, and
-    // 50-60 s with the local gateway's E2E_LOCAL_AUTH_LATENCY_MS=500-4000, where
-    // the default 60 s no longer holds it. The waits inside keep their own
-    // limits; this is the budget for the whole chain of them.
+    // ~15-20 s against the fast local stack (~25 s with the second round it gets
+    // below), 21-37 s on CI's sandbox, and 50-60 s with the local gateway's
+    // E2E_LOCAL_AUTH_LATENCY_MS=500-4000, where the default 60 s no longer holds
+    // it. The waits inside keep their own limits; this is the budget for the
+    // whole chain of them.
     test.setTimeout(120_000);
     // The root layout's background calls (on every page, the child's included) and the Parent
     // Center's display-only panel reads (on /parent only), which this spec checks none of, are
@@ -498,6 +577,26 @@ test.describe("managed child, end to end", () => {
       await back.click();
       await expect(page).toHaveURL(/\/parent/, { timeout: 30_000 });
       await expect(page.getByText(/managing .*'s profile/i)).toHaveCount(0);
+
+      // And once more, with a late answer about the child that signs the guardian out again on the way. The order is
+      // forced here, so the throwaway stack of every pull request is enough: on the shared sandbox two more switches
+      // would only meet more of its slow stretches (above).
+      const target = resolveE2eTarget(process.env);
+      if (target.ok && target.target.kind === "local") {
+        await expect(tab).toBeVisible({ timeout: 20_000 });
+        await tab.click();
+        await page
+          .getByRole("button", { name: new RegExp(`switch to ${CHILD_FIRST}'s profile`, "i") })
+          .click();
+        await expect(page).toHaveURL(/\/profile/, { timeout: 30_000 });
+        await expect(back).toBeVisible({ timeout: 20_000 });
+        await switchBackWithALateCheck(page);
+        await expect(
+          tab,
+          "the guardian should be back in the Parent Center, not on the sign-in page",
+        ).toBeVisible({ timeout: 30_000 });
+        await expect(page).toHaveURL(/\/parent$/);
+      }
     } catch (error) {
       flowFailed = true;
       flowError = error;

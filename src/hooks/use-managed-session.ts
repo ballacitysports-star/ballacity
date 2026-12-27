@@ -2,6 +2,7 @@ import { useEffect, useRef } from "react";
 import { useAuth } from "@/hooks/use-auth";
 import { supabase } from "@/integrations/supabase/client";
 import {
+  dropRestoredGuardianSession,
   isIdentitySwitchInProgress,
   readParkedGuardianSession,
   switchBackToGuardian,
@@ -16,6 +17,9 @@ import {
  * - The child's session vanished while a guardian session is parked (the
  *   child was deleted, or the session expired): put the guardian back instead
  *   of stranding them on the sign-in page.
+ * - The guardian is back: the page that opens next drops the copy the switch
+ *   left parked for it. If they are not (see switchBackToGuardian), the point
+ *   above puts them back.
  */
 export function useManagedSessionWatcher() {
   const auth = useAuth();
@@ -32,6 +36,10 @@ export function useManagedSessionWatcher() {
       window.location.reload();
     }
   }, [user?.id, loading]);
+
+  useEffect(() => {
+    if (user?.id) dropRestoredGuardianSession(user.id);
+  }, [user?.id]);
 
   useEffect(() => {
     if (auth.loading || auth.user || isIdentitySwitchInProgress()) return;

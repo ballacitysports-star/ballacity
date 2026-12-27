@@ -309,6 +309,14 @@ describe("gateway", () => {
     expect(res.headers.get("access-control-allow-origin")).toBe("http://localhost:8080");
   });
 
+  it("lets a browser read the header supabase-js needs for an auth error's code, as Auth does", async () => {
+    const res = await fetch(`${base}/auth/v1/user`, {
+      headers: { apikey: ANON, origin: "http://localhost:8080" },
+    });
+    const readable = res.headers.get("access-control-expose-headers").split(",");
+    expect(readable).toContain("x-supabase-api-version");
+  });
+
   it("splices a keyed WebSocket upgrade to Realtime with the tenant host, and refuses one without a key", async () => {
     const { port } = gateway.address();
     const handshake = (path) =>

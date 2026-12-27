@@ -166,7 +166,10 @@ export function corsHeaders(origin, requestedHeaders) {
     "access-control-allow-headers":
       requestedHeaders ||
       "authorization,apikey,content-type,x-client-info,prefer,range,accept-profile,content-profile,x-upsert",
-    "access-control-expose-headers": "content-range,content-location,x-total-count,range-unit",
+    // x-supabase-api-version: without it supabase-js in a browser can't read an auth error's code, so it
+    // kept the stored session on "session not found", which it removes against the hosted platform.
+    "access-control-expose-headers":
+      "content-range,content-location,x-total-count,range-unit,x-supabase-api-version",
     "access-control-max-age": "86400",
     vary: "Origin",
   };
