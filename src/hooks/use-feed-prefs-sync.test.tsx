@@ -122,7 +122,7 @@ const local = (): Prefs => normalizeFeedPrefs(getFeedPrefsSnapshot());
 /** The preferences an upsert wrote, in the shape the feed reads them back. */
 const written = (row: Record<string, unknown>): Prefs =>
   normalizeFeedPrefs({ ...(row.prefs as object), savedViews: row.saved_views });
-/** A local change, the way the feed makes one (useProfileSportDefault, a chip, the filter sheet). */
+/** A local change, the way the feed makes one (a `?sport=` link, a chip, the filter sheet). */
 const change = (patch: Partial<Prefs>) =>
   act(() => setFeedPrefs({ ...getFeedPrefsSnapshot(), ...patch } as Prefs));
 
@@ -290,7 +290,7 @@ describe("useFeedPrefsSync: a local change while the first read is out", () => {
   it("still applies the saved row, keeps the field changed here, saves the result, and saves later changes", async () => {
     await mount();
     expect(reads).toHaveLength(1);
-    // useProfileSportDefault applies the profile's sports while the read is out.
+    // A `?sport=` link sets the sports while the read is out.
     change({ preferredSports: ["Basketball"] as Prefs["preferredSports"] });
     await advance(5_000);
     // The read is neither cancelled nor sent again, and nothing is saved before it answers.

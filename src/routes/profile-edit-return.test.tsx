@@ -97,7 +97,12 @@ vi.mock("@/components/profile/ProfileLinksFields", () => ({
   validateProfileUrl: () => null,
 }));
 vi.mock("@/components/profile/ProfileFormPrimitives", () => ({
-  Section: ({ children }: { children: ReactNode }) => <section>{children}</section>,
+  Section: ({ right, children }: { right?: ReactNode; children: ReactNode }) => (
+    <section>
+      {right}
+      {children}
+    </section>
+  ),
   Field: ({ children }: { children: ReactNode }) => <div>{children}</div>,
   Input: () => null,
   Toggle: () => null,
@@ -248,13 +253,17 @@ const MY_COPY = normalizeFeedPrefs({
   activeViewId: "my-view-2",
 });
 
-/** Picks Tennis in the screen's feed sports, then runs the screen's save as its autosave does. */
-async function pickTennisAndSave() {
-  fireEvent.click(screen.getByRole("button", { name: /Tennis/ }));
+/** Runs the screen's save as its autosave does. */
+async function save() {
   const autosave = env.autosave!;
   await act(async () => {
     await autosave.save(autosave.value);
   });
+}
+/** Picks Tennis in the screen's feed sports, then saves. */
+async function pickTennisAndSave() {
+  fireEvent.click(screen.getByRole("button", { name: /Tennis/ }));
+  await save();
 }
 
 describe("profile edit: what the save writes into the feed's copy", () => {
@@ -273,15 +282,32 @@ describe("profile edit: what the save writes into the feed's copy", () => {
     expect(JSON.parse(window.localStorage.getItem(PREFS_KEY) ?? "null")).toEqual({
       ...MY_COPY,
       preferredSports: ["Tennis"],
+      sportsPicked: true,
       maxDistanceMi: 12,
       syncedFor: "me",
     });
     expect(normalizeFeedPrefs(getFeedPrefsSnapshot())).toEqual({
       ...MY_COPY,
       preferredSports: ["Tennis"],
+      sportsPicked: true,
       maxDistanceMi: 12,
     });
     expect(JSON.stringify(getFeedPrefsSnapshot())).not.toContain("c-view");
+  });
+
+  it("does not call the feed's sports picked when they were not touched here", async () => {
+    setFeedPrefsFor("me", MY_COPY);
+    show();
+    await save();
+    expect(normalizeFeedPrefs(getFeedPrefsSnapshot())).toEqual({ ...MY_COPY, maxDistanceMi: 12 });
+  });
+
+  it("Reset picks every sport", async () => {
+    setFeedPrefsFor("me", MY_COPY);
+    show();
+    fireEvent.click(screen.getByRole("button", { name: "Reset" }));
+    await save();
+    expect(getFeedPrefsSnapshot()).toMatchObject({ preferredSports: [], sportsPicked: true });
   });
 
   it("leaves the copy as it is when the browser client no longer holds the account, and the rest of the save goes on", async () => {

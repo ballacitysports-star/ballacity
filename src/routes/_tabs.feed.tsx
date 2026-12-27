@@ -31,11 +31,11 @@ import {
   useFeedPrefs,
   setFeedPrefs,
   DEFAULT_PREFS,
-  DEFAULT_FILTERS,
   useMyProfile,
   getFeedPrefsSnapshot,
 } from "@/lib/user-prefs-store";
-import { markSportChoice, useDefaultSports, useProfileSportDefault } from "@/lib/default-sports";
+import { useDefaultSports, useFeedSportDefault } from "@/lib/default-sports";
+import { clearFilters } from "@/lib/feed-views";
 import { useAuth } from "@/hooks/use-auth";
 import { useUserLocation } from "@/lib/geo";
 import { gameDistanceMi } from "@/lib/game-distance";
@@ -165,7 +165,7 @@ function Feed() {
   const joinedIds = useJoinedGameIds();
   const prefs = useFeedPrefs();
   const { user: authUser } = useAuth();
-  useFeedPrefsSync();
+  const prefsAnswered = useFeedPrefsSync();
   const profile = useMyProfile();
   const {
     coords,
@@ -240,14 +240,10 @@ function Feed() {
   }, []);
 
   const { sports: mySports } = useDefaultSports();
-  // First visit only: start the feed filtered to the viewer's profile sports.
+  // Until they pick their own: the feed filtered to the viewer's profile sports.
   // Signed-out viewers are mid-redirect to /auth — writing prefs there would
-  // trigger the URL sync below and fight that redirect.
-  useProfileSportDefault("feed", {
-    ready: !!authUser,
-    current: prefs.preferredSports as string[],
-    apply: (next) => setFeedPrefs({ ...getFeedPrefsSnapshot(), preferredSports: next as Sport[] }),
-  });
+  // trigger the URL sync below and fight that redirect (nothing has answered then).
+  useFeedSportDefault(prefsAnswered);
 
   // Reflect current state back into the URL so refresh/share preserves it.
   useEffect(() => {
@@ -303,15 +299,14 @@ function Feed() {
   const chipSelected: string[] = prefs.preferredSports;
 
   const setChipSport = (s: string | null) => {
-    markSportChoice("feed");
     if (s === null) {
-      setFeedPrefs({ ...prefs, preferredSports: [] });
+      setFeedPrefs({ ...prefs, preferredSports: [], sportsPicked: true });
     } else {
       const has = prefs.preferredSports.includes(s as Sport);
       const next = has
         ? prefs.preferredSports.filter((x) => x !== s)
         : [...prefs.preferredSports, s as Sport];
-      setFeedPrefs({ ...prefs, preferredSports: next });
+      setFeedPrefs({ ...prefs, preferredSports: next, sportsPicked: true });
     }
     setPositionFilter(null);
   };
@@ -732,7 +727,7 @@ function Feed() {
                   }
                   onReset={() => {
                     setPositionFilter(null);
-                    setFeedPrefs({ ...prefs, ...DEFAULT_FILTERS, activeViewId: null });
+                    setFeedPrefs(clearFilters(prefs));
                   }}
                   chips={
                     <SportChips
@@ -856,7 +851,7 @@ function Feed() {
                         <button
                           onClick={() => {
                             setPositionFilter(null);
-                            setFeedPrefs(DEFAULT_PREFS);
+                            setFeedPrefs(clearFilters(prefs));
                           }}
                           className="inline-flex rounded-full bg-lime px-5 py-2.5 text-sm font-bold text-primary-foreground"
                         >

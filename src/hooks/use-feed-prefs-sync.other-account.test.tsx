@@ -82,7 +82,7 @@ const {
   setFeedPrefsWhileClientHolds,
   useFeedPrefs,
 } = await import("@/lib/user-prefs-store");
-const { applyView, filterSnapshot } = await import("@/lib/feed-views");
+const { applyView, clearFilters, filterSnapshot } = await import("@/lib/feed-views");
 
 type Prefs = typeof DEFAULT_PREFS;
 type Sports = Prefs["preferredSports"];
@@ -307,13 +307,14 @@ describe("useFeedPrefsSync: the first read on another account's copy keeps nothi
   });
 
   it("'All sports' or 'Clear all filters' during the read: the row exactly, or the defaults", async () => {
-    const allSports = () => change({ preferredSports: [] });
-    const clearAll = () => change({ ...DEFAULT_FILTERS, activeViewId: null });
+    const allSports = () => change({ preferredSports: [], sportsPicked: true });
+    const clearAll = () => act(() => setFeedPrefs(clearFilters(local())));
     for (const row of [A_ROW, null]) {
       expect((await nothingKept(row, allSports)).preferredSports).toEqual([]);
       expect(await nothingKept(row, clearAll)).toEqual({
         ...C_COPY,
         ...DEFAULT_FILTERS,
+        sportsPicked: true,
         activeViewId: null,
       });
     }
@@ -324,7 +325,12 @@ describe("useFeedPrefsSync: the first read on another account's copy keeps nothi
       const shown = await nothingKept(row, () =>
         act(() => setFeedPrefs(applyView(local(), C_OTHER_VIEW))),
       );
-      expect(shown).toEqual({ ...C_COPY, ...C_OTHER_VIEW.filters, activeViewId: C_OTHER_VIEW.id });
+      expect(shown).toEqual({
+        ...C_COPY,
+        ...C_OTHER_VIEW.filters,
+        sportsPicked: true,
+        activeViewId: C_OTHER_VIEW.id,
+      });
     }
   });
 

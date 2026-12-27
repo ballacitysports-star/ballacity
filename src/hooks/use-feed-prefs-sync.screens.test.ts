@@ -30,8 +30,12 @@ function sources(dir: string): string[] {
 
 /** The store, which defines the setters, and the sync, which sets the copy as an account's when its read answers. */
 const STORE_AND_SYNC = ["src/lib/user-prefs-store.ts", "src/hooks/use-feed-prefs-sync.ts"];
-/** The feed, which runs the sync, and the sheet it renders. */
-const FEED = ["src/routes/_tabs.feed.tsx", "src/components/feed/FeedPreferencesSheet.tsx"];
+/** The feed, which runs the sync, the sheet it renders, and its default sports, applied after the sync's answer. */
+const FEED = [
+  "src/routes/_tabs.feed.tsx",
+  "src/components/feed/FeedPreferencesSheet.tsx",
+  "src/lib/default-sports.ts",
+];
 /** The screens that write the copy without the sync. */
 const OUTSIDE_FEED = ["src/routes/onboarding.welcome.tsx", "src/routes/profile.edit.tsx"];
 
@@ -73,6 +77,29 @@ describe("the screens that write the feed preferences copy", () => {
       /from\s+["'][^"']*\/FeedPreferencesSheet["']/.test(read(file)),
     );
     expect(sheetImporters).toEqual(["src/routes/_tabs.feed.tsx"]);
+  });
+
+  it("apply the profile's sports only on the feed, and only once the sync's read has answered", () => {
+    const users = files.filter(
+      (file) => file !== "src/lib/default-sports.ts" && /\buseFeedSportDefault\(/.test(read(file)),
+    );
+    expect(users).toEqual(["src/routes/_tabs.feed.tsx"]);
+    const feed = read("src/routes/_tabs.feed.tsx");
+    const answered = /const (\w+) = useFeedPrefsSync\(\);/.exec(feed)?.[1];
+    expect(answered).toBeDefined();
+    expect(feed.match(/\buseFeedSportDefault\((\w+)\)/)?.[1]).toBe(answered);
+  });
+
+  it("say the sports were picked in every write of the feed and its sheet that sets them", () => {
+    for (const file of FEED.slice(0, 2)) {
+      const src = read(file);
+      // Each object literal passed to a setter that names the sports list.
+      const writes = [...src.matchAll(/\b(?:setFeedPrefs|patch)\(\{([^;]*?)\}\);/g)]
+        .map((m) => m[1])
+        .filter((body) => /\bpreferredSports:/.test(body));
+      expect(writes.length, file).toBeGreaterThan(0);
+      for (const body of writes) expect(body, file).toMatch(/\bsportsPicked: true\b/);
+    }
   });
 
   it("write the copy outside the feed only through the step that checks the account, for the signed-in account", () => {

@@ -82,6 +82,7 @@ import {
   recapProgress,
   recapStepLabel,
   recapStepStates,
+  reelRunOffered,
   type RecapSummary,
 } from "@/lib/recaps";
 import { EyeOff, Film, MoreHorizontal, Pencil, Share2, Trash2 } from "lucide-react";
@@ -382,7 +383,7 @@ function ReelCard({
               {reelFailureMessage(reel.error_message)}
             </p>
           )}
-          {(reel.status === "failed" || isProcessing) && (
+          {reelRunOffered(reel) && (
             <button
               onClick={async () => {
                 setRetrying(true);

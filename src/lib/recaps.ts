@@ -35,6 +35,15 @@ export type RecapSummary = {
 export const RECAP_COLUMNS =
   "id,title,video_path,playback_path,status,processing_step,step_progress,thumbnail_path,ai_title,ai_caption,ai_hashtags,error_message,created_at,completed_at,game_id,game_title,ai_sport,hidden_at";
 
+/** How many runs the pipeline gives a reel. After the last one the server takes it for no other run. */
+export const REEL_MAX_ATTEMPTS = 3;
+
+/** Whether the server would still run this reel, so whether its card offers "Try again" / "Resume processing". */
+export function reelRunOffered(reel: { status: string; attempts?: number | null }): boolean {
+  const waiting = reel.status === "failed" || reel.status === "processing";
+  return waiting && (reel.attempts ?? 0) < REEL_MAX_ATTEMPTS;
+}
+
 const STEP_ORDER = [
   "pending",
   "analyze",

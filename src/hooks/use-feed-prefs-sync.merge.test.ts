@@ -44,6 +44,25 @@ describe("mergeFirstRead", () => {
     });
   });
 
+  it("keeps that the sports were picked, wherever that happened, and never says so otherwise", () => {
+    const sent = { ...DEFAULT_PREFS };
+    const picked = { ...saved, sportsPicked: true as const };
+    // Picked on another device: the row says so.
+    expect(mergeFirstRead(picked, sent, sent)).toEqual(picked);
+    // Picked here: with the list that was picked, also "All sports" on a copy that had no filter before.
+    expect(mergeFirstRead(saved, sent, { ...sent, sportsPicked: true })).toEqual({
+      ...picked,
+      preferredSports: [],
+    });
+    expect(
+      mergeFirstRead(saved, sent, { ...sent, preferredSports: ["Golf"], sportsPicked: true }),
+    ).toEqual({ ...picked, preferredSports: ["Golf"] });
+    // A list a link set is no pick.
+    expect(mergeFirstRead(saved, sent, { ...sent, preferredSports: ["Golf"] })).not.toHaveProperty(
+      "sportsPicked",
+    );
+  });
+
   const view = (id: string, sport: string) => ({
     id,
     name: `View ${id}`,

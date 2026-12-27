@@ -55,9 +55,17 @@ export function suggestViewName(f: FeedFilterSnapshot, unit: DistanceUnit): stri
   return parts.join(" · ").slice(0, 40);
 }
 
-export function applyView(prefs: FeedPrefs, view: FeedView | null): FeedPrefs {
-  const filters = view ? view.filters : DEFAULT_FILTERS;
-  return { ...prefs, ...filters, activeViewId: view?.id ?? null };
+/** The view's filters, its sports included: choosing a view is picking its sports. */
+export function applyView(prefs: FeedPrefs, view: FeedView): FeedPrefs {
+  return { ...prefs, ...view.filters, sportsPicked: true, activeViewId: view.id };
+}
+
+/**
+ * No filters. That is the person's own choice of every sport, like a tap on "All sports", so the profile's sports do
+ * not come back. The saved views and the layout stay.
+ */
+export function clearFilters(prefs: FeedPrefs): FeedPrefs {
+  return { ...prefs, ...DEFAULT_FILTERS, sportsPicked: true, activeViewId: null };
 }
 
 export function makeViewId(): string {
