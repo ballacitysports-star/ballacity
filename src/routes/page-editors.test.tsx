@@ -13,7 +13,13 @@ import {
  * The team and trainer editors as the app runs them: their real routes in a real router, the real store, and the
  * server's own list of fields (TeamPatch). Details that were already saved used to get lost between those.
  */
-const h = vi.hoisted(() => ({ rows: {} as Record<string, Record<string, unknown>> }));
+const h = vi.hoisted(() => ({
+  rows: {} as Record<string, Record<string, unknown>>,
+  /** While set, saves wait for it before they are stored and answered; a rejection fails them. */
+  hold: null as Promise<void> | null,
+  /** Delivers a change of the teams table to the store's live channel. */
+  live: (_payload: unknown): void => {},
+}));
 
 vi.mock("@/lib/teams.functions", async (importOriginal) => {
   const real = await importOriginal<typeof import("@/lib/teams.functions")>();
@@ -22,6 +28,7 @@ vi.mock("@/lib/teams.functions", async (importOriginal) => {
     listTeams: async () => Object.values(h.rows),
     updateTeam: async ({ data }: { data: unknown }) => {
       const { id, verified_venues: _venues, ...columns } = real.TeamPatch.parse(data);
+      await h.hold;
       h.rows[id] = { ...h.rows[id], ...columns };
       return h.rows[id];
     },
@@ -62,7 +69,12 @@ vi.mock("@/integrations/supabase/client", () => {
         onAuthStateChange: () => ({ data: { subscription: { unsubscribe() {} } } }),
       },
       from: () => ({}),
-      channel: () => ({ on: () => ({ subscribe: () => ({}) }) }),
+      channel: () => ({
+        on: (_event: string, _filter: unknown, deliver: (payload: unknown) => void) => {
+          h.live = deliver;
+          return { subscribe: () => ({}) };
+        },
+      }),
     },
   };
 });
@@ -111,7 +123,9 @@ const details = {
   home_court: "Tompkins Square Courts",
   wins: 7,
   losses: 2,
-  staff: [{ name: "Dana Lee", role: "Head Coach", avatar: "DL" }],
+  staff: [
+    { name: "Dana Lee", role: "Head Coach", avatar: `data:image/jpeg;base64,${"A".repeat(80)}` },
+  ],
   credentials: ["USATF Level 2"],
   rate_per_hour: 90,
   session_types: ["1:1"],
@@ -144,7 +158,8 @@ const PAGES = [
 
 // The store reads the list once, so every page is in it from the start.
 for (const { kind } of PAGES) {
-  for (const id of [`${kind}-one-change`, `${kind}-reopened`]) {
+  for (const visit of ["one-change", "reopened", "still-saving", "save-failed", "big-photo"]) {
+    const id = `${kind}-${visit}`;
     h.rows[id] = { ...details, id, kind };
   }
 }
@@ -181,7 +196,25 @@ function openEditor({ editor, path }: (typeof PAGES)[number], id: string) {
   };
 }
 
-afterEach(cleanup);
+/** Holds the next saves back until `store` or `fail` is called. */
+function holdSaves() {
+  let store = () => {};
+  let fail = () => {};
+  h.hold = new Promise<void>((resolve, reject) => {
+    store = resolve;
+    fail = () => reject(new TypeError("Failed to fetch"));
+  });
+  h.hold.catch(() => {});
+  const end = (how: () => void) => act(async () => (how(), (h.hold = null)));
+  return { store: () => end(store), fail: () => end(fail) };
+}
+/** Goes to the form's next step. */
+const next = () => fireEvent.click(screen.getByRole("button", { name: /^continue/i }));
+
+afterEach(() => {
+  cleanup();
+  h.hold = null;
+});
 
 describe.each(PAGES)("the $kind editor", (page) => {
   it("saves only what was changed", async () => {
@@ -202,9 +235,7 @@ describe.each(PAGES)("the $kind editor", (page) => {
     const app = openEditor(page, id);
 
     fireEvent.change(await taglineField(), { target: { value: "New line" } });
-    for (let step = 1; step < page.photoStep; step++) {
-      fireEvent.click(screen.getByRole("button", { name: /^continue/i }));
-    }
+    for (let step = 1; step < page.photoStep; step++) next();
     fireEvent.click(await screen.findByRole("button", { name: "New avatar" }, slow));
     const saved = { tagline: "New line", avatar_url: "https://img.test/new.png" };
     await waitFor(() => expect(h.rows[id]).toMatchObject(saved), slow);
@@ -216,5 +247,69 @@ describe.each(PAGES)("the $kind editor", (page) => {
     fireEvent.change(nameField(), { target: { value: "Sam R." } });
     await waitFor(() => expect(h.rows[id].name).toBe("Sam R."), slow);
     expect(h.rows[id]).toEqual({ ...before, ...saved, name: "Sam R." });
+  }, 25_000);
+
+  it("waits for a save that is still under way before it opens again", async () => {
+    const id = `${page.kind}-still-saving`;
+    const before = h.rows[id];
+    const app = openEditor(page, id);
+
+    // The second line is typed during the first one's save, so it goes out only after that.
+    const saves = holdSaves();
+    fireEvent.change(await taglineField(), { target: { value: "First line" } });
+    await screen.findByText(/^saving/i, {}, slow);
+    fireEvent.change(await taglineField(), { target: { value: "New line" } });
+    await app.leave();
+    const reopened = app.reopen();
+    await saves.store();
+    await reopened;
+
+    expect((await taglineField()).value).toBe("New line");
+    if (page.kind === "coach") {
+      next();
+      const teens = await screen.findByRole("button", { name: /^teens/i }, slow);
+      expect(teens.getAttribute("aria-pressed")).toBe("true");
+    }
+    expect(h.rows[id]).toEqual({ ...before, tagline: "New line" });
+  }, 25_000);
+
+  it("shows what is stored when the save it waited for fails", async () => {
+    const id = `${page.kind}-save-failed`;
+    const app = openEditor(page, id);
+
+    const saves = holdSaves();
+    fireEvent.change(await taglineField(), { target: { value: "New line" } });
+    await app.leave();
+    const reopened = app.reopen();
+    await saves.fail();
+    await reopened;
+
+    expect((await taglineField()).value).toBe("Old line");
+  }, 25_000);
+
+  it("keeps every detail after a live change that came without its longer values", async () => {
+    const id = `${page.kind}-big-photo`;
+    const before = h.rows[id];
+    const app = openEditor(page, id);
+
+    fireEvent.change(await taglineField(), { target: { value: "New line" } });
+    await waitFor(() => expect(h.rows[id].tagline).toBe("New line"), slow);
+    // What Supabase sends for a change over 1 MB, which one staff photo can reach.
+    const short = Object.entries(h.rows[id]).filter(([, v]) => JSON.stringify(v).length <= 64);
+    act(() =>
+      h.live({
+        eventType: "UPDATE",
+        new: Object.fromEntries(short),
+        errors: ["Error 413: Payload Too Large"],
+      }),
+    );
+    await app.leave();
+    await app.reopen();
+
+    fireEvent.change(await screen.findByDisplayValue("Sam Rivera", {}, slow), {
+      target: { value: "Sam R." },
+    });
+    await waitFor(() => expect(h.rows[id].name).toBe("Sam R."), slow);
+    expect(h.rows[id]).toEqual({ ...before, tagline: "New line", name: "Sam R." });
   }, 25_000);
 });

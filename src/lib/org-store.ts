@@ -78,6 +78,10 @@ let version = 0;
 let hydratePromise: Promise<void> | null = null;
 let currentUserId: string | null = null;
 let joinLiveTeams: ((token: string) => void) | null = null;
+/** Each page's saves that are still waiting for an answer. */
+const savesUnderWay = new Map<string, Promise<void>>();
+/** Pages whose last live change came without its longer values, so what is held here is older than what is stored. */
+const cutOffChanges = new Set<string>();
 
 function emit() {
   version++;
@@ -230,6 +234,7 @@ function orgToInsert(org: Org) {
 
 function mergeRow(row: TeamRow) {
   const org = rowToOrg(row);
+  cutOffChanges.delete(row.id);
   ownerByOrgId.set(row.id, row.owner_id);
   if (currentUserId && row.owner_id === currentUserId) myOrgIds.add(row.id);
   const idx = ORGS.findIndex((o) => o.id === org.id);
@@ -355,6 +360,14 @@ if (typeof window !== "undefined") {
       }
       const row = payload.new as TeamRow | null;
       if (!row?.id) return;
+      // Supabase leaves every value over 64 bytes out of a change larger than 1 MB, which one staff photo can reach,
+      // and says so in `errors`. Merged, it would blank those details here. Keep the older copy, and let the next
+      // screen that needs the list read it again.
+      if (payload.errors?.length) {
+        cutOffChanges.add(row.id);
+        hydratePromise = null;
+        return;
+      }
       mergeRow(row);
       emit();
     },
@@ -406,18 +419,26 @@ export async function addOrg(org: Org): Promise<Org> {
   }
 }
 
+type OrgPatch = Partial<Omit<Org, "id" | "kind" | "upcoming" | "posts" | "primaryVenue">> & {
+  primaryVenue?: string | null;
+  verifiedVenues?: string[];
+  venueGeo?: { address: string; placeId: string; lat: number; lng: number }[];
+};
+
 /**
  * Saves a patch and resolves to the profile as the server stored it, which can differ from what was sent: updateTeam
  * replaces a staff photo it cannot clean with the member's initials, for example.
  */
-export async function updateOrg(
-  id: string,
-  patch: Partial<Omit<Org, "id" | "kind" | "upcoming" | "posts" | "primaryVenue">> & {
-    primaryVenue?: string | null;
-    verifiedVenues?: string[];
-    venueGeo?: { address: string; placeId: string; lat: number; lng: number }[];
-  },
-): Promise<Org> {
+export function updateOrg(id: string, patch: OrgPatch): Promise<Org> {
+  const save = sendPatch(id, patch);
+  const answered: Promise<void> = Promise.allSettled([savesUnderWay.get(id), save]).then(() => {
+    if (savesUnderWay.get(id) === answered) savesUnderWay.delete(id);
+  });
+  savesUnderWay.set(id, answered);
+  return save;
+}
+
+async function sendPatch(id: string, patch: OrgPatch): Promise<Org> {
   // Snapshot for rollback + optimistic merge
   const idx = ORGS.findIndex((o) => o.id === id);
   const prev = idx === -1 ? null : ORGS[idx];
@@ -550,6 +571,23 @@ export async function ensureOrgById(id: string): Promise<Org | undefined> {
   if (local) return local;
   await hydrateOrgs();
   return getOrgById(id);
+}
+
+/**
+ * The page as its editor starts from it: what is stored, not what this device has sent. While a save is under way the
+ * copy here holds the sent values, which may still be refused, and lacks the fields the editor left out of them.
+ */
+export async function ensureOrgForEditing(id: string): Promise<Org | undefined> {
+  while (savesUnderWay.has(id)) {
+    await savesUnderWay.get(id);
+    // What was typed during that save goes out right after it. Look again once that save has started.
+    await new Promise((resolve) => setTimeout(resolve));
+  }
+  if (cutOffChanges.has(id)) {
+    await hydrateOrgs();
+    if (cutOffChanges.has(id)) throw new Error("The stored page could not be read");
+  }
+  return ensureOrgById(id);
 }
 
 /** Returns the auth.users id of the trainer/team owner, if known locally. */

@@ -6,12 +6,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
  * What a live change does to the team list depends on who the public:teams channel joined as: a visitor's join gets
  * only the columns `anon` may read, and the store resets the others to defaults. These tests run the real supabase-js
  * client against a stand-in server that sends each join the columns its token may read. As in a browser, the
- * connection opens before the stored session has been read, and the server answers a join only after that.
+ * connection opens before the stored session has been read, and the server answers a join only after that. Like
+ * Supabase, it leaves the longer values out of a change that is too large.
  */
 
 const SESSION_READ_MS = 20;
 const JOIN_ANSWER_MS = 80;
 const VISITOR_COLUMNS = ["id", "kind", "name", "handle", "tagline"];
+const MOST_BYTES = 1024 * 1024;
+const LONG_VALUE_BYTES = 64;
 const TRAINER = {
   id: "c-1",
   owner_id: "u-1",
@@ -84,8 +87,14 @@ class StandInSocket {
     answer("phx_reply", { status: "ok", response: { postgres_changes } }, ref);
     const isMember = token?.split(".").length === 3;
     state.change = (row) => {
-      const read = Object.entries(row).filter(([c]) => isMember || VISITOR_COLUMNS.includes(c));
-      const data = { type: "UPDATE", schema: "public", table: "teams", columns: [], errors: null };
+      const tooLarge = JSON.stringify(row).length > MOST_BYTES;
+      const errors = tooLarge ? ["Error 413: Payload Too Large"] : null;
+      const read = Object.entries(row).filter(
+        ([column, value]) =>
+          (isMember || VISITOR_COLUMNS.includes(column)) &&
+          !(tooLarge && JSON.stringify(value).length > LONG_VALUE_BYTES),
+      );
+      const data = { type: "UPDATE", schema: "public", table: "teams", columns: [], errors };
       const record = Object.fromEntries(read);
       answer("postgres_changes", { ids: [1], data: { ...data, record, old_record: {} } });
     };
@@ -176,5 +185,60 @@ describe("a live change of a trainer's row", () => {
 
     state.change?.(TRAINER);
     expect(getOrgById("c-1")).toBeUndefined();
+  });
+});
+
+describe("a live change that is too large to arrive whole", () => {
+  const bio = "Two nights a week in the winter league, and open runs on Sundays all year round.";
+  const photo = `data:image/jpeg;base64,${"A".repeat(MOST_BYTES)}`;
+  const before = { ...TRAINER, id: "t-1", kind: "team", bio };
+  const after = {
+    ...before,
+    tagline: "Second line",
+    staff: [{ name: "Dana Lee", role: "Head Coach", avatar: photo }],
+  };
+
+  const loadStore = async () => {
+    state.storedUser = "u-1";
+    state.listTeams.mockResolvedValue([before]);
+    const store = await import("./org-store");
+    await store.hydrateOrgs();
+    await joined();
+    // Joining reads the list again: wait for that too.
+    await store.hydrateOrgs();
+    return store;
+  };
+
+  it("leaves the team's details alone, and its editor opens with the stored ones", async () => {
+    const { getOrgById, ensureOrgForEditing } = await loadStore();
+
+    state.listTeams.mockResolvedValue([after]);
+    state.change?.(after);
+    expect(getOrgById("t-1")).toMatchObject({ tagline: "First line", bio, staff: [] });
+    expect(await ensureOrgForEditing("t-1")).toMatchObject({
+      tagline: "Second line",
+      bio,
+      staff: after.staff,
+    });
+  });
+
+  it("keeps the editor closed when the stored details can't be read", async () => {
+    const { ensureOrgForEditing } = await loadStore();
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    state.listTeams.mockRejectedValue(new Error("no connection"));
+    state.change?.(after);
+    await expect(ensureOrgForEditing("t-1")).rejects.toThrow("could not be read");
+    logged.mockRestore();
+  });
+
+  it("has a new team read with the list when its page is opened", async () => {
+    const { getOrgById, ensureOrgById } = await loadStore();
+
+    const added = { ...after, id: "t-2", handle: "team2" };
+    state.listTeams.mockResolvedValue([added, before]);
+    state.change?.(added);
+    expect(getOrgById("t-2")).toBeUndefined();
+    expect(await ensureOrgById("t-2")).toMatchObject({ bio, staff: after.staff });
   });
 });

@@ -1,7 +1,7 @@
 import { withRequireAuth } from "@/components/RequireAuth";
 import { createFileRoute, Link, notFound } from "@tanstack/react-router";
 import { pageHead } from "@/lib/seo";
-import { ensureOrgById } from "@/lib/org-store";
+import { ensureOrgForEditing } from "@/lib/org-store";
 import type { Org } from "@/lib/sample-data";
 import { EditOrgScreen } from "@/components/EditOrgScreen";
 import { userErrorMessage } from "@/lib/user-error";
@@ -43,7 +43,7 @@ export const Route = createFileRoute("/teams/$teamId/edit")({
     </div>
   ),
   loader: async ({ params }) => {
-    const org = await ensureOrgById(params.teamId);
+    const org = await ensureOrgForEditing(params.teamId);
     if (!org) throw notFound();
     return org;
   },
