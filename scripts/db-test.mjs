@@ -1127,6 +1127,65 @@ async function askRecordRaces() {
   ];
 }
 
+// 20261227120000: a host with 49 upcoming games saves two more at the same moment. The trigger takes a transaction advisory
+// lock for the host before it counts, so the second save waits for the first to commit, counts its game and is told the
+// limit. Without the lock neither would see the other, and both would be saved. A change to a game that counts already and
+// another host's new game need no lock the first save holds, so they go through while it is open (they give up after half a
+// second if they have to wait).
+const HOST_LIMIT_RACE_CLEANUP = `
+  DELETE FROM public.hosted_games WHERE host_id IN (t.id('racelimit'), t.id('racelimitother'));
+  DELETE FROM auth.users WHERE id IN (t.id('racelimit'), t.id('racelimitother'));`;
+
+async function hostGameLimitRace() {
+  psql(dbName, [], HOST_LIMIT_RACE_CLEANUP);
+  r = psql(
+    dbName,
+    [],
+    `SELECT t.person('racelimit', 35), t.person('racelimitother', 36);
+     INSERT INTO public.hosted_games (id, host_id, sport, title, date)
+       SELECT 'race-limit-' || i, t.id('racelimit'), 'basketball', 'Run', now() + i * interval '1 day'
+         FROM generate_series(1, 49) i;`,
+  );
+  if (r.status !== 0) fail("The host limit race could not set up its games.", r.stderr);
+  const save = (who, id, hold) =>
+    `BEGIN; SELECT t.as_user(t.id('${who}'));
+     INSERT INTO public.hosted_games (id, host_id, sport, title, date)
+       VALUES ('${id}', t.id('${who}'), 'basketball', 'Last place', now() + interval '60 days');
+     ${hold ? "SELECT pg_sleep(3);" : ""} COMMIT;
+     SELECT 'LOCKS:' || count(*) FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid();`;
+  const first = session(save("racelimit", "race-limit-a", true));
+  await pause(1000);
+  const second = session(save("racelimit", "race-limit-b", false));
+  const others = session(
+    `SET lock_timeout = '500ms';
+     ${save("racelimitother", "race-limit-other", false)}
+     BEGIN; SELECT t.as_user(t.id('racelimit'));
+     UPDATE public.hosted_games SET date = date + interval '1 hour' WHERE id = 'race-limit-1'; COMMIT;`,
+  );
+  const [saved, told, meanwhile] = await Promise.all([first, second, others]);
+  const games = psql(dbName, [
+    "-At",
+    "-c",
+    "SELECT count(*) FROM public.hosted_games WHERE host_id = t.id('racelimit')",
+  ]).stdout.trim();
+  psql(dbName, [], HOST_LIMIT_RACE_CLEANUP);
+  return [
+    ["two games saved at once for a host's 50th place: the host has 50", games === "50"],
+    [
+      "the second save waits for the first and is told the limit",
+      saved.code === 0 && told.code !== 0 && told.out.includes("HOST_GAME_LIMIT"),
+    ],
+    [
+      "meanwhile a change to a game that counts already and another host's game do not wait",
+      meanwhile.code === 0,
+    ],
+    [
+      "the save keeps no advisory lock after COMMIT (a transaction lock, not a session lock)",
+      saved.out.includes("LOCKS:0"),
+    ],
+  ];
+}
+
 // P2-1 stage 4a: one family signs up through the old path (rsvp_tryout) and another through
 // events (register_for_event) for the last seat of the same copied tryout. Both lock the post
 // first, so the second waits for the first and is told it is full: one seat is taken, never two,
@@ -1277,6 +1336,7 @@ try {
         ...(await guardianCancelRace()),
         ...(await removedAskVsAcceptRace()),
         ...(await askRecordRaces()),
+        ...(await hostGameLimitRace()),
         ...(await oldVsNewSignupRace(true)),
         ...(await oldVsNewSignupRace(false)),
       ]) {
