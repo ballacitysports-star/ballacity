@@ -1,5 +1,5 @@
 import { createFileRoute, Link, useRouter } from "@tanstack/react-router";
-import { requireDevTools } from "@/lib/dev-tools";
+import { devToolsEnabled, requireDevTools } from "@/lib/dev-tools";
 import { pageHead } from "@/lib/seo";
 import { useEffect, useMemo, useState } from "react";
 import { ArrowLeft, CheckCircle2, RotateCcw, Search, Trash2, XCircle } from "lucide-react";
@@ -22,7 +22,8 @@ export const Route = createFileRoute("/dev/route-doctor")({
         "Reproduce broken links, test any path against the app's routes, and see recent 404s.",
       noindex: true,
     }),
-  component: RouteDoctorPage,
+  // Never rendered in a production build, so it is left out of one.
+  component: devToolsEnabled() ? RouteDoctorPage : undefined,
 });
 
 function RouteDoctorPage() {

@@ -3,20 +3,9 @@ import { pageHead } from "@/lib/seo";
 import { useServerFn } from "@tanstack/react-start";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
-import {
-  LineChart,
-  Line,
-  XAxis,
-  YAxis,
-  CartesianGrid,
-  Tooltip,
-  Legend,
-  ResponsiveContainer,
-  BarChart,
-  Bar,
-} from "recharts";
 import { supabase } from "@/integrations/supabase/client";
 import { adminCheck } from "@/lib/admin.functions";
+import { CountChart } from "@/components/admin/CountChart";
 import { AccessCheckFailed } from "@/components/staff/AccessCheckFailed";
 import {
   answerForAccount,
@@ -84,6 +73,8 @@ const REASON_COLORS: Record<string, string> = {
   unsupported: "hsl(160 60% 40%)",
   unknown: "hsl(0 0% 50%)",
 };
+const REASON_LINES = REASONS.map((r) => ({ key: r, color: REASON_COLORS[r] }));
+const COUNT_BARS = [{ key: "count", color: "hsl(var(--primary))" }];
 
 function LocationAnalyticsPage() {
   const navigate = useNavigate();
@@ -368,25 +359,7 @@ function LocationAnalyticsPage() {
                 </div>
               ) : (
                 <div className="h-72">
-                  <ResponsiveContainer width="100%" height="100%">
-                    <LineChart data={trendData} margin={{ top: 8, right: 8, bottom: 0, left: -16 }}>
-                      <CartesianGrid strokeDasharray="3 3" opacity={0.3} />
-                      <XAxis dataKey="date" fontSize={11} />
-                      <YAxis fontSize={11} allowDecimals={false} />
-                      <Tooltip />
-                      <Legend wrapperStyle={{ fontSize: 11 }} />
-                      {REASONS.map((r) => (
-                        <Line
-                          key={r}
-                          type="monotone"
-                          dataKey={r}
-                          stroke={REASON_COLORS[r]}
-                          strokeWidth={2}
-                          dot={false}
-                        />
-                      ))}
-                    </LineChart>
-                  </ResponsiveContainer>
+                  <CountChart rows={trendData} labelKey="date" series={REASON_LINES} />
                 </div>
               )}
             </CardContent>
@@ -402,25 +375,13 @@ function LocationAnalyticsPage() {
                   <p className="text-sm text-muted-foreground">No events.</p>
                 ) : (
                   <div className="h-64">
-                    <ResponsiveContainer width="100%" height="100%">
-                      <BarChart
-                        data={totalsByReason}
-                        margin={{ top: 8, right: 8, bottom: 0, left: -16 }}
-                      >
-                        <CartesianGrid strokeDasharray="3 3" opacity={0.3} />
-                        <XAxis
-                          dataKey="reason"
-                          fontSize={10}
-                          interval={0}
-                          angle={-20}
-                          textAnchor="end"
-                          height={60}
-                        />
-                        <YAxis fontSize={11} allowDecimals={false} />
-                        <Tooltip />
-                        <Bar dataKey="count" fill="hsl(var(--primary))" />
-                      </BarChart>
-                    </ResponsiveContainer>
+                    <CountChart
+                      rows={totalsByReason}
+                      labelKey="reason"
+                      series={COUNT_BARS}
+                      bars
+                      slanted
+                    />
                   </div>
                 )}
               </CardContent>
@@ -435,18 +396,12 @@ function LocationAnalyticsPage() {
                   <p className="text-sm text-muted-foreground">No events.</p>
                 ) : (
                   <div className="h-64">
-                    <ResponsiveContainer width="100%" height="100%">
-                      <BarChart
-                        data={totalsByBrowser}
-                        margin={{ top: 8, right: 8, bottom: 0, left: -16 }}
-                      >
-                        <CartesianGrid strokeDasharray="3 3" opacity={0.3} />
-                        <XAxis dataKey="browser" fontSize={11} />
-                        <YAxis fontSize={11} allowDecimals={false} />
-                        <Tooltip />
-                        <Bar dataKey="count" fill="hsl(var(--primary))" />
-                      </BarChart>
-                    </ResponsiveContainer>
+                    <CountChart
+                      rows={totalsByBrowser}
+                      labelKey="browser"
+                      series={COUNT_BARS}
+                      bars
+                    />
                   </div>
                 )}
               </CardContent>
