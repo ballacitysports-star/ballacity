@@ -1239,6 +1239,7 @@ describe("repository hardening: checkout credentials, ownership, pinning", () =>
       "/playwright.config.ts",
       "/e2e/global-setup.ts",
       "/e2e/helpers/server-fn-warmup.ts",
+      "/e2e/helpers/superadmin-fixture.ts",
       "/e2e/local-stack/",
       "/e2e/safety/",
       "/vite.config.ts",

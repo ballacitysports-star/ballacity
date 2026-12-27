@@ -290,7 +290,7 @@ Rules for every WP:
   - Production had no `game_invites` rows before 2026-11-18 03:34 UTC (the table did not exist), so that filter only matters on the sandbox.
   - Tables read also include `user_roles` (the staff filter) and `app_settings` (the switch and the pilot start).
   - The rollback cannot be only `DROP FUNCTION`: it also removes the trigger and the two settings rows.
-  - e2e: `e2e/superadmin-funnel.spec.ts` (the superadmin test signs in as the superadmin fixture, like `free-mode-superadmin.spec.ts`; since the owner decision of 2026-11-29 that fixture is seeded on the E2E sandbox only, see `docs/e2e-test-accounts.md`). It was not run here.
+  - e2e: `e2e/superadmin-funnel.spec.ts` (the superadmin test signs in as the superadmin fixture, like `free-mode-superadmin.spec.ts`; since the owner decisions of 2026-11-29 and 2026-12-27 that fixture is seeded on the E2E sandbox and on the tests' throwaway database only, see `docs/e2e-test-accounts.md`). It was not run here.
 
 ### WP 5.3 Keep funnel history (must be live before pilot day 1)
 

@@ -2,8 +2,8 @@
  * Shared helpers for the fixture-account E2E specs.
  *
  * The three seeded accounts in `src/lib/test-fixtures.ts` (host, player,
- * player2) exist in the project's live backend, and on the E2E sandbox only
- * so does the superadmin fixture (`superadmin`, see
+ * player2) exist in the project's live backend, and on the E2E sandbox and the
+ * throwaway test database only so does the superadmin fixture (`superadmin`, see
  * `e2e/helpers/superadmin-fixture.ts`). These helpers sign them in
  * through the real `/auth` form — no session injection — so the specs exercise
  * the same code path a member does.
@@ -23,7 +23,7 @@ import {
 } from "../../src/lib/test-fixtures";
 import { DEFAULT_AGE_POLICY, DEFAULT_CHILD_CONTROLS } from "../../src/lib/child-policy";
 
-/** A shared fixture, or the sandbox-only superadmin fixture. */
+/** A shared fixture, or the superadmin fixture, which fewer backends have. */
 export type FixtureAccountKey = TestAccountKey | typeof SUPERADMIN_TEST_ACCOUNT.key;
 
 export function account(key: FixtureAccountKey) {

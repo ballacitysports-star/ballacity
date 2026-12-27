@@ -37,6 +37,7 @@ import { assertLaunchedDevServer } from "./safety/dev-server";
 import {
   assertSafeE2eTarget,
   documentedProductionRefs,
+  mintedByLocalStack,
   verifyServedAppTarget,
 } from "./safety/target-guard";
 
@@ -287,14 +288,19 @@ export default async function globalSetup(config?: Pick<FullConfig, "webServer">
     const accountIds = new Map<string, string | null>();
     for (const acct of TEST_ACCOUNTS) accountIds.set(acct.key, await upsertAccount(acct));
 
-    // The superadmin fixture (owner decision 2026-11-29: on staging only, see
+    // The superadmin fixture (owner decisions 2026-11-29 and 2026-12-27: on
+    // staging and on the tests' throwaway databases only, see
     // docs/e2e-test-accounts.md). It is not in TEST_ACCOUNTS, so the loop above
     // never creates it. This creates it and writes its user_roles row only when
-    // the target verified at the top of this function is the sandbox; on a local
-    // stack it does nothing. The check is here, in this code-owned file, and
-    // again in the helper, which holds the rest of the logic and its tests.
-    if (target.kind === "sandbox") {
-      await seedSuperadminFixture(target, {
+    // the target verified at the top of this function is the sandbox, or is local
+    // and the key that writes is the one e2e/local-stack minted: a loopback URL
+    // alone can be another database. The check is here and again in the helper,
+    // which holds the rest of the logic and its tests.
+    if (
+      target.kind === "sandbox" ||
+      mintedByLocalStack(SUPABASE_SERVICE_ROLE_KEY, "service_role")
+    ) {
+      await seedSuperadminFixture(target, SUPABASE_SERVICE_ROLE_KEY, {
         upsertAccount,
         grantSuperadmin: (id) =>
           admin
