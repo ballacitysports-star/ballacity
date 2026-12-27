@@ -450,6 +450,15 @@ describe("errorInsteadOf", () => {
     expect(failureBehind(words)).toBe(failure);
   });
 
+  it("keeps the first failure when words are thrown in place of other words", () => {
+    const failure = { message: "permission denied for table subscriptions", code: "42501" };
+    const inner = errorInsteadOf(failure, "Couldn't load this account's AI settings.");
+    const outer = errorInsteadOf(inner, "AI couldn't finish that.");
+    expect(outer.message).toBe("AI couldn't finish that.");
+    expect(failureBehind(outer)).toBe(failure);
+    expect(isReportableServerFnError(failureBehind(outer))).toBe(true);
+  });
+
   it("is the error itself for anything else", () => {
     const plain = new Error("Game not found.");
     expect(failureBehind(plain)).toBe(plain);

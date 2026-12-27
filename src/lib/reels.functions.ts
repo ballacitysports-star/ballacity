@@ -170,10 +170,16 @@ export const buildReelPackage = createServerFn({ method: "POST" })
     );
   });
 
+/** The answer when the reel to restyle is not, or no longer, a finished one. */
+const ONLY_FINISHED_REELS = "Only finished reels can be restyled — let this one finish first";
+
 /**
  * Re-runs the style-dependent AI steps (timeline, edit plan, coaching, title,
  * caption, hashtags, overlays) for a completed reel using the SAME captured
  * media — frames and audio are not re-read. Only the reel's owner can restyle.
+ *
+ * It counts toward the member's restyle allowance, as previewReelStyle does. The
+ * AI gate answers before the reel is reset, so a refusal leaves it as it was.
  */
 export const regenerateReelStyle = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
@@ -186,6 +192,7 @@ export const regenerateReelStyle = createServerFn({ method: "POST" })
     const apiKey = process.env.LOVABLE_API_KEY;
     if (!apiKey) throw new Error("AI is not configured yet — please try again later");
 
+    const { withAiSession } = await import("@/lib/ai/session.server");
     const { MAX_ATTEMPTS, REEL_WORK_COLUMNS, prepareStyleRegen, processReel } =
       await import("@/lib/reels-pipeline.server");
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
@@ -198,70 +205,83 @@ export const regenerateReelStyle = createServerFn({ method: "POST" })
       .maybeSingle();
     if (error) throw new Error(error.message);
     if (!reel) throw new Error("Reel not found");
-    if ((reel as any).status !== "completed") {
-      throw new Error("Only finished reels can be restyled — let this one finish first");
-    }
+    if ((reel as any).status !== "completed") throw new Error(ONLY_FINISHED_REELS);
     const progress = ((reel as any).step_progress ?? {}) as Record<string, any>;
     if (!progress.analysis && !(progress.moments ?? []).length && !progress.transcript) {
       throw new Error("This reel has no captured analysis to build on — use Try again instead");
     }
 
     const regen = prepareStyleRegen(progress);
-    const { error: upErr } = await supabaseAdmin
-      .from("highlight_reels")
-      .update({
-        style_prefs: data.style as any,
-        status: "processing",
-        processing_step: regen.processing_step,
-        step_progress: regen.step_progress,
-        attempts: 0,
-        error_message: null,
-        ai_title: null,
-        ai_caption: null,
-        ai_hashtags: [],
-        ai_overlays: null,
-        ai_timeline: [],
-        ai_edit_plan: null,
-        ai_coaching: null,
-        thumbnail_path: null,
-      } as any)
-      .eq("id", reel.id);
-    if (upErr) throw new Error(upErr.message);
-
-    const result = await processReel(
-      {
-        ...reel,
-        attempts: 0,
-        processing_step: regen.processing_step,
-        step_progress: regen.step_progress,
-        style_prefs: data.style,
-      } as Parameters<typeof processReel>[0],
-      supabaseAdmin,
-      apiKey,
-    );
-
-    // Fresh overlays in the new style, timed to the regenerated timeline.
-    if (result.status === "completed") {
-      try {
-        const { REEL_COACH_COLUMNS, generateReelPackage } = await import("@/lib/reel-coach.server");
-        const { data: fresh } = await supabaseAdmin
+    const result = await withAiSession(
+      { userId: context.userId, feature: "reel_style", relatedReelId: reel.id },
+      async (session) => {
+        // Only a reel that is still finished: the gate took a moment, and a run or a safety hold may have changed it.
+        const { data: reset, error: upErr } = await supabaseAdmin
           .from("highlight_reels")
-          .select(REEL_COACH_COLUMNS)
+          .update({
+            style_prefs: data.style as any,
+            status: "processing",
+            processing_step: regen.processing_step,
+            step_progress: regen.step_progress,
+            attempts: 0,
+            error_message: null,
+            ai_title: null,
+            ai_caption: null,
+            ai_hashtags: [],
+            ai_overlays: null,
+            ai_timeline: [],
+            ai_edit_plan: null,
+            ai_coaching: null,
+            thumbnail_path: null,
+          } as any)
           .eq("id", reel.id)
-          .maybeSingle();
-        if (fresh) {
-          const pkg = await generateReelPackage(apiKey, fresh as Record<string, any>);
-          if (pkg.overlays.length > 0) {
-            await supabaseAdmin
+          .eq("status", "completed")
+          .select("id");
+        if (upErr) throw new Error(upErr.message);
+        if (!reset?.length) return null;
+
+        const run = await processReel(
+          {
+            ...reel,
+            attempts: 0,
+            processing_step: regen.processing_step,
+            step_progress: regen.step_progress,
+            style_prefs: data.style,
+          } as Parameters<typeof processReel>[0],
+          supabaseAdmin,
+          apiKey,
+          session,
+        );
+
+        // Fresh overlays in the new style, timed to the regenerated timeline.
+        if (run.status === "completed") {
+          try {
+            const { REEL_COACH_COLUMNS, generateReelPackage } =
+              await import("@/lib/reel-coach.server");
+            const { data: fresh } = await supabaseAdmin
               .from("highlight_reels")
-              .update({ ai_overlays: pkg.overlays as any })
-              .eq("id", reel.id);
+              .select(REEL_COACH_COLUMNS)
+              .eq("id", reel.id)
+              .maybeSingle();
+            if (fresh) {
+              const pkg = await generateReelPackage(apiKey, fresh as Record<string, any>, {
+                session,
+              });
+              if (pkg.overlays.length > 0) {
+                await supabaseAdmin
+                  .from("highlight_reels")
+                  .update({ ai_overlays: pkg.overlays as any })
+                  .eq("id", reel.id);
+              }
+            }
+          } catch {
+            // Overlays are a bonus — the restyled reel is already saved.
           }
         }
-      } catch {
-        // Overlays are a bonus — the restyled reel is already saved.
-      }
-    }
+        return run;
+      },
+    );
+    if (!result) throw new Error(ONLY_FINISHED_REELS);
 
     return { ...result, style: data.style, attemptsLimit: MAX_ATTEMPTS };
   });

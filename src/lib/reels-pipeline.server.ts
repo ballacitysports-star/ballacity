@@ -1173,24 +1173,28 @@ export async function runStyleDraft(
   let overlays: { at: string; text: string }[] = [];
   try {
     const { generateReelPackage } = await import("@/lib/reel-coach.server");
-    const pkg = await generateReelPackage(apiKey, {
-      id: reel.id,
-      title: reel.title,
-      game_title: reel.game_title ?? null,
-      status: "completed",
-      style_prefs: style,
-      ai_title: progress.ai_title ?? null,
-      ai_caption: progress.ai_caption ?? null,
-      ai_hashtags: progress.ai_hashtags ?? [],
-      ai_sport: progress.sport ?? null,
-      ai_analysis: progress.analysis ?? null,
-      ai_moments: progress.moments ?? [],
-      ai_timeline: progress.timeline ?? [],
-      ai_edit_plan: progress.edit_plan ?? null,
-      ai_coaching: progress.coaching ?? null,
-      ai_transcript: progress.transcript ?? null,
-      suggested_clip: progress.suggested_clip ?? null,
-    });
+    const pkg = await generateReelPackage(
+      apiKey,
+      {
+        id: reel.id,
+        title: reel.title,
+        game_title: reel.game_title ?? null,
+        status: "completed",
+        style_prefs: style,
+        ai_title: progress.ai_title ?? null,
+        ai_caption: progress.ai_caption ?? null,
+        ai_hashtags: progress.ai_hashtags ?? [],
+        ai_sport: progress.sport ?? null,
+        ai_analysis: progress.analysis ?? null,
+        ai_moments: progress.moments ?? [],
+        ai_timeline: progress.timeline ?? [],
+        ai_edit_plan: progress.edit_plan ?? null,
+        ai_coaching: progress.coaching ?? null,
+        ai_transcript: progress.transcript ?? null,
+        suggested_clip: progress.suggested_clip ?? null,
+      },
+      { session },
+    );
     overlays = pkg.overlays ?? [];
   } catch {
     // Overlays are a bonus — the drafted style still previews fine.

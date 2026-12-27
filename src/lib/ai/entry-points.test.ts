@@ -28,6 +28,7 @@ const ENTRY_POINTS: Record<string, { file: string; feature: AiFeature }> = {
   askReelCoach: { file: "src/lib/reels.functions.ts", feature: "reel_coach" },
   buildReelPackage: { file: "src/lib/reels.functions.ts", feature: "reel_package" },
   previewReelStyle: { file: "src/lib/reels.functions.ts", feature: "reel_style" },
+  regenerateReelStyle: { file: "src/lib/reels.functions.ts", feature: "reel_style" },
   removeBackground: { file: "src/lib/bg-remove.functions.ts", feature: "background_remove" },
   draftTeamPost: { file: "src/lib/post-assist.server.ts", feature: "post_assist" },
   generateStudioDraft: { file: "src/lib/content-studio.server.ts", feature: "content_studio" },
@@ -110,11 +111,21 @@ beforeEach(() => {
   process.env["LOVABLE_API_KEY"] = "lov_testkey_0000";
 });
 
+/** The source of one exported entry point; the whole file where the export has another name. */
+function sourceOf(file: string, name: string) {
+  const src = readFileSync(file, "utf8");
+  const start = src.indexOf(`export const ${name} = createServerFn(`);
+  if (start < 0) return src;
+  const next = src.indexOf("\nexport ", start);
+  return src.slice(start, next < 0 ? undefined : next);
+}
+
 describe("entry points wire the gate", () => {
   for (const [name, { file, feature }] of Object.entries(ENTRY_POINTS)) {
     it(`${name} runs its work inside withAiSession with feature ${feature}`, () => {
-      const src = readFileSync(file, "utf8");
+      const src = sourceOf(file, name);
       expect(src).toContain(`feature: "${feature}"`);
+      expect(src).toContain("withAiSession(");
     });
   }
 });
@@ -124,9 +135,9 @@ describe("consent / child policy refuses before any AI work", () => {
     it(`${name} is refused with CONSENT_REQUIRED when consent is off`, async () => {
       const admin = makeAdmin({ consented: false });
       const work = vi.fn();
-      await expect(
-        withAiSession({ admin, userId: "u1", feature }, work as any),
-      ).rejects.toThrow(AI_ERROR_MESSAGES.CONSENT_REQUIRED);
+      await expect(withAiSession({ admin, userId: "u1", feature }, work as any)).rejects.toThrow(
+        AI_ERROR_MESSAGES.CONSENT_REQUIRED,
+      );
 
       expect(work).not.toHaveBeenCalled();
       expect(providerCall).not.toHaveBeenCalled();
@@ -138,9 +149,9 @@ describe("consent / child policy refuses before any AI work", () => {
     it(`${name} is refused with PARENT_APPROVAL_REQUIRED for a locked child account`, async () => {
       const admin = makeAdmin({ childLocked: true, cohort: "teen_13_15" });
       const work = vi.fn();
-      await expect(
-        withAiSession({ admin, userId: "kid", feature }, work as any),
-      ).rejects.toThrow(AI_ERROR_MESSAGES.PARENT_APPROVAL_REQUIRED);
+      await expect(withAiSession({ admin, userId: "kid", feature }, work as any)).rejects.toThrow(
+        AI_ERROR_MESSAGES.PARENT_APPROVAL_REQUIRED,
+      );
 
       expect(work).not.toHaveBeenCalled();
       expect(providerCall).not.toHaveBeenCalled();
@@ -157,9 +168,9 @@ describe("image generation stays closed for minors", () => {
       config.features.features[feature].enabled = true;
       const admin = makeAdmin({ consented: true, cohort: "child_under_13" });
       const work = vi.fn();
-      await expect(
-        withAiSession({ admin, userId: "kid", feature }, work as any),
-      ).rejects.toThrow(AI_ERROR_MESSAGES.PARENT_APPROVAL_REQUIRED);
+      await expect(withAiSession({ admin, userId: "kid", feature }, work as any)).rejects.toThrow(
+        AI_ERROR_MESSAGES.PARENT_APPROVAL_REQUIRED,
+      );
 
       expect(work).not.toHaveBeenCalled();
       expect(providerCall).not.toHaveBeenCalled();

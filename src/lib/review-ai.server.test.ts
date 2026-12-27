@@ -88,7 +88,7 @@ describe("AI and people under 18", () => {
         rating: 3,
         body: "Some review text for the fixture.",
       });
-      expect(out).toBeNull();
+      expect(out).toBe(false);
       expect(touched).toEqual([]);
     });
   }
