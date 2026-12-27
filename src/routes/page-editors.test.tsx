@@ -24,6 +24,8 @@ const h = vi.hoisted(() => {
       (rows[id] = { ...rows[id], ...columns, updated_at: `2027-01-01T00:00:00.${++changes}` }),
     /** While set, saves wait for it: what becomes of them. */
     hold: null as Promise<"stored" | "refused" | "answer lost"> | null,
+    /** While true, a stored page can't be read. */
+    offline: false,
     /** Delivers a change of the teams table to the store's live channel. */
     live: (_payload: unknown): void => {},
   };
@@ -89,10 +91,12 @@ vi.mock("@/integrations/supabase/client", () => {
           select: (names: string) => ((columns = names.split(",")), read),
           eq: (column: string, value: unknown) => (filters.push((r) => r[column] === value), read),
           neq: (column: string, value: unknown) => (filters.push((r) => r[column] !== value), read),
+          abortSignal: () => read,
           maybeSingle: async () => {
             const row = Object.values(h.rows).find((r) => filters.every((fits) => fits(r)));
             const data = row ? Object.fromEntries(columns.map((c) => [c, row[c]])) : null;
-            return { data, error: null };
+            const error = h.offline ? { message: "TypeError: Failed to fetch" } : null;
+            return { data: error ? null : data, error };
           },
         };
         return read;
@@ -185,7 +189,17 @@ const PAGES = [
 ] as const;
 
 // The store reads the list once, so every page is in it from the start.
-const VISITS = ["changed", "reopened", "saving", "refused", "answer lost", "missed", "big-photo"];
+const VISITS = [
+  "changed",
+  "reopened",
+  "saving",
+  "refused",
+  "answer lost",
+  "offline",
+  "back",
+  "missed",
+  "big-photo",
+];
 for (const { kind } of PAGES) {
   for (const visit of VISITS)
     h.store(`${kind}-${visit}`, { ...details, id: `${kind}-${visit}`, kind });
@@ -212,9 +226,14 @@ function openEditor({ editor, path }: (typeof PAGES)[number], id: string) {
     path: "/",
     component: () => <p>Another page</p>,
   });
+  const stuck = createRoute({
+    getParentRoute: () => root,
+    path: "/stuck",
+    loader: () => new Promise<null>(() => {}),
+  });
   const url = path.replace(/\$\w+/, id);
   const router = createRouter({
-    routeTree: root.addChildren([edit as never, home]),
+    routeTree: root.addChildren([edit as never, home, stuck]),
     history: createMemoryHistory({ initialEntries: [url] }),
   });
   render(<RouterProvider router={router as never} />);
@@ -230,6 +249,14 @@ function openEditor({ editor, path }: (typeof PAGES)[number], id: string) {
       await screen.findByText("Another page", {}, slow);
     },
     reopen: (meanwhile?: () => void) => go(url, meanwhile),
+    /** Goes to a page that doesn't load, and back again. */
+    turnBack: () =>
+      act(async () => {
+        void router.navigate({ href: "/stuck" });
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        router.history.back();
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }),
   };
 }
 
@@ -245,23 +272,32 @@ function holdSaves() {
 }
 /** Goes to the form's next step. */
 const next = () => fireEvent.click(screen.getByRole("button", { name: /^continue/i }));
+/** One more change on the open form, a new name: the rest of the page has to stay as it is. */
+async function rename(id: string) {
+  const before = stored(id);
+  fireEvent.change(nameField(), { target: { value: "Sam R." } });
+  await waitFor(() => expect(h.rows[id].name).toBe("Sam R."), slow);
+  expect(stored(id)).toEqual({ ...before, name: "Sam R." });
+  if (before.kind === "coach") {
+    // Age groups are only sent when they are changed, so only the form can show that they were lost.
+    next();
+    const teens = await screen.findByRole("button", { name: /^teens/i }, slow);
+    expect(teens.getAttribute("aria-pressed")).toBe("true");
+  }
+}
 
 afterEach(() => {
   cleanup();
   h.hold = null;
+  h.offline = false;
 });
 
 describe.each(PAGES)("the $kind editor", { timeout: 25_000 }, (page) => {
   it("saves only what was changed", async () => {
     const id = `${page.kind}-changed`;
-    const before = stored(id);
     openEditor(page, id);
     await taglineField();
-
-    fireEvent.change(nameField(), { target: { value: "Sam R." } });
-    await waitFor(() => expect(h.rows[id].name).toBe("Sam R."), slow);
-
-    expect(stored(id)).toEqual({ ...before, name: "Sam R." });
+    await rename(id);
   });
 
   it("opens again with what was saved, so the next change keeps it", async () => {
@@ -274,14 +310,12 @@ describe.each(PAGES)("the $kind editor", { timeout: 25_000 }, (page) => {
     fireEvent.click(await screen.findByRole("button", { name: "New avatar" }, slow));
     const saved = { tagline: "New line", avatar_url: "https://img.test/new.png" };
     await waitFor(() => expect(h.rows[id]).toMatchObject(saved), slow);
+    expect(stored(id)).toEqual({ ...before, ...saved });
 
     await app.leave();
     await app.reopen();
     expect((await taglineField()).value).toBe("New line");
-
-    fireEvent.change(nameField(), { target: { value: "Sam R." } });
-    await waitFor(() => expect(h.rows[id].name).toBe("Sam R."), slow);
-    expect(stored(id)).toEqual({ ...before, ...saved, name: "Sam R." });
+    await rename(id);
   });
 
   it("waits for a save that is still under way before it opens again", async () => {
@@ -298,19 +332,16 @@ describe.each(PAGES)("the $kind editor", { timeout: 25_000 }, (page) => {
     await app.reopen(() => endSave("stored"));
 
     expect((await taglineField()).value).toBe("New line");
-    if (page.kind === "coach") {
-      next();
-      const teens = await screen.findByRole("button", { name: /^teens/i }, slow);
-      expect(teens.getAttribute("aria-pressed")).toBe("true");
-    }
     expect(stored(id)).toEqual({ ...before, tagline: "New line" });
+    await rename(id);
   });
 
   it.each([
     ["refused", "Old line"],
     ["answer lost", "New line"],
-  ] as const)("shows what is stored after a failed save: %s", async (how, line) => {
-    const app = openEditor(page, `${page.kind}-${how}`);
+  ] as const)("opens again with what is stored after a failed save: %s", async (how, line) => {
+    const id = `${page.kind}-${how}`;
+    const app = openEditor(page, id);
 
     const endSave = holdSaves();
     fireEvent.change(await taglineField(), { target: { value: "New line" } });
@@ -318,6 +349,26 @@ describe.each(PAGES)("the $kind editor", { timeout: 25_000 }, (page) => {
     await app.reopen(() => endSave(how));
 
     expect((await taglineField()).value).toBe(line);
+    await rename(id);
+  });
+
+  it("says why it stays closed when what is stored can't be read", async () => {
+    h.offline = true;
+    const app = openEditor(page, `${page.kind}-offline`);
+    await screen.findByText(/^We couldn't connect/, {}, slow);
+
+    h.offline = false;
+    await app.leave();
+    await app.reopen();
+    expect((await taglineField()).value).toBe("Old line");
+  });
+
+  it("keeps the open form when Back is pressed before another page has loaded", async () => {
+    const app = openEditor(page, `${page.kind}-back`);
+    fireEvent.change(await taglineField(), { target: { value: "New line" } });
+    h.offline = true;
+    await app.turnBack();
+    expect((await taglineField()).value).toBe("New line");
   });
 
   it.each([
@@ -325,7 +376,6 @@ describe.each(PAGES)("the $kind editor", { timeout: 25_000 }, (page) => {
     ["came without its longer values", "big-photo"],
   ])("keeps a change made on another device that %s", async (_, visit) => {
     const id = `${page.kind}-${visit}`;
-    const before = stored(id);
     const app = openEditor(page, id);
     await taglineField();
     await app.leave();
@@ -343,9 +393,6 @@ describe.each(PAGES)("the $kind editor", { timeout: 25_000 }, (page) => {
     }
     await app.reopen();
     expect((await taglineField()).value).toBe("From the laptop");
-
-    fireEvent.change(nameField(), { target: { value: "Sam R." } });
-    await waitFor(() => expect(h.rows[id].name).toBe("Sam R."), slow);
-    expect(stored(id)).toEqual({ ...before, ...theirs, name: "Sam R." });
+    await rename(id);
   });
 });

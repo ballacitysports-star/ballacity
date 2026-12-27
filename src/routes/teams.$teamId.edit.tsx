@@ -50,6 +50,12 @@ export const Route = createFileRoute("/teams/$teamId/edit")({
   // Keep no copy for the next visit. The form starts from this data, so an old copy would bring back details that were
   // replaced since, and the next save would store them again.
   gcTime: 0,
+  // Don't load it again while the form is open. Without a signal that fails, and the error would replace the form with
+  // everything typed in it.
+  shouldReload: false,
+  // Fetch the messages together with the form, so they are here when the page can't be read for lack of a signal. When
+  // the router can't fetch one, it loads the whole app again, and the browser shows its own error instead.
+  codeSplitGroupings: [["component", "errorComponent", "notFoundComponent"]],
 });
 
 function EditOrg() {

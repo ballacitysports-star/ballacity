@@ -19,6 +19,8 @@ import {
   type TeamPatchField,
 } from "./teams.functions";
 import { normalizeCutoff } from "@/lib/cancel-window";
+import { readWithin } from "@/lib/read-within";
+import { FEATURE_ERROR_MESSAGES } from "@/lib/user-error";
 
 type TeamRow = {
   id: string;
@@ -82,8 +84,14 @@ let version = 0;
 let hydratePromise: Promise<void> | null = null;
 let currentUserId: string | null = null;
 let joinLiveTeams: ((token: string) => void) | null = null;
-/** Each page's saves that are still waiting for an answer. */
-const savesUnderWay = new Map<string, Promise<void>>();
+/** Each page's writes that still wait for an answer: its creation, its saves, its deletion. */
+const writesUnderWay = new Map<string, Promise<void>>();
+/**
+ * How long an editor waits for the answer to a write, and then for the page itself. A lost answer never comes. The write
+ * goes on meanwhile, but a read that was given up starts over the next time, and its photos can be megabytes.
+ */
+const WRITE_WAIT_MS = 30_000;
+const READ_WAIT_MS = 60_000;
 /**
  * The row each page here was made from. `updated_at` is only in it while the page is that stored row exactly. A page
  * that shows a save still under way has no row.
@@ -368,13 +376,15 @@ if (typeof window !== "undefined") {
       }
       let row = payload.new as TeamRow | null;
       if (!row?.id) return;
-      // Supabase leaves every value over 64 bytes out of a change larger than 1 MB, which one staff photo can reach,
-      // and says so in `errors`. Keep those values as they are here. The page is then not what is stored, so its row
-      // goes without `updated_at`. A change saved from here is left alone: the save's answer brings the whole row.
-      if (payload.errors?.length) {
+      // A change can come without some of its values. Supabase leaves every value over 64 bytes out of one larger than
+      // 1 MB, which one staff photo can reach, and says so in `errors`. And a channel that rejoined with only a visitor's
+      // rights gets only a visitor's columns, without `owner_id`. Keep the missing values as they are here. The page is
+      // then not what is stored, so its row goes without `updated_at`. A change saved from here is left alone: the save's
+      // answer brings the whole row.
+      if (payload.errors?.length || !("owner_id" in row)) {
         const page = getOrgById(row.id);
         const held = page && rowOf.get(page);
-        if (savesUnderWay.has(row.id) || held?.updated_at === row.updated_at) return;
+        if (writesUnderWay.has(row.id) || held?.updated_at === row.updated_at) return;
         row = { ...held, ...row, updated_at: undefined };
       }
       mergeRow(row);
@@ -403,7 +413,20 @@ if (typeof window !== "undefined") {
   };
 }
 
-export async function addOrg(org: Org): Promise<Org> {
+/** Lets the page's editor wait until `write` is answered. */
+function registerWrite<T>(id: string, write: Promise<T>): Promise<T> {
+  const answered: Promise<void> = Promise.allSettled([writesUnderWay.get(id), write]).then(() => {
+    if (writesUnderWay.get(id) === answered) writesUnderWay.delete(id);
+  });
+  writesUnderWay.set(id, answered);
+  return write;
+}
+
+export function addOrg(org: Org): Promise<Org> {
+  return registerWrite(org.id, insertOrg(org));
+}
+
+async function insertOrg(org: Org): Promise<Org> {
   // Optimistic insert
   const optimistic: Org = { ...org };
   ORGS.unshift(optimistic);
@@ -439,12 +462,7 @@ type OrgPatch = Partial<Omit<Org, "id" | "kind" | "upcoming" | "posts" | "primar
  * replaces a staff photo it cannot clean with the member's initials, for example.
  */
 export function updateOrg(id: string, patch: OrgPatch): Promise<Org> {
-  const save = sendPatch(id, patch);
-  const answered: Promise<void> = Promise.allSettled([savesUnderWay.get(id), save]).then(() => {
-    if (savesUnderWay.get(id) === answered) savesUnderWay.delete(id);
-  });
-  savesUnderWay.set(id, answered);
-  return save;
+  return registerWrite(id, sendPatch(id, patch));
 }
 
 async function sendPatch(id: string, patch: OrgPatch): Promise<Org> {
@@ -546,7 +564,11 @@ async function sendPatch(id: string, patch: OrgPatch): Promise<Org> {
   }
 }
 
-export async function deleteOrg(id: string): Promise<void> {
+export function deleteOrg(id: string): Promise<void> {
+  return registerWrite(id, removeOrg(id));
+}
+
+async function removeOrg(id: string): Promise<void> {
   // Snapshot + optimistic remove
   const idx = ORGS.findIndex((o) => o.id === id);
   const prev = idx === -1 ? null : ORGS[idx];
@@ -587,8 +609,12 @@ export async function ensureOrgById(id: string): Promise<Org | undefined> {
  * change that got lost for example, and the editor would store it again: every save sends nearly all fields.
  */
 export async function ensureOrgForEditing(id: string): Promise<Org | undefined> {
-  while (savesUnderWay.has(id)) {
-    await savesUnderWay.get(id);
+  // Nothing cuts the waits below short: a page that was read is still good for the next visit.
+  const { signal } = new AbortController();
+  while (writesUnderWay.has(id)) {
+    await readWithin(() => writesUnderWay.get(id)!, signal, WRITE_WAIT_MS).catch(() => {
+      throw new Error(FEATURE_ERROR_MESSAGES.pageStillSaving);
+    });
     // What was typed during that save goes out right after it. Look again once that save has started.
     await new Promise((resolve) => setTimeout(resolve));
   }
@@ -596,11 +622,15 @@ export async function ensureOrgForEditing(id: string): Promise<Org | undefined> 
   // A signed-out visitor may not read whole rows.
   if (!currentUserId) return page;
   // Ask for the stored row even if the page isn't here: the list can fail to load. The answer is empty when the row is
-  // still the one this page was made from.
+  // still the one this page was made from. It is empty for a page that is gone, too, but no save can reach that one.
   const held = page && rowOf.get(page)?.updated_at;
   let stored = supabase.from("teams").select(TEAM_ROW_COLUMNS).eq("id", id);
   if (held) stored = stored.neq("updated_at", held);
-  const { data: row, error } = await stored.maybeSingle();
+  const { data: row, error } = await readWithin(
+    (late) => stored.abortSignal(late).maybeSingle(),
+    signal,
+    READ_WAIT_MS,
+  );
   if (error) throw new Error(error.message);
   if (!row) return held ? page : undefined;
   // Unless something else has changed or removed the copy here in the meantime.

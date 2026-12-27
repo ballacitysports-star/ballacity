@@ -19,9 +19,10 @@ export const Route = createFileRoute("/trainers/$trainerId/edit")({
     if (!org) throw notFound();
     return org;
   },
-  // Keep no copy for the next visit. The form starts from this data, so an old copy would bring back details that were
-  // replaced since, and the next save would store them again.
+  // teams.$teamId.edit.tsx says why these three.
   gcTime: 0,
+  shouldReload: false,
+  codeSplitGroupings: [["component", "errorComponent", "notFoundComponent"]],
   pendingComponent: () => (
     <div className="page-shell-narrow pt-24 text-center text-muted-foreground">Loading editor…</div>
   ),
