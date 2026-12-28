@@ -22,7 +22,9 @@
 -- games, marking attendance, completing a game, reviews, starting a series, and who has played with whom.
 --
 -- Every signature, owner, grant and setting of the ten functions stays. No stored row changes. The app before this change
--- works with it: it only goes on closing an all-day game itself. Apply this before the app that shows the day as open.
+-- works with it and goes on closing an all-day game itself. Once this is applied, the database also releases unpaid spots in
+-- all-day games that are on and tells the waitlist, which that app does not announce. Apply this before the app that shows
+-- the day as open.
 --
 -- Rollback: docs/rollbacks/20261228180000_all_day_games.down.sql.
 
@@ -40,7 +42,8 @@ DECLARE
   _first date;
   _last  date;
 BEGIN
-  IF _all_day IS NOT TRUE THEN RETURN _end; END IF;
+  -- a date or an end that is not finite can't be counted with
+  IF _all_day IS NOT TRUE OR NOT isfinite(_date) OR NOT isfinite(_end) THEN RETURN _end; END IF;
 
   _zone := private_sec.safe_timezone(_timezone);
   _days := extract(epoch FROM _end - _date) / 86400;

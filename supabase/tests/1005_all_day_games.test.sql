@@ -26,6 +26,8 @@ SELECT t.eq(private_sec.game_ends_at(v.starts::timestamptz, v.ends::timestamptz,
     ('switched, on a day of 25 hours',        '2026-11-01 23:00Z', NULL,                '60 min',   true, 'America/New_York',    '2026-11-02 05:00Z'),
     ('switched, the day before one of 23',    '2026-03-07 22:00Z', NULL,                '60 min',   true, 'America/New_York',    '2026-03-08 05:00Z'),
     ('switched, on a day of 23 hours',        '2026-03-08 22:00Z', NULL,                '60 min',   true, 'America/New_York',    '2026-03-09 04:00Z'),
+    ('all day, an end that is not finite',    '2026-12-19 05:00Z', 'infinity',          '1440 min', true, 'America/New_York',    'infinity'),
+    ('all day, a date that is not finite',    '-infinity',         NULL,                '1440 min', true, 'America/New_York',    '-infinity'),
     ('timed, with an end',                    '2026-12-19 23:00Z', '2026-12-20 00:30Z', '60 min',   false, 'America/New_York',   '2026-12-20 00:30Z'),
     ('timed, no end',                         '2026-12-19 23:00Z', NULL,                '2 hours',  false, 'America/New_York',   '2026-12-20 01:00Z'),
     ('timed, an end before its start',        '2026-12-19 23:00Z', '2026-12-19 22:00Z', '60 min',   false, NULL,                 '2026-12-20 00:00Z'),
@@ -155,10 +157,21 @@ SELECT t.eq(EXISTS (SELECT 1 FROM public.notifications n WHERE n.user_id = t.id(
             told, 'WAITLIST: ' || game || CASE WHEN told THEN ': told' ELSE ': not told' END) FROM want ORDER BY n;
 SET LOCAL session_replication_role = replica;
 UPDATE public.game_payment_settings SET entry_fee = 5, payment_hold_minutes = 60 WHERE host_id = t.id('host');
+-- Two games the app cannot store, with a date or an end that can't be counted with. The run must not stop at them.
+INSERT INTO public.hosted_games (id, host_id, sport, title, date, ends_at, all_day, timezone, max_players)
+VALUES ('no end', t.id('host'), 'Basketball', 'no end', pg_temp.today(), 'infinity', true, pg_temp.zone(), 10),
+       ('no start', t.id('host'), 'Basketball', 'no start', '-infinity', NULL, true, pg_temp.zone(), 10);
+INSERT INTO public.game_payment_settings (game_id, host_id, entry_fee, requires_approval, payment_hold_minutes)
+  SELECT id, host_id, 5, false, 60 FROM public.hosted_games WHERE id IN ('no end', 'no start');
+INSERT INTO public.join_requests (game_id, host_id, player_id, status, idempotency_key, reviewed_at)
+  SELECT id, host_id, t.id('hol'), 'approved', 'join:' || id, now() - interval '2 hours' FROM public.hosted_games WHERE id IN ('no end', 'no start');
 SET LOCAL session_replication_role = origin;
-SELECT t.eq(public.release_expired_payment_holds(), (SELECT count(*)::int FROM want WHERE released), 'HOLD: the run releases the unpaid places');
+SELECT t.eq(public.release_expired_payment_holds(), (SELECT count(*)::int FROM want WHERE released) + 1,
+            'HOLD: the run releases the unpaid places, also with a game in the table whose date or end is not finite');
 SELECT t.eq((SELECT jr.status FROM public.join_requests jr WHERE jr.game_id = w.game AND jr.player_id = t.id('hol')),
             CASE WHEN released THEN 'rejected' ELSE 'approved' END, 'HOLD: ' || game) FROM want w ORDER BY n;
+SELECT t.eq((SELECT jr.status FROM public.join_requests jr WHERE jr.game_id = v.game AND jr.player_id = t.id('hol')), v.want, 'HOLD: ' || v.says)
+  FROM (VALUES ('no end', 'rejected', 'a game with no finite end is on'), ('no start', 'approved', 'a game with no finite date is over')) v (game, want, says);
 
 -- ---- 6. the parent -----------------------------------------------------------------------------------------------------------------------
 SET LOCAL session_replication_role = replica;
@@ -223,4 +236,10 @@ SELECT t.eq(md5(pg_temp.before_all_day(w.fn)) || ' then ' || md5(pg_get_function
     ('public.guardian_children_overview()',            '45fa65eae905e1728a9955daf156136f', 'd51a520bd1de49e79f9e78480e340ac7'),
     ('public.guardian_cancel_child_game(uuid,text)',   '791f8fe8e4412acd7fe80b34a516809a', '37fccab36e9b6354913b688fb6b6e9c9')
   ) w (fn, was, now_);
+SELECT t.eq(md5(pg_get_functiondef(to_regprocedure(w.fn))), w.now_,
+            'PINNED: ' || w.fn || ': the one 20261228180000 created (the rollback guard expects it)')
+  FROM (VALUES
+    ('private_sec.game_ends_at(timestamptz,timestamptz,text,boolean,text)',             '9ce573622b0d08f2a81040d5ead24252'),
+    ('private_sec.game_takes_players_until(timestamptz,timestamptz,text,boolean,text)', '814c0ab079d821fcab1cb3d1c9a051f7')
+  ) w (fn, now_);
 ROLLBACK;

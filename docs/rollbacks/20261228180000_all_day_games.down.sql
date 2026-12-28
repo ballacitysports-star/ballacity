@@ -22,7 +22,7 @@ SET LOCAL lock_timeout = '5s';
 DO $guard$
 DECLARE
   _want CONSTANT text[][] := ARRAY[
-    ['private_sec.game_ends_at(timestamptz,timestamptz,text,boolean,text)',             '320a93a4aef2a2aa66c024651bb586bc'],
+    ['private_sec.game_ends_at(timestamptz,timestamptz,text,boolean,text)',             '9ce573622b0d08f2a81040d5ead24252'],
     ['private_sec.game_takes_players_until(timestamptz,timestamptz,text,boolean,text)', '814c0ab079d821fcab1cb3d1c9a051f7'],
     ['public.enforce_game_join_gate()',                                                 '495d17812f0f8b335cf0a92f71c0cea6'],
     ['private_sec.payment_claim_block(text,uuid)',                                      '1cb8e95a52b259e154fd477ffc360e45'],
