@@ -193,6 +193,22 @@ describe("signing up for an all-day game", () => {
     expect(left(TIMED, ny(19, "16:30"))).toBe(ny(19, "17:30"));
     expect(left(TIMED, ny(19, "17:30"))).toBeNull();
   });
+
+  it.each<[string, Partial<Game>]>([
+    ["completed", { status: "completed" }],
+    ["completed, by its time", { completedAt: iso(ny(19, "11:00")) }],
+    ["cancelled", { status: "cancelled" }],
+    ["cancelled, by its time", { cancelledAt: iso(ny(19, "11:00")) }],
+  ])("counts down no hold in a game its host has %s", (_name, state) => {
+    const left = (game: Partial<Game>) =>
+      holdExpiresAt({
+        approvedAt: iso(ny(19, "09:00")),
+        holdMinutes: 240,
+        gameStartsAt: holdsReleaseUntil({ ...game, ...state } as Game),
+      });
+    expect(left(ALL_DAY)).toBeNull();
+    expect(left({ ...TIMED, date: iso(ny(19, "20:00")) })).toBeNull();
+  });
 });
 
 describe("inviting to an all-day game", () => {

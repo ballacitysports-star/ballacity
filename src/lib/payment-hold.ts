@@ -20,10 +20,12 @@ export const PAYMENT_HOLD_OPTIONS: Array<{ minutes: number | null; label: string
 
 /**
  * Until when (ms) the database releases this game's unpaid spots: while the game takes players by the clock, and never
- * once its host has started it.
+ * once its host has started, completed or cancelled it.
  */
 export function holdsReleaseUntil(game: GameTiming): number {
-  return game.status === "in_progress" ? 0 : gameTakesPlayersUntil(game);
+  if (game.cancelledAt || game.completedAt) return 0;
+  if (["in_progress", "completed", "cancelled"].includes(game.status ?? "")) return 0;
+  return gameTakesPlayersUntil(game);
 }
 
 /**
