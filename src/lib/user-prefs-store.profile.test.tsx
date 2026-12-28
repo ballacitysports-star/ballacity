@@ -211,6 +211,13 @@ describe("the saved row and this device's copy", () => {
   });
 });
 
+it("removes what earlier versions kept from profile setup, of every account", async () => {
+  window.localStorage.setItem("openrun.onboarding_saved.me", "details");
+  window.localStorage.setItem("openrun.onboarding_saved.kid", "details");
+  await loadedWith(OLD_COPY, {});
+  expect(Object.keys(window.localStorage)).toEqual([KEY]);
+});
+
 describe("sports", () => {
   it("adds positions and sports without a level from the copy, the primary sport first", async () => {
     const profile = await loadedWith(
@@ -409,6 +416,24 @@ describe("another account signs in", () => {
     await act(async () => void (await new Promise((r) => setTimeout(r, 20))));
     expect(storedCopy()).toBeNull();
     expect(window.localStorage.getItem(KID_KEY)).toBeNull();
+  });
+
+  it("a birthday that comes after the switch is kept for neither account", async () => {
+    const slow = later();
+    env.rows = [row(), later().read];
+    env.birthday = slow.read;
+    storeCopy(OLD_COPY);
+    window.localStorage.setItem(KID_KEY, JSON.stringify({ name: "Kid" }));
+    const { rerender } = show();
+    await act(async () => void (await new Promise((r) => setTimeout(r, 20))));
+    env.user = KID;
+    env.session = "kid";
+    rerender();
+    // The answer is that of whoever is signed in by now.
+    await act(async () => slow.answer({ data: "2016-05-06", error: null }));
+    await act(async () => void (await new Promise((r) => setTimeout(r, 20))));
+    expect(storedCopy()).toEqual(OLD_COPY);
+    expect(JSON.parse(window.localStorage.getItem(KID_KEY)!)).toEqual({ name: "Kid" });
   });
 
   it("is not loaded with the previous account's answer, not even for one render", async () => {

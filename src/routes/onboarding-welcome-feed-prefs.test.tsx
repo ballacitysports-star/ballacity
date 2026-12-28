@@ -25,6 +25,8 @@ const env = vi.hoisted(() => ({
     sports: [{ name: "Soccer" }, { name: "Tennis" }],
     links: [],
   },
+  /** The account the browser client holds. */
+  clientUserId: "me",
   /** What the saved row holds: nothing, for a new member. */
   saved: {} as Record<string, unknown>,
   /** What the screen last passed to useAutosave: the value and its save. */
@@ -72,7 +74,11 @@ vi.mock("@/hooks/use-autosave", () => ({
     return { status: "saved", flush: vi.fn(async () => true) };
   },
 }));
-vi.mock("@/lib/sport-hubs", () => ({ readSportContext: () => null, clearSportContext: vi.fn() }));
+vi.mock("@/lib/sport-hubs", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/sport-hubs")>()),
+  readSportContext: () => null,
+  clearSportContext: vi.fn(),
+}));
 vi.mock("@/components/SaveStatus", () => ({ SaveStatus: () => null }));
 vi.mock("@/components/ui/loading-state", () => ({ LoadingState: () => null }));
 vi.mock("@/components/onboarding/OnboardingShell", () => ({
@@ -98,8 +104,21 @@ vi.mock("@/components/profile/ProfileLinksFields", () => ({
 }));
 vi.mock("@/integrations/supabase/client", () => ({
   supabase: {
+    // The sports and links as saved, which a save reads again before it changes them.
+    from: () => {
+      const data = env.saved.sports ? { sport: "Soccer", sport_levels: {}, links: [] } : null;
+      const query = {
+        select: () => query,
+        eq: () => query,
+        maybeSingle: async () => ({ data, error: null }),
+      };
+      return query;
+    },
     auth: {
-      getSession: async () => ({ data: { session: { user: { id: "me" } } }, error: null }),
+      getSession: async () => ({
+        data: { session: { user: { id: env.clientUserId } } },
+        error: null,
+      }),
     },
   },
 }));
@@ -183,6 +202,7 @@ beforeEach(() => {
   env.autosave = null;
   env.duringProfileSave = null;
   env.saved = {};
+  env.clientUserId = "me";
   window.localStorage.clear();
   // A feed copy never synced for any account.
   setFeedPrefsFor(null, DEFAULT_PREFS);
@@ -224,6 +244,18 @@ describe("onboarding: what the save writes into the feed's copy", () => {
       ...MY_COPY,
       preferredSports: ["Tennis", "Basketball"],
     });
+  });
+
+  it("writes what an earlier save could not write, with the next one", async () => {
+    setFeedPrefsFor("me", MY_COPY);
+    env.clientUserId = "other";
+    expect(await renderAndSave()).toBe(true);
+    expect(normalizeFeedPrefs(getFeedPrefsSnapshot())).toEqual(MY_COPY);
+    env.clientUserId = "me";
+    expect(await save()).toBe(true);
+    expect(normalizeFeedPrefs(getFeedPrefsSnapshot())).toEqual(MY_COPY_SAVED);
+    expect(await save()).toBe(true);
+    expect(setFeedPrefsWhileClientHolds).toHaveBeenCalledTimes(2);
   });
 
   it("writes only the save's sports, never a stored string split into letters, when the copy's sports are not a list", async () => {

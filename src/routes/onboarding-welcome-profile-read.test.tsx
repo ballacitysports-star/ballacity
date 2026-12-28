@@ -24,6 +24,9 @@ const env = vi.hoisted(() => ({
   writeError: null as unknown,
   /** Each write of the row: how, and what it sent. */
   writes: [] as [string, Record<string, unknown>][],
+  /** Holds back the answer to a write until it is released. */
+  hold: null as Promise<void> | null,
+  radius: null as null | ((mi: number) => void),
   basics: null as null | { value: Basics; onChange: (patch: Partial<Basics>) => void },
 }));
 
@@ -48,15 +51,21 @@ vi.mock("@/components/child/GuardianProfileCard", () => ({
 vi.mock("@/lib/account-type", () => ({
   useAccountType: () => ({ accountType: "player", loading: false, refetch: vi.fn() }),
 }));
-vi.mock("@/components/DistanceSlider", () => ({ DistanceSlider: () => null }));
+vi.mock("@/components/DistanceSlider", () => ({
+  DistanceSlider: ({ onChange }: { onChange: (mi: number) => void }) => {
+    env.radius = onChange;
+    return null;
+  },
+}));
 vi.mock("@/components/profile/ProfileBasicsFields", () => ({
   ProfileBasicsFields: (props: NonNullable<typeof env.basics>) => {
     env.basics = props;
     return null;
   },
 }));
-const write = (kind: string, value: Record<string, unknown>) => {
+const write = async (kind: string, value: Record<string, unknown>) => {
   env.writes.push([kind, value]);
+  await env.hold;
   if (env.writeError) return { data: null, error: env.writeError };
   if (kind === "update" && !env.row) return { data: [], error: null };
   env.row = { ...env.row, ...value };
@@ -138,6 +147,8 @@ beforeEach(async () => {
     readError: null,
     writeError: null,
     writes: [],
+    hold: null,
+    radius: null,
     basics: null,
   });
 });
@@ -265,6 +276,45 @@ describe("a save in profile setup", () => {
       await advance(1000);
     }
     expect(env.writes).toEqual([]);
+  });
+
+  it("sends a radius set while the save that Continue started was still out", async () => {
+    env.row = { ...ROW };
+    await open();
+    act(() => env.basics!.onChange({ bio: "Edited" }));
+    for (let step = 0; step < 2; step++) {
+      fireEvent.click(screen.getByRole("button", { name: /^Continue/ }));
+      await advance(0);
+    }
+    let release!: () => void;
+    env.hold = new Promise((r) => (release = r));
+    fireEvent.click(screen.getByRole("button", { name: /^(Continue|Finish|Done|Go)/ }));
+    await advance(0);
+    expect(env.writes).toEqual([["update", { bio: "Edited" }]]);
+    act(() => env.radius!(50));
+    await advance(1000);
+    expect(env.writes).toHaveLength(1);
+    await act(async () => release());
+    await advance(1000);
+    expect(env.writes.slice(1)).toEqual([["update", { search_radius_mi: 50 }]]);
+  });
+
+  it("keeps the sports and links another device added since", async () => {
+    env.row = { ...ROW, sport: null, sport_levels: {} };
+    rememberSportContext("Tennis");
+    await open();
+    const link = { url: "https://x.com/there", type: "twitter" };
+    Object.assign(env.row, {
+      sport: "Soccer",
+      sport_levels: { Soccer: soccer },
+      links: [...ROW.links, link],
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Remove link" }));
+    await advance(1000);
+    // The sport the setup suggested is this form's own change, the primary one too.
+    expect(env.row).toMatchObject({ sport: "Tennis", sport_levels: { Soccer: soccer } });
+    expect(env.row!.links).toEqual([link]);
+    expect(storedCopy().sports.map((s: { name: string }) => s.name)).toEqual(["Tennis", "Soccer"]);
   });
 
   it("never saves what one account typed for the next one", async () => {

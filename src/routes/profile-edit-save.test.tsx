@@ -30,6 +30,8 @@ const env = vi.hoisted(() => ({
   basics: null as null | { value: Basics; onChange: (patch: Partial<Basics>) => void },
   sports: null as null | { sports: Sports; onChange: (next: Sports) => void },
   location: null as null | { onChange: (patch: { searchRadiusMi: number }) => void },
+  /** The module that updates the posts cannot be loaded. */
+  syncGone: false,
   /** The signed-in member's availability posts. */
   posts: [] as Record<string, unknown>[],
 }));
@@ -56,6 +58,16 @@ vi.mock("@/lib/availability", () => ({
   listMyAvailabilities: vi.fn(async () => env.posts),
   updateAvailability: vi.fn(async () => {}),
 }));
+vi.mock("@/lib/availability-sync", async (importOriginal) => {
+  const { syncAvailabilitiesFromProfile } =
+    await importOriginal<typeof import("@/lib/availability-sync")>();
+  return {
+    get syncAvailabilitiesFromProfile() {
+      if (env.syncGone) throw new Error("Failed to fetch dynamically imported module");
+      return syncAvailabilitiesFromProfile;
+    },
+  };
+});
 vi.mock("@/lib/org-store", () => ({ useMyOrgs: () => [] }));
 vi.mock("@/lib/trainer-orgs.functions", () => ({ listTrainerOrgs: async () => [] }));
 vi.mock("@/lib/account-profiles", () => ({
@@ -192,6 +204,7 @@ beforeEach(async () => {
   Object.assign(env, { row: { ...ROW }, readError: null, basics: null, sports: null });
   Object.assign(env, { user: ME_USER, session: "me", posts: [POST], location: null });
   setFeedPrefsFor("me", { ...DEFAULT_PREFS, preferredSports: ["Tennis"], maxDistanceMi: 7 });
+  env.syncGone = false;
   env.writeErrors = [];
   env.writes = [];
 });
@@ -312,7 +325,199 @@ describe("a save in Edit profile", () => {
   });
 });
 
+describe("sports and links another device changed since the form was opened", () => {
+  const rec = { system: "Level", tier: "Rec League" };
+  const ntrp = { system: "NTRP", tier: "4.0" };
+  const names = () => storedCopy().sports.map((s: { name: string }) => s.name);
+  const elsewhere = (value: Record<string, unknown>) => (env.row = { ...env.row, ...value });
+  const type = async (label: string, url: string) => {
+    fireEvent.click(screen.getByRole("button", { name: label }));
+    const fields = document.querySelectorAll('input[placeholder$="..."], input[placeholder*="/"]');
+    fireEvent.change(fields[fields.length - 1]!, { target: { value: url } });
+    await advance(1000);
+  };
+  const urls = () => (env.row!.links as { url: string }[]).map((l) => l.url);
+
+  it("a level changed here keeps the sport added there, on this device and in later saves too", async () => {
+    await open();
+    elsewhere({ sport_levels: { Soccer: soccer, Tennis: ntrp } });
+    await changeSports([{ name: "Soccer", level: rec }]);
+    expect(env.row).toMatchObject({
+      sport: "Soccer",
+      sport_levels: { Soccer: rec, Tennis: ntrp },
+    });
+    expect(names()).toEqual(["Soccer", "Tennis"]);
+    // The open form does not know it, which is not the same as having removed it.
+    expect(env.sports!.sports.map((s) => s.name)).toEqual(["Soccer"]);
+    await changeSports([{ name: "Soccer", level: soccer, positions: ["Goalkeeper"] }]);
+    expect(env.row!.sport_levels).toEqual({ Soccer: soccer, Tennis: ntrp });
+    await changeSports([{ name: "Soccer", level: soccer, positions: ["Defender"] }]);
+    expect(names()).toEqual(["Soccer", "Tennis"]);
+  });
+
+  it("a sport added here and one added there are both kept, and neither level goes back", async () => {
+    await open();
+    elsewhere({ sport_levels: { Soccer: rec, Tennis: ntrp } });
+    const golf = { system: "Self-rated", tier: "Casual" };
+    await changeSports([...env.sports!.sports, { name: "Golf", level: golf }]);
+    expect(env.row!.sport_levels).toEqual({ Soccer: rec, Golf: golf, Tennis: ntrp });
+    expect(storedCopy().sports[0]).toMatchObject({ name: "Soccer", level: rec });
+  });
+
+  it("a sport removed here goes, one removed there does not come back", async () => {
+    env.row = { ...ROW, sport_levels: { Soccer: soccer, Tennis: ntrp, Running: rec } };
+    await open();
+    elsewhere({ sport_levels: { Soccer: soccer, Running: rec, Volleyball: rec } });
+    await changeSports(env.sports!.sports.filter((s) => s.name !== "Running"));
+    expect(env.row!.sport_levels).toEqual({ Soccer: soccer, Volleyball: rec });
+    expect(names()).toEqual(["Soccer", "Volleyball"]);
+  });
+
+  it("the level of a sport changed on both devices is the one set here", async () => {
+    await open();
+    elsewhere({ sport_levels: { Soccer: { system: "Level", tier: "Club / Travel" } } });
+    await changeSports([{ name: "Soccer", level: rec }]);
+    expect(env.row!.sport_levels).toEqual({ Soccer: rec });
+  });
+
+  it("the primary sport is the one set there, unless it was changed here", async () => {
+    env.row = { ...ROW, sport_levels: { Soccer: soccer, Tennis: ntrp } };
+    await open();
+    elsewhere({ sport: "Tennis" });
+    const [first, second] = env.sports!.sports;
+    await changeSports([{ ...first!, level: rec }, second!]);
+    expect(env.row!.sport).toBe("Tennis");
+    expect(names()).toEqual(["Tennis", "Soccer"]);
+
+    elsewhere({ sport: "Running", sport_levels: { Running: rec, Soccer: rec, Tennis: ntrp } });
+    await changeSports([second!, { ...first!, level: rec }]);
+    expect(env.row!.sport).toBe("Tennis");
+  });
+
+  it("the primary sport is never one that is gone", async () => {
+    env.row = { ...ROW, sport_levels: { Soccer: soccer, Tennis: ntrp, Running: rec } };
+    await open();
+    // Made primary there, removed here.
+    elsewhere({ sport: "Tennis" });
+    await changeSports(env.sports!.sports.filter((s) => s.name !== "Tennis"));
+    expect(env.row).toMatchObject({ sport: "Soccer", sport_levels: { Soccer: soccer } });
+    // Removed there.
+    elsewhere({ sport: "Running", sport_levels: { Running: rec } });
+    const [first, second] = env.sports!.sports;
+    await changeSports([first!, { ...second!, level: soccer }]);
+    expect(env.row).toMatchObject({ sport: "Running", sport_levels: { Running: soccer } });
+  });
+
+  it("links added on both sides are kept, and one removed here goes", async () => {
+    await open();
+    elsewhere({ links: [...ROW.links, { url: "https://x.com/there", type: "twitter" }] });
+    await type("Instagram", "instagram.com/here");
+    expect(urls()).toEqual([
+      "https://hudl.com/new",
+      "https://instagram.com/here",
+      "https://x.com/there",
+    ]);
+    expect(storedCopy().links).toHaveLength(3);
+    fireEvent.click(screen.getAllByRole("button", { name: "Remove link" })[0]!);
+    await advance(1000);
+    expect(urls()).toEqual(["https://instagram.com/here", "https://x.com/there"]);
+    expect(env.writes.map(([, , value]) => Object.keys(value as object))).toEqual([
+      ["links"],
+      ["links"],
+    ]);
+  });
+
+  it("writes nothing when they could not be read again, and Try again saves", async () => {
+    await open();
+    elsewhere({ sport_levels: { Soccer: soccer, Tennis: ntrp } });
+    env.readError = { message: "timeout" };
+    await changeSports([{ name: "Soccer", level: rec }]);
+    expect(env.writes).toEqual([]);
+    expect(names()).toEqual(["Soccer"]);
+
+    env.readError = null;
+    fireEvent.click(screen.getAllByRole("button", { name: "Retry" })[0]!);
+    await advance(0);
+    expect(env.row!.sport_levels).toEqual({ Soccer: rec, Tennis: ntrp });
+  });
+
+  it("writes nothing when the saved profile is gone, but saves all of a member's who had none", async () => {
+    await open();
+    env.row = null;
+    await changeSports([{ name: "Soccer", level: rec }]);
+    expect(env.writes).toEqual([]);
+    cleanup();
+    window.localStorage.clear();
+    env.writes = [];
+    await open();
+    env.readError = { message: "timeout" };
+    await changeSports([{ name: "Soccer", level: rec }]);
+    expect(env.writes).toEqual([]);
+    env.readError = null;
+    await change({ bio: "Edited" });
+    expect(env.row).toMatchObject({ sport: "Soccer", sport_levels: { Soccer: rec } });
+  });
+
+  it("a sport removed again after a failed save that was stored all the same is removed there too", async () => {
+    await open();
+    env.writeErrors = [{ message: "timeout" }];
+    await changeSports([
+      { name: "Soccer", level: soccer },
+      { name: "Tennis", level: ntrp },
+    ]);
+    elsewhere({ sport_levels: { Soccer: soccer, Tennis: ntrp } });
+    await changeSports([{ name: "Soccer", level: soccer }]);
+    expect(env.row!.sport_levels).toEqual({ Soccer: soccer });
+  });
+});
+
 describe("what a save changes beside the profile", () => {
+  it("a post update that failed goes with the next save, which only changed the bio", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    await open();
+    vi.mocked(updateAvailability).mockRejectedValueOnce(new Error("Failed to fetch"));
+    await change({ city: "Dallas" });
+    vi.mocked(updateAvailability).mockClear();
+    await advance(60_000);
+    expect(updateAvailability).not.toHaveBeenCalled();
+    await change({ bio: "Edited" });
+    expect(postChanges()).toEqual([["post", { city: "Dallas" }]]);
+    // Done now: not sent once more.
+    await change({ bio: "Edited again" });
+    expect(postChanges()).toHaveLength(1);
+  });
+
+  it("failed post updates go together with later changes, without a sport that is back", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    env.row = { ...ROW, sport_levels: { Soccer: soccer, Running: soccer } };
+    await open();
+    const both = env.sports!.sports;
+    vi.mocked(listMyAvailabilities).mockRejectedValueOnce(new Error("Failed to fetch"));
+    await changeSports([both[0]!]);
+    vi.mocked(listMyAvailabilities).mockRejectedValueOnce(new Error("Failed to fetch"));
+    await changeSports([{ name: "Soccer", level: { system: "Level", tier: "Rec League" } }]);
+    vi.mocked(listMyAvailabilities).mockRejectedValueOnce(new Error("Failed to fetch"));
+    await change({ city: "Dallas" });
+    expect(postChanges()).toEqual([]);
+    act(() => env.location!.onChange({ searchRadiusMi: 10 }));
+    await changeSports([...env.sports!.sports, { name: "Running" }]);
+    expect(postChanges()).toEqual([
+      ["post", { skill_level: "Rec League", city: "Dallas", travel_radius_km: 16 }],
+    ]);
+  });
+
+  it("the posts also follow when the part that updates them could not be loaded, with Try again", async () => {
+    await open();
+    env.syncGone = true;
+    await change({ city: "Dallas" });
+    env.syncGone = false;
+    expect(env.row!.city).toBe("Dallas");
+    fireEvent.click(screen.getAllByRole("button", { name: "Retry" })[0]!);
+    await advance(0);
+    expect(postChanges()).toEqual([["post", { city: "Dallas" }]]);
+    expect(env.writes).toHaveLength(1);
+  });
+
   it("nothing when only the bio changed, on a phone left open with an older city, sports and radius", async () => {
     await open();
     env.posts = [{ ...POST, city: "Dallas", sports: ["Tennis"], travel_radius_km: 10 }];

@@ -87,4 +87,13 @@ describe("the member's open posts", () => {
     expect(await syncAvailabilitiesFromProfile("parent", { searchRadiusMi: 10 })).toBe(0);
     expect(updateAvailability).toHaveBeenCalledTimes(1);
   });
+
+  it("answers null when it failed, which is not the same as nothing to update", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    env.posts = [];
+    expect(await syncAvailabilitiesFromProfile("me", { searchRadiusMi: 10 })).toBe(0);
+    env.posts = [post];
+    vi.mocked(updateAvailability).mockRejectedValueOnce(new Error("Failed to fetch"));
+    expect(await syncAvailabilitiesFromProfile("me", { searchRadiusMi: 10 })).toBeNull();
+  });
 });

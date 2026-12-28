@@ -403,6 +403,11 @@ function readOverrides(userId: string): ProfileOverrides {
   }
 }
 
+/** The sports in this device's copy, if it has any stored. */
+export function sportsInCopy(userId: string): ProfileOverrides["sports"] {
+  return readOverrides(userId).sports;
+}
+
 const overrideListeners = new Set<() => void>();
 
 function storeOverrides(userId: string, next: ProfileOverrides) {
@@ -476,10 +481,40 @@ function sportsFromRow(row: ProfileRow, copy: ProfileOverrides["sports"] = []) {
 }
 
 /**
+ * The member's sports and links as they are saved now, or null when there is no row. Rejects when that could not be
+ * read.
+ */
+export async function readSavedLists(userId: string) {
+  const { data, error } = await supabase
+    .from("profiles")
+    .select("sport, sport_levels, links")
+    .eq("id", userId)
+    .maybeSingle();
+  if (error) throw error;
+  if (!data) return null;
+  return {
+    sports: sportsFromRow(data, sportsInCopy(userId)),
+    links: profileFieldsFromRow(data).links ?? [],
+  };
+}
+
+/** Earlier versions kept what profile setup had saved, details included, under these keys. Nothing reads them now. */
+function removeOldSetupKeys() {
+  try {
+    for (const key of Object.keys(window.localStorage)) {
+      if (key.startsWith("openrun.onboarding_saved.")) window.localStorage.removeItem(key);
+    }
+  } catch {
+    /* storage unavailable */
+  }
+}
+
+/**
  * Reads the member's saved profile into this device's copy. Returns whether there is one; rejects when that could not
  * be read.
  */
 async function readMyProfile(userId: string, stillWanted: () => boolean): Promise<boolean> {
+  removeOldSetupKeys();
   const step = ++profileStep;
   const read = () =>
     supabase

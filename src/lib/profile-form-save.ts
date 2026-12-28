@@ -3,10 +3,14 @@ import { cleanProfileLinks } from "@/components/profile/ProfileLinksFields";
 import type { ProfileBasicsValue } from "@/components/profile/ProfileBasicsFields";
 import type { SportEntry } from "@/components/profile/ProfileSportsFields";
 import { buildProfileRow, saveProfileChanges } from "@/lib/profile-payload";
+import { mergeLists } from "@/lib/merge-lists";
+import { makePrimarySport } from "@/lib/sport-hubs";
 import { serializeSportLevels } from "@/lib/sport-levels";
 import {
   profileFieldsFromRow,
+  readSavedLists,
   setProfileOverrides,
+  sportsInCopy,
   type ProfileLink,
 } from "@/lib/user-prefs-store";
 
@@ -45,21 +49,53 @@ export function profileRowFromForm(userId: string, form: ProfileFormValues): Pro
   });
 }
 
-/**
- * What the server holds, as far as an open form knows: the row it was filled from, then as last saved. The sports are
- * apart: the row has no place for positions, or for a sport without a level that is not the primary one.
- */
-export type SavedProfile = { row: Partial<ProfileFormRow>; sports: SportEntry[] };
+type FormLists = { sports: SportEntry[]; links: ProfileLink[] };
+
+/** What the server holds, as far as an open form knows: as it was filled, then as last saved. */
+export type SavedProfile = {
+  row: Partial<ProfileFormRow>;
+  /**
+   * The sports and links apart: the row has no place for positions, or for a sport without a level that is not the
+   * primary one. First as filled or last saved, then those of each save since that was not accepted.
+   */
+  sent: FormLists[];
+  /** The member had no row yet when the form was filled. */
+  isNew: boolean;
+};
+
+export function savedProfileFrom(
+  row: ProfileFormRow,
+  sports: SportEntry[],
+  isNew: boolean,
+): SavedProfile {
+  return { row, sent: [{ sports, links: linksOf(row) }], isNew };
+}
+
+const linksOf = (row: ProfileFormRow) => (row.links ?? []) as ProfileLink[];
 
 /** What a save changed. Everything else a save touches gets only this. */
 export type ProfileFormChanges = {
   /** The columns the server accepted. */
   columns: Partial<ProfileFormRow>;
+  /** The member's sports after the save, also those this form does not show. */
+  sports: SportEntry[];
   addedSports: SportEntry["name"][];
   removedSports: SportEntry["name"][];
   /** The sports whose level was set, changed or cleared. */
   changedLevels: SportEntry["name"][];
 };
+
+/** The sports with what this form changed, the primary one first: this form's when it was changed here. */
+function mergeSports(sent: SportEntry[][], sports: SportEntry[], theirs: SportEntry[]) {
+  // The levels as they are saved, so that one level written in two ways is no change.
+  const asSaved = (list: SportEntry[]) =>
+    list.map((s) => ({ ...s, level: serializeSportLevels([s])[s.name] }));
+  const primaryChanged = sent.some((list) => list[0]?.name !== sports[0]?.name);
+  return makePrimarySport<SportEntry>(
+    mergeLists(sent.map(asSaved), asSaved(sports), theirs, (s) => s.name),
+    (primaryChanged ? sports : theirs)[0]?.name ?? "",
+  );
+}
 
 /**
  * Saves what differs between the form and `saved`, so what another device saved meanwhile stays, and puts it into this
@@ -70,7 +106,7 @@ export async function saveProfileForm(
   row: ProfileFormRow,
   sports: SportEntry[],
 ): Promise<ProfileFormChanges> {
-  const before = saved.sports;
+  const before = saved.sent[0]!.sports;
   const known = saved.row as Record<string, unknown>;
   const changed: Record<string, unknown> = {};
   for (const [column, value] of Object.entries(row)) {
@@ -89,18 +125,49 @@ export async function saveProfileForm(
     .filter((s) => levelOf(s) !== levelOf(before.find((b) => b.name === s.name)))
     .map((s) => s.name);
 
+  // A list is one column, and this form may not know what another device added to it since: it goes into the list as
+  // the server has it now. A member without a row gets the form's own.
+  const mine: FormLists = { sports, links: linksOf(row) };
+  const sportsSaved = "sport" in columns || "sport_levels" in columns;
+  const listSaved = sportsSaved || "links" in columns;
+  const theirs = listSaved
+    ? await readSavedLists(row.id)
+    : { sports: sportsInCopy(row.id) ?? sports, links: [] };
+  if (!theirs && !saved.isNew) throw new Error("the saved profile is gone");
+  const merged = theirs
+    ? mergeSports(
+        saved.sent.map((s) => s.sports),
+        sports,
+        theirs.sports,
+      )
+    : sports;
+  if (sportsSaved) columns.sport = merged[0]?.name ?? null;
+  if ("sport_levels" in columns) columns.sport_levels = serializeSportLevels(merged);
+  if (theirs && "links" in columns) {
+    const sent = saved.sent.map((s) => s.links);
+    columns.links = mergeLists(sent, mine.links, cleanProfileLinks(theirs.links), (l) => l.url);
+  }
+
   // A removed sport the row never held changes no column, but it does leave the member's open posts, so the save still
   // has to find the row: that fails once somebody else is signed in.
   if (Object.keys(columns).length > 0 || removedSports.length > 0) {
+    if (listSaved) saved.sent.push(mine);
     await saveProfileChanges(supabase, row, columns);
   }
   saved.row = row;
-  saved.sports = sports;
+  saved.sent = [mine];
+  saved.isNew = false;
 
   const copy = {
     ...profileFieldsFromRow(columns),
-    ...(JSON.stringify(sports) !== JSON.stringify(before) ? { sports } : {}),
+    ...(sportsSaved || JSON.stringify(sports) !== JSON.stringify(before) ? { sports: merged } : {}),
   };
   if (Object.keys(copy).length > 0) setProfileOverrides(row.id, copy);
-  return { columns, addedSports: missingFrom(sports, before), removedSports, changedLevels };
+  return {
+    columns,
+    sports: merged,
+    addedSports: missingFrom(sports, before),
+    removedSports,
+    changedLevels,
+  };
 }

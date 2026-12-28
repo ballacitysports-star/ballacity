@@ -20,6 +20,7 @@ import { validateProfileSafety } from "@/lib/profile-payload";
 import {
   graduatingYear,
   profileRowFromForm,
+  savedProfileFrom,
   saveProfileForm,
   type SavedProfile,
 } from "@/lib/profile-form-save";
@@ -224,7 +225,11 @@ function savedProfileOf(userId: string, saved: ProfileOverrides): SavedProfile {
     links: saved.links ?? [],
   });
   // Without initials of its own, the row makes none from the name.
-  return { row: saved.avatar ? row : { ...row, avatar_initials: "" }, sports };
+  return savedProfileFrom(
+    saved.avatar ? row : { ...row, avatar_initials: "" },
+    sports,
+    Object.keys(saved).length === 0,
+  );
 }
 
 function OnboardingWizard({ type }: { type: AccountType }) {
@@ -264,6 +269,8 @@ function OnboardingWizard({ type }: { type: AccountType }) {
   // One save at a time, and each sends only what differs from what the server holds.
   const inFlightRef = useRef<Promise<boolean> | null>(null);
   const savedProfile = useRef<SavedProfile | null>(null);
+  // What accepted saves changed, until the feed's copy has it.
+  const owedToFeed = useRef({ sports: [] as SportEntry["name"][], radius: false });
 
   // Prefill from the same profile store Edit profile uses so returning users edit
   // rather than re-enter. We wait for `saved` because until the saved row
@@ -417,7 +424,7 @@ function OnboardingWizard({ type }: { type: AccountType }) {
         }
       }
 
-      // The feed's copy gets only what this save changed: the sports it added and its radius. This screen does not run
+      // The feed's copy gets only what was changed here: the sports added and the radius. This screen does not run
       // the feed's sync. They go into the copy only while the browser client still holds the account this save was made
       // for: a save that resumes after a sign-out or an account switch leaves the copy and its owner as they are, and
       // the rest of the save goes on as before. When the client holds it, the copy is first claimed for this account: a
@@ -426,19 +433,25 @@ function OnboardingWizard({ type }: { type: AccountType }) {
       // account's and the copy was never synced or already this account's. A first read of this account's that is out
       // when this lands, and was sent on another account's copy or on one whose owner cannot be read, keeps none of
       // them: the account gets its row exactly, or the defaults when it has none (src/hooks/use-feed-prefs-sync.ts).
-      if (addedSports.length > 0 || radiusChanged) {
-        await setFeedPrefsWhileClientHolds(user.id, (current) => ({
+      const owed = owedToFeed.current;
+      owed.radius ||= radiusChanged;
+      owed.sports = [...owed.sports, ...addedSports].filter((name) =>
+        sports.some((s) => s.name === name),
+      );
+      if (owed.sports.length > 0 || owed.radius) {
+        const written = await setFeedPrefsWhileClientHolds(user.id, (current) => ({
           ...current,
           // A stored sports value that is not a list counts as none, so it is never spread into letters.
           preferredSports: Array.from(
             new Set([
-              ...addedSports,
+              ...owed.sports,
               ...(Array.isArray(current.preferredSports) ? current.preferredSports : []),
             ]),
           ),
           // `maxDistanceMi` is always stored in miles; `radius` is kilometers.
-          ...(radiusChanged ? { maxDistanceMi: radiusMi } : {}),
+          ...(owed.radius ? { maxDistanceMi: radiusMi } : {}),
         }));
+        if (written) owedToFeed.current = { sports: [], radius: false };
       }
 
       await queryClient.invalidateQueries({
@@ -492,6 +505,8 @@ function OnboardingWizard({ type }: { type: AccountType }) {
       return null;
     },
     save: async () => {
+      // A save that Continue started may have sent an older value: this one waits for it, then goes too.
+      while (inFlightRef.current) await inFlightRef.current;
       const ok = await save();
       if (!ok) throw new Error("Couldn't save your profile");
     },

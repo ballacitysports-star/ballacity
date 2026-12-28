@@ -373,6 +373,20 @@ describe("profile edit: what the save writes into the feed's copy", () => {
     expect(normalizeFeedPrefs(getFeedPrefsSnapshot())).toEqual(C_COPY);
     expect(syncAvailabilitiesFromProfile).toHaveBeenCalledTimes(1);
     expect(syncAvailabilitiesFromProfile).toHaveBeenCalledWith("me", { searchRadiusMi: 14 });
+
+    // The next save writes what this one could not, though it only changed the bio, and the one after it nothing.
+    setFeedPrefsFor("me", MY_COPY);
+    env.clientUserId = "me";
+    fireEvent.click(screen.getByRole("button", { name: /Change bio/ }));
+    await save();
+    expect(normalizeFeedPrefs(getFeedPrefsSnapshot())).toEqual({
+      ...MY_COPY,
+      preferredSports: ["Tennis"],
+      sportsPicked: true,
+      maxDistanceMi: 14,
+    });
+    await save();
+    expect(setFeedPrefsWhileClientHolds).toHaveBeenCalledTimes(2);
   });
 });
 

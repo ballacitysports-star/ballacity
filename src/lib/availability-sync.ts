@@ -7,7 +7,7 @@ import {
 } from "@/lib/availability";
 import { buildSkillFields, parsePostSkillLevels } from "@/lib/availability-levels";
 
-/** What one profile save changed. A part that is missing was not changed, and stays as it is on the posts. */
+/** What profile saves changed. A part that is missing was not changed, and stays as it is on the posts. */
 export type ProfileSyncInput = {
   /** The profile's sports after the save, with their levels. This device may not know all of the member's sports. */
   sports?: { name: string; level?: SportLevel | null }[];
@@ -98,11 +98,13 @@ export function availabilityPatchFromProfile(
  * Mirrors what a profile save changed (sports, skill level, location) onto the
  * member's open availability posts so they never advertise stale details.
  * Best-effort: failures are logged, never surfaced as a profile save error.
+ * Returns how many posts it updated, or null when it failed: the same input
+ * can then be sent again.
  */
 export async function syncAvailabilitiesFromProfile(
   userId: string,
   input: ProfileSyncInput,
-): Promise<number> {
+): Promise<number | null> {
   try {
     const rows = await listMyAvailabilities();
     // The list is that of whoever is signed in by now, which can be another account after a switch.
@@ -118,6 +120,6 @@ export async function syncAvailabilitiesFromProfile(
     return updated;
   } catch (e) {
     console.warn("availability sync from profile failed", e);
-    return 0;
+    return null;
   }
 }

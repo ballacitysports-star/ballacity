@@ -10,10 +10,12 @@ import { validateProfileSafety } from "@/lib/profile-payload";
 import {
   graduatingYear,
   profileRowFromForm,
+  savedProfileFrom,
   saveProfileForm,
   type SavedProfile,
 } from "@/lib/profile-form-save";
 
+import type { ProfileSyncInput } from "@/lib/availability-sync";
 import {
   useMyProfileState,
   useFeedPrefs,
@@ -70,7 +72,7 @@ function EditProfile() {
   const authSearch = useAuthSearchHere();
   const [confirmedUser, setConfirmedUser] = useState<User | null>(null);
   const profileUser = user ?? confirmedUser;
-  const { profile, loaded, failed, retry } = useMyProfileState(profileUser);
+  const { profile, saved, loaded, failed, retry } = useMyProfileState(profileUser);
   const nav = useNavigate();
   const { returnTo } = Route.useSearch();
   // Back to where the member came from (already checked by validateSearch), else the profile.
@@ -139,6 +141,7 @@ function EditProfile() {
       key={profileUser.id}
       profileUser={profileUser}
       profile={profile}
+      isNew={Object.keys(saved ?? {}).length === 0}
       leave={leave}
     />
   );
@@ -148,10 +151,13 @@ function EditProfile() {
 function EditProfileForm({
   profileUser,
   profile,
+  isNew,
   leave,
 }: {
   profileUser: User;
   profile: MyProfile;
+  /** The member has no saved profile yet. */
+  isNew: boolean;
   leave: () => Promise<void>;
 }) {
   const queryClient = useQueryClient();
@@ -190,6 +196,10 @@ function EditProfileForm({
   const [preferredSports, setPreferredSports] = useState<Sport[]>(prefs.preferredSports);
   /** The feed's sports as last saved: another list was picked on this screen, and is the person's own. */
   const savedFeedSports = useRef(preferredSports);
+  // What accepted saves changed, until the feed's copy and the open posts really have it: the next save, or Try again,
+  // sends again what failed.
+  const feedRadiusOwed = useRef(false);
+  const owedToPosts = useRef<ProfileSyncInput>({});
 
   const toggleSport = (s: Sport) => {
     setPreferredSports((prev) => (prev.includes(s) ? prev.filter((x) => x !== s) : [...prev, s]));
@@ -224,7 +234,7 @@ function EditProfileForm({
     });
   // The form as it was filled: opening it saves nothing.
   const savedProfile = useRef<SavedProfile | null>(null);
-  savedProfile.current ??= { row: buildRow(), sports };
+  savedProfile.current ??= savedProfileFrom(buildRow(), sports, isNew);
 
   const persist = async () => {
     const row = buildRow();
@@ -240,13 +250,23 @@ function EditProfileForm({
       throw new Error(safetyErr);
     }
 
-    const { columns, removedSports, changedLevels } = await saveProfileForm(
-      savedProfile.current!,
-      row,
-      sports,
-    );
+    const saved = await saveProfileForm(savedProfile.current!, row, sports);
+    const { columns } = saved;
 
-    // The feed's copy gets only what this save changed: the distance when the radius changed, and the sports when they
+    // The open availability posts follow the sports, levels and location, again only what was changed here.
+    const owed = owedToPosts.current;
+    if ("city" in columns) owed.city = columns.city;
+    if ("search_radius_mi" in columns) owed.searchRadiusMi = searchRadiusMi;
+    if (saved.removedSports.length > 0 || saved.changedLevels.length > 0 || owed.sports) {
+      owed.sports = saved.sports;
+      // A sport that is back by now stays on the posts.
+      owed.removedSports = [...(owed.removedSports ?? []), ...saved.removedSports].filter(
+        (name) => !saved.sports.some((s) => s.name === name),
+      );
+      owed.changedLevels = [...(owed.changedLevels ?? []), ...saved.changedLevels];
+    }
+
+    // The feed's copy gets only what was changed here: the distance when the radius changed, and the sports when they
     // were picked on this screen. This screen does not run the feed's sync. Everything else in the copy (saved views,
     // active view, other filters) stays as it is at the time of the write.
     // That happens only while the browser client still holds the account this save was made for: a save that resumes
@@ -258,40 +278,16 @@ function EditProfileForm({
     // or on one whose owner cannot be read, keeps none of it: the account gets its row exactly, or the defaults when it
     // has none (src/hooks/use-feed-prefs-sync.ts).
     const feedSportsPicked = preferredSports !== savedFeedSports.current;
-    const radiusChanged = "search_radius_mi" in columns;
-    if (feedSportsPicked || radiusChanged) {
+    if ("search_radius_mi" in columns) feedRadiusOwed.current = true;
+    if (feedSportsPicked || feedRadiusOwed.current) {
       const written = await setFeedPrefsWhileClientHolds(profileUser.id, (current) => ({
         ...current,
         ...(feedSportsPicked ? { preferredSports, sportsPicked: true as const } : {}),
-        ...(radiusChanged ? { maxDistanceMi: searchRadiusMi } : {}),
+        ...(feedRadiusOwed.current ? { maxDistanceMi: searchRadiusMi } : {}),
       }));
-      if (written) savedFeedSports.current = preferredSports;
-    }
-
-    // Mirror sports / skill level / location onto my open availability posts, again only what this save changed.
-    const forPosts = {
-      ...(removedSports.length > 0 || changedLevels.length > 0
-        ? { sports, removedSports, changedLevels }
-        : {}),
-      ...("city" in columns ? { city: columns.city } : {}),
-      ...(radiusChanged ? { searchRadiusMi } : {}),
-    };
-    let syncedPosts = 0;
-    if (Object.keys(forPosts).length > 0) {
-      const { syncAvailabilitiesFromProfile } = await import("@/lib/availability-sync");
-      syncedPosts = await syncAvailabilitiesFromProfile(profileUser.id, forPosts);
-    }
-    if (syncedPosts > 0) {
-      await queryClient.invalidateQueries({ queryKey: ["my-availabilities"] });
-      await queryClient.invalidateQueries({ queryKey: ["availabilities"] });
-      // Autosave can sync on every pause in typing; say it once, not each time.
-      if (!syncToastShownRef.current) {
-        syncToastShownRef.current = true;
-        toast.success(
-          syncedPosts === 1
-            ? "Updated your availability post to match"
-            : `Updated ${syncedPosts} availability posts to match`,
-        );
+      if (written) {
+        savedFeedSports.current = preferredSports;
+        feedRadiusOwed.current = false;
       }
     }
 
@@ -314,6 +310,26 @@ function EditProfileForm({
         );
       },
     });
+
+    // Mirror them onto my open availability posts.
+    if (Object.keys(owed).length === 0) return;
+    const { syncAvailabilitiesFromProfile } = await import("@/lib/availability-sync");
+    const syncedPosts = await syncAvailabilitiesFromProfile(profileUser.id, owed);
+    if (syncedPosts === null) return;
+    owedToPosts.current = {};
+    if (syncedPosts > 0) {
+      await queryClient.invalidateQueries({ queryKey: ["my-availabilities"] });
+      await queryClient.invalidateQueries({ queryKey: ["availabilities"] });
+      // Autosave can sync on every pause in typing; say it once, not each time.
+      if (!syncToastShownRef.current) {
+        syncToastShownRef.current = true;
+        toast.success(
+          syncedPosts === 1
+            ? "Updated your availability post to match"
+            : `Updated ${syncedPosts} availability posts to match`,
+        );
+      }
+    }
   };
 
   const autosave = useAutosave({
