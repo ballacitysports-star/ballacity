@@ -63,6 +63,7 @@ import { UserAvatar, UserAvatarById } from "@/components/UserAvatar";
 import { usePrefetchUserAvatars } from "@/lib/user-avatars";
 import { supabase } from "@/integrations/supabase/client";
 import { liveChannel, onLive } from "@/lib/realtime-channel";
+import { READ_RETRY_FIRST_MS, nextReadRetryPause } from "@/lib/read-retry";
 import { useAuthSearchHere } from "@/lib/auth-return";
 
 /**
@@ -356,12 +357,18 @@ function Thread() {
     const markRead = () => {
       if (caughtUp === catchUps) void markConversationRead(conversationId);
     };
+    // After a catch-up that failed, the next one starts by itself after this
+    // pause. It grows with each failure in a row.
+    let retryPause = READ_RETRY_FIRST_MS;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
     const catchUp = async () => {
       const no = ++catchUps;
       missed = false;
+      clearTimeout(retryTimer);
       try {
         const m = await readMessages();
         if (cancelled) return;
+        retryPause = READ_RETRY_FIRST_MS;
         // An older catch-up may answer after a newer one that failed: no reason
         // to mark the thread read.
         caughtUp = Math.max(caughtUp, no);
@@ -372,8 +379,15 @@ function Thread() {
         // The channel keeps reactions fresh too, so a gap missed them as well.
         if (m.length) await loadReactions(m.map((x) => x.id));
       } catch {
+        if (cancelled) return;
         // The next message that arrives, a rejoin or a return to the tab asks again.
         missed = true;
+        // So does a pause, or a message on screen would stay unread until one
+        // of those. Not while the tab is hidden: the return to it asks.
+        clearTimeout(retryTimer);
+        if (document.visibilityState === "hidden") return;
+        retryTimer = setTimeout(() => void catchUp(), retryPause);
+        retryPause = nextReadRetryPause(retryPause);
       }
     };
 
@@ -481,6 +495,7 @@ function Thread() {
     return () => {
       cancelled = true;
       document.removeEventListener("visibilitychange", onVisible);
+      clearTimeout(retryTimer);
       if (typingTimer.current) clearTimeout(typingTimer.current);
       supabase.removeChannel(channel);
       channelRef.current = null;

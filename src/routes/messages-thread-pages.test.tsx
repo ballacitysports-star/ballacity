@@ -196,6 +196,7 @@ vi.mock("sonner", () => ({ toast: { error: vi.fn(), success: vi.fn(), message: v
 vi.setConfig({ testTimeout: 30_000 });
 
 const { toast } = await import("sonner");
+const { READ_RETRY_FIRST_MS, READ_RETRY_MAX_MS } = await import("@/lib/read-retry");
 const { Route } = await import("@/routes/messages.$conversationId");
 const Thread = (Route as unknown as { options: { component: () => ReactNode } }).options.component;
 
@@ -269,6 +270,7 @@ beforeEach(() => {
   db.fails = () => false;
 });
 afterEach(() => {
+  vi.useRealTimers();
   cleanup();
   vi.restoreAllMocks();
   vi.clearAllMocks();
@@ -586,6 +588,82 @@ describe("catching up", () => {
     event("INSERT", msg(26));
     await settle();
     expect(db.marked).toBe(marked + 2);
+  });
+
+  it("asks again by itself after a catch-up that failed, after a pause that grows, and not in a hidden tab", async () => {
+    db.messages = thread(20);
+    await open();
+    await live();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    /** Lets this much time pass, and the reads sent in it answer. */
+    const pass = async (ms: number) => {
+      for (const step of [ms, 0, 0, 0, 0])
+        await act(async () => void (await vi.advanceTimersByTimeAsync(step)));
+    };
+    const rejoin = async () => {
+      await act(async () => db.onStatus!("SUBSCRIBED"));
+      await pass(0);
+    };
+    // While the phone slept: five more, and no read of them answers.
+    db.messages = thread(25);
+    db.fails = (table) => table === "messages";
+    await rejoin();
+    const marked = db.marked;
+    db.sent = [];
+    let sent = 0;
+    for (const pause of [
+      READ_RETRY_FIRST_MS,
+      2 * READ_RETRY_FIRST_MS,
+      4 * READ_RETRY_FIRST_MS,
+      READ_RETRY_MAX_MS,
+      READ_RETRY_MAX_MS,
+    ]) {
+      await pass(pause - 1);
+      expect(reads()).toHaveLength(sent);
+      await pass(1);
+      expect(reads()).toHaveLength(++sent);
+    }
+    expect(shown()).toEqual(range(1, 20));
+    expect(db.marked).toBe(marked);
+    // The next one fails in a hidden tab: nothing more is sent until the member is back.
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    await pass(READ_RETRY_MAX_MS);
+    expect(reads()).toHaveLength(++sent);
+    await pass(10 * READ_RETRY_MAX_MS);
+    expect(reads()).toHaveLength(sent);
+    db.fails = () => false;
+    visibility.mockReturnValue("visible");
+    await act(async () => void document.dispatchEvent(new Event("visibilitychange")));
+    await pass(0);
+    expect(reads()).toHaveLength(++sent);
+    expect(shown()).toEqual(range(1, 25));
+    expect(db.marked).toBe(marked + 1);
+    // It answered, so nothing asks again, and after the next failure the pause is the first one again.
+    await pass(10 * READ_RETRY_MAX_MS);
+    expect(reads()).toHaveLength(sent);
+    db.fails = (table) => table === "messages";
+    await rejoin();
+    expect(reads()).toHaveLength(++sent);
+    await pass(READ_RETRY_FIRST_MS - 1);
+    expect(reads()).toHaveLength(sent);
+    await pass(1);
+    expect(reads()).toHaveLength(++sent);
+    // A catch-up that starts before the pause is over takes its place.
+    db.fails = () => false;
+    await rejoin();
+    expect(reads()).toHaveLength(++sent);
+    await pass(10 * READ_RETRY_MAX_MS);
+    expect(reads()).toHaveLength(sent);
+    // Leaving the chat ends it, also after two catch-ups that failed one after the other.
+    db.hold = "messages";
+    await rejoin();
+    await rejoin();
+    await act(async () => db.held.splice(0).forEach((answer) => answer("timeout")));
+    await pass(0);
+    expect(reads()).toHaveLength((sent += 2));
+    cleanup();
+    await pass(10 * READ_RETRY_MAX_MS);
+    expect(reads()).toHaveLength(sent);
   });
 
   it("leaves no hole in a chat whose first loads failed", async () => {
