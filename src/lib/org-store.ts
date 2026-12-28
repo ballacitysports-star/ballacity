@@ -19,6 +19,8 @@ import {
   type TeamPatchField,
 } from "./teams.functions";
 import { normalizeCutoff } from "@/lib/cancel-window";
+import { readWithin } from "@/lib/read-within";
+import { FEATURE_ERROR_MESSAGES } from "@/lib/user-error";
 
 type TeamRow = {
   id: string;
@@ -69,7 +71,11 @@ type TeamRow = {
   cancel_cutoff_min?: number | null;
   refund_rule?: string | null;
   late_refund_pct?: number | null;
+  updated_at?: string;
 };
+/** Every column of a TeamRow. The editors store what they were given, so one left out here would be emptied. */
+const TEAM_ROW_COLUMNS =
+  "id,owner_id,kind,name,handle,tagline,city,founded,sports,bio,achievements,accent,avatar,avatar_url,cover,league,home_court,wins,losses,staff,credentials,rate_per_hour,skill_min,skill_max,followers,verified,format,formats,venues,venue_addresses,venue_geo,primary_venue,cadence,cadences,positions_needed,rating_system,rating_min,rating_max,distances,session_types,age_groups,availability_slots,availability_overrides,availability_rules,timezone,cancel_cutoff_min,refund_rule,late_refund_pct,updated_at";
 
 const myOrgIds = new Set<string>();
 const ownerByOrgId = new Map<string, string | null>();
@@ -78,6 +84,20 @@ let version = 0;
 let hydratePromise: Promise<void> | null = null;
 let currentUserId: string | null = null;
 let joinLiveTeams: ((token: string) => void) | null = null;
+/** Each page's writes that still wait for an answer: its creation, its saves, its deletion. */
+const writesUnderWay = new Map<string, Promise<void>>();
+/**
+ * How long an editor waits for the answer to a write, and then for the page itself: a lost answer never comes. The write
+ * goes on after that, but a read that is given up starts over the next time. So it gets long enough to bring several
+ * large photos over a slow connection.
+ */
+const WRITE_WAIT_MS = 30_000;
+const READ_WAIT_MS = 300_000;
+/**
+ * The row each page here was made from. `updated_at` is only in it while the page is that stored row exactly. A page
+ * that shows a save still under way has no row.
+ */
+const rowOf = new WeakMap<Org, TeamRow>();
 
 function emit() {
   version++;
@@ -233,8 +253,10 @@ function mergeRow(row: TeamRow) {
   ownerByOrgId.set(row.id, row.owner_id);
   if (currentUserId && row.owner_id === currentUserId) myOrgIds.add(row.id);
   const idx = ORGS.findIndex((o) => o.id === org.id);
-  if (idx === -1) ORGS.unshift(org);
-  else ORGS[idx] = { ...ORGS[idx], ...org };
+  const page = idx === -1 ? org : { ...ORGS[idx], ...org };
+  if (idx === -1) ORGS.unshift(page);
+  else ORGS[idx] = page;
+  rowOf.set(page, row);
 }
 
 /**
@@ -353,15 +375,26 @@ if (typeof window !== "undefined") {
         emit();
         return;
       }
-      const row = payload.new as TeamRow | null;
+      let row = payload.new as TeamRow | null;
       if (!row?.id) return;
+      // A change can come without some of its values. Supabase leaves every value over 64 bytes out of one larger than
+      // 1 MB, which one staff photo can reach, and says so in `errors`. And a channel that rejoined with only a visitor's
+      // rights gets only a visitor's columns, without `owner_id`. Keep the missing values as they are here. The page is
+      // then not what is stored, so its row goes without `updated_at`. A change saved from here is left alone: the save's
+      // answer brings the whole row.
+      if (payload.errors?.length || !("owner_id" in row)) {
+        const page = getOrgById(row.id);
+        const held = page && rowOf.get(page);
+        if (writesUnderWay.has(row.id) || held?.updated_at === row.updated_at) return;
+        row = { ...held, ...row, updated_at: undefined };
+      }
       mergeRow(row);
       emit();
     },
   );
   // The first load as a signed-in user joins the channel, with that session's token. Joined any earlier, it would get
   // a signed-out visitor's few columns for as long as the page is open, since realtime-js doesn't pass a new token to
-  // a channel that is still joining, and every change would reset the rest of that team in the store to defaults.
+  // a channel that is still joining, and the rest of each change would be missing here.
   joinLiveTeams = (token) => {
     joinLiveTeams = null;
     void supabase.realtime?.setAuth(token);
@@ -381,7 +414,20 @@ if (typeof window !== "undefined") {
   };
 }
 
-export async function addOrg(org: Org): Promise<Org> {
+/** Lets the page's editor wait until `write` is answered. */
+function registerWrite<T>(id: string, write: Promise<T>): Promise<T> {
+  const answered: Promise<void> = Promise.allSettled([writesUnderWay.get(id), write]).then(() => {
+    if (writesUnderWay.get(id) === answered) writesUnderWay.delete(id);
+  });
+  writesUnderWay.set(id, answered);
+  return write;
+}
+
+export function addOrg(org: Org): Promise<Org> {
+  return registerWrite(org.id, insertOrg(org));
+}
+
+async function insertOrg(org: Org): Promise<Org> {
   // Optimistic insert
   const optimistic: Org = { ...org };
   ORGS.unshift(optimistic);
@@ -406,18 +452,21 @@ export async function addOrg(org: Org): Promise<Org> {
   }
 }
 
+type OrgPatch = Partial<Omit<Org, "id" | "kind" | "upcoming" | "posts" | "primaryVenue">> & {
+  primaryVenue?: string | null;
+  verifiedVenues?: string[];
+  venueGeo?: { address: string; placeId: string; lat: number; lng: number }[];
+};
+
 /**
  * Saves a patch and resolves to the profile as the server stored it, which can differ from what was sent: updateTeam
  * replaces a staff photo it cannot clean with the member's initials, for example.
  */
-export async function updateOrg(
-  id: string,
-  patch: Partial<Omit<Org, "id" | "kind" | "upcoming" | "posts" | "primaryVenue">> & {
-    primaryVenue?: string | null;
-    verifiedVenues?: string[];
-    venueGeo?: { address: string; placeId: string; lat: number; lng: number }[];
-  },
-): Promise<Org> {
+export function updateOrg(id: string, patch: OrgPatch): Promise<Org> {
+  return registerWrite(id, sendPatch(id, patch));
+}
+
+async function sendPatch(id: string, patch: OrgPatch): Promise<Org> {
   // Snapshot for rollback + optimistic merge
   const idx = ORGS.findIndex((o) => o.id === id);
   const prev = idx === -1 ? null : ORGS[idx];
@@ -516,7 +565,11 @@ export async function updateOrg(
   }
 }
 
-export async function deleteOrg(id: string): Promise<void> {
+export function deleteOrg(id: string): Promise<void> {
+  return registerWrite(id, removeOrg(id));
+}
+
+async function removeOrg(id: string): Promise<void> {
   // Snapshot + optimistic remove
   const idx = ORGS.findIndex((o) => o.id === id);
   const prev = idx === -1 ? null : ORGS[idx];
@@ -550,6 +603,44 @@ export async function ensureOrgById(id: string): Promise<Org | undefined> {
   if (local) return local;
   await hydrateOrgs();
   return getOrgById(id);
+}
+
+/**
+ * The page as its editor starts from it: what is stored now. The copy here can be older, after an answer or a live
+ * change that got lost for example, and the editor would store it again: every save sends nearly all fields.
+ */
+export async function ensureOrgForEditing(id: string): Promise<Org | undefined> {
+  // Nothing cuts the waits below short: a page that was read is still good for the next visit.
+  const { signal } = new AbortController();
+  while (writesUnderWay.has(id)) {
+    await readWithin(() => writesUnderWay.get(id)!, signal, WRITE_WAIT_MS).catch(() => {
+      throw new Error(FEATURE_ERROR_MESSAGES.pageStillSaving);
+    });
+    // What was typed during that save goes out right after it. Look again once that save has started.
+    await new Promise((resolve) => setTimeout(resolve));
+  }
+  const page = await ensureOrgById(id);
+  // A signed-out visitor may not read whole rows.
+  if (!currentUserId) return page;
+  // Ask for the stored row even if the page isn't here: the list can fail to load. The answer is empty when the row is
+  // still the one this page was made from. It is empty for a page that is gone, too, but no save can reach that one.
+  const held = page && rowOf.get(page)?.updated_at;
+  let stored = supabase.from("teams").select(TEAM_ROW_COLUMNS).eq("id", id);
+  if (held) stored = stored.neq("updated_at", held);
+  const { data: row, error } = await readWithin(
+    (late) => stored.abortSignal(late).maybeSingle(),
+    signal,
+    READ_WAIT_MS,
+  );
+  if (error) throw new Error(error.message);
+  if (!row) return held ? page : undefined;
+  // Unless something else has changed or removed the copy here in the meantime.
+  if (getOrgById(id) === page) {
+    mergeRow(row);
+    emit();
+  }
+  // Doesn't compile if TEAM_ROW_COLUMNS lacks a column.
+  return rowToOrg(row satisfies Record<keyof TeamRow, unknown>);
 }
 
 /** Returns the auth.users id of the trainer/team owner, if known locally. */

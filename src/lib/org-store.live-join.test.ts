@@ -3,15 +3,18 @@ import { createClient } from "@supabase/supabase-js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 /**
- * What a live change does to the team list depends on who the public:teams channel joined as: a visitor's join gets
- * only the columns `anon` may read, and the store resets the others to defaults. These tests run the real supabase-js
+ * What a live change brings to the team list depends on who the public:teams channel joined as: a visitor's join gets
+ * only the columns `anon` may read, and the rest of each change is missing. These tests run the real supabase-js
  * client against a stand-in server that sends each join the columns its token may read. As in a browser, the
- * connection opens before the stored session has been read, and the server answers a join only after that.
+ * connection opens before the stored session has been read, and the server answers a join only after that. Like
+ * Supabase, it leaves the longer values out of a change that is too large. The stored rows can be read from it too.
  */
 
 const SESSION_READ_MS = 20;
 const JOIN_ANSWER_MS = 80;
 const VISITOR_COLUMNS = ["id", "kind", "name", "handle", "tagline"];
+const MOST_BYTES = 1024 * 1024;
+const LONG_VALUE_BYTES = 64;
 const TRAINER = {
   id: "c-1",
   owner_id: "u-1",
@@ -30,6 +33,10 @@ const state = vi.hoisted(() => ({
   client: undefined as undefined | ReturnType<typeof openClient>,
   storedUser: null as string | null,
   listTeams: vi.fn(async (_opts?: unknown) => [] as unknown[]),
+  updateTeam: vi.fn(),
+  /** What the teams table holds, and the answers to reads of single rows from it. */
+  stored: [] as Array<Record<string, unknown>>,
+  answers: [] as unknown[],
   /** The token each join of the channel carried. */
   joinedWith: [] as Array<string | undefined>,
   /** Sends a changed row to the channel, once a join has been answered. */
@@ -38,7 +45,7 @@ const state = vi.hoisted(() => ({
 
 vi.mock("./teams.functions", () => ({
   createTeam: vi.fn(),
-  updateTeam: vi.fn(),
+  updateTeam: state.updateTeam,
   deleteTeam: vi.fn(),
   listTeams: state.listTeams,
 }));
@@ -84,12 +91,31 @@ class StandInSocket {
     answer("phx_reply", { status: "ok", response: { postgres_changes } }, ref);
     const isMember = token?.split(".").length === 3;
     state.change = (row) => {
-      const read = Object.entries(row).filter(([c]) => isMember || VISITOR_COLUMNS.includes(c));
-      const data = { type: "UPDATE", schema: "public", table: "teams", columns: [], errors: null };
+      const tooLarge = JSON.stringify(row).length > MOST_BYTES;
+      const errors = tooLarge ? ["Error 413: Payload Too Large"] : null;
+      const read = Object.entries(row).filter(
+        ([column, value]) =>
+          (isMember || VISITOR_COLUMNS.includes(column)) &&
+          !(tooLarge && JSON.stringify(value).length > LONG_VALUE_BYTES),
+      );
+      const data = { type: "UPDATE", schema: "public", table: "teams", columns: [], errors };
       const record = Object.fromEntries(read);
       answer("postgres_changes", { ids: [1], data: { ...data, record, old_record: {} } });
     };
   }
+}
+
+/** The rows that a read's filters fit, as the database's API answers it. */
+function readStored(query: URLSearchParams): Response {
+  const rows = state.stored.filter((row) =>
+    [...query].every(([column, filter]) => {
+      if (column === "select") return true;
+      const [, is, value] = filter.match(/^(eq|neq)\.(.*)$/)!;
+      return (row[column] === value) === (is === "eq");
+    }),
+  );
+  state.answers.push(rows);
+  return Response.json(rows);
 }
 
 function openClient() {
@@ -109,8 +135,10 @@ function openClient() {
       },
     },
     global: {
-      // setSession asks the auth server whose token it was given.
-      fetch: async (_url, init) => {
+      fetch: async (url, init) => {
+        const { pathname, searchParams } = new URL(String(url));
+        if (pathname === "/rest/v1/teams") return readStored(searchParams);
+        // setSession asks the auth server whose token it was given.
         const token = new Headers(init?.headers).get("authorization") ?? "";
         return Response.json({ id: JSON.parse(atob(token.split(".")[1])).sub });
       },
@@ -124,6 +152,9 @@ beforeEach(() => {
   state.storedUser = null;
   state.listTeams.mockReset();
   state.listTeams.mockResolvedValue([TRAINER]);
+  state.updateTeam.mockReset();
+  state.stored = [];
+  state.answers = [];
   state.joinedWith = [];
   state.change = undefined;
   vi.resetModules();
@@ -176,5 +207,88 @@ describe("a live change of a trainer's row", () => {
 
     state.change?.(TRAINER);
     expect(getOrgById("c-1")).toBeUndefined();
+  });
+});
+
+describe("a live change that is too large to arrive whole", () => {
+  const bio = "Two nights a week in the winter league, and open runs on Sundays all year round.";
+  const photo = `data:image/jpeg;base64,${"A".repeat(MOST_BYTES)}`;
+  const before = { ...TRAINER, id: "t-1", kind: "team", bio, staff: [], updated_at: "10:00" };
+  const after = {
+    ...before,
+    tagline: "Second line",
+    bio: `${bio} New players are welcome.`,
+    staff: [{ name: "Dana Lee", role: "Head Coach", avatar: photo }],
+    updated_at: "10:01",
+  };
+  const details = ({ tagline, bio, staff }: typeof after) => ({ tagline, bio, staff });
+
+  const loadStore = async () => {
+    state.storedUser = "u-1";
+    state.stored = [before];
+    state.listTeams.mockImplementation(async () => state.stored);
+    const store = await import("./org-store");
+    await store.hydrateOrgs();
+    await joined();
+    // Joining reads the list again: wait for that too.
+    await store.hydrateOrgs();
+    return store;
+  };
+  const change = (row: typeof after) => {
+    state.stored = [row, ...state.stored.filter((other) => other.id !== row.id)];
+    state.change?.(row);
+  };
+
+  it("shows what came and keeps the rest, and the editor opens with what is stored", async () => {
+    const { getOrgById, ensureOrgForEditing } = await loadStore();
+
+    change(after);
+    expect(getOrgById("t-1")).toMatchObject({ tagline: "Second line", bio, staff: [] });
+    // The next one too: what is kept is still there.
+    change({ ...after, tagline: "Third line", updated_at: "10:02" });
+    expect(getOrgById("t-1")).toMatchObject({ tagline: "Third line", bio, staff: [] });
+
+    const opened = await ensureOrgForEditing("t-1");
+    expect(opened).toMatchObject({ ...details(after), tagline: "Third line" });
+    expect(getOrgById("t-1")).toMatchObject({ ...details(after), tagline: "Third line" });
+  });
+
+  it("shows a new team as far as it came, and its editor opens with what is stored", async () => {
+    const { getOrgById, ensureOrgForEditing } = await loadStore();
+
+    change({ ...after, id: "t-2", handle: "team2" });
+    expect(getOrgById("t-2")).toMatchObject({ name: "Coach", tagline: "Second line", staff: [] });
+    expect(await ensureOrgForEditing("t-2")).toMatchObject(details(after));
+  });
+
+  it("isn't taken for what is stored when it is an earlier one that comes late", async () => {
+    const { updateOrg, ensureOrgForEditing } = await loadStore();
+    const last = { ...after, tagline: "Third line", updated_at: "10:02" };
+    state.stored = [last];
+    state.updateTeam.mockResolvedValue(last);
+
+    await updateOrg("t-1", { tagline: "Third line" });
+    await wait(0);
+    state.change?.(after);
+    expect(await ensureOrgForEditing("t-1")).toMatchObject(details(last));
+  });
+
+  it("changes nothing when it was saved here, and the editor doesn't fetch the page again", async () => {
+    const { getOrgById, updateOrg, ensureOrgForEditing } = await loadStore();
+    let answer = (_row: unknown) => {};
+    state.updateTeam.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+
+    // It can come before the save's answer and after it.
+    const saving = updateOrg("t-1", details(after));
+    change(after);
+    expect(getOrgById("t-1")).toMatchObject(details(after));
+    answer(after);
+    await saving;
+    await wait(0);
+    change(after);
+    expect(getOrgById("t-1")).toMatchObject(details(after));
+
+    expect(await ensureOrgForEditing("t-1")).toMatchObject(details(after));
+    expect(state.answers).toEqual([[]]);
   });
 });

@@ -3,16 +3,16 @@ import { TeamInput, TeamPatch } from "./teams.functions";
 
 const terms = { cancel_cutoff_min: 1440, refund_rule: "before_start", late_refund_pct: 25 };
 
-describe("a trainer's terms in what the server accepts", () => {
-  it("keeps them, in a change and on a new page", () => {
+describe("what the server accepts for a team or trainer page", () => {
+  it("keeps a trainer's terms, in a change and on a new page", () => {
     expect(TeamPatch.parse({ id: "c-1", ...terms })).toMatchObject(terms);
     const page = { id: "c-1", kind: "coach", name: "Sam Rivera", handle: "@samrivera" };
     expect(TeamInput.parse({ ...page, ...terms })).toMatchObject(terms);
   });
 
-  it("adds none to a change or a page without them, so the stored ones stay", () => {
-    const patch = TeamPatch.parse({ id: "c-1", tagline: "New season" });
-    for (const field of Object.keys(terms)) expect(patch).not.toHaveProperty(field);
+  // Any other field in the result would replace what is stored.
+  it("adds nothing to a change, so everything else on the page stays", () => {
+    expect(TeamPatch.parse({ id: "c-1" })).toEqual({ id: "c-1" });
   });
 
   // The same limits as the checks on the table (20261008120000 and 20261008140000).
