@@ -2,12 +2,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { GameUnconfirmedError } from "./game-publish";
 import {
-  forgetOnDevice,
   forgetTries,
   idsForGames,
   keepIds,
   loadPublishTries,
   publishOnce,
+  tellFound,
 } from "./publish-tries";
 
 /** The choice of ids and what is kept on the device. The form's own use: create-route-publish-tries.test.tsx. */
@@ -110,12 +110,34 @@ describe("what is kept", () => {
     expect(saved()).toEqual([]);
   });
 
-  it("gone from the device only: this form still sends the game under its id", async () => {
+  it("found when the form opens: told once without a draft, each time with one, and the try stays", async () => {
     const tries = loadPublishTries("u1");
     const id = await unclear(tries, DAY2);
-    forgetOnDevice(tries, id);
-    expect(saved()).toEqual([]);
-    expect(idsForGames(tries, [DAY2], WHERE)).toEqual([id]);
+    expect(tellFound(tries, id, false)).toBe(true);
+    expect(tries.live).toEqual(new Set([id]));
+
+    const later = loadPublishTries("u1");
+    expect(tellFound(later, id, false)).toBe(false);
+    expect(later.live).toEqual(new Set([id]));
+    expect(idsForGames(later, [DAY2], WHERE)).toEqual([id]);
+    expect(tellFound(later, id, true)).toBe(true);
+    // A try this form has dropped since.
+    expect(tellFound(later, "host-gone", true)).toBe(false);
+    expect(saved()).toEqual([id]);
+  });
+
+  it("found with a draft: the try's week starts again, as the draft's does", async () => {
+    const DAY = 24 * 60 * 60 * 1000;
+    vi.useFakeTimers({ now: 0 });
+    const [first, second] = [await unclear(loadPublishTries("u1"), DAY2), "host-told"];
+    await publishOnce(loadPublishTries("u1"), second, game(DAY3), unknown).catch(() => {});
+    tellFound(loadPublishTries("u1"), second, false);
+    vi.setSystemTime(6 * DAY);
+    tellFound(loadPublishTries("u1"), first, true);
+    // Told before, and no draft: nothing is renewed.
+    tellFound(loadPublishTries("u1"), second, false);
+    vi.setSystemTime(8 * DAY);
+    expect(saved()).toEqual([first]);
   });
 
   it("warns when any send that may have landed had other details, not only the last", async () => {

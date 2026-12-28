@@ -3,10 +3,10 @@ import { loadCreateDraft } from "@/lib/create-draft";
 import { GameUnconfirmedError, NEW_GAME_LOOKUP_DEADLINE_MS, within } from "@/lib/game-publish";
 import { readHostedGame } from "@/lib/hosted-games-store";
 import {
-  forgetOnDevice,
   forgetTries,
   loadPublishTries,
   readAgain,
+  tellFound,
   type PublishTries,
 } from "@/lib/publish-tries";
 import type { Game } from "@/lib/sample-data";
@@ -55,10 +55,8 @@ export function usePublishTries(userId: string | undefined): {
     for (const { id } of tries.list) {
       void readHostedGame(id)
         .then((game) => {
-          if (gone || !isLive(game, tries) || !tries.list.some((t) => t.id === id)) return;
-          show(tries, game);
-          // Without a draft nothing offers this game again, so telling the host once is enough.
-          if (!hasDraft(userId)) forgetOnDevice(tries, id);
+          if (gone || !isLive(game, tries)) return;
+          if (tellFound(tries, id, hasDraft(userId))) show(tries, game);
         })
         .catch(() => {});
     }

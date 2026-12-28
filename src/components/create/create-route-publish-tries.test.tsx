@@ -597,6 +597,35 @@ describe("Host a game: several days and an unclear outcome", () => {
     }
   });
 
+  it("no draft, and the page goes twice after an unclear second day: the same days make no copy", async () => {
+    await openForm();
+    type(venueBox(), "Rucker Park, 155th St");
+    pickDays(10, 12);
+    h.next.push(async (r) => land(r), lost);
+    await publish();
+    cleanup();
+    await openForm();
+    await screen.findByText(/on Mon, Jun 10 was already published\./);
+    expect(savedTries()).toHaveLength(2);
+
+    cleanup();
+    h.reads.length = 0;
+    await openForm();
+    await waitFor(() => expect(h.reads).toHaveLength(2));
+    await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+    // Told once, on the visit before.
+    expect(screen.queryByText(/already published/)).toBeNull();
+    expect(savedTries()).toHaveLength(2);
+    type(venueBox(), "Rucker Park, 155th St");
+    pickDays(10, 12);
+    await publish();
+    expect(liveDays()).toEqual([10, 12]);
+    expect(sentIds().size).toBe(2);
+    expect(toast.success).toHaveBeenCalledWith("Created 2 games");
+    expect(toast.warning).not.toHaveBeenCalled();
+    expect(savedTries()).toEqual([]);
+  });
+
   it("the host goes Back during the press and opens the form again: a day sent since makes no copy", async () => {
     await openWithDays(10, 12);
     const first = gate();
@@ -821,22 +850,64 @@ describe("Host a game: tries kept on the device", () => {
     expect(savedTries()).toMatchObject([{ id: sent()[0]!.id }]);
   });
 
-  it("found, without a draft: shown once, and this visit still knows its id", async () => {
+  it("found, without a draft: shown once, and its id stays on the device until a press has finished", async () => {
     await landedUnseen();
+    const { id } = sent()[0]!;
     cleanup();
     await openForm();
     await screen.findByText(/was already published\./);
-    expect(savedTries()).toEqual([]);
+    expect(savedTries()).toMatchObject([{ id, told: true }]);
+
+    cleanup();
+    h.reads.length = 0;
+    await openForm();
+    await waitFor(() => expect(h.reads).toEqual([id]));
+    await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+    expect(screen.queryByText(/already published/)).toBeNull();
+    expect(savedTries()).toMatchObject([{ id }]);
     type(venueBox(), "Rucker Park, 155th St");
     await publish();
     expect(sentIds().size).toBe(1);
     expect(h.rows.size).toBe(1);
+    expect(savedTries()).toEqual([]);
+
     cleanup();
     h.reads.length = 0;
     await openForm();
     await act(async () => {});
     expect(screen.queryByText(/already published/)).toBeNull();
     expect(h.reads).toEqual([]);
+  });
+
+  it("told on an earlier visit, without a draft: another game is sent at the first press", async () => {
+    await landedUnseen();
+    for (let visit = 0; visit < 2; visit++) {
+      cleanup();
+      h.reads.length = 0;
+      await openForm();
+      await waitFor(() => expect(h.reads).toHaveLength(1));
+      await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+    }
+    type(venueBox(), "Dyckman Park");
+    await publish();
+    expect(toast.success).toHaveBeenCalledWith("Game published");
+    expect(h.rows.size).toBe(2);
+    notFailed();
+  });
+
+  it("found with a draft: the try lasts as long as the draft does", async () => {
+    await landedUnseen("Friday run");
+    // Six and eight days after it was sent.
+    for (const day of [16, 18]) {
+      cleanup();
+      vi.setSystemTime(new Date(2030, 4, day, 10, 0));
+      await openForm();
+      await screen.findByText(/Your game “Friday run” on Fri, May 10 was already published\./);
+      expect(screen.getByText(/We kept what you filled in\./)).toBeTruthy();
+      // Longer than the wait before a draft is saved.
+      await act(() => new Promise((resolve) => setTimeout(resolve, 600)));
+    }
+    expect(savedTries()).toMatchObject([{ id: sent()[0]!.id }]);
   });
 
   it("someone else's game under a try's id is not shown", async () => {

@@ -15,8 +15,10 @@ type Try = {
   game: string;
   /** All the details of each send that may have landed. Empty: its press has not sent it yet. */
   details: string[];
-  /** When it was last sent. */
+  /** When it was last sent, or found published with a draft on the form. */
   at: number;
+  /** The host was told that it is published, on a visit without a draft. */
+  told?: boolean;
 };
 
 /** `live`: the ids this visit of the form knows to be published. The others may or may not be. */
@@ -36,7 +38,8 @@ function readTries(userId: string): Try[] {
       if (typeof t?.id !== "string" || !t.id.startsWith("host-")) return [];
       if (typeof t.game !== "string" || !Array.isArray(t.details)) return [];
       if (typeof t.at !== "number" || !(Date.now() - t.at <= MAX_AGE_MS)) return [];
-      return [{ id: t.id, game: t.game, details: t.details, at: t.at }];
+      const told = t.told === true ? { told: true } : {};
+      return [{ id: t.id, game: t.game, details: t.details, at: t.at, ...told }];
     });
   } catch {
     return [];
@@ -72,9 +75,19 @@ function keepTry(tries: PublishTries, change: Omit<Try, "at">): void {
   saveTries(tries.userId, [next.id], [next]);
 }
 
-/** Off the device only: this form still knows it. */
-export function forgetOnDevice(tries: PublishTries, id: string): void {
-  saveTries(tries.userId, [id]);
+/**
+ * A try's game was found published when the form opened: whether to tell the host. The try stays on the device until
+ * its form is finished, as other days of its press may still be unclear. With a draft the host is told on every visit,
+ * and the try's week starts again, so it lasts as long as the draft. Without one the host is told once: that is kept
+ * with the try.
+ */
+export function tellFound(tries: PublishTries, id: string, draft: boolean): boolean {
+  const found = tries.list.find((t) => t.id === id);
+  if (!found) return false;
+  tries.live.add(id);
+  if (!draft && found.told) return false;
+  keepTry(tries, draft ? found : { ...found, told: true });
+  return true;
 }
 
 /** Every try of this form, once all its games are in, or only those `which` picks. */
