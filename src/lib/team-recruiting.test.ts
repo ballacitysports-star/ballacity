@@ -7,29 +7,34 @@ const team = (over: Partial<T> & { id?: string } = {}): T & { id: string } => ({
   id: "t",
   kind: "team",
   verified: false,
+  sports: ["Basketball", "Soccer"],
   positionsNeeded: {},
   ...over,
 });
 
 describe("openSpotCount", () => {
   it("adds up every position across every sport", () => {
-    expect(openSpotCount({ Basketball: { Guard: 2, Center: 1 }, Soccer: { Goalkeeper: 1 } })).toBe(
-      4,
-    );
+    const positionsNeeded = { Basketball: { Guard: 2, Center: 1 }, Soccer: { Goalkeeper: 1 } };
+    expect(openSpotCount(team({ positionsNeeded }))).toBe(4);
+  });
+
+  it("leaves out a sport the team does not play", () => {
+    const positionsNeeded = { Basketball: { Guard: 2, Center: 1 }, Soccer: { Goalkeeper: 1 } };
+    expect(openSpotCount(team({ sports: ["Soccer"], positionsNeeded }))).toBe(1);
+    expect(openSpotCount(team({ sports: [], positionsNeeded }))).toBe(0);
   });
 
   it("is zero when nothing is posted", () => {
-    expect(openSpotCount(undefined)).toBe(0);
-    expect(openSpotCount({})).toBe(0);
-    expect(openSpotCount({ Basketball: {} })).toBe(0);
+    expect(openSpotCount(team({ positionsNeeded: undefined }))).toBe(0);
+    expect(openSpotCount(team())).toBe(0);
+    expect(openSpotCount(team({ positionsNeeded: { Basketball: {} } }))).toBe(0);
   });
 
   it("ignores zero, negative and non-numeric counts", () => {
-    expect(
-      openSpotCount({
-        Basketball: { Guard: 0, Forward: -2, Center: Number.NaN, Wing: "3" as unknown as number },
-      }),
-    ).toBe(3);
+    const positionsNeeded = {
+      Basketball: { Guard: 0, Forward: -2, Center: Number.NaN, Wing: "3" as unknown as number },
+    };
+    expect(openSpotCount(team({ positionsNeeded }))).toBe(3);
   });
 });
 
