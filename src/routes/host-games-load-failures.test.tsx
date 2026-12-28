@@ -11,6 +11,7 @@ import {
   QueryClientProvider,
   defaultScheduler,
   notifyManager,
+  onlineManager,
 } from "@tanstack/react-query";
 
 const env = vi.hoisted(() => ({
@@ -92,6 +93,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
+  onlineManager.setOnline(true);
   qc.clear();
   notifyManager.setScheduler(defaultScheduler);
 });
@@ -138,6 +140,19 @@ describe.each(["", "calendar"] as const)("/host tab '%s'", (tab) => {
     await answer(2, [GAME]);
     expect(screen.queryByRole("alert")).toBeNull();
   });
+});
+
+it("/host says so without a connection, and loads when it is back", async () => {
+  onlineManager.setOnline(false);
+  render(tree());
+  await settle();
+  await fail(0);
+  expect(screen.getByRole("alert").textContent).toContain(LOAD_FAILED);
+  onlineManager.setOnline(true);
+  await settle();
+  await answer(1, [GAME]);
+  expect(screen.getByText("Sunday run")).toBeTruthy();
+  expect(screen.queryByRole("alert")).toBeNull();
 });
 
 it("/host shows another account none of the last one's games", async () => {

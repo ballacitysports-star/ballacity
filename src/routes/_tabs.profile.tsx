@@ -27,7 +27,7 @@ import { RequestGameCardSkeleton } from "@/components/RequestGameCardSkeleton";
 import { GameCardSkeleton } from "@/components/GameCardSkeleton";
 import { InfiniteList } from "@/components/InfiniteList";
 import { EmptyRequestsState } from "@/components/EmptyRequestsState";
-import { ErrorLine, ErrorState } from "@/components/ui/error-state";
+import { ErrorLine, ListError } from "@/components/ui/error-state";
 import { ReviewsSection } from "@/components/ReviewsSection";
 import { SkillRatingCard } from "@/components/SkillRatingCard";
 import { HERO_IMAGE } from "@/lib/sample-data";
@@ -42,6 +42,7 @@ import { toast } from "sonner";
 import { userErrorMessage } from "@/lib/user-error";
 import { retryRosterLoad, useJoinedGameIds, useRosterLoadState } from "@/lib/games-store";
 import { useQuery } from "@tanstack/react-query";
+import { FAILS_OFFLINE } from "@/lib/query-offline";
 import {
   fetchMyHiddenGames,
   retryHostedGames,
@@ -198,6 +199,7 @@ function PlayerProfile() {
     queryKey: ["my-hidden-games", profileUser?.id],
     enabled: !!profileUser,
     staleTime: 15_000,
+    ...FAILS_OFFLINE,
     queryFn: fetchMyHiddenGames,
   });
   const gamesLoad = useHostedGamesStatus();
@@ -807,8 +809,8 @@ function PlayerProfile() {
               </TabsTrigger>
             </TabsList>
           </Tabs>
-          <LoadProblem
-            load={shownRequestsLoad}
+          <ListError
+            failed={shownRequestsLoad === "error"}
             hasRows={pendingWithGame.length > 0 || reviewedWithGame.length > 0}
             title={requestsFailedTitle}
             onRetry={retryRequests}
@@ -960,8 +962,8 @@ function PlayerProfile() {
               </span>
             )}
           </div>
-          <LoadProblem
-            load={hostingLoad}
+          <ListError
+            failed={hostingLoad === "error"}
             hasRows={upcomingGroups.hosting.length > 0}
             title="Couldn't load your hosted games."
             onRetry={retryMyGames}
@@ -1011,8 +1013,8 @@ function PlayerProfile() {
               </span>
             )}
           </div>
-          <LoadProblem
-            load={myGamesLoad}
+          <ListError
+            failed={myGamesLoad === "error"}
             hasRows={upcomingGroups.playing.length > 0}
             title="Couldn't load your pickup games."
             onRetry={retryMyGames}
@@ -1049,8 +1051,8 @@ function PlayerProfile() {
 
         {/* Archive — completed games */}
         <section className={`mt-6 ${activeTab === "archive" ? "" : "hidden"}`}>
-          <LoadProblem
-            load={myGamesLoad}
+          <ListError
+            failed={myGamesLoad === "error"}
             hasRows={upcomingGroups.archiveTotal > 0}
             title="Couldn't load your completed games."
             onRetry={retryMyGames}
@@ -1217,32 +1219,6 @@ function PlayerProfile() {
         </Dialog>
       </div>
     </div>
-  );
-}
-
-/** Above a list whose read failed: the full error when nothing shows, one line when what was there still does. */
-function LoadProblem({
-  load,
-  hasRows,
-  title,
-  onRetry,
-}: {
-  load: HostedGamesLoad;
-  hasRows: boolean;
-  title: string;
-  onRetry: () => void;
-}) {
-  if (load !== "error") return null;
-  return hasRows ? (
-    <ErrorLine className="mb-3" onRetry={onRetry}>
-      {title}
-    </ErrorLine>
-  ) : (
-    <ErrorState
-      title={title}
-      description="It's usually temporary — try again in a moment."
-      onRetry={onRetry}
-    />
   );
 }
 

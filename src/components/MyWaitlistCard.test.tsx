@@ -4,6 +4,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 
 const db = vi.hoisted(() => ({
+  /** Null also when the session could not be read. */
+  userId: "me" as string | null,
   /** What the next read of each table answers. */
   answers: {} as Record<string, { data: unknown; error: unknown }>,
 }));
@@ -17,7 +19,7 @@ vi.mock("@/integrations/supabase/client", () => ({
     },
   },
 }));
-vi.mock("@/lib/current-user-id", () => ({ getCurrentUserId: async () => "me" }));
+vi.mock("@/lib/current-user-id", () => ({ getCurrentUserId: async () => db.userId }));
 vi.mock("@/components/WaitlistManager", () => ({ WaitlistStatusPill: () => null }));
 vi.mock("@tanstack/react-router", () => ({
   Link: ({ children }: { children: ReactNode }) => <a href="#">{children}</a>,
@@ -38,6 +40,7 @@ const FAILED = "Couldn't load your waitlist spots.";
 const settle = () => act(async () => {});
 
 beforeEach(() => {
+  db.userId = "me";
   db.answers = {
     game_position_waitlist: { data: [ROW], error: null },
     hosted_games: { data: [{ id: "g1", title: "Sunday run" }], error: null },
@@ -53,6 +56,18 @@ describe("MyWaitlistCard", () => {
     expect(screen.getByRole("alert").textContent).toContain(FAILED);
 
     db.answers.game_position_waitlist = { data: [ROW], error: null };
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await settle();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByText("Sunday run")).toBeTruthy();
+  });
+
+  it("a session that could not be read says so too", async () => {
+    db.userId = null;
+    render(<MyWaitlistCard />);
+    await settle();
+    expect(screen.getByRole("alert").textContent).toContain(FAILED);
+    db.userId = "me";
     fireEvent.click(screen.getByRole("button", { name: "Try again" }));
     await settle();
     expect(screen.queryByRole("alert")).toBeNull();

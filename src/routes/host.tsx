@@ -1,6 +1,7 @@
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { FAILS_OFFLINE } from "@/lib/query-offline";
 import {
   ArrowLeft,
   CalendarDays,
@@ -73,9 +74,7 @@ function HostDashboard() {
   const gamesQ = useQuery({
     queryKey: ["host-dashboard-games", user?.id],
     enabled: !!user,
-    // Offline it fails and says so, rather than wait on "Loading…" for the connection.
-    networkMode: "always",
-    refetchOnReconnect: true,
+    ...FAILS_OFFLINE,
     queryFn: async () => {
       const { data, error } = await supabase
         .from("hosted_games")

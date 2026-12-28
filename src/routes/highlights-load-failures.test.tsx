@@ -186,17 +186,55 @@ describe("/highlights when a later page fails", () => {
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
-  it("drops a page of the last sport when another one was picked", async () => {
-    const view = render(<Page />);
+  it("asks for that page again when the device is back online", async () => {
+    render(<Page />);
     await answer(0, PAGE_1);
+    await fail(1);
+    await act(async () => void window.dispatchEvent(new Event("online")));
+    expect(env.pages[2]).toMatchObject({ cursor: "c1" });
+    await answer(2, PAGE_2);
+    expect(screen.getByText("Reel two")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+});
+
+describe("/highlights when another sport is picked while a page of the last one is out", () => {
+  const pickSoccer = async (view: ReturnType<typeof render>) => {
     env.search = { sport: "Soccer" };
     view.rerender(<Page />);
     await settle();
-    expect(env.pages[2]).toMatchObject({ sport: "Soccer", cursor: null });
-    await fail(1);
-    expect(screen.queryByRole("alert")).toBeNull();
-    await answer(2, NONE);
+    expect(env.pages.at(-1)).toMatchObject({ sport: "Soccer", cursor: null });
+  };
+
+  it("drops its first page", async () => {
+    const view = render(<Page />);
+    await pickSoccer(view);
+    await answer(0, PAGE_1);
+    expect(screen.queryByText("Reel one")).toBeNull();
+    await answer(1, NONE);
     expect(screen.getByText(EMPTY)).toBeTruthy();
     expect(screen.queryByText("Reel one")).toBeNull();
   });
+
+  it.each([
+    ["answer", () => answer(1, PAGE_2)],
+    ["failure", () => fail(1)],
+  ])("drops a later page's %s", async (_kind, end) => {
+    const view = render(<Page />);
+    await answer(0, PAGE_1);
+    await pickSoccer(view);
+    await answer(2, { items: [reel("three", "2026-11-17T10:00:00Z")], nextCursor: null });
+    await end();
+    expect(screen.getAllByText(/^Reel /).map((title) => title.textContent)).toEqual(["Reel three"]);
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+});
+
+it("/highlights shows what a live refresh brings before a slow first page, once", async () => {
+  render(<Page />);
+  act(() => env.liveChange());
+  await answer(1, PAGE_1);
+  expect(screen.getByText("Reel one")).toBeTruthy();
+  await answer(0, PAGE_1);
+  expect(screen.getAllByText("Reel one")).toHaveLength(1);
 });

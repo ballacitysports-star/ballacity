@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Link } from "@tanstack/react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useServerFn } from "@tanstack/react-start";
+import { FAILS_OFFLINE } from "@/lib/query-offline";
 import { CalendarClock, ClipboardList, Dumbbell, Loader2, MapPin } from "lucide-react";
 import { toast } from "sonner";
 import { errorText, userErrorMessage } from "@/lib/user-error";
@@ -93,10 +94,12 @@ export function MySignups() {
     queryKey: ["my-signups", "tryouts", user?.id ?? null],
     queryFn: () => tryoutsFn(),
     enabled: !!user,
+    ...FAILS_OFFLINE,
   });
   const sessions = useQuery({
     queryKey: ["my-signups", "sessions", user?.id ?? null],
     enabled: !!user,
+    ...FAILS_OFFLINE,
     queryFn: async () => {
       const rows = (await listMyTrainerRequests("outbox")).filter(
         (r) => r.status === "pending" || r.status === "accepted",

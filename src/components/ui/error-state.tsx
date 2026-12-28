@@ -103,3 +103,35 @@ export function ErrorLine({
     </div>
   );
 }
+
+/** Above a list whose read failed: one line when what was there still shows, else the full error. */
+export function ListError({
+  failed,
+  hasRows,
+  title,
+  onRetry,
+  retryBusy,
+  className,
+}: {
+  failed: boolean;
+  hasRows: boolean;
+  title: string;
+  onRetry: () => void;
+  retryBusy?: boolean;
+  className?: string;
+}) {
+  if (!failed) return null;
+  return hasRows ? (
+    <ErrorLine className={cn("mb-3", className)} onRetry={onRetry} retryBusy={retryBusy}>
+      {title}
+    </ErrorLine>
+  ) : (
+    <ErrorState
+      title={title}
+      description="It's usually temporary — try again in a moment."
+      onRetry={onRetry}
+      retryBusy={retryBusy}
+      className={className}
+    />
+  );
+}

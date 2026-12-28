@@ -12,6 +12,7 @@ import {
   QueryClientProvider,
   defaultScheduler,
   notifyManager,
+  onlineManager,
 } from "@tanstack/react-query";
 
 type Held = { answer: (rows: unknown[]) => void; fail: () => void };
@@ -223,6 +224,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
+  onlineManager.setOnline(true);
   qc.clear();
   notifyManager.setScheduler(defaultScheduler);
   vi.clearAllMocks();
@@ -240,6 +242,9 @@ describe("/profile requests", () => {
     expect(requests().queryByText(NO_REQUESTS)).toBeNull();
 
     await tryAgain(requests());
+    // Loading once more: neither the error nor "none".
+    expect(requests().queryByRole("alert")).toBeNull();
+    expect(requests().queryByText(NO_REQUESTS)).toBeNull();
     await answer(env.mine[1]!, [SENT]);
     await answer(env.host[1]!, [RECEIVED]);
     expect(requests().queryByRole("alert")).toBeNull();
@@ -380,6 +385,22 @@ describe("/profile games", () => {
     expect(nothingSaid()).toEqual([]);
     await tryAgain(section("Pickup"));
     expect(env.retryRoster).toHaveBeenCalledTimes(1);
+  });
+
+  it("says so without a connection too, when only the hidden games are missing", async () => {
+    onlineManager.setOnline(false);
+    env.games = [];
+    env.hidden = async () => {
+      throw new Error("offline xyz");
+    };
+    render(tree());
+    await settle();
+    expect(section("Hosting").getByRole("alert").textContent).toContain("hosted games");
+    env.hidden = async () => [game("g3", "Hidden game", "me")];
+    onlineManager.setOnline(true);
+    await settle();
+    expect(section("Hosting").getByText("Game: Hidden game")).toBeTruthy();
+    expect(section("Hosting").queryByRole("alert")).toBeNull();
   });
 
   it("a failed read of the hidden games says so beside the ones that loaded", async () => {

@@ -201,8 +201,10 @@ export function useMyWaitlist(): {
     const load = async () => {
       const uid = await getCurrentUserId();
       if (!uid) {
+        // This is only asked for a signed-in member, so the session could not be read.
         if (!cancelled) {
           setEntries([]);
+          setFailed(true);
           setLoading(false);
         }
         return;
