@@ -20,6 +20,7 @@ import {
 import { SPORTS, type Sport, imageFor } from "@/lib/sample-data";
 import { TierChips } from "@/components/sports/TierChips";
 import { addHostedGame, fetchHostedGame } from "@/lib/hosted-games-store";
+import { GameUnconfirmedError } from "@/lib/game-publish";
 import { hostAgainPrefill, planHostAgain, type HostAgainPrefill } from "@/lib/host-again";
 import { SIGNUP_CUTOFF_PRESETS } from "@/lib/live-status";
 import {
@@ -97,7 +98,11 @@ import {
   moreOptionsChanged,
   moreOptionsSummary,
   parseSpots,
+  publishedEarlierMessage,
+  publishOnce,
   publishSummaryLines,
+  type PublishTries,
+  publishUnconfirmedMessage,
   skillHint,
   validateCreateForm,
   type CreateField,
@@ -470,7 +475,14 @@ function Create() {
       });
     void nav({ to: "/create", search: (prev) => ({ ...prev, again: undefined }), replace: true });
   }, [user, draftChecked, againId, nav]);
-  const publishedRef = useRef(false);
+  // The game to open, once everything on this form is published.
+  const publishedRef = useRef<string | null>(null);
+  // Set at once, where the `publishing` state only blocks a second press after the next render.
+  const publishingRef = useRef(false);
+  // The games tried and not known to be published yet: another try sends the same id, so it can't publish a second copy.
+  const triesRef = useRef<PublishTries>(new Map());
+  // Several days share one series, also when the last of them only publish on a later try.
+  const seriesRef = useRef<{ id: string; firstGameId: string | null } | null>(null);
   useEffect(() => {
     if (!user || !draftChecked) return;
     const t = window.setTimeout(() => {
@@ -615,10 +627,16 @@ function Create() {
     setHostAck(false);
   };
 
+  // Done once the page is on screen, so the button stays busy until then. A failed navigation is not a failed publish.
+  const openGame = (gameId: string, replace?: true): Promise<void> =>
+    Promise.resolve(nav({ to: "/games/$gameId", params: { gameId }, replace })).catch(() => {});
+
   // Step 2 (the Publish step's button): publish, only with the acknowledgment ticked.
   const publish = async () => {
     if (publishing || !user) return;
     if (!hostAck) return;
+    if (publishingRef.current) return;
+    if (publishedRef.current) return openGame(publishedRef.current, true);
     // Checked again: time may have moved a start into the past while the step was open.
     const errors = formErrors();
     if (firstErrorField(errors) || !selectedAffiliation) {
@@ -627,11 +645,13 @@ function Create() {
       showProblems(errors);
       return;
     }
+    publishingRef.current = true;
     setPublishing(true);
 
     let createdCount = 0;
     let totalPlans = 0;
-    let firstGameId: string | null = null;
+    let firstGameId = multiDay ? (seriesRef.current?.firstGameId ?? null) : null;
+    let earlierDetails = false;
     try {
       // Compute one or many start times, each with its own length (already checked above).
       const plans: GamePlan[] = multiDay
@@ -688,9 +708,10 @@ function Create() {
       const cleanPositions = positionsCleanup(positionsNeeded);
       // One shared series id links all sessions of a multi-day event so
       // the feed renders a single card instead of one card per day.
-      const seriesId = plans.length > 1 ? crypto.randomUUID() : undefined;
+      if (plans.length > 1) seriesRef.current ??= { id: crypto.randomUUID(), firstGameId: null };
+      const series = multiDay ? seriesRef.current : null;
       for (const plan of plans) {
-        const game = await addHostedGame({
+        const details = {
           sport,
           title: title.trim() || defaultGameTitle(sport),
           date: plan.startIso,
@@ -702,8 +723,6 @@ function Create() {
           indoor,
           isPrivate: priv,
           description,
-          hostUserId: user?.id,
-          host: hostSnap,
           image: coverUrl ?? undefined,
           positionsNeeded: cleanPositions,
           signupCutoffMin,
@@ -712,22 +731,34 @@ function Create() {
           teamId: teamIdFor(selectedAffiliation),
           // Only public runs can be listed at someone else's facility.
           orgId: postingOrg && (postingOfficial || !priv) ? postingOrg.id : undefined,
-          seriesId,
           endsAt: plan.endIso,
           allDay: plan.allDay,
           timezone: plan.timezone,
-          lat: venue?.lat ?? null,
-          lng: venue?.lng ?? null,
           minPlayers: effectivePolicy.minPlayers,
           allowWaitlist: effectivePolicy.allowWaitlist,
           cancellationPolicy: effectivePolicy.cancellationPolicy,
           cancellationNotes: effectivePolicy.cancellationNotes || null,
           cancelCutoffMin: effectivePolicy.cancelCutoffMin,
           gameRules: effectivePolicy.gameRules || null,
-        });
+        };
+        const { game, outdated } = await publishOnce(triesRef.current, details, (id) =>
+          addHostedGame({
+            ...details,
+            id,
+            hostUserId: user.id,
+            host: hostSnap,
+            seriesId: series?.id,
+            lat: venue?.lat ?? null,
+            lng: venue?.lng ?? null,
+          }),
+        );
 
         createdCount += 1;
         if (!firstGameId) firstGameId = game.id;
+        if (series) series.firstGameId = firstGameId;
+        earlierDetails ||= outdated;
+        // An earlier try's game keeps the price it was published with; its settings follow that.
+        const fee = game.alreadyPublished ? game.price : price;
 
         // Record the host's responsibility acknowledgment for this game.
         void recordSafetyAck({ gameId: game.id, kind: "host_responsibility" }).catch(() => {});
@@ -741,11 +772,11 @@ function Create() {
           const result = await saveGamePaymentSettingsIfUnchanged(
             {
               game_id: game.id,
-              entry_fee: price,
+              entry_fee: fee,
               accepted_method_ids: [],
               requires_approval: requiresApproval,
               refund_policy: effectivePolicy.refundPolicy || null,
-              ...(price > 0
+              ...(fee > 0
                 ? {
                     refund_rule: effectivePolicy.refundRule,
                     late_refund_pct: effectivePolicy.lateRefundPct,
@@ -762,8 +793,8 @@ function Create() {
 
       // Note: do NOT auto-join the host. Hosting ≠ playing; the host
       // sees their published games in the profile's hosted section.
+      publishedRef.current = firstGameId;
       trackEvent("create_game", { count: plans.length });
-      publishedRef.current = true;
       try {
         clearCreateDraft(window.localStorage, user.id);
       } catch {
@@ -789,27 +820,34 @@ function Create() {
           );
         }
       }
-      toast.success(
-        plans.length > 1 ? `Created ${plans.length} games` : `Game published${repeatNote}`,
-      );
+      if (earlierDetails) toast.warning(publishedEarlierMessage(plans.length));
+      else
+        toast.success(
+          plans.length > 1 ? `Created ${plans.length} games` : `Game published${repeatNote}`,
+        );
       // A series opens on its first date, not back on the feed, so the host sees it exist.
-      nav({ to: "/games/$gameId", params: { gameId: firstGameId! }, replace: true });
+      await openGame(firstGameId!, true);
     } catch (err) {
-      if (createdCount > 0 && firstGameId) {
-        // Some dates are already live; trying again would duplicate them, so no retry advice here: only a
-        // catalog sentence for why the rest failed, when there is one. Only the days not published stay picked, so
-        // pressing Publish again before the game page opens doesn't publish a day twice.
-        setSchedule((days) => normalizeSchedule(days).slice(createdCount));
+      // Only the days not published stay picked, so pressing Publish again doesn't publish a day twice.
+      if (createdCount > 0) setSchedule((days) => normalizeSchedule(days).slice(createdCount));
+      if (err instanceof GameUnconfirmedError) {
+        // Stay on the form, whatever is live already: it holds the id that makes another try safe.
+        trackTaskError("publish_game");
+        toast.error(publishUnconfirmedMessage(createdCount, totalPlans));
+      } else if (createdCount > 0 && firstGameId) {
+        // Some dates are already live and their page opens, so no retry advice here: only a catalog sentence for why
+        // the rest failed, when there is one.
         const why = knownErrorMessage(err);
         toast.error(
           `Only ${createdCount} of ${totalPlans} games were published.${why ? ` ${why}` : ""} Check your hosted games before trying again.`,
         );
-        nav({ to: "/games/$gameId", params: { gameId: firstGameId } });
+        await openGame(firstGameId);
       } else {
         trackTaskError("publish_game");
         toast.error(`Couldn't publish your game. ${userErrorMessage(err, "Please try again.")}`);
       }
     } finally {
+      publishingRef.current = false;
       setPublishing(false);
     }
   };

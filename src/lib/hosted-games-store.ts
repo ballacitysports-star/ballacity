@@ -2,6 +2,7 @@ import { repeatOf } from "@/lib/game-series-api";
 import { useSyncExternalStore } from "react";
 import type { Game, Sport } from "@/lib/sample-data";
 import { normalizeCutoff } from "@/lib/cancel-window";
+import { gameIdTaken, GameUnconfirmedError, newHostedGameId } from "@/lib/game-publish";
 import { imageFor, ME, resolveSportAsset, toStoredCover } from "@/lib/sample-data";
 import type { RealtimeChannel } from "@supabase/supabase-js";
 import { supabase } from "@/integrations/supabase/client";
@@ -878,6 +879,8 @@ followSignedInUser();
 // ---------- Public API ----------
 
 export type HostedGameInput = {
+  /** Set by a caller that may send this game again: every try of one game uses the same id. */
+  id?: string;
   sport: Sport;
   title: string;
   date: string; // ISO
@@ -918,9 +921,44 @@ export type HostedGameInput = {
   gameRules?: string | null;
 };
 
-export async function addHostedGame(input: HostedGameInput): Promise<Game> {
+/** How long the look-up of a new game by its id may take, after an insert whose outcome is not known. */
+export const NEW_GAME_LOOKUP_DEADLINE_MS = 6000;
+
+/**
+ * The database or the API answered and refused the insert, so this try wrote nothing: a 4xx other than a timeout, or a
+ * SQLSTATE or PostgREST code other than a connection lost mid-request. The same rule as a payment claim's
+ * (claimNotWritten in payments.ts, which this file does not import: the main bundle holds this one).
+ */
+function insertRefused(error: { code?: string | null }, status: number | undefined): boolean {
+  if (status === 0) return false;
+  if (status && status >= 400 && status < 500 && status !== 408) return true;
+  return /^(?!08|57P0[12]|PGRST001)(?:[0-9A-Z]{5}|PGRST\w+)$/.test(error.code ?? "");
+}
+
+/**
+ * Read a game just sent by its id: the row, null when the database shows no such game, undefined when that can't be
+ * told in time. A timer, not an abort signal: a stalled token refresh is out of a signal's reach (answerWithin in
+ * payments.ts), and a late answer still belongs in the cache.
+ */
+async function lookUpNewGame(id: string): Promise<Game | null | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<undefined>((resolve) => {
+    timer = setTimeout(() => resolve(undefined), NEW_GAME_LOOKUP_DEADLINE_MS);
+  });
+  const read = readHostedGame(id).catch(() => undefined);
+  return Promise.race([read, late]).finally(() => clearTimeout(timer));
+}
+
+/**
+ * Publish a game. When the insert's answer is lost, or says this id is already in the table (an earlier try landed), the
+ * row is read back: this host's game is a success, marked `alreadyPublished` because it may hold an earlier try's
+ * details. Throws a GameUnconfirmedError when the outcome is not known, and otherwise the refusal.
+ */
+export async function addHostedGame(
+  input: HostedGameInput,
+): Promise<Game & { alreadyPublished?: boolean }> {
   loadLocal();
-  const id = `host-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  const id = input.id ?? newHostedGameId();
   const host = input.host
     ? {
         name: input.host.name,
@@ -969,18 +1007,39 @@ export async function addHostedGame(input: HostedGameInput): Promise<Game> {
     gameRules: input.gameRules ?? null,
   };
 
-  // Optimistic local insert.
-  cache = [game, ...cache];
-  emit();
+  // Optimistic local insert. A second try may find its row here already (a realtime change, a late read): that one stays.
+  if (!cache.some((g) => g.id === id)) {
+    cache = [game, ...cache];
+    emit();
+  }
 
   // Persist to DB when signed in.
   if (input.hostUserId) {
+    const row = gameToInsertRow(game);
     try {
-      const { error } = await supabase.from("hosted_games").insert(gameToInsertRow(game));
-      if (error) throw error;
+      const { error, status } = await supabase
+        .from("hosted_games")
+        .insert(row)
+        .then(
+          (answer) => answer,
+          (err: unknown) => ({ error: err as { code?: string }, status: 0 }),
+        );
+      if (error) {
+        const taken = gameIdTaken(error);
+        if (!taken && insertRefused(error, status)) throw error;
+        let there = await lookUpNewGame(id);
+        // The look-up could not tell, but a copy that is not this try's own came from the database.
+        if (there === undefined) there = cache.find((g) => g.id === id && g !== game);
+        if (there && there.hostUserId === input.hostUserId) {
+          return { ...there, alreadyPublished: true };
+        }
+        // Someone else's game has this id: a refusal like any other.
+        if (taken && there !== undefined) throw error;
+        throw new GameUnconfirmedError();
+      }
     } catch (err) {
-      // Roll back local insert on failure so UI reflects reality.
-      cache = cache.filter((g) => g.id !== id);
+      // Roll back the local insert on failure so UI reflects reality: only this try's own copy, never the row itself.
+      cache = cache.filter((g) => g !== game);
       emit();
       throw err;
     }
