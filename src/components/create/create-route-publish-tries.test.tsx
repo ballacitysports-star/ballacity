@@ -365,7 +365,9 @@ describe("Host a game: an unclear outcome, then an edit", () => {
       expect(stepNotice()).toMatch(
         /^Your game “.+” on Fri, May 10 was already published\. Open the game/,
       );
-      expect(stepNotice()).toContain("To publish another game, change its time, sport or venue.");
+      expect(stepNotice()).toContain(
+        "Publish makes another game only if its time, sport or venue is different.",
+      );
       expect(publishStep()!.querySelector('[role="alert"] a')!.getAttribute("href")).toBe(
         `/games/${id}`,
       );
@@ -866,6 +868,27 @@ describe("Host a game: tries kept on the device", () => {
     notFailed();
   });
 
+  it("a try another tab saved after this form opened is looked up before this press sends", async () => {
+    await landedUnseen("Friday run");
+    const fromTheOtherTab = localStorage.getItem(TRIES_KEY)!;
+    cleanup();
+    localStorage.removeItem(TRIES_KEY);
+    localStorage.removeItem(DRAFT_KEY);
+    await openForm();
+    // Only now does the other tab save its try: this form read the device before.
+    localStorage.setItem(TRIES_KEY, fromTheOtherTab);
+    type(titleBox(), "Sunday soccer");
+    type(venueBox(), "Dyckman Park");
+    pickAnotherDay();
+    fireEvent.click(screen.getByRole("button", { name: "Soccer" }));
+    await publish();
+    expect(stepNotice()).toContain("Your game “Friday run” on Fri, May 10 was already published.");
+    expect(sent()).toHaveLength(1);
+    fireEvent.click(publishButton());
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith("Game published"));
+    expect([...h.rows.values()].map((g) => g.title)).toEqual(["Friday run", "Sunday soccer"]);
+  });
+
   it("never landed, and the next try's answer and look-up are lost too: not called published", async () => {
     await openForm();
     type(venueBox(), "Rucker Park, 155th St");
@@ -1078,7 +1101,9 @@ describe("Host a game: tries kept on the device", () => {
     await lookUp.open();
     await waitFor(() => expect(stepNotice()).toContain("“Friday run”"));
     // True for this form too, which still holds that game: its press opens the game and sends nothing.
-    expect(stepNotice()).toContain("To publish another game, change its time, sport or venue.");
+    expect(stepNotice()).toContain(
+      "Publish makes another game only if its time, sport or venue is different.",
+    );
     fireEvent.click(publishButton());
     await waitFor(() => expect(h.nav).toHaveBeenCalled());
     expect(h.rows.size).toBe(1);
