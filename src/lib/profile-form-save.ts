@@ -87,7 +87,8 @@ export type ProfileFormChanges = {
 
 /**
  * The sports with what this form changed, the primary one first: this form's when it was changed here. Picking a sport
- * as primary is no change to that sport: one that was removed on another device does not come back by it.
+ * as primary is no change to that sport: one with a level that was removed on another device does not come back by it.
+ * One without a level stays on this device (sportsFromRow), so it can still be picked.
  */
 function mergeSports(sent: SportEntry[][], sports: SportEntry[], theirs: SportEntry[]) {
   // The levels as they are saved, so that one level written in two ways is no change.
