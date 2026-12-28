@@ -20,6 +20,7 @@ export type GameInviteGame = {
   title: string;
   sport: string;
   date: string;
+  all_day?: boolean | null;
   location: string | null;
   timezone: string | null;
   host_id: string;
@@ -70,7 +71,7 @@ type InvitesTable = {
 };
 const invitesTable = () => supabase.from("game_invites" as never) as unknown as InvitesTable;
 
-const GAME_COLUMNS = "game:hosted_games(id,title,sport,date,location,timezone,host_id)";
+const GAME_COLUMNS = "game:hosted_games(id,title,sport,date,all_day,location,timezone,host_id)";
 
 /** The sentence a host or player sees for a refusal; the raw code otherwise never reaches the screen. */
 export function gameInviteErrorMessage(e: unknown): string {

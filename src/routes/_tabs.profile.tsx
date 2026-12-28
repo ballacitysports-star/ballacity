@@ -1,4 +1,5 @@
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
+import { APP_TIME_ZONE } from "@/lib/all-day";
 import { pageHead } from "@/lib/seo";
 import { zodValidator, fallback } from "@tanstack/zod-adapter";
 import { z } from "zod";
@@ -1260,7 +1261,12 @@ function AttachReelDialog({
             >
               <span className="block truncate font-semibold text-foreground">{g.title}</span>
               <span className="block truncate text-[10px] text-muted-foreground">
-                {[g.sport, g.date ? new Date(g.date).toLocaleDateString() : null]
+                {[
+                  g.sport,
+                  g.date
+                    ? new Date(g.date).toLocaleDateString(undefined, { timeZone: APP_TIME_ZONE })
+                    : null,
+                ]
                   .filter(Boolean)
                   .join(" · ")}
               </span>

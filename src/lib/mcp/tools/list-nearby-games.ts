@@ -37,7 +37,7 @@ export default defineTool({
     let query = supabaseForUser(ctx)
       .from("hosted_games")
       .select(
-        "id,title,sport,date,duration,location,neighborhood,skill,price,joined,max_players,host_id",
+        "id,title,sport,date,all_day,duration,location,neighborhood,skill,price,joined,max_players,host_id",
       )
       .gte("date", today)
       .order("date", { ascending: true })

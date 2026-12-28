@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { datetimeLocalValue } from "@/lib/datetime-local-value";
 import { formatGameEnds } from "@/lib/format";
+import { whenRangeToPlan } from "@/lib/game-schedule";
 
 /**
  * The host's game editor starts its payment fields from the game's settings row and Save sends every one of them back
@@ -1222,9 +1223,13 @@ describe("EditGameModal tells players about a changed schedule, by its dates", (
   const editor = (game: object) =>
     modal({ game, settings: SAVED, settingsLoaded: true, onClose: close });
   const edit = ({ start, end, toggle }: Edit) => {
-    const [startField, endField] = document.querySelectorAll('input[type="datetime-local"]');
+    const [startField, endField] =
+      document.querySelectorAll<HTMLInputElement>('input[type^="date"]');
     if (toggle) fireEvent.click(screen.getByRole("button", { name: "All-day event" }));
-    if (start) fireEvent.change(startField!, { target: { value: datetimeLocalValue(start) } });
+    // An all-day game is moved by its day alone.
+    const value =
+      start && datetimeLocalValue(start).slice(0, startField!.type === "date" ? 10 : 16);
+    if (value) fireEvent.change(startField!, { target: { value } });
     if (end) fireEvent.change(endField!, { target: { value: datetimeLocalValue(end) } });
   };
   /** Saves, waits for the editor to close, and gives a notice time to go out. */
@@ -1286,12 +1291,12 @@ describe("EditGameModal tells players about a changed schedule, by its dates", (
     expect(sent()).toEqual([["player-1", body]]);
   });
 
-  // An all-day game of 48 hours is two days, but from Friday 6 PM they are on three: a minute less keeps Sunday.
+  // Stored in whole days, as a game created all-day: 48 hours from Friday 6 PM are on three.
   it.each<[string, string, string, string]>([
-    ["an evening", "60 min", "60 min", "Today"],
-    ["Friday 6 PM to Saturday 6 PM", "24 h", "1439 min", "Tomorrow"],
-    ["Friday 6 PM to Sunday 6 PM", "2880 min", "2879 min", "Sun, Dec 20"],
-    ["Friday 6 PM to Sunday 5 PM", "2820 min", "2820 min", "Sun, Dec 20"],
+    ["an evening", "60 min", "1440 min", "Today"],
+    ["Friday 6 PM to Saturday 6 PM", "24 h", "2880 min", "Tomorrow"],
+    ["Friday 6 PM to Sunday 6 PM", "2880 min", "4320 min", "Sun, Dec 20"],
+    ["Friday 6 PM to Sunday 5 PM", "2820 min", "4320 min", "Sun, Dec 20"],
   ])("keeps the days of %s made all-day, however often it is saved", async (_n, was, is, ends) => {
     const game = { ...TIMED, date: "2026-12-18T23:00:00.000Z", duration: was };
     const view = render(editor(game));
@@ -1396,6 +1401,181 @@ describe("EditGameModal tells players about a changed schedule, by its dates", (
       edit({ start: "2026-12-19T05:00:00Z" });
       await save();
       expect(sent()).toEqual([]);
+    });
+  });
+});
+
+/**
+ * A game made all-day used to keep its old start and end, so its sign-ups closed at the old time. It is stored exactly
+ * like one created all-day: from midnight in the game's zone, in whole days.
+ */
+describe("EditGameModal stores an all-day game like one created all-day", () => {
+  const NY = "America/New_York";
+  const tz = process.env.TZ;
+  const close = vi.fn();
+  beforeEach(() => {
+    env.roster = [{ user_id: "host-1" }, { user_id: "player-1" }];
+    close.mockClear();
+  });
+  afterEach(() => {
+    if (tz === undefined) delete process.env.TZ;
+    else process.env.TZ = tz;
+  });
+
+  const open = (game: object) =>
+    render(
+      modal({
+        game: { ...(GAME as object), timezone: NY, ...game },
+        settings: SAVED,
+        settingsLoaded: true,
+        onClose: close,
+      }),
+    );
+  const toggle = () => fireEvent.click(screen.getByRole("button", { name: "All-day event" }));
+  const fields = () => [...document.querySelectorAll<HTMLInputElement>('input[type^="date"]')];
+  const save = async () => {
+    fireEvent.click(screen.getByRole("button", SAVE));
+    await waitFor(() => expect(close).toHaveBeenCalled());
+    await new Promise((done) => setTimeout(done, 0));
+    const changes = env.updateGame.mock.calls[0]![1] as Record<string, unknown>;
+    const { date, duration, endsAt, allDay } = changes;
+    return { date, duration, endsAt, allDay };
+  };
+  /** What the create form stores for these days. */
+  const created = (startDate: string, endDate: string, zone = NY) => {
+    const plan = whenRangeToPlan(
+      { startDate, endDate, startTime: "00:00", endTime: "00:00", allDay: true },
+      zone,
+    );
+    return {
+      date: plan.startIso,
+      duration: `${plan.durationMin} min`,
+      endsAt: plan.endIso,
+      allDay: true,
+    };
+  };
+
+  const MADE_ALL_DAY: [string, object, [string, string, string?]][] = [
+    [
+      "an evening",
+      { date: "2030-06-07T22:00:00.000Z", endsAt: "2030-06-07T23:30:00.000Z" },
+      ["2030-06-07", "2030-06-07"],
+    ],
+    [
+      "one that runs past midnight",
+      { date: "2030-06-08T01:00:00.000Z", endsAt: "2030-06-08T05:00:00.000Z" },
+      ["2030-06-07", "2030-06-07"],
+    ],
+    [
+      "one over two days",
+      { date: "2030-06-07T22:00:00.000Z", endsAt: "2030-06-08T21:00:00.000Z" },
+      ["2030-06-07", "2030-06-08"],
+    ],
+    [
+      "one over the night the clocks go back",
+      { date: "2030-11-02T22:00:00.000Z", endsAt: "2030-11-03T23:00:00.000Z" },
+      ["2030-11-02", "2030-11-03"],
+    ],
+    [
+      "one on the day the clocks go forward",
+      { date: "2030-03-10T22:00:00.000Z", endsAt: "2030-03-10T23:00:00.000Z" },
+      ["2030-03-10", "2030-03-10"],
+    ],
+    [
+      "one in Los Angeles",
+      {
+        timezone: "America/Los_Angeles",
+        date: "2030-06-08T04:00:00.000Z",
+        endsAt: "2030-06-08T06:00:00.000Z",
+      },
+      ["2030-06-07", "2030-06-07", "America/Los_Angeles"],
+    ],
+    [
+      "one without a zone",
+      { timezone: null, date: "2030-06-07T22:00:00.000Z", endsAt: "2030-06-07T23:30:00.000Z" },
+      ["2030-06-07", "2030-06-07"],
+    ],
+  ];
+  // The days are the game's, whatever zone the host's phone is in.
+  for (const phone of [NY, "America/Los_Angeles", "Asia/Tokyo"]) {
+    it.each(MADE_ALL_DAY)(`%s, on a phone in ${phone}`, async (_n, game, [first, last, zone]) => {
+      process.env.TZ = phone;
+      open(game);
+      toggle();
+      expect(fields().slice(0, 2)).toMatchObject([
+        { type: "date", value: first },
+        { type: "date", value: last, disabled: true },
+      ]);
+      expect(await save()).toEqual(created(first, last, zone));
+      expect(env.notify).toHaveBeenCalledTimes(1);
+    });
+  }
+
+  it("keeps a game created all-day as it is, and tells nobody", async () => {
+    process.env.TZ = "Asia/Tokyo";
+    const game = created("2030-11-02", "2030-11-03");
+    open(game);
+    expect(await save()).toEqual(game);
+    expect(env.notify).not.toHaveBeenCalled();
+  });
+
+  it("puts a game right that still has its old times, and tells nobody", async () => {
+    open({
+      allDay: true,
+      date: "2030-06-07T22:00:00.000Z",
+      duration: "90 min",
+      endsAt: "2030-06-07T23:30:00.000Z",
+    });
+    expect(await save()).toEqual(created("2030-06-07", "2030-06-07"));
+    expect(env.notify).not.toHaveBeenCalled();
+  });
+
+  it("moves all its days when the first one is changed", async () => {
+    process.env.TZ = "America/Los_Angeles";
+    open(created("2030-06-07", "2030-06-08"));
+    fireEvent.change(fields()[0]!, { target: { value: "2030-06-14" } });
+    expect(fields()[1]!.value).toBe("2030-06-15");
+    expect(await save()).toEqual(created("2030-06-14", "2030-06-15"));
+    expect(env.notify).toHaveBeenCalledTimes(1);
+  });
+
+  it("asks for a day instead of saving without one", async () => {
+    open(created("2030-06-07", "2030-06-07"));
+    fireEvent.change(fields()[0]!, { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", SAVE));
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith("Pick a start date."));
+    expect(env.updateGame).not.toHaveBeenCalled();
+  });
+
+  it("gives a game its times back on the day that was picked", async () => {
+    process.env.TZ = NY;
+    open({ date: "2030-06-07T22:00:00.000Z", endsAt: "2030-06-07T23:30:00.000Z" });
+    toggle();
+    fireEvent.change(fields()[0]!, { target: { value: "2030-06-08" } });
+    toggle();
+    expect(fields().slice(0, 2)).toMatchObject([
+      { type: "datetime-local", value: "2030-06-08T18:00" },
+      { type: "datetime-local", value: "2030-06-08T19:30" },
+    ]);
+    expect(await save()).toEqual({
+      date: "2030-06-08T22:00:00.000Z",
+      duration: "90 min",
+      endsAt: "2030-06-08T23:30:00.000Z",
+      allDay: false,
+    });
+  });
+
+  it("goes from all-day to a timed game", async () => {
+    process.env.TZ = NY;
+    open(created("2030-06-07", "2030-06-07"));
+    toggle();
+    fireEvent.change(fields()[0]!, { target: { value: "2030-06-07T18:00" } });
+    fireEvent.change(fields()[1]!, { target: { value: "2030-06-07T20:00" } });
+    expect(await save()).toEqual({
+      date: "2030-06-07T22:00:00.000Z",
+      duration: "120 min",
+      endsAt: "2030-06-08T00:00:00.000Z",
+      allDay: false,
     });
   });
 });

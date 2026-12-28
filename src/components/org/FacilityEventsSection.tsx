@@ -63,7 +63,7 @@ function EventRow({
 
   const cta = joinedByMe
     ? "Joined"
-    : gate.liveStatus === "in_progress"
+    : gate.joinState === "in_progress"
       ? "Happening now"
       : gate.locked
         ? gate.waitlistOpen

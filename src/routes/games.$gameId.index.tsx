@@ -166,7 +166,12 @@ import type { Game } from "@/lib/sample-data";
 import { useQueryClient } from "@tanstack/react-query";
 import { ErrorState } from "@/components/ui/error-state";
 import { invalidateGameRemovals } from "@/lib/game-removals-query";
-import { useJoinGate, SIGNUP_CUTOFF_PRESETS, cutoffAmountLabel } from "@/lib/live-status";
+import {
+  useJoinGate,
+  gateForNewRequest,
+  SIGNUP_CUTOFF_PRESETS,
+  cutoffAmountLabel,
+} from "@/lib/live-status";
 import type { JoinGate } from "@/lib/live-status";
 import { JoinBlockedReason } from "@/components/JoinBlockedReason";
 import { useAuth } from "@/hooks/use-auth";
@@ -1006,7 +1011,7 @@ function GameDetail() {
   );
   const now = useNow();
   const { age: myAge } = useMyAge();
-  const gate = useJoinGate(game);
+  const scheduleGate = useJoinGate(game);
   const [confirmAction, setConfirmAction] = useState<"leave" | null>(null);
   // Reminder lead times the player picks while RSVPing.
   const [reminderOffsets, setReminderOffsets] = useState<number[]>([
@@ -1120,6 +1125,10 @@ function GameDetail() {
     !isHost &&
     !joinPolicy.known &&
     !(isConfirmed || isPending || (joined && !isPaid) || removedByHost || ageNeedsApproval);
+  // The viewer's own gate: a request they have yet to send is refused earlier than a direct join.
+  const sendsNewRequest =
+    !joined && !myReq && (requiresApproval || !!parentAsk) && !joinPolicyPending;
+  const gate = sendsNewRequest ? gateForNewRequest(scheduleGate) : scheduleGate;
   // The shared flow status knows nothing of a removal: a removed player is not "in", whatever they paid.
   const viewerFlowStatus: typeof myFlowStatus = removedFlowStatus(
     myFlowStatus,
@@ -2675,7 +2684,9 @@ function GameDetail() {
                         ? "Joining is closed. Reopen to accept more players."
                         : gate.joinState === "closed_cutoff"
                           ? gate.reason
-                          : "Edit details, start the game, or close joining when full."}
+                          : gate.joinState === "old_end"
+                            ? `${gate.reason} Edit the game and save it to open them for the whole day.`
+                            : "Edit details, start the game, or close joining when full."}
                 </p>
               </div>
               <span

@@ -1,3 +1,4 @@
+import { gameStartDate } from "@/lib/format";
 import { SITE_URL } from "@/lib/seo";
 import { cityForPoint, cityForText, cityLabel, type LaunchCity } from "@/lib/launch-cities";
 import { SPORT_GUIDES } from "@/lib/sports-guide";
@@ -23,6 +24,7 @@ export type CityGameRow = {
   title: string;
   sport: string;
   date: string;
+  all_day?: boolean | null;
   location: string;
   neighborhood: string;
   price: number;
@@ -391,7 +393,7 @@ export function buildCityJsonLd(city: LaunchCity, listings: CityListings, path: 
       "@type": "SportsEvent",
       name: g.title,
       sport: g.sport,
-      startDate: g.date,
+      startDate: gameStartDate({ date: g.date, allDay: g.all_day }),
       eventStatus: "https://schema.org/EventScheduled",
       location: {
         "@type": "Place",

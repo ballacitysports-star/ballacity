@@ -1,4 +1,4 @@
-import { formatDatedWhen } from "@/lib/format";
+import { formatDatedWhen, gameStartDate } from "@/lib/format";
 import type { PublicGameSeo } from "@/lib/city-seo";
 import { ogImageUrl, pageHead } from "@/lib/seo";
 
@@ -42,7 +42,7 @@ export function gamePageHead(gameId: string, seo: PublicGameSeo | null) {
       "@context": "https://schema.org",
       "@type": "SportsEvent",
       name: seo.title,
-      startDate: seo.date,
+      startDate: gameStartDate(seo),
       location: { "@type": "Place", name: seo.location, address: seo.neighborhood },
       sport: seo.sport,
       url: `https://ballacity.com/games/${gameId}`,

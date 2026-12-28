@@ -1,5 +1,5 @@
 import type { Game } from "@/lib/sample-data";
-import { computeLiveStatus } from "@/lib/live-status";
+import { computeLiveStatus, oldEndPassed } from "@/lib/live-status";
 import { gameEndsAt } from "@/lib/game-time";
 import { USER_ERROR_MESSAGES, errorText, knownErrorMessage } from "@/lib/user-error";
 
@@ -31,6 +31,8 @@ export type ResolvedGameStatus = {
 
 export type GameStatusInput = Pick<Game, "date" | "duration"> & {
   endsAt?: string | null;
+  allDay?: boolean | null;
+  timezone?: string | null;
   status?: string | null;
   joinsClosed?: boolean;
   signupCutoffMin?: number;
@@ -83,7 +85,8 @@ export function resolveGameStatus(
   }
 
   const live = computeLiveStatus(game as Game, now);
-  if (live === "in_progress") {
+  // As the join gate (live-status.ts): an all-day game stays open on its day, unless the host started it.
+  if (live === "in_progress" && !(game.allDay && game.status !== "in_progress")) {
     return {
       status: "in_progress",
       label: "In progress",
@@ -97,6 +100,17 @@ export function resolveGameStatus(
   const start = new Date(game.date).getTime();
   const cutoffMin = Number(game.signupCutoffMin ?? 0);
   const cutoffPassed = cutoffMin > 0 && Number.isFinite(start) && now >= start - cutoffMin * 60_000;
+
+  if (oldEndPassed(game, now)) {
+    return {
+      status: "closed",
+      label: "Signup closed",
+      detail: "Signups closed at the end time this game had before it became an all-day game.",
+      tone: "warn",
+      joinBlocked: true,
+      terminal: false,
+    };
+  }
 
   if (game.joinsClosed || cutoffPassed) {
     return {
@@ -122,7 +136,8 @@ export function resolveGameStatus(
     };
   }
 
-  if (Number.isFinite(start) && start - now <= STARTING_SOON_MIN * 60_000) {
+  // Not an all-day game, which starts at midnight.
+  if (!game.allDay && Number.isFinite(start) && start - now <= STARTING_SOON_MIN * 60_000) {
     return {
       status: "starting_soon",
       label: "Starting soon",

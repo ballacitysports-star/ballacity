@@ -29,6 +29,7 @@ export type PassportRun = {
   title: string;
   sport: string | null;
   date: string;
+  allDay?: boolean | null;
   location: string | null;
   orgId: string | null;
 };
@@ -187,7 +188,7 @@ export const getPlayerPassport = createServerFn({ method: "GET" })
     if (gameIds.length > 0) {
       const { data: games } = await supabaseAdmin
         .from("hosted_games")
-        .select("id, title, sport, date, location, org_id")
+        .select("id, title, sport, date, all_day, location, org_id")
         .in("id", gameIds)
         .eq("is_private", false)
         .is("hidden_at", null)
@@ -200,6 +201,7 @@ export const getPlayerPassport = createServerFn({ method: "GET" })
         title: g.title,
         sport: g.sport,
         date: g.date,
+        allDay: g.all_day,
         location: g.location,
         orgId: g.org_id,
       }));

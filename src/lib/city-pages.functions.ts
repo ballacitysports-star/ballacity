@@ -41,7 +41,7 @@ function publicClient() {
 
 // Public columns only: no host identity, roster, or contact details.
 export const CITY_GAME_COLUMNS =
-  "id,title,sport,date,location,neighborhood,price,skill,lat,lng,min_age,max_age,is_private,hidden_at,org_hidden_at,cancelled_at,updated_at";
+  "id,title,sport,date,all_day,location,neighborhood,price,skill,lat,lng,min_age,max_age,is_private,hidden_at,org_hidden_at,cancelled_at,updated_at";
 export const CITY_ORG_COLUMNS = "id,name,city,sports,kind,tagline,age_groups,hidden_at,updated_at";
 export const CITY_GYM_COLUMNS = "id,name,city,category,hidden_at,updated_at";
 
@@ -155,7 +155,7 @@ export const getPublicGameSeo = createServerFn({ method: "GET" })
   .handler(async ({ data }): Promise<PublicGameSeo | null> => {
     const { data: row, error } = await publicClient()
       .from("hosted_games")
-      .select(`${CITY_GAME_COLUMNS},description,all_day`)
+      .select(`${CITY_GAME_COLUMNS},description`)
       .eq("id", data.id)
       .maybeSingle();
     if (error || !row) return null;

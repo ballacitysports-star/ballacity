@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { Game } from "@/lib/sample-data";
+import { gameEndsAt, storedEndsAt } from "@/lib/game-time";
 
 /** Parse "90 min" / "2 h" / "1.5 hr" into minutes. Defaults to 90. */
 function parseDurationMin(duration: string | undefined): number {
@@ -19,10 +20,25 @@ export function computeLiveStatus(game: Game, now: number = Date.now()): LiveSta
   if (game.status === "in_progress" || game.status === "completed") return game.status;
   const start = new Date(game.date).getTime();
   if (Number.isNaN(start)) return "scheduled";
-  const end = start + parseDurationMin(game.duration) * 60_000;
+  const end = game.allDay ? gameEndsAt(game) : start + parseDurationMin(game.duration) * 60_000;
   if (now < start) return "scheduled";
   if (now < end) return "in_progress";
   return "completed";
+}
+
+/** The times that decide when a game is over, as one string for the hooks' keys. */
+const timesKey = (g: Game) =>
+  [g.date, g.duration, g.allDay ? `${g.endsAt}|${g.timezone}` : ""].join("|");
+
+/**
+ * True for an all-day game whose stored times are over before its last day is: a timed game made all-day that still has
+ * its old times. The database takes nobody after them (enforce_game_join_gate), until the host saves the game again.
+ */
+export function oldEndPassed(
+  game: Parameters<typeof storedEndsAt>[0],
+  now: number = Date.now(),
+): boolean {
+  return !!game.allDay && now >= storedEndsAt(game);
 }
 
 /** Global 30s ticker so every subscriber re-renders together. */
@@ -43,7 +59,7 @@ export function useLiveStatus(game: Game): LiveStatus {
   // setState → re-render → new object → effect re-run loops forever.
   const gameRef = useRef(game);
   gameRef.current = game;
-  const key = `${game.id}|${game.date}|${game.duration}|${game.status ?? ""}`;
+  const key = `${game.id}|${timesKey(game)}|${game.status ?? ""}`;
   useEffect(() => {
     ensureTicker();
     const cb = () => {
@@ -90,6 +106,7 @@ export type JoinState =
   | "roster_full"
   | "closed_cutoff"
   | "closed_by_host"
+  | "old_end"
   | "in_progress"
   | "completed";
 
@@ -145,12 +162,23 @@ export function resolveJoinGate(
       waitlistOpen: false,
     };
   }
-  if (liveStatus === "in_progress") {
+  // An all-day game takes players while its days last, unless the host started it.
+  if (liveStatus === "in_progress" && !(game.allDay && game.status !== "in_progress")) {
     return {
       liveStatus,
       joinState: "in_progress",
       label: "In progress",
       reason: "This game is in progress — signups are closed.",
+      locked: true,
+      waitlistOpen: false,
+    };
+  }
+  if (oldEndPassed(game, now)) {
+    return {
+      liveStatus,
+      joinState: "old_end",
+      label: "Signup closed",
+      reason: "Signups closed at the end time this game had before it became an all-day game.",
       locked: true,
       waitlistOpen: false,
     };
@@ -196,6 +224,23 @@ export function resolveJoinGate(
   };
 }
 
+/**
+ * The gate for a viewer who can only get in by sending a request (to the host, or to a parent). The database takes no new
+ * request once a game has started (validate_join_request), and an all-day game starts at midnight: say so, rather than
+ * offer a request it refuses.
+ */
+export function gateForNewRequest(gate: JoinGate): JoinGate {
+  if (gate.locked || gate.liveStatus !== "in_progress") return gate;
+  return {
+    ...gate,
+    joinState: "closed_cutoff",
+    label: "Signup closed",
+    reason: "This game needs a request to join, and requests closed when its day began.",
+    locked: true,
+    waitlistOpen: false,
+  };
+}
+
 /** Value equality for a resolved gate, so identical results don't re-render. */
 function sameGate(a: JoinGate, b: JoinGate): boolean {
   return (
@@ -223,10 +268,7 @@ const NO_GAME_GATE: JoinGate = {
   waitlistOpen: false,
 };
 
-export function useJoinGate(
-  game: Game | null | undefined,
-  opts: JoinGateOptions = {},
-): JoinGate {
+export function useJoinGate(game: Game | null | undefined, opts: JoinGateOptions = {}): JoinGate {
   const spotsLeft = opts.spotsLeft;
   const [gate, setGate] = useState<JoinGate>(() =>
     game ? resolveJoinGate(game, Date.now(), { spotsLeft }) : NO_GAME_GATE,
@@ -239,8 +281,7 @@ export function useJoinGate(
   const key = game
     ? [
         game.id,
-        game.date,
-        game.duration,
+        timesKey(game),
         game.status ?? "",
         (game as { cancelledAt?: string | null }).cancelledAt ?? "",
         game.joinsClosed ? 1 : 0,

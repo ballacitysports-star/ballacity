@@ -174,6 +174,7 @@ export function GameCard({ game, index = 0 }: { game: Game; index?: number }) {
             )}
             {(gate.joinState === "closed_by_host" ||
               gate.joinState === "closed_cutoff" ||
+              gate.joinState === "old_end" ||
               gate.joinState === "roster_full") && (
               <span
                 className="inline-flex items-center gap-1 rounded-full bg-background/70 backdrop-blur px-2 py-0.5 text-[11px] font-semibold"

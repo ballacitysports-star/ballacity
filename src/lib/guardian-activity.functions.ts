@@ -2,6 +2,7 @@ import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import { normalizeCutoff } from "@/lib/cancel-window";
+import { gameEndsAt } from "@/lib/game-time";
 
 export type ChildTeam = {
   teamId: string;
@@ -15,6 +16,7 @@ export type ChildGame = {
   title: string;
   sport: string;
   date: string;
+  allDay?: boolean;
   location: string | null;
   /**
    * joined: on the roster · approved: host approved but the spot isn't locked
@@ -231,6 +233,10 @@ export const listChildrenActivity = createServerFn({ method: "GET" })
           title: string;
           sport: string;
           date: string;
+          duration: string;
+          ends_at: string | null;
+          all_day: boolean | null;
+          timezone: string | null;
           location: string | null;
           cancelled_at: string | null;
           cancel_cutoff_min?: number | null;
@@ -238,6 +244,14 @@ export const listChildrenActivity = createServerFn({ method: "GET" })
       ).map((g) => [g.id, g]),
     );
     const now = Date.now();
+    // Not started yet; an all-day game until its last day is over.
+    const isAhead = (g: ChildGame) => {
+      const row = gameById.get(g.gameId)!;
+      const until = g.allDay
+        ? gameEndsAt({ ...row, endsAt: row.ends_at, allDay: true })
+        : new Date(g.date).getTime();
+      return until >= now;
+    };
 
     return kids.map((k) => {
       const mk = (gid: string, status: ChildGame["status"]): ChildGame | null => {
@@ -248,6 +262,7 @@ export const listChildrenActivity = createServerFn({ method: "GET" })
           title: g.title,
           sport: g.sport,
           date: g.date,
+          allDay: !!g.all_day,
           location: g.location,
           status,
           cancelCutoffMin: normalizeCutoff(g.cancel_cutoff_min),
@@ -268,11 +283,9 @@ export const listChildrenActivity = createServerFn({ method: "GET" })
       const kidTeams = new Set(
         (tm.data ?? []).filter((r) => r.user_id === k.child_user_id).map((r) => r.team_id),
       );
-      const upcoming = all
-        .filter((g) => new Date(g.date).getTime() >= now)
-        .sort((a, b) => a.date.localeCompare(b.date));
+      const upcoming = all.filter((g) => isAhead(g)).sort((a, b) => a.date.localeCompare(b.date));
       const recent = all
-        .filter((g) => g.status === "joined" && new Date(g.date).getTime() < now)
+        .filter((g) => g.status === "joined" && !isAhead(g))
         .sort((a, b) => b.date.localeCompare(a.date))
         .slice(0, 5);
       return {
