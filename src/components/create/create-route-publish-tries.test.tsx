@@ -13,9 +13,10 @@ import {
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
 /**
- * The "Host a game" route with the real hosted-games store, over a table with a primary key: whatever the host edits
- * after an unclear outcome, and also after a reload, the table never holds more games than the host planned. "Reload"
- * here is an unmount and a new mount: what the form held in memory is gone, what is on the device stays.
+ * The "Host a game" route with the real hosted-games store, over a table with a primary key. After an unclear outcome
+ * the same game is never in the table twice, also after a reload, and a changed game is only sent once the host knows
+ * whether the first one is live. "Reload" here is an unmount and a new mount: what the form held in memory is gone, what
+ * is on the device stays.
  */
 
 type Row = Record<string, unknown> & { id: string; host_id: string; date: string };
@@ -31,6 +32,11 @@ const h = vi.hoisted(() => ({
   /** One entry per coming insert; without one the insert is answered. */
   next: [] as ((row: Record<string, unknown>) => Promise<unknown>)[],
   readFails: false,
+  /** What the look-up of a game, the profile read, the address look-up and the repeat step wait for. */
+  lookUp: null as Promise<unknown> | null,
+  profile: null as Promise<unknown> | null,
+  address: null as Promise<unknown> | null,
+  repeat: null as Promise<unknown> | null,
 }));
 
 const land = (row: Record<string, unknown>): Answer => {
@@ -60,7 +66,7 @@ const refused = async () => ({
 
 vi.mock("@/integrations/supabase/client", () => {
   const channel = { on: () => channel, subscribe: () => channel };
-  const from = () => {
+  const from = (table: string) => {
     let id = "";
     const query = {
       select: () => query,
@@ -71,14 +77,17 @@ vi.mock("@/integrations/supabase/client", () => {
       },
       order: () => new Promise(() => {}),
       maybeSingle: async () => {
+        if (table === "profiles") return (await h.profile) ?? { data: null, error: null };
         h.reads.push(id);
+        await h.lookUp;
         return h.readFails
           ? { data: null, error: { message: "Failed to fetch" } }
           : { data: h.rows.get(id) ?? null, error: null };
       },
       insert: (row: Record<string, unknown>) => {
         h.inserts.push({ row, storage: JSON.stringify({ ...window.localStorage }) });
-        return (h.next.shift() ?? (async (r) => land(r)))(row);
+        const answer = (h.next.shift() ?? (async (r) => land(r)))(row);
+        return { abortSignal: () => answer };
       },
     };
     return query;
@@ -86,7 +95,7 @@ vi.mock("@/integrations/supabase/client", () => {
   return {
     supabase: {
       from,
-      rpc: async () => ({ data: null, error: null }),
+      rpc: async () => (await h.repeat) ?? { data: null, error: null },
       channel: () => channel,
       removeChannel: () => undefined,
       auth: {
@@ -111,7 +120,7 @@ vi.mock("@/hooks/use-auth", async () => {
   const { useMemo } = await import("react");
   return {
     useAuth: () => ({
-      user: useMemo(() => ({ id: h.userId, email: "host@example.com" }), []),
+      user: useMemo(() => ({ id: h.userId, email: "host@example.com" }), [h.userId]),
       loading: false,
     }),
   };
@@ -159,7 +168,7 @@ vi.mock("@/lib/trainer-orgs.functions", () => ({
   listMyManagedOrgs: async () => [],
 }));
 vi.mock("@/lib/geocode.functions", () => ({
-  geocodeAddress: async () => ({ lat: 30.27, lng: -97.74 }),
+  geocodeAddress: async () => (await h.address) ?? { lat: 30.27, lng: -97.74 },
 }));
 vi.mock("@/lib/safety-acks", () => ({ recordSafetyAck: async () => {} }));
 const saveSettings = vi.hoisted(() => vi.fn());
@@ -168,16 +177,13 @@ vi.mock("@/lib/payments", () => ({
 }));
 vi.mock("@/lib/analytics", () => ({ trackEvent: () => {}, trackTaskError: () => {} }));
 vi.mock("@/lib/nav-analytics", () => ({ trackOpenCreate: () => {} }));
-vi.mock("@/lib/host-snapshot", () => ({
-  resolveHostSnapshot: async () => ({ name: "Sam Host", username: "sam", avatar: "SH" }),
-}));
 vi.mock("sonner", () => ({
   toast: { success: vi.fn(), error: vi.fn(), warning: vi.fn() },
 }));
 
 import { Route } from "@/routes/_tabs.create";
 import { formatShortDate } from "@/lib/game-schedule";
-import { NEW_GAME_LOOKUP_DEADLINE_MS, NEW_GAME_WRITE_DEADLINE_MS } from "@/lib/hosted-games-store";
+import { NEW_GAME_LOOKUP_DEADLINE_MS, NEW_GAME_WRITE_DEADLINE_MS } from "@/lib/game-publish";
 import { toast } from "sonner";
 
 const Page = (Route as unknown as { options: { component: () => ReactElement } }).options.component;
@@ -206,12 +212,14 @@ const publishButton = () =>
 
 async function openForm() {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  render(
+  const page = () => (
     <QueryClientProvider client={client}>
       <Page />
-    </QueryClientProvider>,
+    </QueryClientProvider>
   );
+  const { rerender } = render(page());
   await screen.findByRole("button", { name: /^review and publish$/i });
+  return { redraw: () => rerender(page()) };
 }
 
 async function openStep() {
@@ -249,6 +257,45 @@ function pickAnotherDay() {
 
 const dayButton = (day: number) =>
   screen.getByLabelText(formatShortDate(`2030-06-${String(day).padStart(2, "0")}`));
+/** "Multiple days", with these days of June picked. */
+function pickDays(...days: number[]) {
+  fireEvent.click(screen.getByRole("button", { name: "Multiple days" }));
+  fireEvent.click(screen.getByRole("button", { name: "Next month" }));
+  days.forEach((d) => fireEvent.click(dayButton(d)));
+}
+/** The days of the month of the games in the table, in the order they landed. */
+const liveDays = () => [...h.rows.values()].map((r) => new Date(r.date as string).getDate());
+
+/** What the Publish step says about games already published. */
+const stepNotice = () =>
+  publishStep()?.querySelector('[role="alert"]')?.textContent?.replace(/\s+/g, " ") ?? null;
+const notFailed = () => {
+  expect(toast.error).not.toHaveBeenCalled();
+  expect(toast.warning).not.toHaveBeenCalled();
+};
+
+/** A game whose insert landed and whose answer was lost, and the look-up after it too. */
+async function landedUnseen(title = "") {
+  h.next.push(landedButLost);
+  h.readFails = true;
+  await unclearPublish(title);
+  if (title) await waitFor(() => expect(localStorage.getItem(DRAFT_KEY)).toContain(title));
+  h.readFails = false;
+  vi.mocked(toast.error).mockClear();
+}
+/** The page goes, and with it the deadlines of a press still running. */
+function leavePage() {
+  cleanup();
+  const { calls, results } = vi.mocked(setTimeout).mock;
+  calls.forEach(([, ms], i) => {
+    if (ms === NEW_GAME_WRITE_DEADLINE_MS) clearTimeout(results[i]!.value);
+  });
+}
+const gate = () => {
+  let open = (_?: unknown) => {};
+  const closed = new Promise<unknown>((resolve) => (open = resolve));
+  return { closed, open: () => act(async () => open()) };
+};
 
 beforeEach(() => {
   // The clock is fixed and runs on: an edit of the time never crosses midnight.
@@ -260,11 +307,13 @@ beforeEach(() => {
   h.reads.length = 0;
   h.next.length = 0;
   h.readFails = false;
+  h.lookUp = h.profile = h.address = h.repeat = null;
+  vi.spyOn(globalThis, "setTimeout");
   saveSettings.mockImplementation(async () => ({ kind: "written", row: {} }));
 });
 afterEach(() => {
-  cleanup();
   vi.useRealTimers();
+  leavePage();
   vi.restoreAllMocks();
   vi.clearAllMocks();
 });
@@ -285,112 +334,124 @@ describe("Host a game: an unclear outcome, then an edit", () => {
     ],
   ];
 
-  it.each(EDITS)("the %s: sent under the same id, and published as edited", async (_, edit) => {
-    h.next.push(lost);
-    await unclearPublish();
+  it.each(EDITS)(
+    "the %s: the first one isn't there, so only the new one is made",
+    async (_, edit) => {
+      h.next.push(lost);
+      await unclearPublish();
+      h.reads.length = 0;
+      await backToEdit();
+      edit();
+      await publish();
+      const [first, second] = sent();
+      expect(h.reads).toEqual([first!.id]);
+      expect(second!.id).not.toBe(first!.id);
+      expect([...h.rows.values()]).toEqual([expect.objectContaining(second!)]);
+      expect(toast.success).toHaveBeenCalledWith("Game published");
+      expect(toast.warning).not.toHaveBeenCalled();
+      expect(savedTries()).toEqual([]);
+    },
+  );
+
+  it.each(EDITS)(
+    "the %s, when the first had landed: says so first, then makes it",
+    async (_, edit) => {
+      await landedUnseen();
+      await backToEdit();
+      edit();
+      await publish();
+      const { id } = sent()[0]!;
+      expect(sent()).toHaveLength(1);
+      expect(stepNotice()).toMatch(
+        /^Your game “.+” on Fri, May 10 was already published\. Open the game/,
+      );
+      expect(stepNotice()).toContain(
+        "If this is another game, press Publish to publish it as well.",
+      );
+      expect(publishStep()!.querySelector('[role="alert"] a')!.getAttribute("href")).toBe(
+        `/games/${id}`,
+      );
+      notFailed();
+      expect(toast.success).not.toHaveBeenCalled();
+      expect(h.nav).not.toHaveBeenCalled();
+      expect(savedTries()).toMatchObject([{ id }]);
+
+      fireEvent.click(publishButton());
+      await waitFor(() => expect(toast.success).toHaveBeenCalledWith("Game published"));
+      expect(h.rows.size).toBe(2);
+      expect(h.nav).toHaveBeenCalledWith(
+        expect.objectContaining({ params: { gameId: sent()[1]!.id } }),
+      );
+      await waitFor(() => expect(savedTries()).toEqual([]));
+    },
+  );
+
+  it("the first one can't be told: nothing is sent, and the button is free again", async () => {
+    await landedUnseen();
+    h.readFails = true;
     await backToEdit();
-    edit();
+    pickAnotherDay();
     await publish();
-    expect(sent()).toHaveLength(2);
-    expect(sentIds().size).toBe(1);
-    const [first, second] = sent();
-    expect([second!.date, second!.sport, second!.location]).not.toEqual([
-      first!.date,
-      first!.sport,
-      first!.location,
-    ]);
-    expect([...h.rows.values()]).toEqual([expect.objectContaining(second!)]);
+    expect(sent()).toHaveLength(1);
+    expect(toast.error).toHaveBeenLastCalledWith(UNCONFIRMED);
+    expect(savedTries()).toMatchObject([{ id: sent()[0]!.id }]);
+  });
+
+  it.each([
+    ["is someone else's", { host_id: "host-2" }],
+    ["was cancelled", { cancelled_at: "2030-05-10T15:00:00Z" }],
+  ])("the game under the first id %s: not named, and the new one is made", async (_, over) => {
+    await landedUnseen();
+    const { id } = sent()[0]!;
+    h.rows.set(id, { ...h.rows.get(id), ...over });
+    await backToEdit();
+    pickAnotherDay();
+    await publish();
+    expect(stepNotice()).toBeNull();
     expect(toast.success).toHaveBeenCalledWith("Game published");
-    expect(toast.warning).not.toHaveBeenCalled();
     expect(savedTries()).toEqual([]);
   });
 
-  it.each(EDITS)("the %s, when the first try had landed: opens that game", async (_, edit) => {
-    h.next.push(landedButLost);
-    h.readFails = true;
-    await unclearPublish();
-    h.readFails = false;
+  it("a really different game is not swallowed, and stays on the form and the device until it is sent", async () => {
+    await landedUnseen("Friday run");
     await backToEdit();
-    edit();
+    type(titleBox(), "Sunday soccer");
+    type(venueBox(), "Dyckman Park");
+    pickAnotherDay();
+    fireEvent.click(screen.getByRole("button", { name: "Soccer" }));
+    await waitFor(() => expect(localStorage.getItem(DRAFT_KEY)).toContain("Sunday soccer"));
+    await publish();
+    expect(stepNotice()).toContain("Your game “Friday run” on Fri, May 10 was already published.");
+    expect(localStorage.getItem(DRAFT_KEY)).toContain("Sunday soccer");
+    fireEvent.click(publishButton());
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith("Game published"));
+    expect([...h.rows.values()].map((g) => g.title)).toEqual(["Friday run", "Sunday soccer"]);
+    expect(localStorage.getItem(DRAFT_KEY)).toBeNull();
+  });
+
+  it("another title only: the same game, opened with a word about the change", async () => {
+    await landedUnseen();
+    await backToEdit();
+    type(titleBox(), "Friday run");
     await publish();
     expect(h.rows.size).toBe(1);
     expect(toast.warning).toHaveBeenCalledWith(EARLIER);
     expect(toast.success).not.toHaveBeenCalled();
-    expect(h.nav).toHaveBeenCalledTimes(1);
     expect(h.nav).toHaveBeenCalledWith(
       expect.objectContaining({ params: { gameId: sent()[0]!.id } }),
     );
   });
 
-  it("several days: a day added before the unclear one gets its own id, and moving that one doesn't", async () => {
-    await openForm();
-    type(venueBox(), "Rucker Park, 155th St");
-    fireEvent.click(screen.getByRole("button", { name: "Multiple days" }));
-    fireEvent.click(screen.getByRole("button", { name: "Next month" }));
-    fireEvent.click(dayButton(10));
-    fireEvent.click(dayButton(12));
-    h.next.push(async (r) => land(r), lost);
-    await publish();
-    expect(toast.error).toHaveBeenLastCalledWith(
-      "1 of 2 games were published, but we couldn't confirm the next one. Check your connection and try again. No game will be published twice.",
-    );
-    const unclear = sent()[1]!;
-
-    await backToEdit();
-    fireEvent.click(dayButton(5));
-    h.next.push(async (r) => land(r), lost);
-    await publish();
-    const [, , added, again] = sent();
-    expect(added!.id).not.toBe(unclear.id);
-    expect(again).toMatchObject({ id: unclear.id, date: unclear.date });
-
-    await backToEdit();
-    fireEvent.click(dayButton(12));
-    fireEvent.click(dayButton(20));
-    await publish();
-    const moved = sent()[4]!;
-    expect(moved.id).toBe(unclear.id);
-    expect(moved.date).not.toBe(unclear.date);
-    expect(sent()).toHaveLength(5);
-
-    // The days as planned in the end, in one series, which opens on the first one published.
-    expect([...h.rows.values()].map((r) => new Date(r.date as string).getDate())).toEqual([
-      10, 5, 20,
-    ]);
-    expect(new Set(sent().map((r) => r.series_id)).size).toBe(1);
-    expect(moved.series_id).toBeTruthy();
-    expect(toast.success).toHaveBeenCalledTimes(1);
-    expect(toast.success).toHaveBeenCalledWith("Game published");
-    expect(h.nav).toHaveBeenCalledTimes(1);
+  it("the first id holds another game by now: this one is made under its own", async () => {
+    h.next.push(lost);
+    await unclearPublish();
+    const first = sent()[0]!;
+    land({ ...first, sport: "Soccer", location: "Dyckman Park", title: "Pickup Soccer" });
+    fireEvent.click(publishButton());
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith("Game published"));
+    expect([...h.rows.values()].map((g) => g.sport)).toEqual(["Soccer", first.sport]);
     expect(h.nav).toHaveBeenCalledWith(
-      expect.objectContaining({ params: { gameId: sent()[0]!.id } }),
-    );
-  });
-
-  it("several days, one of them live with other details: says so, and opens that one", async () => {
-    await openForm();
-    type(venueBox(), "Rucker Park, 155th St");
-    fireEvent.click(screen.getByRole("button", { name: "Multiple days" }));
-    fireEvent.click(screen.getByRole("button", { name: "Next month" }));
-    [10, 12, 14].forEach((d) => fireEvent.click(dayButton(d)));
-    h.next.push(
-      async (r) => land(r),
-      async (r) => {
-        h.readFails = true;
-        return landedButLost(r);
-      },
-    );
-    await publish();
-    h.readFails = false;
-    await backToEdit();
-    type(venueBox(), "Dyckman Park");
-    await publish();
-    expect(h.rows.size).toBe(3);
-    expect(toast.warning).toHaveBeenCalledWith(
-      "One of these games was already published on an earlier try, so changes you made since may be missing. Please check its details.",
-    );
-    expect(h.nav).toHaveBeenLastCalledWith(
-      expect.objectContaining({ params: { gameId: sent()[1]!.id } }),
+      expect.objectContaining({ params: { gameId: sent().at(-1)!.id } }),
     );
   });
 
@@ -429,8 +490,174 @@ describe("Host a game: an unclear outcome, then an edit", () => {
   });
 });
 
+describe("Host a game: several days and an unclear outcome", () => {
+  async function openWithDays(...days: number[]) {
+    await openForm();
+    type(titleBox(), "Friday run");
+    type(venueBox(), "Rucker Park, 155th St");
+    pickDays(...days);
+    await waitFor(() => expect(localStorage.getItem(DRAFT_KEY)).toContain("Friday run"));
+  }
+
+  it("a day added before the unclear one, then that one moved: each day once, as one series", async () => {
+    await openWithDays(10, 12);
+    h.next.push(async (r) => land(r), lost);
+    await publish();
+    expect(toast.error).toHaveBeenLastCalledWith(
+      "1 of 2 games were published, but we couldn't confirm the next one. Check your connection and try again. No game will be published twice.",
+    );
+    const unclear = sent()[1]!;
+
+    await backToEdit();
+    fireEvent.click(dayButton(5));
+    h.next.push(async (r) => land(r), lost);
+    await publish();
+    const [, , added, again] = sent();
+    expect(added!.id).not.toBe(unclear.id);
+    expect(again).toMatchObject({ id: unclear.id, date: unclear.date });
+
+    await backToEdit();
+    fireEvent.click(dayButton(12));
+    fireEvent.click(dayButton(20));
+    await publish();
+    expect(sent()).toHaveLength(5);
+    expect(liveDays()).toEqual([10, 5, 20]);
+    expect(new Set(sent().map((g) => g.series_id)).size).toBe(1);
+    expect(sent()[0]!.series_id).toBeTruthy();
+    // The series opens on the first one published.
+    expect(toast.success).toHaveBeenCalledTimes(1);
+    expect(h.nav).toHaveBeenCalledTimes(1);
+    expect(h.nav).toHaveBeenCalledWith(
+      expect.objectContaining({ params: { gameId: sent()[0]!.id } }),
+    );
+  });
+
+  it("the unclear day had landed and is taken off: says so, and no other day goes missing", async () => {
+    await openWithDays(10, 12, 14);
+    h.next.push(landedButLost);
+    h.readFails = true;
+    await publish();
+    h.readFails = false;
+    await backToEdit();
+    fireEvent.click(dayButton(10));
+    await publish();
+    expect(stepNotice()).toContain("on Mon, Jun 10 was already published.");
+    expect(liveDays()).toEqual([10]);
+    fireEvent.click(publishButton());
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith("Created 2 games"));
+    expect(liveDays()).toEqual([10, 12, 14]);
+  });
+
+  /** The first day lands, the second doesn't answer, and the page goes. */
+  async function reloadMidway() {
+    await openWithDays(10, 12);
+    h.next.push(async (r) => land(r), never);
+    await openStep();
+    fireEvent.click(publishButton());
+    await waitFor(() => expect(h.inserts).toHaveLength(2));
+    leavePage();
+  }
+
+  it("the page goes when the first is live: named on the next visit, and the same days make no copy", async () => {
+    await reloadMidway();
+    await openForm();
+    await screen.findByText(/Your game “Friday run” on Mon, Jun 10 was already published\./);
+    expect(screen.queryByText(/Jun 12/)).toBeNull();
+    expect(screen.getByText(/We kept what you filled in\./)).toBeTruthy();
+    expect(savedTries()).toHaveLength(2);
+    type(venueBox(), "Rucker Park, 155th St");
+    pickDays(10, 12);
+    await publish();
+    expect(liveDays()).toEqual([10, 12]);
+    expect(sentIds().size).toBe(2);
+    expect(toast.success).toHaveBeenCalledWith("Created 2 games");
+    expect(savedTries()).toEqual([]);
+    expect(localStorage.getItem(DRAFT_KEY)).toBeNull();
+  });
+
+  it("the same, with the look-up on opening still out: a changed day waits for its own look-up", async () => {
+    await reloadMidway();
+    h.lookUp = new Promise(() => {});
+    await openForm();
+    h.lookUp = null;
+    type(venueBox(), "Dyckman Park");
+    pickDays(10, 12);
+    await publish();
+    expect(sent()).toHaveLength(2);
+    expect(stepNotice()).toContain("on Mon, Jun 10 was already published.");
+  });
+
+  it("after an unclear second day: the live one is named on every visit until the form is finished", async () => {
+    await openWithDays(10, 12);
+    h.next.push(async (r) => land(r), lost);
+    await publish();
+    for (let visit = 0; visit < 2; visit++) {
+      cleanup();
+      await openForm();
+      await screen.findByText(/on Mon, Jun 10 was already published\./);
+      expect(savedTries()).toHaveLength(2);
+    }
+  });
+
+  it("the host goes Back during the press and opens the form again: a day sent since makes no copy", async () => {
+    await openWithDays(10, 12);
+    const first = gate();
+    h.next.push(
+      async (r) => {
+        await first.closed;
+        return land(r);
+      },
+      async (r) => {
+        h.readFails = true;
+        return landedButLost(r);
+      },
+    );
+    await openStep();
+    fireEvent.click(publishButton());
+    await waitFor(() => expect(h.inserts).toHaveLength(1));
+    cleanup();
+    await openForm();
+    await first.open();
+    await waitFor(() => expect(toast.error).toHaveBeenCalled());
+    expect(liveDays()).toEqual([10, 12]);
+    h.readFails = false;
+    type(venueBox(), "Rucker Park, 155th St");
+    pickDays(10, 12);
+    await publish();
+    expect(liveDays()).toEqual([10, 12]);
+  });
+
+  it("one day live with other details, then a refusal: opens the one to check", async () => {
+    await openWithDays(10, 12, 14);
+    h.next.push(
+      async (r) => land(r),
+      async (r) => {
+        h.readFails = true;
+        return landedButLost(r);
+      },
+    );
+    await publish();
+    h.readFails = false;
+    await backToEdit();
+    type(titleBox(), "Monday run");
+    h.next.push(async (r) => land(r), refused);
+    await publish();
+    expect(toast.warning).toHaveBeenCalledWith(
+      "One of these games was already published on an earlier try, so changes you made since may be missing. Please check its details.",
+    );
+    expect(toast.error).toHaveBeenLastCalledWith(
+      expect.stringMatching(/^Only 1 of 2 games were published\./),
+    );
+    expect(h.nav).toHaveBeenLastCalledWith(
+      expect.objectContaining({ params: { gameId: sent()[1]!.id } }),
+    );
+    // The form isn't finished, so its ids stay.
+    expect(savedTries()).toHaveLength(2);
+  });
+});
+
 describe("Host a game: tries kept on the device", () => {
-  it("the page goes while an insert is out: its id was saved before, and the next publish uses it", async () => {
+  it("the page goes while an insert is out: its id was saved before, and the same game uses it", async () => {
     await openForm();
     type(venueBox(), "Rucker Park, 155th St");
     await openStep();
@@ -440,97 +667,161 @@ describe("Host a game: tries kept on the device", () => {
     const { id } = sent()[0]!;
     expect(h.inserts[0]!.storage).toContain(TRIES_KEY);
     expect(h.inserts[0]!.storage).toContain(id);
-    cleanup();
+    leavePage();
 
     await openForm();
     await waitFor(() => expect(h.reads).toEqual([id]));
+    await act(async () => {});
     // The card this browser holds for the insert still out doesn't pass for a published game.
-    expect(screen.queryByText(/was published/)).toBeNull();
-    // It lands now, after the look-up, and the host fills the form in again, at another time of that day.
+    expect(screen.queryByText(/already published/)).toBeNull();
+    expect(savedTries()).toMatchObject([{ id }]);
+    // It lands now, after the look-up.
     land(sent()[0]!);
-    type(venueBox(), "Dyckman Park");
+    type(venueBox(), "Rucker Park, 155th St");
     await publish();
     expect(sentIds().size).toBe(1);
     expect(h.rows.size).toBe(1);
-    expect(toast.warning).toHaveBeenCalledWith(EARLIER);
+    expect(toast.success).toHaveBeenCalledWith("Game published");
     expect(savedTries()).toEqual([]);
   });
 
-  it("found when the form opens: a notice with a link, and the draft is not offered again", async () => {
-    h.next.push(landedButLost);
-    h.readFails = true;
-    await unclearPublish("Friday run");
-    await waitFor(() => expect(localStorage.getItem(DRAFT_KEY)).toContain("Friday run"));
-    h.readFails = false;
-    cleanup();
-
+  it("never landed, and the next try's answer and look-up are lost too: not called published", async () => {
     await openForm();
-    const notice = await screen.findByText(/Your game “Friday run” on Fri, May 10 was published\./);
-    expect(notice.querySelector("a")!.getAttribute("href")).toBe(`/games/${sent()[0]!.id}`);
-    expect(screen.getByText(/The details below are already published\./)).toBeTruthy();
-    expect(screen.queryByText(/We kept your unfinished game/)).toBeNull();
-    expect(savedTries()).toEqual([]);
-    await waitFor(() => expect(localStorage.getItem(DRAFT_KEY)).toBeNull());
+    type(venueBox(), "Rucker Park, 155th St");
+    await openStep();
+    h.next.push(never);
+    fireEvent.click(publishButton());
+    await waitFor(() => expect(h.inserts).toHaveLength(1));
+    leavePage();
+    h.readFails = true;
+    await openForm();
+    type(venueBox(), "Rucker Park, 155th St");
+    h.next.push(lost);
+    await publish();
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(toast.error).toHaveBeenLastCalledWith(UNCONFIRMED);
+    expect(sentIds().size).toBe(1);
+    expect(savedTries()).toHaveLength(1);
+  });
 
+  it("found when the form opens: a notice, on every visit while the draft is there", async () => {
+    await landedUnseen("Friday run");
+    const { id } = sent()[0]!;
+    for (let visit = 0; visit < 2; visit++) {
+      cleanup();
+      await openForm();
+      const notice = await screen.findByText(
+        /Your game “Friday run” on Fri, May 10 was already published\./,
+      );
+      expect(notice.querySelector("a")!.getAttribute("href")).toBe(`/games/${id}`);
+      expect(
+        screen.getByText(
+          "Approval, fee and repeat settings may not be saved. Check them on the game page.",
+        ),
+      ).toBeTruthy();
+      expect(screen.getByText(/We kept what you filled in\./)).toBeTruthy();
+      // Longer than the wait before a draft is saved.
+      await act(() => new Promise((resolve) => setTimeout(resolve, 600)));
+      expect(localStorage.getItem(DRAFT_KEY)).toContain("Friday run");
+      expect(savedTries()).toMatchObject([{ id }]);
+    }
     expect((titleBox() as HTMLInputElement).value).toBe("Friday run");
     fireEvent.click(screen.getByRole("button", { name: "Start over" }));
     expect((titleBox() as HTMLInputElement).value).toBe("");
-    expect(screen.queryByText(/The details below/)).toBeNull();
-    expect(screen.getByText(/was published\./)).toBeTruthy();
+    expect(screen.queryByText(/already published/)).toBeNull();
+    expect(screen.queryByText(/We kept/)).toBeNull();
+    expect(savedTries()).toEqual([]);
   });
 
-  it("found, but the draft is another game: both are said, and the draft stays", async () => {
-    h.next.push(landedButLost);
-    h.readFails = true;
-    await unclearPublish("Friday run");
-    h.readFails = false;
-    cleanup();
-    localStorage.setItem(
-      DRAFT_KEY,
-      JSON.stringify({ savedAt: Date.now(), draft: { title: "Sunday run" } }),
-    );
-    await openForm();
-    await screen.findByText(/Your game “Friday run”/);
-    expect(screen.getByText(/We kept your unfinished game/)).toBeTruthy();
-    expect(screen.queryByText(/The details below/)).toBeNull();
-  });
-
-  it.each([
-    ["isn't there", false],
-    ["can't be read", true],
-  ])(
-    "a game that %s when the form opens: no notice, and its id is used again",
-    async (_, fails) => {
-      h.next.push(lost);
-      await unclearPublish();
-      const { id } = sent()[0]!;
-      cleanup();
-      h.reads.length = 0;
-      h.readFails = fails;
-      await openForm();
-      await waitFor(() => expect(h.reads).toEqual([id]));
-      await act(async () => {});
-      expect(screen.queryByText(/was published/)).toBeNull();
-      expect(savedTries()).toMatchObject([{ id }]);
-      h.readFails = false;
-      type(venueBox(), "Dyckman Park");
-      await publish();
-      expect(sentIds()).toEqual(new Set([id]));
-      expect(h.rows.size).toBe(1);
-      expect(toast.success).toHaveBeenCalledWith("Game published");
-    },
-  );
-
-  it("after a reload, a game on another day is another game", async () => {
+  it("Start over keeps a try that may still have landed", async () => {
     h.next.push(lost);
-    await unclearPublish();
+    await unclearPublish("Friday run");
+    await waitFor(() => expect(localStorage.getItem(DRAFT_KEY)).toContain("Friday run"));
     cleanup();
+    await openForm();
+    expect(screen.getByText(/We kept your unfinished game\./)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Start over" }));
+    expect(savedTries()).toMatchObject([{ id: sent()[0]!.id }]);
+  });
+
+  it("found, without a draft: shown once, and this visit still knows its id", async () => {
+    await landedUnseen();
+    cleanup();
+    await openForm();
+    await screen.findByText(/was already published\./);
+    expect(savedTries()).toEqual([]);
+    type(venueBox(), "Rucker Park, 155th St");
+    await publish();
+    expect(sentIds().size).toBe(1);
+    expect(h.rows.size).toBe(1);
+    cleanup();
+    h.reads.length = 0;
+    await openForm();
+    await act(async () => {});
+    expect(screen.queryByText(/already published/)).toBeNull();
+    expect(h.reads).toEqual([]);
+  });
+
+  it("someone else's game under a try's id is not shown", async () => {
+    await landedUnseen();
+    const { id } = sent()[0]!;
+    h.rows.set(id, { ...h.rows.get(id), host_id: "host-2", title: "Not yours" });
+    cleanup();
+    h.reads.length = 0;
+    await openForm();
+    await waitFor(() => expect(h.reads).toEqual([id]));
+    await act(async () => {});
+    expect(screen.queryByText(/already published|Not yours/)).toBeNull();
+  });
+
+  it("the look-up on opening answers during a press: the same game keeps its id", async () => {
+    await landedUnseen("Friday run");
+    cleanup();
+    const lookUp = gate();
+    const address = gate();
+    h.lookUp = lookUp.closed;
+    h.address = address.closed;
     await openForm();
     type(venueBox(), "Rucker Park, 155th St");
-    pickAnotherDay();
-    await publish();
-    expect(sentIds().size).toBe(2);
-    expect(savedTries()).toMatchObject([{ id: sent()[0]!.id }]);
+    await openStep();
+    fireEvent.click(publishButton());
+    await lookUp.open();
+    await waitFor(() => expect(stepNotice()).toContain("“Friday run”"));
+    await address.open();
+    await waitFor(() => expect(h.nav).toHaveBeenCalled());
+    expect(h.rows.size).toBe(1);
+    expect(sentIds().size).toBe(1);
+  });
+
+  it("the look-up on opening answers during the press of a changed game: said before that is sent", async () => {
+    await landedUnseen("Friday run");
+    cleanup();
+    const lookUp = gate();
+    h.lookUp = lookUp.closed;
+    await openForm();
+    type(venueBox(), "Dyckman Park");
+    await openStep();
+    fireEvent.click(publishButton());
+    await lookUp.open();
+    await waitFor(() => expect((publishButton() as HTMLButtonElement).disabled).toBe(false));
+    expect(stepNotice()).toContain("“Friday run”");
+    expect(sent()).toHaveLength(1);
+  });
+
+  it("the look-up on opening answers while the Publish step is open: said there, and no copy is made", async () => {
+    await landedUnseen("Friday run");
+    cleanup();
+    const lookUp = gate();
+    h.lookUp = lookUp.closed;
+    await openForm();
+    type(venueBox(), "Rucker Park, 155th St");
+    await openStep();
+    expect(stepNotice()).toBeNull();
+    await lookUp.open();
+    await waitFor(() => expect(stepNotice()).toContain("“Friday run”"));
+    fireEvent.click(publishButton());
+    await waitFor(() => expect(h.nav).toHaveBeenCalled());
+    expect(h.rows.size).toBe(1);
   });
 
   it("another account on this device neither reads nor uses them", async () => {
@@ -548,6 +839,22 @@ describe("Host a game: tries kept on the device", () => {
     expect(savedTries()).toMatchObject([{ id }]);
   });
 
+  it("another account signs in on the open form: neither the ids nor the notice are theirs", async () => {
+    await landedUnseen("Friday run");
+    cleanup();
+    const { redraw } = await openForm();
+    await screen.findByText(/“Friday run”/);
+    h.userId = "host-2";
+    redraw();
+    await screen.findByLabelText("Venue");
+    expect(screen.queryByText(/“Friday run”/)).toBeNull();
+    type(venueBox(), "Rucker Park, 155th St");
+    await publish();
+    expect(sent()[1]).toMatchObject({ host_id: "host-2" });
+    expect(sentIds().size).toBe(2);
+    expect(h.rows.size).toBe(2);
+  });
+
   it("storage that throws: the ids still hold on this form", async () => {
     const blocked = () => {
       throw new DOMException("blocked", "SecurityError");
@@ -557,11 +864,9 @@ describe("Host a game: tries kept on the device", () => {
     vi.spyOn(Storage.prototype, "removeItem").mockImplementation(blocked);
     h.next.push(lost);
     await unclearPublish();
-    await backToEdit();
-    type(venueBox(), "Dyckman Park");
-    await publish();
+    fireEvent.click(publishButton());
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith("Game published"));
     expect(sentIds().size).toBe(1);
-    expect(toast.success).toHaveBeenCalledWith("Game published");
   });
 
   it.each([
@@ -569,7 +874,7 @@ describe("Host a game: tries kept on the device", () => {
     "null",
     '"x"',
     "{}",
-    '[null,1,{"id":"host-a"},{"id":7,"at":1,"sends":[]}]',
+    '[null,1,{"id":"host-a"},{"id":7,"at":1,"game":"","details":[]}]',
   ])("storage that holds %s: publishes as usual", async (rubbish) => {
     localStorage.setItem(TRIES_KEY, rubbish);
     h.next.push(lost);
@@ -591,30 +896,34 @@ describe("Host a game: tries kept on the device", () => {
     fireEvent.click(publishButton());
     await waitFor(() => expect(saveSettings).toHaveBeenCalled());
     expect(localStorage.getItem(DRAFT_KEY)).toBeNull();
+    expect(savedTries()).toEqual([]);
   });
 });
 
-describe("Host a game: an insert that never answers", () => {
-  /** Press Publish on an insert that hangs, and let `ms` pass. */
-  async function pressAndWait(ms: number) {
+describe("Host a game: a step that never answers", () => {
+  /** Fill in the form, press Publish with every timer in the test's hands, and let `ms` pass. */
+  async function pressAndWait(ms: number, fillIn = () => {}) {
     await openForm();
     type(venueBox(), "Rucker Park, 155th St");
+    fillIn();
     await openStep();
     vi.useRealTimers();
     vi.useFakeTimers({ now: new Date(2030, 4, 10, 10, 0) });
-    h.next.push(never);
     fireEvent.click(publishButton());
-    await act(() => vi.advanceTimersByTimeAsync(0));
-    expect(h.inserts).toHaveLength(1);
     await act(() => vi.advanceTimersByTimeAsync(ms));
   }
+  const busy = () => screen.queryByRole("button", { name: "Publishing…" }) !== null;
+  const SETTINGS =
+    "Your game was saved, but its approval and fee settings weren't. Check them on the game page.";
 
-  it("not found after the deadline: the button is free, and a late landing makes no second game", async () => {
+  it("the insert, not found after the deadline: the button is free, and a late landing makes no second game", async () => {
+    h.next.push(never);
     await pressAndWait(NEW_GAME_WRITE_DEADLINE_MS - 1);
-    expect(screen.getByRole("button", { name: "Publishing…" })).toBeTruthy();
+    expect(h.inserts).toHaveLength(1);
+    expect(busy()).toBe(true);
     await act(() => vi.advanceTimersByTimeAsync(1));
     expect(toast.error).toHaveBeenCalledWith(UNCONFIRMED);
-    expect((publishButton() as HTMLButtonElement).disabled).toBe(false);
+    expect(busy()).toBe(false);
 
     land(sent()[0]!);
     fireEvent.click(publishButton());
@@ -624,7 +933,8 @@ describe("Host a game: an insert that never answers", () => {
     expect(h.rows.size).toBe(1);
   });
 
-  it("found after the deadline: published like any other", async () => {
+  it("the insert, found after the deadline: published like any other", async () => {
+    h.next.push(never);
     await pressAndWait(0);
     land(sent()[0]!);
     await act(() =>
@@ -633,5 +943,69 @@ describe("Host a game: an insert that never answers", () => {
     expect(toast.success).toHaveBeenCalledWith("Game published");
     expect(toast.error).not.toHaveBeenCalled();
     expect(savedTries()).toEqual([]);
+  });
+
+  it("the look-up of an earlier try: nothing is sent, and the host hears it can't be told", async () => {
+    await landedUnseen();
+    cleanup();
+    h.lookUp = never();
+    await pressAndWait(NEW_GAME_LOOKUP_DEADLINE_MS - 1, () => pickAnotherDay());
+    expect(busy()).toBe(true);
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    expect(toast.error).toHaveBeenCalledWith(UNCONFIRMED);
+    expect(busy()).toBe(false);
+    expect(sent()).toHaveLength(1);
+  });
+
+  it("the profile read: the card shows the profile in memory", async () => {
+    h.profile = never();
+    await pressAndWait(NEW_GAME_LOOKUP_DEADLINE_MS);
+    expect(sent()).toMatchObject([{ host_snapshot: { name: "Sam Host", username: "@sam" } }]);
+    expect(toast.success).toHaveBeenCalledWith("Game published");
+  });
+
+  it("the address look-up: published without a place on the map, and the host hears it", async () => {
+    h.address = never();
+    await pressAndWait(NEW_GAME_WRITE_DEADLINE_MS);
+    expect(toast.warning).toHaveBeenCalledWith(
+      "We couldn't place that address on the map",
+      expect.anything(),
+    );
+    expect(sent()).toMatchObject([{ lat: null, lng: null }]);
+    expect(toast.success).toHaveBeenCalledWith("Game published");
+    expect(busy()).toBe(false);
+  });
+
+  it("the settings of the first of two days: said, and the second is still sent", async () => {
+    saveSettings.mockImplementationOnce(never);
+    await pressAndWait(NEW_GAME_WRITE_DEADLINE_MS - 1, () => pickDays(10, 12));
+    expect(sent()).toHaveLength(1);
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    expect(vi.mocked(toast.error).mock.calls).toEqual([[SETTINGS]]);
+    expect(liveDays()).toEqual([10, 12]);
+    expect(toast.success).toHaveBeenCalledWith("Created 2 games");
+    expect(busy()).toBe(false);
+  });
+
+  it("the repeat step: said, and the game opens", async () => {
+    h.repeat = never();
+    await pressAndWait(NEW_GAME_WRITE_DEADLINE_MS, () =>
+      fireEvent.click(screen.getByRole("radio", { name: "Every week" })),
+    );
+    expect(toast.error).toHaveBeenCalledWith(
+      "Game published, but it couldn't be set to repeat. It was published as a single game.",
+    );
+    expect(h.nav).toHaveBeenCalledTimes(1);
+    expect(busy()).toBe(false);
+  });
+
+  it("the game page: the button is free again, and a press opens the game only", async () => {
+    h.nav.mockImplementationOnce(never);
+    await pressAndWait(NEW_GAME_WRITE_DEADLINE_MS);
+    expect(busy()).toBe(false);
+    fireEvent.click(publishButton());
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(h.nav).toHaveBeenCalledTimes(2);
+    expect(sent()).toHaveLength(1);
   });
 });

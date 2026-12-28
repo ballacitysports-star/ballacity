@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { NEW_GAME_LOOKUP_DEADLINE_MS, NEW_GAME_WRITE_DEADLINE_MS } from "./game-publish";
 
 /**
  * addHostedGame when the insert's answer is lost, or says the id is already in the table (an earlier try landed): the
@@ -12,6 +13,7 @@ type Answer = { data?: unknown; error: unknown; status?: number };
 
 const h = vi.hoisted(() => ({
   inserts: [] as Record<string, unknown>[],
+  signal: null as AbortSignal | null,
   reads: [] as string[],
   onInsert: (async () => ({ error: null, status: 201 })) as (row: Row) => Promise<Answer>,
   onRead: (async () => ({ data: null, error: null })) as (id: string) => Promise<Answer>,
@@ -41,7 +43,12 @@ vi.mock("@/integrations/supabase/client", () => {
     },
     insert: (row: Row) => {
       h.inserts.push(row);
-      return h.onInsert(row);
+      return {
+        abortSignal: (signal: AbortSignal) => {
+          h.signal = signal;
+          return h.onInsert(row);
+        },
+      };
     },
   };
   return {
@@ -179,9 +186,12 @@ describe("addHostedGame: one game per id", () => {
     h.onInsert = () => new Promise<Answer>(() => {});
     h.onRead = async () => ({ data: stored(), error: null });
     const sent = store.addHostedGame(GAME);
-    await vi.advanceTimersByTimeAsync(store.NEW_GAME_WRITE_DEADLINE_MS - 1);
+    await vi.advanceTimersByTimeAsync(NEW_GAME_WRITE_DEADLINE_MS - 1);
     expect(h.reads).toEqual([]);
+    expect(h.signal!.aborted).toBe(false);
     await vi.advanceTimersByTimeAsync(1);
+    // Cancelled as well, so it can't land later.
+    expect(h.signal!.aborted).toBe(true);
     await expect(sent).resolves.toMatchObject({ id: GAME.id, alreadyPublished: true });
     expect(cards()).toEqual([GAME.id]);
   });
@@ -193,7 +203,7 @@ describe("addHostedGame: one game per id", () => {
     const sent = expect(store.addHostedGame(GAME)).rejects.toMatchObject({
       name: "GameUnconfirmedError",
     });
-    await vi.advanceTimersByTimeAsync(store.NEW_GAME_WRITE_DEADLINE_MS);
+    await vi.advanceTimersByTimeAsync(NEW_GAME_WRITE_DEADLINE_MS);
     await sent;
     expect(cards()).toEqual([]);
     answer({ error: null, status: 201 });
@@ -212,7 +222,7 @@ describe("addHostedGame: one game per id", () => {
     const sent = expect(store.addHostedGame(GAME)).rejects.toMatchObject({
       name: "GameUnconfirmedError",
     });
-    await vi.advanceTimersByTimeAsync(store.NEW_GAME_LOOKUP_DEADLINE_MS);
+    await vi.advanceTimersByTimeAsync(NEW_GAME_LOOKUP_DEADLINE_MS);
     await sent;
     expect(cards()).toEqual([]);
     answer({ data: stored(), error: null });
@@ -290,7 +300,20 @@ describe("addHostedGame: one game per id", () => {
     expect(store.getHostedGame(GAME.id)!.joined).toBe(3);
   });
 
-  it("the row that realtime brought meanwhile stays, and proves the game is published", async () => {
+  it("after a reload, the saved card of an insert that never landed doesn't pass for the game", async () => {
+    h.onInsert = () => new Promise<Answer>(() => {});
+    void store.addHostedGame(GAME);
+    expect(cards()).toEqual([GAME.id]);
+    vi.resetModules();
+    store = await import("./hosted-games-store");
+    h.onInsert = async () => LOST;
+    h.onRead = async () => ({ data: null, error: { message: "Failed to fetch" } });
+    await expect(store.addHostedGame({ ...GAME, sentBefore: true })).rejects.toMatchObject({
+      name: "GameUnconfirmedError",
+    });
+  });
+
+  it("a row that realtime brought stays in the list, whatever the outcome of a try", async () => {
     const { renderHook, act } = await import("@testing-library/react");
     const list = renderHook(() => store.useHostedGames());
     h.onInsert = async (row) => {
@@ -299,7 +322,9 @@ describe("addHostedGame: one game per id", () => {
     };
     h.onRead = async () => ({ data: null, error: { message: "Failed to fetch" } });
     await act(async () => {
-      await expect(store.addHostedGame(GAME)).resolves.toMatchObject({ id: GAME.id });
+      await expect(store.addHostedGame(GAME)).rejects.toMatchObject({
+        name: "GameUnconfirmedError",
+      });
     });
     expect(list.result.current.map((g) => g.id)).toEqual([GAME.id]);
 

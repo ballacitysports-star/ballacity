@@ -2,7 +2,14 @@ import { repeatOf } from "@/lib/game-series-api";
 import { useSyncExternalStore } from "react";
 import type { Game, Sport } from "@/lib/sample-data";
 import { normalizeCutoff } from "@/lib/cancel-window";
-import { gameIdTaken, GameUnconfirmedError, newHostedGameId } from "@/lib/game-publish";
+import {
+  gameIdTaken,
+  GameUnconfirmedError,
+  NEW_GAME_LOOKUP_DEADLINE_MS,
+  NEW_GAME_WRITE_DEADLINE_MS,
+  newHostedGameId,
+  within,
+} from "@/lib/game-publish";
 import { imageFor, ME, resolveSportAsset, toStoredCover } from "@/lib/sample-data";
 import type { RealtimeChannel } from "@supabase/supabase-js";
 import { supabase } from "@/integrations/supabase/client";
@@ -924,15 +931,6 @@ export type HostedGameInput = {
 };
 
 /**
- * How long a new game's insert is waited for before the game is looked up by its id. Not a cancel: the insert may still
- * land. The same 15 s as a payment claim's (PAYMENT_CLAIM_WRITE_DEADLINE_MS).
- */
-export const NEW_GAME_WRITE_DEADLINE_MS = 15_000;
-
-/** How long the look-up of a new game by its id may take, after an insert whose outcome is not known. */
-export const NEW_GAME_LOOKUP_DEADLINE_MS = 6000;
-
-/**
  * The database or the API answered and refused the insert, so this try wrote nothing: a 4xx other than a timeout, or a
  * SQLSTATE or PostgREST code other than a connection lost mid-request. The same rule as a payment claim's
  * (claimNotWritten in payments.ts, which this file does not import: the main bundle holds this one).
@@ -944,22 +942,11 @@ function insertRefused(error: { code?: string | null }, status: number | undefin
 }
 
 /**
- * The answer of `call`, or undefined when it is still out after `ms`. A timer, not an abort signal: a stalled token
- * refresh is out of a signal's reach (answerWithin in payments.ts), and a late row still belongs in the cache.
- */
-function within<T>(call: PromiseLike<T>, ms: number): Promise<T | undefined> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const late = new Promise<undefined>((resolve) => {
-    timer = setTimeout(() => resolve(undefined), ms);
-  });
-  return Promise.race([call, late]).finally(() => clearTimeout(timer));
-}
-
-/**
  * Publish a game. When the insert's answer is lost or late, or says this id is already in the table (an earlier try
  * landed), or refuses a try that isn't the first (`sentBefore`: some rules are checked before the id), the row is read
  * back: this host's game is a success, marked `alreadyPublished` because it may hold an earlier try's details. Throws a
- * GameUnconfirmedError when the outcome is not known, and otherwise the refusal.
+ * GameUnconfirmedError when the outcome is not known, and otherwise the refusal. A copy in this browser's list proves
+ * nothing: it may be the card of an earlier try that never landed.
  */
 export async function addHostedGame(
   input: HostedGameInput,
@@ -1025,28 +1012,30 @@ export async function addHostedGame(
     const row = gameToInsertRow(game);
     try {
       const lost = { error: {}, status: 0 };
-      const { error, status } =
-        (await within(
-          supabase
-            .from("hosted_games")
-            .insert(row)
-            .then(
-              (answer) => answer,
-              () => lost,
-            ),
-          NEW_GAME_WRITE_DEADLINE_MS,
-        )) ?? lost;
+      const cancel = new AbortController();
+      const answer = await within(
+        supabase
+          .from("hosted_games")
+          .insert(row)
+          .abortSignal(cancel.signal)
+          .then(
+            (answered) => answered,
+            () => lost,
+          ),
+        NEW_GAME_WRITE_DEADLINE_MS,
+      );
+      // Given up, so it must not land later from here, as it could once a stalled token refresh answers.
+      if (!answer) cancel.abort();
+      const { error, status } = answer ?? lost;
       if (error) {
         const taken = gameIdTaken(error);
         const refused = taken || insertRefused(error, status);
         if (refused && !taken && !input.sentBefore) throw error;
         // The row, null when the database shows no such game, undefined when that can't be told in time.
-        let there = await within(
+        const there = await within(
           readHostedGame(id).catch(() => undefined),
           NEW_GAME_LOOKUP_DEADLINE_MS,
         );
-        // The look-up could not tell, but a copy that is not this try's own came from the database.
-        if (there === undefined) there = cache.find((g) => g.id === id && g !== game);
         if (there && there.hostUserId === input.hostUserId) {
           return { ...there, alreadyPublished: true };
         }

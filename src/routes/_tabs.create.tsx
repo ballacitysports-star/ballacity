@@ -20,7 +20,7 @@ import {
 import { SPORTS, type Sport, imageFor } from "@/lib/sample-data";
 import { TierChips } from "@/components/sports/TierChips";
 import { addHostedGame, fetchHostedGame } from "@/lib/hosted-games-store";
-import { GameUnconfirmedError } from "@/lib/game-publish";
+import { GameUnconfirmedError, NEW_GAME_WRITE_DEADLINE_MS, within } from "@/lib/game-publish";
 import { hostAgainPrefill, planHostAgain, type HostAgainPrefill } from "@/lib/host-again";
 import { SIGNUP_CUTOFF_PRESETS } from "@/lib/live-status";
 import {
@@ -105,6 +105,7 @@ import {
   type CreateFieldErrors,
 } from "@/lib/create-form";
 import {
+  forgetTries,
   idsForGames,
   publishedEarlierMessage,
   publishedMessage,
@@ -112,7 +113,8 @@ import {
   publishUnconfirmedMessage,
 } from "@/lib/publish-tries";
 import { usePublishTries } from "@/components/create/usePublishTries";
-import { CreateFormNotices } from "@/components/create/CreateFormNotices";
+import { CreateFormNotices, PublishedGames } from "@/components/create/CreateFormNotices";
+import { hostCard } from "@/components/create/host-card";
 import { recordSafetyAck } from "@/lib/safety-acks";
 import { useMyChildStatus } from "@/lib/child-safety";
 import { HOSTING_BLOCKED_MESSAGE } from "@/lib/hosting-policy";
@@ -484,17 +486,14 @@ function Create() {
   const publishedRef = useRef<string | null>(null);
   // Set at once, where the `publishing` state only blocks a second press after the next render.
   const publishingRef = useRef(false);
-  // The games sent and not heard back about, also on an earlier visit, and the ones of those that are published.
-  const { triesFor, published, isPublished } = usePublishTries(user?.id);
-  const draftPublished = draftRestored && isPublished({ sport, title, description });
+  // The games this form has sent, also on an earlier visit, and the ones that turned out to be published.
+  const { triesFor, published, foundEarlier, forgetPublished } = usePublishTries(user?.id);
   // Several days share one series, also when the last of them only publish on a later try.
   const seriesRef = useRef<{ id: string; firstGameId: string | null } | null>(null);
   useEffect(() => {
     if (!user || !draftChecked) return;
     const t = window.setTimeout(() => {
       if (publishedRef.current) return;
-      // Published after all, so not offered again on the next visit.
-      if (draftPublished) return forgetCreateDraft(user.id);
       try {
         saveCreateDraft(window.localStorage, user.id, {
           sport,
@@ -530,7 +529,6 @@ function Create() {
     minAge,
     maxAge,
     signupCutoffMin,
-    draftPublished,
   ]);
   const discardDraft = () => {
     setTitle("");
@@ -545,6 +543,8 @@ function Create() {
     setMaxAge(null);
     setSignupCutoffMin(0);
     setDraftRestored(false);
+    forgetPublished();
+    seriesRef.current = null;
     if (user) forgetCreateDraft(user.id);
   };
 
@@ -634,7 +634,10 @@ function Create() {
 
   // Done once the page is on screen, so the button stays busy until then. A failed navigation is not a failed publish.
   const openGame = (gameId: string, replace?: true): Promise<void> =>
-    Promise.resolve(nav({ to: "/games/$gameId", params: { gameId }, replace })).catch(() => {});
+    within(
+      Promise.resolve(nav({ to: "/games/$gameId", params: { gameId }, replace })).catch(() => {}),
+      NEW_GAME_WRITE_DEADLINE_MS,
+    );
 
   // Step 2 (the Publish step's button): publish, only with the acknowledgment ticked.
   const publish = async () => {
@@ -665,31 +668,13 @@ function Create() {
         : [whenRangeToPlan(when, eventTimeZone)];
       totalPlans = plans.length;
 
-      // Build the host snapshot from the freshest profile available so
-      // it never falls back to an email-prefix default when the
-      // in-memory profile hasn't loaded yet. See host-snapshot.test.ts.
-      const { supabase } = await import("@/integrations/supabase/client");
-      const { resolveHostSnapshot } = await import("@/lib/host-snapshot");
-      const hostSnap = await resolveHostSnapshot({
-        userId: user.id,
-        userEmail: user.email,
-        fallback: profile
-          ? {
-              name: profile.name,
-              username: profile.username,
-              avatar: profile.avatar,
-              rating: profile.stats.sportsmanship,
-            }
-          : null,
-        fetchDbProfile: async (id) => {
-          const { data } = await supabase
-            .from("profiles")
-            .select("display_name, username, avatar_initials, avatar_url")
-            .eq("id", id)
-            .maybeSingle();
-          return data;
-        },
-      });
+      const tries = triesFor(user.id);
+      const starts = plans.map((p) => p.startIso);
+      const ids = idsForGames(tries, starts, { sport, location: location.trim() });
+      // An earlier game is live after all: nothing is sent until the host, who sees it now, presses again.
+      if (await foundEarlier(tries, ids)) return;
+
+      const hostSnap = await hostCard(user, profile);
 
       // Resolve venue coordinates: prefer what the autocomplete gave us,
       // otherwise geocode the typed address. Missing geo is not fatal —
@@ -697,8 +682,9 @@ function Create() {
       let venue = coords;
       if (!venue) {
         try {
-          const res = await geocode({ data: { address: location.trim() } });
-          venue = { lat: res.lat, lng: res.lng };
+          const placing = geocode({ data: { address: location.trim() } });
+          const res = await within(placing, NEW_GAME_WRITE_DEADLINE_MS);
+          venue = res ? { lat: res.lat, lng: res.lng } : null;
           setCoords(venue);
         } catch {
           venue = null;
@@ -716,8 +702,6 @@ function Create() {
       // the feed renders a single card instead of one card per day.
       if (plans.length > 1) seriesRef.current ??= { id: crypto.randomUUID(), firstGameId: null };
       const series = multiDay ? seriesRef.current : null;
-      const tries = triesFor(user.id);
-      const ids = idsForGames(tries, plans, { sport, location: location.trim() });
       for (const [i, plan] of plans.entries()) {
         const details = {
           sport,
@@ -749,10 +733,10 @@ function Create() {
           cancelCutoffMin: effectivePolicy.cancelCutoffMin,
           gameRules: effectivePolicy.gameRules || null,
         };
-        const { game, outdated } = await publishOnce(tries, ids[i]!, details, (sentBefore) =>
+        const { game, outdated } = await publishOnce(tries, ids[i]!, details, (id, sentBefore) =>
           addHostedGame({
             ...details,
-            id: ids[i],
+            id,
             sentBefore,
             hostUserId: user.id,
             host: hostSnap,
@@ -770,9 +754,10 @@ function Create() {
           toast.warning(publishedEarlierMessage(multiDay));
         }
         if (createdCount === totalPlans) {
-          // Before the steps below, which may never answer: a reload then must not offer this game again.
+          // Before the steps below: a page that goes during them must not offer this game again.
           publishedRef.current = earlierGameId ?? firstGameId;
           forgetCreateDraft(user.id);
+          forgetTries(tries);
         }
         // An earlier try's game keeps the price it was published with; its settings follow that.
         const fee = game.alreadyPublished ? game.price : price;
@@ -786,7 +771,7 @@ function Create() {
         const settingsNotSaved =
           "Your game was saved, but its approval and fee settings weren't. Check them on the game page.";
         try {
-          const result = await saveGamePaymentSettingsIfUnchanged(
+          const saving = saveGamePaymentSettingsIfUnchanged(
             {
               game_id: game.id,
               entry_fee: fee,
@@ -802,7 +787,8 @@ function Create() {
             },
             null,
           );
-          if (result.kind === "changed") toast.error(settingsNotSaved);
+          const result = await within(saving, NEW_GAME_WRITE_DEADLINE_MS);
+          if (!result || result.kind === "changed") toast.error(settingsNotSaved);
         } catch (err) {
           toast.error(userErrorMessage(err, settingsNotSaved));
         }
@@ -816,7 +802,9 @@ function Create() {
       let repeatNote = "";
       if (!multiDay && plans.length === 1 && repeat.freq !== "none" && firstGameId) {
         try {
-          const started = await startGameSeries(firstGameId, repeat);
+          const starting = startGameSeries(firstGameId, repeat);
+          const started = await within(starting, NEW_GAME_WRITE_DEADLINE_MS);
+          if (!started) throw new Error();
           repeatNote = ` · ${repeatLabel({ freq: repeat.freq, until: repeat.until })?.toLowerCase()}${
             started.created > 0
               ? ` (${started.created} more ${started.created === 1 ? "date" : "dates"} added)`
@@ -1088,7 +1076,6 @@ function Create() {
       <CreateFormNotices
         published={published}
         draftRestored={draftRestored}
-        draftPublished={draftPublished}
         onStartOver={discardDraft}
       />
 
@@ -1602,6 +1589,7 @@ function Create() {
       </form>
 
       <PublishStepDialog
+        notice={<PublishedGames games={published} beforePublishing />}
         open={publishStepOpen}
         onOpenChange={closePublishStep}
         // Built whether or not the step is open, so it doesn't empty while the dialog fades out.

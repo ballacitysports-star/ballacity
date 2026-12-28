@@ -2,63 +2,69 @@ import { Link } from "@tanstack/react-router";
 import { formatDay } from "@/lib/datetime";
 import type { Game } from "@/lib/sample-data";
 
-const BOX =
-  "mb-4 flex items-center justify-between gap-3 rounded-2xl border border-border bg-surface px-4 py-3 text-xs";
+const BOX = "rounded-2xl border border-border bg-surface px-4 py-3 text-xs text-muted-foreground";
 
 /**
- * At the top of "Host a game": games that turned out to be published by a try whose answer never came, and the draft
- * kept from an earlier visit. `draftPublished`: that draft is one of these games.
+ * Games that turned out to be published by a try whose answer never came. `beforePublishing`: in the Publish step,
+ * where the host has yet to decide whether the game on the form is another one.
  */
+export function PublishedGames({
+  games,
+  beforePublishing,
+}: {
+  games: Game[];
+  beforePublishing?: boolean;
+}) {
+  if (!games.length) return null;
+  return (
+    <div role={beforePublishing ? "alert" : "status"} className={`${BOX} space-y-1`}>
+      {games.map((g) => (
+        <p key={g.id}>
+          Your game “{g.title}” on {formatDay(g.date, g.timezone)} was already published.{" "}
+          <Link
+            to="/games/$gameId"
+            params={{ gameId: g.id }}
+            className="font-semibold text-foreground underline"
+          >
+            Open the game
+          </Link>
+        </p>
+      ))}
+      <p>Approval, fee and repeat settings may not be saved. Check them on the game page.</p>
+      {beforePublishing && <p>If this is another game, press Publish to publish it as well.</p>}
+    </div>
+  );
+}
+
+/** At the top of "Host a game": the games above, and the draft kept from an earlier visit. */
 export function CreateFormNotices({
   published,
   draftRestored,
-  draftPublished,
   onStartOver,
 }: {
   published: Game[];
   draftRestored: boolean;
-  draftPublished: boolean;
   onStartOver: () => void;
 }) {
-  const startOver = (
-    <button type="button" onClick={onStartOver} className="shrink-0 font-semibold underline">
-      Start over
-    </button>
-  );
   return (
-    <>
-      {published.length > 0 && (
-        <div role="status" className={BOX}>
-          <div className="space-y-1 text-muted-foreground">
-            {published.map((g) => (
-              <p key={g.id}>
-                Your game “{g.title}” on {formatDay(g.date, g.timezone)} was published.{" "}
-                <Link
-                  to="/games/$gameId"
-                  params={{ gameId: g.id }}
-                  className="font-semibold text-foreground underline"
-                >
-                  Open the game
-                </Link>
-              </p>
-            ))}
-            {draftPublished && (
-              <p>
-                The details below are already published. Publishing them again makes another game.
-              </p>
-            )}
-          </div>
-          {draftPublished && startOver}
-        </div>
-      )}
-      {draftRestored && !draftPublished && (
-        <div role="status" className={BOX}>
-          <span className="text-muted-foreground">
-            We kept your unfinished game. Set the date and venue, then publish.
+    <div className="mb-4 space-y-4 empty:hidden">
+      <PublishedGames games={published} />
+      {draftRestored && (
+        <div role="status" className={`${BOX} flex items-center justify-between gap-3`}>
+          <span>
+            {published.length
+              ? "We kept what you filled in. To publish another game, set the date and venue."
+              : "We kept your unfinished game. Set the date and venue, then publish."}
           </span>
-          {startOver}
+          <button
+            type="button"
+            onClick={onStartOver}
+            className="shrink-0 font-semibold text-foreground underline"
+          >
+            Start over
+          </button>
         </div>
       )}
-    </>
+    </div>
   );
 }

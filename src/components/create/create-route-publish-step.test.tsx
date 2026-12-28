@@ -155,6 +155,13 @@ async function openPublishStep(fillInWhen?: () => void) {
 
 type Sent = { id: string; date: string; title: string; seriesId?: string };
 const sentGames = () => addHostedGame.mock.calls.map(([g]) => g as Sent);
+/** The store's answer when an earlier try of the game it is sent had landed, for free. */
+const landedBefore = (id: string) => async (g: unknown) => ({
+  ...(g as Sent),
+  id,
+  price: 0,
+  alreadyPublished: true,
+});
 
 /** Tick the box if it isn't, press Publish, and wait until the button can be pressed again. */
 async function pressPublish() {
@@ -439,7 +446,7 @@ describe("Host a game: one game per publish", () => {
     );
     expect(nav).not.toHaveBeenCalled();
 
-    addHostedGame.mockResolvedValueOnce({ id: "game-1", alreadyPublished: true, price: 0 });
+    addHostedGame.mockImplementationOnce(landedBefore("game-1"));
     await pressPublish();
     const [first, second] = sentGames();
     expect(first!.id).toMatch(/^host-/);
@@ -461,7 +468,7 @@ describe("Host a game: one game per publish", () => {
     submit();
     await waitFor(() => expect(publishStep()).not.toBeNull());
 
-    addHostedGame.mockResolvedValueOnce({ id: "game-1", alreadyPublished: true, price: 0 });
+    addHostedGame.mockImplementationOnce(landedBefore("game-1"));
     await pressPublish();
     const [first, second] = sentGames();
     expect(second!.id).toBe(first!.id);
@@ -504,7 +511,7 @@ describe("Host a game: one game per publish", () => {
 
     // The second day had landed; now the third is unknown.
     addHostedGame
-      .mockResolvedValueOnce({ id: "game-2", alreadyPublished: true, price: 0 })
+      .mockImplementationOnce(landedBefore("game-2"))
       .mockRejectedValueOnce(new GameUnconfirmedError());
     await pressPublish();
     // One day left.

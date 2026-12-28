@@ -1,30 +1,38 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { GameUnconfirmedError } from "./game-publish";
-import { idsForGames, loadPublishTries, publishOnce } from "./publish-tries";
+import {
+  forgetOnDevice,
+  forgetTries,
+  idsForGames,
+  loadPublishTries,
+  publishOnce,
+} from "./publish-tries";
 
 /** The choice of ids and what is kept on the device. The form's own use: create-route-publish-tries.test.tsx. */
 
-const ZONE = "America/Chicago";
 const WHERE = { sport: "Basketball", location: "Court" };
-const plan = (startIso: string) => ({ startIso, timezone: ZONE });
-const game = (date: string) => ({ date, timezone: ZONE, ...WHERE });
+const game = (date: string) => ({ date, ...WHERE });
+const saved = () => loadPublishTries("u1").list.map((t) => t.id);
+type Tries = ReturnType<typeof loadPublishTries>;
 const unknown = async () => {
   throw new GameUnconfirmedError();
 };
-type Tries = ReturnType<typeof loadPublishTries>;
 /** Send a game with an outcome that can't be told, and return its id. */
 async function unclear(tries: Tries, date: string): Promise<string> {
-  const id = idsForGames({ userId: "x", list: [] }, [plan(date)], WHERE)[0]!;
+  const id = idsForGames(tries, [date], WHERE)[0]!;
   await publishOnce(tries, id, game(date), unknown).catch(() => {});
   return id;
 }
+/** As the database words it. */
+const stored = (date: string) => ({
+  ...game(date.replace(".000Z", "+00:00")),
+  alreadyPublished: true,
+});
 
-// 6 pm and 9 pm on 2 January in Chicago, which are on two days in UTC; then the 3rd and the 9th.
-const DAY2 = "2030-01-03T00:00:00.000Z";
-const DAY2_EVENING = "2030-01-02T20:00:00.000Z";
-const DAY3 = "2030-01-04T00:00:00.000Z";
-const DAY9 = "2030-01-10T00:00:00.000Z";
+const DAY2 = "2030-01-02T18:00:00.000Z";
+const DAY2_LATER = "2030-01-02T20:00:00.000Z";
+const DAY3 = "2030-01-03T18:00:00.000Z";
 
 beforeEach(() => localStorage.clear());
 afterEach(() => {
@@ -33,28 +41,18 @@ afterEach(() => {
 });
 
 describe("idsForGames", () => {
-  it("the same start first, over all days, then the same calendar day in the game's own zone", async () => {
+  it("only the same start, sport and place gets a try's id, also after a reload", async () => {
     const tries = loadPublishTries("u1");
     const second = await unclear(tries, DAY2);
     const third = await unclear(tries, DAY3);
-    expect(idsForGames(tries, [plan(DAY2_EVENING), plan(DAY3)], WHERE)).toEqual([second, third]);
-    // The exact one gets it, though the other is on that day and comes first.
-    const [fresh, exact] = idsForGames(
-      loadPublishTries("u1"),
-      [plan(DAY2_EVENING), plan(DAY2)],
-      WHERE,
-    );
-    expect(exact).toBe(second);
-    expect([second, third]).not.toContain(fresh);
-  });
-
-  it("a try left over goes to a moved game only on the visit that made it, the oldest first", async () => {
-    const tries = loadPublishTries("u1");
-    const second = await unclear(tries, DAY2);
-    const third = await unclear(tries, DAY3);
-    expect(idsForGames(loadPublishTries("u1"), [plan(DAY9)], WHERE)).not.toContain(second);
-    expect(idsForGames(tries, [plan(DAY9)], WHERE)).toEqual([second]);
-    expect(idsForGames(tries, [plan(DAY3), plan(DAY9)], WHERE)).toEqual([third, second]);
+    for (const t of [tries, loadPublishTries("u1")]) {
+      expect(idsForGames(t, [DAY3, DAY2], WHERE)).toEqual([third, second]);
+      const [later, exact] = idsForGames(t, [DAY2_LATER, DAY2], WHERE);
+      expect(exact).toBe(second);
+      const soccer = idsForGames(t, [DAY2], { ...WHERE, sport: "Soccer" })[0];
+      const park = idsForGames(t, [DAY2], { ...WHERE, location: "Park" })[0];
+      for (const id of [later, soccer, park]) expect([second, third]).not.toContain(id);
+    }
   });
 
   it("new ids of one press all differ, also when they come out equal", () => {
@@ -63,41 +61,59 @@ describe("idsForGames", () => {
       .mockReturnValueOnce(0.5)
       .mockReturnValueOnce(0.5)
       .mockReturnValue(0.25);
-    const ids = idsForGames(loadPublishTries("u1"), [plan(DAY2), plan(DAY3)], WHERE);
+    const ids = idsForGames(loadPublishTries("u1"), [DAY2, DAY3], WHERE);
     expect(new Set(ids).size).toBe(2);
   });
 });
 
 describe("what is kept", () => {
-  it("only what is unresolved, for a week, and what another tab saved stays", async () => {
+  it("a published game's try too, until the form is finished, for a week, beside what another tab saved", async () => {
     const [here, there] = [loadPublishTries("u1"), loadPublishTries("u1")];
     const first = await unclear(here, DAY2);
     const other = await unclear(there, DAY3);
-    expect(loadPublishTries("u1").list.map((t) => t.id)).toEqual([first, other]);
-    await publishOnce(here, first, game(DAY2), async () => ({}));
-    expect(loadPublishTries("u1").list.map((t) => t.id)).toEqual([other]);
+    expect(saved()).toEqual([first, other]);
+    await publishOnce(here, first, game(DAY2), async () => game(DAY2));
+    expect(here.live).toEqual(new Set([first]));
+    expect(new Set(saved())).toEqual(new Set([first, other]));
+    forgetTries(here);
+    expect(saved()).toEqual([other]);
+    expect(here.list).toEqual([]);
 
     vi.useFakeTimers({ now: Date.now() + 8 * 24 * 60 * 60 * 1000 });
-    expect(loadPublishTries("u1").list).toEqual([]);
+    expect(saved()).toEqual([]);
+  });
+
+  it("gone from the device only: this form still sends the game under its id", async () => {
+    const tries = loadPublishTries("u1");
+    const id = await unclear(tries, DAY2);
+    forgetOnDevice(tries, id);
+    expect(saved()).toEqual([]);
+    expect(idsForGames(tries, [DAY2], WHERE)).toEqual([id]);
   });
 
   it("warns when any send that may have landed had other details, not only the last", async () => {
     const tries = loadPublishTries("u1");
     const id = await unclear(tries, DAY2);
-    await publishOnce(tries, id, game(DAY3), unknown).catch(() => {});
-    const found = async () => ({ alreadyPublished: true });
-    await expect(publishOnce(loadPublishTries("u1"), id, game(DAY3), found)).resolves.toMatchObject(
-      { outdated: true },
-    );
+    const titled = { ...game(DAY2), title: "Friday run" };
+    await publishOnce(tries, id, titled, unknown).catch(() => {});
+    const found = async () => stored(DAY2);
+    await expect(publishOnce(loadPublishTries("u1"), id, titled, found)).resolves.toMatchObject({
+      outdated: true,
+    });
   });
 
   it("a refused send is not one that may have landed", async () => {
     const tries = loadPublishTries("u1");
-    const id = await unclear(tries, DAY2);
     const refuse = () => Promise.reject({ code: "22023", message: "no" });
-    await publishOnce(tries, id, game(DAY3), refuse).catch(() => {});
+    const titled = { ...game(DAY2), title: "Friday run" };
+    await publishOnce(tries, "host-new", titled, refuse).catch(() => {});
+    expect(saved()).toEqual([]);
+
+    const id = await unclear(tries, DAY2);
+    await publishOnce(tries, id, titled, refuse).catch(() => {});
+    expect(saved()).toEqual([id]);
     await expect(
-      publishOnce(tries, id, game(DAY2), async () => ({ alreadyPublished: true })),
+      publishOnce(tries, id, game(DAY2), async () => stored(DAY2)),
     ).resolves.toMatchObject({ outdated: false });
   });
 
@@ -106,7 +122,28 @@ describe("what is kept", () => {
     const id = await unclear(tries, DAY2);
     const taken = () => Promise.reject({ code: "23505", message: '"hosted_games_pkey"' });
     await publishOnce(tries, id, game(DAY2), taken).catch(() => {});
-    expect(idsForGames(tries, [plan(DAY2)], WHERE)).not.toContain(id);
-    expect(loadPublishTries("u1").list).toEqual([]);
+    expect(idsForGames(tries, [DAY2], WHERE)).not.toContain(id);
+    expect(saved()).toEqual([]);
+  });
+});
+
+describe("the game found under a try's id", () => {
+  it.each([
+    ["was moved to another time", { date: DAY2_LATER }],
+    ["is another sport", { sport: "Soccer" }],
+    ["was moved to another place", { location: "Park" }],
+    ["was cancelled", { cancelledAt: DAY2 }],
+  ])("%s: the planned one is sent under a new id", async (_, change) => {
+    const tries = loadPublishTries("u1");
+    const id = await unclear(tries, DAY2);
+    const send = vi.fn(async (sentId: string) =>
+      sentId === id ? { ...stored(DAY2), ...change } : { ...game(DAY2), id: sentId },
+    );
+    const { outdated } = await publishOnce(tries, id, game(DAY2), send);
+    expect(outdated).toBe(false);
+    expect(send).toHaveBeenCalledTimes(2);
+    const own = send.mock.calls[1]![0];
+    expect(own).not.toBe(id);
+    expect(saved()).toEqual([own]);
   });
 });

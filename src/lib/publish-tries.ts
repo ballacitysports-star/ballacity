@@ -1,152 +1,148 @@
 /**
- * The games the "Host a game" form has sent and not heard back about. Each keeps the id it was sent under, so another
- * try can't make a second copy (game-publish.ts). They are kept on this device as well, per account: a reload or a
- * dropped page would otherwise lose the ids, while the saved draft (create-draft.ts) offers the same game again.
+ * The games the "Host a game" form has sent. Each keeps the id it was sent under until the form is finished, so sending
+ * the same game again can't make a second copy (game-publish.ts). They are kept on this device as well, per account: a
+ * reload or a dropped page would otherwise lose the ids, while the saved draft (create-draft.ts) offers the same game
+ * again.
  */
-import { dateKeyInZone } from "./datetime";
 import { gameIdTaken, GameUnconfirmedError, newHostedGameId } from "./game-publish";
 
-/** What tells one planned game from another. */
-type PlannedGame = { date: string; timezone: string; sport: string; location: string };
-
-/** One send that may have landed: its start, sport and place, the calendar day it starts on, and all its details. */
-type Send = { game: string; day: string; details: string };
+/** What makes two planned games the same game. */
+type PlannedGame = { date: string; sport: string; location: string };
 
 type Try = {
   id: string;
+  /** Its start, sport and place. */
+  game: string;
+  /** All the details of each send that may have landed. */
+  details: string[];
   /** When it was last sent. */
   at: number;
-  sends: Send[];
-  /** Read back from an earlier visit of the form, and not used on this one yet. */
-  earlier: boolean;
 };
 
-/** Oldest first. */
-export type PublishTries = { userId: string; list: Try[] };
+/** `live`: the ids this visit of the form knows to be published. The others may or may not be. */
+export type PublishTries = { userId: string; list: Try[]; live: Set<string> };
 
 /** As long as a draft is kept (create-draft.ts). */
 const MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const keyFor = (userId: string) => `ballacity.publish_tries.v1:${userId}`;
 
 const gameOf = (g: PlannedGame) => JSON.stringify([g.date, g.sport, g.location]);
-const dayOf = (g: PlannedGame) => dateKeyInZone(g.date, g.timezone);
-
-const isSend = (v: unknown): v is Send => {
-  const s = v as Partial<Send> | null;
-  return [s?.game, s?.day, s?.details].every((part) => typeof part === "string");
-};
 
 function readTries(userId: string): Try[] {
   try {
     const saved: unknown = JSON.parse(window.localStorage.getItem(keyFor(userId)) ?? "[]");
     if (!Array.isArray(saved)) return [];
     return (saved as (Partial<Try> | null)[]).flatMap((t) => {
-      const sends = Array.isArray(t?.sends) ? t.sends.filter(isSend) : [];
-      if (typeof t?.id !== "string" || !t.id.startsWith("host-") || !sends.length) return [];
-      if (typeof t.at !== "number") return [];
-      if (!(Date.now() - t.at <= MAX_AGE_MS)) return [];
-      return [{ id: t.id, at: t.at, sends, earlier: true }];
+      if (typeof t?.id !== "string" || !t.id.startsWith("host-")) return [];
+      if (typeof t.game !== "string" || !Array.isArray(t.details)) return [];
+      if (typeof t.at !== "number" || !(Date.now() - t.at <= MAX_AGE_MS)) return [];
+      return [{ id: t.id, game: t.game, details: t.details, at: t.at }];
     });
   } catch {
     return [];
   }
 }
 
-/** Save one try, or with null remove it. The others are read afresh: another tab may have saved its own. */
-function saveTry(userId: string, id: string, next: Try | null): void {
+/** Take tries off the device, and put `next` there. The others are read afresh: another tab may have saved its own. */
+function saveTries(userId: string, gone: string[], next: Try[] = []): void {
   try {
-    const list = readTries(userId).filter((t) => t.id !== id);
-    if (next) list.push(next);
-    if (list.length) {
-      const saved = list.map(({ id, at, sends }) => ({ id, at, sends }));
-      window.localStorage.setItem(keyFor(userId), JSON.stringify(saved));
-    } else window.localStorage.removeItem(keyFor(userId));
+    const list = [...readTries(userId).filter((t) => !gone.includes(t.id)), ...next];
+    if (list.length) window.localStorage.setItem(keyFor(userId), JSON.stringify(list));
+    else window.localStorage.removeItem(keyFor(userId));
   } catch {
     /* storage full or unavailable: this form still holds the ids */
   }
 }
 
-/** The tries this account left on this device. All of them may have landed: the page went before the answer came. */
+/** The tries this account left on this device. */
 export function loadPublishTries(userId: string): PublishTries {
-  return { userId, list: readTries(userId) };
+  return { userId, list: readTries(userId), live: new Set() };
 }
 
-/** The outcome of this try is known. */
-export function forgetTry(tries: PublishTries, id: string): void {
-  tries.list = tries.list.filter((t) => t.id !== id);
-  saveTry(tries.userId, id, null);
+function keepTry(tries: PublishTries, change: Omit<Try, "at">): void {
+  const next = { ...change, at: Date.now() };
+  tries.list = [...tries.list.filter((t) => t.id !== next.id), next];
+  saveTries(tries.userId, [next.id], [next]);
+}
+
+/** Off the device only: this form still knows it. */
+export function forgetOnDevice(tries: PublishTries, id: string): void {
+  saveTries(tries.userId, [id]);
+}
+
+/** Every try of this form, once all its games are in, or only those `which` picks. */
+export function forgetTries(tries: PublishTries, which: (t: Try) => boolean = () => true): void {
+  const gone = tries.list.filter(which).map((t) => t.id);
+  tries.list = tries.list.filter((t) => !gone.includes(t.id));
+  saveTries(tries.userId, gone);
 }
 
 /**
- * The id to send each planned game under, chosen for all of them before the first is sent, so one never takes the try
- * another needs. A game takes the try with its start, sport and place; then one on its day; then, of the tries made on
- * this visit, any left over: a host who moves the day after an unclear outcome still means the same game. Otherwise a
- * new id. So there are never more games than the host planned.
+ * The id to send each planned game under: the one it was sent under before when start, sport and place are exactly the
+ * same, otherwise a new one. A game that was moved or changed is never guessed to be an earlier one: those are looked
+ * up before anything is sent (usePublishTries).
  */
 export function idsForGames(
   tries: PublishTries,
-  plans: { startIso: string; timezone: string }[],
+  starts: string[],
   where: { sport: string; location: string },
 ): string[] {
-  const games = plans.map((p) => ({ date: p.startIso, timezone: p.timezone, ...where }));
-  const ids: (string | undefined)[] = games.map(() => undefined);
-  const free = [...tries.list];
-  const assign = (fits: (t: Try, game: PlannedGame) => boolean) =>
-    games.forEach((game, i) => {
-      if (ids[i]) return;
-      const at = free.findIndex((t) => fits(t, game));
-      if (at >= 0) ids[i] = free.splice(at, 1)[0]!.id;
-    });
-  assign((t, game) => t.sends.some((s) => s.game === gameOf(game)));
-  assign((t, game) => t.sends.some((s) => s.day === dayOf(game)));
-  assign((t) => !t.earlier);
-  for (const t of tries.list) if (ids.includes(t.id)) t.earlier = false;
-  return ids.map((id, i) => {
-    let own = id ?? newHostedGameId();
+  const ids: string[] = [];
+  for (const date of starts) {
+    const game = gameOf({ date, ...where });
+    let id = tries.list.find((t) => t.game === game)?.id;
     // Made in the same millisecond, two new ids could be equal.
-    while (!id && ids.includes(own)) own = newHostedGameId();
-    return (ids[i] = own);
-  });
+    while (!id || ids.includes(id)) id = newHostedGameId();
+    ids.push(id);
+  }
+  return ids;
 }
 
+/** The game found under a try's id is no longer the planned one: cancelled, or moved on its page since. */
+const isOtherGame = (
+  found: Partial<PlannedGame> & { cancelledAt?: string | null },
+  plan: PlannedGame,
+) =>
+  !!found.cancelledAt ||
+  Date.parse(found.date ?? "") !== Date.parse(plan.date) ||
+  found.sport !== plan.sport ||
+  found.location !== plan.location;
+
 /**
- * Publish one game under its id (idsForGames). The try is saved before the game is sent, and kept until the outcome is
- * known. `send` is told whether an earlier send may have landed. `outdated`: one had, and at least one that may be it
- * had other details than these.
+ * Publish one game under its id (idsForGames). The try is saved before the game is sent. `send` is told whether an
+ * earlier send may have landed. `outdated`: one had, and at least one that may be it had other details than these.
  */
-export async function publishOnce<G extends { alreadyPublished?: boolean }>(
+export async function publishOnce<G extends PlannedGame & { alreadyPublished?: boolean }>(
   tries: PublishTries,
   id: string,
-  details: PlannedGame,
-  send: (sentBefore: boolean) => Promise<G>,
+  plan: PlannedGame,
+  send: (id: string, sentBefore: boolean) => Promise<G>,
 ): Promise<{ game: G; outdated: boolean }> {
-  const now: Send = {
-    game: gameOf(details),
-    day: dayOf(details),
-    details: JSON.stringify(details),
-  };
-  const before = tries.list.find((t) => t.id === id)?.sends ?? [];
-  const keep = (sends: Send[]) => {
-    const next: Try = { id, at: Date.now(), sends, earlier: false };
-    tries.list = tries.list.some((t) => t.id === id)
-      ? tries.list.map((t) => (t.id === id ? next : t))
-      : [...tries.list, next];
-    saveTry(tries.userId, id, next);
-  };
-  keep(before.some((s) => s.details === now.details) ? before : [...before, now]);
+  const details = JSON.stringify(plan);
+  const before = tries.list.find((t) => t.id === id);
+  const sent = before?.details ?? [];
+  keepTry(tries, {
+    id,
+    game: gameOf(plan),
+    details: sent.includes(details) ? sent : [...sent, details],
+  });
+  let game: G;
   try {
-    const game = await send(before.length > 0);
-    forgetTry(tries, id);
-    const outdated = !!game.alreadyPublished && before.some((s) => s.details !== now.details);
-    return { game, outdated };
+    game = await send(id, !!before);
   } catch (err) {
     if (!(err instanceof GameUnconfirmedError)) {
       // Refused, so this send wrote nothing. An earlier one still may have, unless someone else's game has the id.
-      if (before.length > 0 && !gameIdTaken(err)) keep(before);
-      else forgetTry(tries, id);
+      if (before && !gameIdTaken(err)) keepTry(tries, before);
+      else forgetTries(tries, (t) => t.id === id);
     }
     throw err;
   }
+  if (before && game.alreadyPublished && isOtherGame(game, plan)) {
+    forgetTries(tries, (t) => t.id === id);
+    return publishOnce(tries, newHostedGameId(), plan, send);
+  }
+  tries.live.add(id);
+  return { game, outdated: !!game.alreadyPublished && sent.some((s) => s !== details) };
 }
 
 /** After a press that published everything it had to: `count` is this press's games, not the ones before it. */
