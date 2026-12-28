@@ -49,7 +49,9 @@ function GameRow({
   const cancelFn = useServerFn(cancelChildGame);
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
-  const canCancel = !!childUserId && new Date(g.date).getTime() > Date.now();
+  // As guardian_cancel_child_game: an all-day game until it is over, which is while it is listed as upcoming.
+  const canCancel =
+    !!childUserId && (g.allDay ? !g.underWay : new Date(g.date).getTime() > Date.now());
   const holds = g.status !== "requested";
   const run = async () => {
     if (!childUserId) return;

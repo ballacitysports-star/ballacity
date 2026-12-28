@@ -57,6 +57,7 @@ import {
   INVITE_EXPIRED_MESSAGE,
   INVITE_TAMPERED_MESSAGE,
   NO_REQUEST_HOST_MESSAGE,
+  inviteLinkExpired,
   joinPreflightRefusal,
   joinTapStep,
   type JoinPreflightInput,
@@ -128,6 +129,7 @@ import { loadGameViewerStatus } from "@/lib/game-viewer-status";
 import {
   formatHoldRemaining,
   holdExpiresAt,
+  holdsReleaseUntil,
   useNow,
   usePaymentHoldSweep,
 } from "@/lib/payment-hold";
@@ -166,12 +168,7 @@ import type { Game } from "@/lib/sample-data";
 import { useQueryClient } from "@tanstack/react-query";
 import { ErrorState } from "@/components/ui/error-state";
 import { invalidateGameRemovals } from "@/lib/game-removals-query";
-import {
-  useJoinGate,
-  gateForNewRequest,
-  SIGNUP_CUTOFF_PRESETS,
-  cutoffAmountLabel,
-} from "@/lib/live-status";
+import { useJoinGate, SIGNUP_CUTOFF_PRESETS, cutoffAmountLabel } from "@/lib/live-status";
 import type { JoinGate } from "@/lib/live-status";
 import { JoinBlockedReason } from "@/components/JoinBlockedReason";
 import { useAuth } from "@/hooks/use-auth";
@@ -365,8 +362,6 @@ function GameDetail() {
     expInvalid,
     inv: inviteId,
   } = Route.useSearch();
-  const inviteExpired = !!(isInvite && ((inviteExp && inviteExp < Date.now()) || expInvalid));
-
   const hosted = useHostedGames();
   // Whether the live list still has this game. When the host hides it the list
   // drops it (a hidden game is not in the feed), but the host and anyone who
@@ -382,6 +377,7 @@ function GameDetail() {
     () => hosted.find((g) => g.id === gameId) ?? remoteGame ?? GAMES.find((g) => g.id === gameId),
     [hosted, remoteGame, gameId],
   );
+  const inviteExpired = !!isInvite && inviteLinkExpired({ exp: inviteExp, expInvalid }, game);
   const {
     invite: _iv,
     from: _fr,
@@ -1011,7 +1007,7 @@ function GameDetail() {
   );
   const now = useNow();
   const { age: myAge } = useMyAge();
-  const scheduleGate = useJoinGate(game);
+  const gate = useJoinGate(game);
   const [confirmAction, setConfirmAction] = useState<"leave" | null>(null);
   // Reminder lead times the player picks while RSVPing.
   const [reminderOffsets, setReminderOffsets] = useState<number[]>([
@@ -1049,7 +1045,7 @@ function GameDetail() {
   const myHoldExpiresAt = holdExpiresAt({
     approvedAt: myReq?.status === "approved" ? myReq.reviewed_at : null,
     holdMinutes,
-    gameStartsAt: game.date,
+    gameStartsAt: holdsReleaseUntil(game),
   });
   const myHoldLabel = myHoldExpiresAt ? formatHoldRemaining(myHoldExpiresAt.getTime() - now) : null;
   // Host approval is the default. A game whose host hasn't saved settings yet
@@ -1125,10 +1121,6 @@ function GameDetail() {
     !isHost &&
     !joinPolicy.known &&
     !(isConfirmed || isPending || (joined && !isPaid) || removedByHost || ageNeedsApproval);
-  // The viewer's own gate: a request they have yet to send is refused earlier than a direct join.
-  const sendsNewRequest =
-    !joined && !myReq && (requiresApproval || !!parentAsk) && !joinPolicyPending;
-  const gate = sendsNewRequest ? gateForNewRequest(scheduleGate) : scheduleGate;
   // The shared flow status knows nothing of a removal: a removed player is not "in", whatever they paid.
   const viewerFlowStatus: typeof myFlowStatus = removedFlowStatus(
     myFlowStatus,
@@ -2684,9 +2676,7 @@ function GameDetail() {
                         ? "Joining is closed. Reopen to accept more players."
                         : gate.joinState === "closed_cutoff"
                           ? gate.reason
-                          : gate.joinState === "old_end"
-                            ? `${gate.reason} Edit the game and save it to open them for the whole day.`
-                            : "Edit details, start the game, or close joining when full."}
+                          : "Edit details, start the game, or close joining when full."}
                 </p>
               </div>
               <span
@@ -3055,7 +3045,7 @@ function GameDetail() {
                             feeRequired={isPaid}
                             fee={fee}
                             holdMinutes={settings?.payment_hold_minutes ?? null}
-                            gameStartsAt={game.date}
+                            gameStartsAt={holdsReleaseUntil(game)}
                             onOptimistic={applyOptimisticReview}
                           />
                         ))}
@@ -3149,7 +3139,7 @@ function GameDetail() {
                             feeRequired={isPaid}
                             fee={fee}
                             holdMinutes={settings?.payment_hold_minutes ?? null}
-                            gameStartsAt={game.date}
+                            gameStartsAt={holdsReleaseUntil(game)}
                             onOptimistic={applyOptimisticReview}
                           />
                         ))}

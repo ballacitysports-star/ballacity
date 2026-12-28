@@ -611,7 +611,9 @@ DELETE FROM public.hosted_games WHERE id = 'glink';
 SELECT t.eq(pg_temp.rec('glink', 'rq') + pg_temp.rec('glink', 'ri'), 0, 'CASCADE: deleting the game deletes its records');
 
 -- ================= 11. the definitions are pinned =================
-SELECT t.eq((SELECT md5(replace(pg_get_functiondef('public.enforce_game_join_gate()'::regprocedure), $b$-- A player the host removed from this game (public.game_removals, written by host_remove_player; 20261202100000) is
+-- 20261228180000 changed the clock rule in four of them; before_all_day undoes that first.
+\ir support/before_20261228180000.sql
+SELECT t.eq((SELECT md5(replace(pg_temp.before_all_day('public.enforce_game_join_gate()'), $b$-- A player the host removed from this game (public.game_removals, written by host_remove_player; 20261202100000) is
   -- refused until the host lets them back: an approved request for the game (an accepted invitation, or the host's
   -- approval) deletes the record. Asked for the player's own join and for a write with no signed-in user (the server's
   -- place after a payment), as enforce_host_block scopes its check: anyone else's insert for that player is refused by
@@ -644,7 +646,7 @@ SELECT t.eq((SELECT md5(replace(pg_get_functiondef('public.host_remove_player(te
 
   $b$, ''))),
   'ebdc548c85bd4abf4545f48ced07fddd', 'PINNED: public.host_remove_player(text,uuid) is the live definition character for character apart from its one added block');
-SELECT t.eq((SELECT md5(replace(pg_get_functiondef('private_sec.payment_claim_block(text,uuid)'::regprocedure), $b$-- The join gate: a player the host removed from this game, until the host lets them back (20261202100000).
+SELECT t.eq((SELECT md5(replace(pg_temp.before_all_day('private_sec.payment_claim_block(text,uuid)'), $b$-- The join gate: a player the host removed from this game, until the host lets them back (20261202100000).
   IF EXISTS (SELECT 1 FROM public.game_removals rm WHERE rm.game_id = _game_id AND rm.user_id = _player) THEN
     RETURN 'REMOVED_BY_HOST';
   END IF;
@@ -653,13 +655,13 @@ SELECT t.eq((SELECT md5(replace(pg_get_functiondef('private_sec.payment_claim_bl
 SELECT t.eq((SELECT md5(replace(pg_get_functiondef('public.enforce_payment_claim_preconditions()'::regprocedure), $b$WHEN 'REMOVED_BY_HOST' THEN 'the host removed you from this game, so a payment for it cannot be recorded.'
       $b$, ''))),
   '8773e6a6822cd83426eb9d206e884b25', 'PINNED: public.enforce_payment_claim_preconditions() is the live definition character for character apart from its one added block');
-SELECT t.eq((SELECT md5(replace(pg_get_functiondef('public.notify_waitlist_on_spot_open()'::regprocedure), $b$removals rm WHERE rm.game_id = w.game_id AND rm.user_id = w.user_id)
+SELECT t.eq((SELECT md5(replace(pg_temp.before_all_day('public.notify_waitlist_on_spot_open()'), $b$removals rm WHERE rm.game_id = w.game_id AND rm.user_id = w.user_id)
      AND NOT EXISTS (SELECT 1 FROM public.game_$b$, ''))),
   '0133bf0cb2c54557e05d56de2926daf1', 'PINNED: public.notify_waitlist_on_spot_open() is the live definition character for character apart from its one added block');
-SELECT t.eq((SELECT md5(replace(pg_get_functiondef('public.release_expired_payment_holds(text)'::regprocedure), $b$EXISTS (SELECT 1 FROM public.game_removals rm WHERE rm.game_id = w.game_id AND rm.user_id = w.user_id)
+SELECT t.eq((SELECT md5(replace(pg_temp.before_all_day('public.release_expired_payment_holds(text)'), $b$EXISTS (SELECT 1 FROM public.game_removals rm WHERE rm.game_id = w.game_id AND rm.user_id = w.user_id)
        AND NOT $b$, ''))),
   '856c6a3999e1dfaf216e12a2ad998004', 'PINNED: public.release_expired_payment_holds(text) is the live definition character for character apart from its one added block');
-SELECT t.eq((SELECT md5(pg_get_functiondef(p.oid)) FROM pg_proc p WHERE p.oid = to_regprocedure(w.fn)), w.md5,
+SELECT t.eq(md5(pg_temp.before_all_day(w.fn)), w.md5,
   'PINNED: ' || w.fn || ' is the one 20261202100000 created (the rollback guard expects it)')
   FROM (VALUES ('public.enforce_game_join_gate()', '2bdfe7df2e0abbedc2dd5045e8099165'),
                ('public.host_remove_player(text,uuid)', '58686b8ca8759ead2bfb2b4b4bfe5d22'),

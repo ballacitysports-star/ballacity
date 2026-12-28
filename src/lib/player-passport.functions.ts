@@ -5,6 +5,7 @@ import { computeAthleteProgress, type AthleteProgress } from "@/lib/athlete-xp";
 import { errorInsteadOf } from "@/lib/error-report";
 import { teamAvatarDisplay } from "@/lib/team-avatar";
 import { keepsMinorPrivacyFloor } from "@/lib/minor-privacy-floor";
+import { isRunningAllDay, mayBeRunningAllDay } from "@/lib/running-games";
 
 export type PassportTeam = {
   id: string;
@@ -186,17 +187,29 @@ export const getPlayerPassport = createServerFn({ method: "GET" })
     let upcomingRuns: PassportRun[] = [];
     const gameIds = (joinRes.data ?? []).map((r) => r.game_id).filter(Boolean);
     if (gameIds.length > 0) {
-      const { data: games } = await supabaseAdmin
-        .from("hosted_games")
-        .select("id, title, sport, date, all_day, location, org_id")
-        .in("id", gameIds)
-        .eq("is_private", false)
-        .is("hidden_at", null)
-        .is("cancelled_at", null)
-        .gte("date", new Date().toISOString())
-        .order("date", { ascending: true })
-        .limit(5);
-      upcomingRuns = (games ?? []).map((g) => ({
+      const now = Date.now();
+      const publicRuns = () =>
+        supabaseAdmin
+          .from("hosted_games")
+          .select(
+            "id, title, sport, date, all_day, duration, ends_at, timezone, status, completed_at, location, org_id",
+          )
+          .in("id", gameIds)
+          .eq("is_private", false)
+          .is("hidden_at", null)
+          .is("cancelled_at", null);
+      const [running, games] = await Promise.all([
+        mayBeRunningAllDay(publicRuns(), now).limit(50),
+        publicRuns()
+          .gte("date", new Date(now).toISOString())
+          .order("date", { ascending: true })
+          .limit(5),
+      ]);
+      const on = (running.data ?? [])
+        .filter((g) => isRunningAllDay(g, now))
+        .slice(0, 5)
+        .reverse();
+      upcomingRuns = [...on, ...(games.data ?? [])].map((g) => ({
         id: g.id,
         title: g.title,
         sport: g.sport,

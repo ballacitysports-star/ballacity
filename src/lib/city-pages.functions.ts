@@ -20,6 +20,7 @@ import {
   type PublicTeamRow,
 } from "./city-seo";
 import { cityBounds, cityBySlug } from "./launch-cities";
+import { mayBeRunningAllDay } from "./running-games";
 
 function publicClient() {
   const url = process.env.SUPABASE_URL!;
@@ -41,7 +42,7 @@ function publicClient() {
 
 // Public columns only: no host identity, roster, or contact details.
 export const CITY_GAME_COLUMNS =
-  "id,title,sport,date,all_day,location,neighborhood,price,skill,lat,lng,min_age,max_age,is_private,hidden_at,org_hidden_at,cancelled_at,updated_at";
+  "id,title,sport,date,all_day,duration,ends_at,timezone,status,completed_at,location,neighborhood,price,skill,lat,lng,min_age,max_age,is_private,hidden_at,org_hidden_at,cancelled_at,updated_at";
 export const CITY_ORG_COLUMNS = "id,name,city,sports,kind,tagline,age_groups,hidden_at,updated_at";
 export const CITY_GYM_COLUMNS = "id,name,city,category,hidden_at,updated_at";
 
@@ -63,7 +64,8 @@ export const getCityListings = createServerFn({ method: "GET" })
     const sb = publicClient();
     const b = cityBounds(city);
     const namePrefix = `${city.name.replace(/[\\%_]/g, (ch) => `\\${ch}`)}%`;
-    const [games, orgs, gyms] = await Promise.all([
+    const now = new Date();
+    const cityGames = () =>
       sb
         .from("hosted_games")
         .select(CITY_GAME_COLUMNS)
@@ -74,13 +76,13 @@ export const getCityListings = createServerFn({ method: "GET" })
         // Adult-only games only (the database also enforces this for anon); the full
         // range rule is applied again by bucketByCity.
         .gte("min_age", 18)
-        .gte("date", new Date().toISOString())
         .gte("lat", b.minLat)
         .lte("lat", b.maxLat)
         .gte("lng", b.minLng)
-        .lte("lng", b.maxLng)
-        .order("date", { ascending: true })
-        .limit(200),
+        .lte("lng", b.maxLng);
+    const [running, games, orgs, gyms] = await Promise.all([
+      mayBeRunningAllDay(cityGames(), now.getTime()).limit(200),
+      cityGames().gte("date", now.toISOString()).order("date", { ascending: true }).limit(200),
       sb
         .from("teams")
         .select(CITY_ORG_COLUMNS)
@@ -94,6 +96,7 @@ export const getCityListings = createServerFn({ method: "GET" })
         .ilike("city", namePrefix)
         .limit(200),
     ]);
+    if (running.error) throw new Error(running.error.message);
     if (games.error) throw new Error(games.error.message);
     if (orgs.error) throw new Error(orgs.error.message);
     if (gyms.error) throw new Error(gyms.error.message);
@@ -101,9 +104,14 @@ export const getCityListings = createServerFn({ method: "GET" })
     // Re-bucket so the page applies exactly the same rules (and the same
     // nearest-city tie-break) as the sitemap.
     const listings =
-      bucketByCity({ games: games.data ?? [], orgs: orgs.data ?? [], gyms: gyms.data ?? [] }).get(
-        city.slug,
-      ) ?? emptyListings();
+      bucketByCity(
+        {
+          games: [...(running.data ?? []).reverse(), ...(games.data ?? [])],
+          orgs: orgs.data ?? [],
+          gyms: gyms.data ?? [],
+        },
+        now,
+      ).get(city.slug) ?? emptyListings();
     return { listings: sport ? filterBySport(listings, sport) : listings };
   });
 
@@ -192,7 +200,7 @@ export const getSportHubListings = createServerFn({ method: "GET" })
     if (enabled === false) return null;
 
     const now = new Date();
-    const [games, orgs] = await Promise.all([
+    const sportGames = () =>
       sb
         .from("hosted_games")
         .select(CITY_GAME_COLUMNS)
@@ -201,7 +209,10 @@ export const getSportHubListings = createServerFn({ method: "GET" })
         .is("hidden_at", null)
         .is("org_hidden_at", null)
         .is("cancelled_at", null)
-        .gte("min_age", 18)
+        .gte("min_age", 18);
+    const [running, games, orgs] = await Promise.all([
+      mayBeRunningAllDay(sportGames(), now.getTime()).limit(200),
+      sportGames()
         .gte("date", now.toISOString())
         .order("date", { ascending: true })
         .limit(HUB_LIMIT),
@@ -212,12 +223,17 @@ export const getSportHubListings = createServerFn({ method: "GET" })
         .contains("sports", [sport])
         .limit(HUB_LIMIT * 2),
     ]);
+    if (running.error) throw new Error(running.error.message);
     if (games.error) throw new Error(games.error.message);
     if (orgs.error) throw new Error(orgs.error.message);
 
+    const isListable = (g: CityGameRow) => isPublicUpcomingGame(g, now);
     const publicOrgs = (orgs.data ?? []).filter(isPublicOrg);
     return {
-      games: (games.data ?? []).filter((g) => isPublicUpcomingGame(g, now)),
+      games: [
+        ...(running.data ?? []).filter(isListable).slice(0, HUB_LIMIT).reverse(),
+        ...(games.data ?? []).filter(isListable),
+      ],
       teams: publicOrgs.filter((o) => o.kind !== "coach").slice(0, HUB_LIMIT),
       trainers: publicOrgs.filter((o) => o.kind === "coach").slice(0, HUB_LIMIT),
     };

@@ -27,7 +27,7 @@ export type GameTiming = Pick<Game, "date" | "duration"> & {
   completedAt?: string | null;
 };
 
-/** The end a game's stored times give (explicit end wins), which is the one the database goes by. */
+/** The end a game's stored times give (explicit end wins). */
 export function storedEndsAt(game: GameTiming): number {
   const start = new Date(game.date).getTime();
   if (!Number.isFinite(start)) return Number.POSITIVE_INFINITY;
@@ -49,6 +49,14 @@ export function gameEndsAt(game: GameTiming): number {
     // A stored zone this browser doesn't know.
     return allDayEnd(start, end, APP_TIME_ZONE);
   }
+}
+
+/**
+ * Until when (ms) a game takes players by the clock: a timed one until it starts, an all-day one until it is over. The
+ * database goes by the same rule (private_sec.game_takes_players_until).
+ */
+export function gameTakesPlayersUntil(game: GameTiming): number {
+  return game.allDay ? gameEndsAt(game) : new Date(game.date).getTime();
 }
 
 /** True once a game's end time (plus a short grace period) has passed. */

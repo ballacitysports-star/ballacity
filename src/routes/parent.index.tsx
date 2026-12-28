@@ -29,6 +29,7 @@ import {
   useUpdateChildControls,
 } from "@/lib/child-safety";
 import { CHILD_POLICY_DISCLAIMER, COHORT_META, type ChildControls } from "@/lib/child-policy";
+import { APP_TIME_ZONE } from "@/lib/all-day";
 import { formatRelativeDay } from "@/lib/datetime";
 import { Button } from "@/components/ui/button";
 import { ErrorState } from "@/components/ui/error-state";
@@ -453,7 +454,7 @@ function ChildPanel({ childUserId }: { childUserId: string }) {
         {child.nextGame ? (
           <p className="mt-1">
             Next up: <span className="font-semibold">{child.nextGame.title ?? "Game"}</span>{" "}
-            {formatRelativeDay(child.nextGame.at)}
+            {formatRelativeDay(child.nextGame.at, APP_TIME_ZONE)}
           </p>
         ) : (
           <p className="mt-1">No upcoming games scheduled.</p>

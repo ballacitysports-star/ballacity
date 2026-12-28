@@ -1265,8 +1265,9 @@ function allDaySchedule(first: string, last: string, zone: string): Schedule {
  */
 function scheduleNews(before: Schedule, after: Schedule, title: string, zone: string): string {
   if (after.allDay) {
-    // Only a new first day is news, and one that got its old times put right is on the same days.
-    const day = (s: Schedule) => dateKeyInZone(s.date, zone);
+    // Only a new first day is news: in the game's zone, or as the app shows it, which can change alone when old times
+    // are put right.
+    const day = (s: Schedule) => `${dateKeyInZone(s.date, zone)} ${formatDatedWhen(s)}`;
     if (before.allDay && day(before) === day(after)) return "";
     return `${title} is now an all-day event ${formatAllDayStart(after)}.`;
   }

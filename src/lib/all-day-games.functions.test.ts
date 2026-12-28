@@ -40,14 +40,23 @@ vi.mock("@/integrations/supabase/auth-middleware", () => ({ requireSupabaseAuth:
 vi.mock("@/integrations/supabase/client.server", () => {
   const query = (table: string) => {
     const filters: ((r: Row) => boolean)[] = [];
-    const rows = () => (h.tables[table] ?? []).filter((r) => filters.every((f) => f(r)));
-    const answer = async (data: unknown) => ({ data, error: null });
+    // Only the columns that were asked for, so a read that forgets all_day shows here.
+    let columns = ["*"];
+    const only = (r: Row) =>
+      columns[0] === "*" ? r : Object.fromEntries(columns.map((c) => [c, r[c] ?? null]));
+    const rows = () => (h.tables[table] ?? []).filter((r) => filters.every((f) => f(r))).map(only);
+    const answer = async (data: unknown) => ({ data, count: [data].flat().length, error: null });
     const q = {
-      select: () => q,
+      select: (c = "*") => {
+        columns = c.split(",").map((x) => x.trim());
+        return q;
+      },
       order: () => q,
       limit: () => q,
       is: () => q,
       neq: () => q,
+      or: () => q,
+      range: () => q,
       eq(c: string, v: unknown) {
         filters.push((r) => r[c] === v);
         return q;
@@ -70,7 +79,8 @@ vi.mock("@/integrations/supabase/client.server", () => {
 });
 
 import { listChildrenActivity, type ChildActivity } from "./guardian-activity.functions";
-import { superadminUpdateListing } from "./superadmin-listings.functions";
+import { superadminListListings, superadminUpdateListing } from "./superadmin-listings.functions";
+import { CONTENT_KINDS } from "./superadmin.server";
 
 const GAME = "44444444-4444-4444-8444-444444444444";
 const game = (over: Row = {}): Row => ({
@@ -95,6 +105,13 @@ beforeEach(() => {
 });
 afterEach(() => {
   vi.useRealTimers();
+});
+
+it("reads whether a game is all day for the superadmin lists", async () => {
+  h.tables.hosted_games = [game()];
+  const listed = await call<{ rows: Row[] }>(superadminListListings, { section: "games" });
+  expect(listed.rows[0]!.all_day).toBe(true);
+  expect(CONTENT_KINDS.games.select.split(", ")).toContain("all_day");
 });
 
 describe("the notice after a superadmin moves a game", () => {
@@ -124,6 +141,12 @@ describe("a child's games", () => {
     const [kid] = await call<ChildActivity[]>(listChildrenActivity);
     return { upcoming: kid!.upcoming.length, recent: kid!.recent.length };
   };
+  const underWay = async (row: Row) => {
+    vi.setSystemTime(new Date("2026-12-19T17:00:00Z"));
+    h.tables.hosted_games = [row];
+    const [kid] = await call<ChildActivity[]>(listChildrenActivity);
+    return kid!.upcoming[0]!.underWay;
+  };
   const UPCOMING = { upcoming: 1, recent: 0 };
   const RECENT = { upcoming: 0, recent: 1 };
 
@@ -131,6 +154,12 @@ describe("a child's games", () => {
     expect(await at("2026-12-18T17:00:00Z", game())).toEqual(UPCOMING);
     expect(await at("2026-12-20T20:00:00Z", game())).toEqual(UPCOMING);
     expect(await at("2026-12-21T05:01:00Z", game())).toEqual(RECENT);
+  });
+
+  it("say when an all-day game can no longer be cancelled: once its host started or closed it", async () => {
+    expect(await underWay(game({ status: null }))).toBe(false);
+    expect(await underWay(game({ status: "in_progress" }))).toBe(true);
+    expect(await underWay(game({ status: "completed" }))).toBe(true);
   });
 
   it("move a timed game to the recent ones at its start, as before", async () => {

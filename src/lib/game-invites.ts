@@ -9,6 +9,7 @@
  */
 import { supabase } from "@/integrations/supabase/client";
 import { DEFAULT_GAME_REMINDER_OFFSETS, saveMyGameReminderOffsets } from "@/lib/game-reminders";
+import { gameTakesPlayersUntil } from "@/lib/game-time";
 import { fetchHasGuardianLinkInForce } from "@/lib/guardian-link-in-force";
 import { joinWait } from "@/lib/join-guardian-status";
 import { USER_ERROR_MESSAGES, errorCode, knownErrorMessage } from "@/lib/user-error";
@@ -20,7 +21,10 @@ export type GameInviteGame = {
   title: string;
   sport: string;
   date: string;
+  duration?: string;
+  ends_at?: string | null;
   all_day?: boolean | null;
+  status?: string | null;
   location: string | null;
   timezone: string | null;
   host_id: string;
@@ -71,7 +75,8 @@ type InvitesTable = {
 };
 const invitesTable = () => supabase.from("game_invites" as never) as unknown as InvitesTable;
 
-const GAME_COLUMNS = "game:hosted_games(id,title,sport,date,all_day,location,timezone,host_id)";
+const GAME_COLUMNS =
+  "game:hosted_games(id,title,sport,date,duration,ends_at,all_day,status,location,timezone,host_id)";
 
 /** The sentence a host or player sees for a refusal; the raw code otherwise never reaches the screen. */
 export function gameInviteErrorMessage(e: unknown): string {
@@ -245,7 +250,7 @@ function normalize(rows: unknown[] | null): GameInviteWithGame[] {
   );
 }
 
-/** Invitations to the signed-in player still waiting for an answer, for games that have not started. */
+/** Invitations to the signed-in player still waiting for an answer, for games that still take players. */
 export async function listMyPendingGameInvites(
   userId: string,
   now: Date = new Date(),
@@ -260,13 +265,28 @@ export async function listMyPendingGameInvites(
   return pendingFor(normalize(data), now);
 }
 
-/** Pending invitations whose game is still ahead (an invitation to a game that started is over, whatever its status says). */
+/** Until when (ms) an invitation to this game can be answered; 0 once its host started it. */
+function answerableUntil(g: GameInviteGame): number {
+  if (g.status === "in_progress") return 0;
+  return gameTakesPlayersUntil({
+    date: g.date,
+    duration: g.duration ?? "",
+    endsAt: g.ends_at,
+    allDay: g.all_day,
+    timezone: g.timezone,
+  });
+}
+
+/**
+ * Pending invitations whose game still takes players (an invitation to a game that started, or to an all-day one that is
+ * over, has ended, whatever its status says).
+ */
 export function pendingFor(
   rows: GameInviteWithGame[],
   now: Date = new Date(),
 ): GameInviteWithGame[] {
   return rows.filter(
-    (r) => r.status === "pending" && !!r.game && new Date(r.game.date).getTime() > now.getTime(),
+    (r) => r.status === "pending" && !!r.game && answerableUntil(r.game) > now.getTime(),
   );
 }
 

@@ -307,6 +307,17 @@ describe("sendDueGameReminders (P2-7)", () => {
     expect(reminders.map((r) => r.last_sent_offset)).toEqual([120, 120, null]);
   });
 
+  it("announces an all-day game without counting down to its midnight", async () => {
+    const { admin, notifications } = fakeAdmin(
+      [rem("r1", "u1", "g1", [120])],
+      [game("g1", 100, { all_day: true })],
+    );
+    await sendDueGameReminders(admin, { now: NOW });
+    expect(notifications.map((n) => n.title)).toEqual(["Coming up: Game g1"]);
+    expect(notifications[0]!.body).toMatch(/\(all day\)/);
+    expect(pushes().map((p) => p.title)).toEqual(["Coming up: Game g1"]);
+  });
+
   it("never sends the same reminder twice, even when two runs overlap", async () => {
     const reminders = [rem("r1", "u1", "g1", [120])];
     const { admin, notifications } = fakeAdmin(reminders, [game("g1", 100)]);

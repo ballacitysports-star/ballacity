@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { Game } from "@/lib/sample-data";
-import { gameEndsAt, storedEndsAt } from "@/lib/game-time";
+import { gameEndsAt } from "@/lib/game-time";
 
 /** Parse "90 min" / "2 h" / "1.5 hr" into minutes. Defaults to 90. */
 function parseDurationMin(duration: string | undefined): number {
@@ -29,17 +29,6 @@ export function computeLiveStatus(game: Game, now: number = Date.now()): LiveSta
 /** The times that decide when a game is over, as one string for the hooks' keys. */
 const timesKey = (g: Game) =>
   [g.date, g.duration, g.allDay ? `${g.endsAt}|${g.timezone}` : ""].join("|");
-
-/**
- * True for an all-day game whose stored times are over before its last day is: a timed game made all-day that still has
- * its old times. The database takes nobody after them (enforce_game_join_gate), until the host saves the game again.
- */
-export function oldEndPassed(
-  game: Parameters<typeof storedEndsAt>[0],
-  now: number = Date.now(),
-): boolean {
-  return !!game.allDay && now >= storedEndsAt(game);
-}
 
 /** Global 30s ticker so every subscriber re-renders together. */
 const tickListeners = new Set<() => void>();
@@ -106,7 +95,6 @@ export type JoinState =
   | "roster_full"
   | "closed_cutoff"
   | "closed_by_host"
-  | "old_end"
   | "in_progress"
   | "completed";
 
@@ -173,16 +161,6 @@ export function resolveJoinGate(
       waitlistOpen: false,
     };
   }
-  if (oldEndPassed(game, now)) {
-    return {
-      liveStatus,
-      joinState: "old_end",
-      label: "Signup closed",
-      reason: "Signups closed at the end time this game had before it became an all-day game.",
-      locked: true,
-      waitlistOpen: false,
-    };
-  }
   if (game.joinsClosed) {
     return {
       liveStatus,
@@ -220,23 +198,6 @@ export function resolveJoinGate(
     label: "Open",
     reason: "",
     locked: false,
-    waitlistOpen: false,
-  };
-}
-
-/**
- * The gate for a viewer who can only get in by sending a request (to the host, or to a parent). The database takes no new
- * request once a game has started (validate_join_request), and an all-day game starts at midnight: say so, rather than
- * offer a request it refuses.
- */
-export function gateForNewRequest(gate: JoinGate): JoinGate {
-  if (gate.locked || gate.liveStatus !== "in_progress") return gate;
-  return {
-    ...gate,
-    joinState: "closed_cutoff",
-    label: "Signup closed",
-    reason: "This game needs a request to join, and requests closed when its day began.",
-    locked: true,
     waitlistOpen: false,
   };
 }

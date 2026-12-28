@@ -69,17 +69,17 @@ function isPast(iso: string | null | undefined, now: number): boolean {
   return Number.isFinite(t) && t < now;
 }
 
-/**
- * One status per listing, most decisive first: hidden beats everything, then
- * text screening (a held or unscreened team post is not public), then the
- * listing's own lifecycle, then capacity.
- */
 /** An all-day game lasts to the end of its last day, whatever clock times it holds. */
 const gameOver = (row: Row, now: number) =>
   row.all_day
     ? gameEndsAt({ ...(row as Game), endsAt: row.ends_at, allDay: true }) <= now
     : isPast(row.ends_at ?? row.date, now);
 
+/**
+ * One status per listing, most decisive first: hidden beats everything, then
+ * text screening (a held or unscreened team post is not public), then the
+ * listing's own lifecycle, then capacity.
+ */
 export function listingStatus(section: ListingSection, row: Row, now = Date.now()): ListingStatus {
   if (row.hidden_at) return "hidden";
   if (section === "games") {

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { supabase } from "@/integrations/supabase/client";
+import { gameTakesPlayersUntil, type GameTiming } from "@/lib/game-time";
 
 /**
  * Spot holds on paid games: after the host approves a player, the spot is held
@@ -18,21 +19,30 @@ export const PAYMENT_HOLD_OPTIONS: Array<{ minutes: number | null; label: string
 ];
 
 /**
+ * Until when (ms) the database releases this game's unpaid spots: while the game takes players by the clock, and never
+ * once its host has started it.
+ */
+export function holdsReleaseUntil(game: GameTiming): number {
+  return game.status === "in_progress" ? 0 : gameTakesPlayersUntil(game);
+}
+
+/**
  * When an approved player's hold runs out, or null when no release will
  * happen: no hold configured, not approved yet, or the hold would only expire
- * after tip-off (holds never release once the game has started).
+ * after tip-off (holds never release once the game has started). For a stored
+ * game, `gameStartsAt` is holdsReleaseUntil: an all-day game's holds go on.
  */
 export function holdExpiresAt(input: {
   approvedAt: string | null | undefined;
   holdMinutes: number | null | undefined;
-  gameStartsAt: string | null | undefined;
+  gameStartsAt: string | number | null | undefined;
 }): Date | null {
   const { approvedAt, holdMinutes, gameStartsAt } = input;
   if (!approvedAt || !holdMinutes || holdMinutes <= 0) return null;
   const approved = new Date(approvedAt).getTime();
   if (Number.isNaN(approved)) return null;
   const expires = approved + holdMinutes * 60_000;
-  if (gameStartsAt) {
+  if (gameStartsAt != null) {
     const start = new Date(gameStartsAt).getTime();
     if (!Number.isNaN(start) && expires >= start) return null;
   }

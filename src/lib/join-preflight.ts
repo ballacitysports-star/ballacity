@@ -16,10 +16,26 @@
  * risk dialog, and keep their own handling there.
  */
 
+import { gameTakesPlayersUntil, type GameTiming } from "@/lib/game-time";
+
 export const INVITE_EXPIRED_MESSAGE = "This invite has expired. Browse open games instead.";
 export const GAME_FULL_MESSAGE = "This game is full.";
 export const NO_REQUEST_HOST_MESSAGE = "This host can't take requests yet.";
 export const INVITE_TAMPERED_MESSAGE = "This invite link is invalid or has been tampered with.";
+
+/**
+ * Whether an invite link has run out. Its `exp` is the game's start when it was sent; an all-day game takes players until
+ * it is over, also through a link that names its midnight.
+ */
+export function inviteLinkExpired(
+  link: { exp?: number; expInvalid?: boolean },
+  game: GameTiming | undefined,
+  now: number = Date.now(),
+): boolean {
+  if (link.expInvalid) return true;
+  if (!link.exp) return false;
+  return (game?.allDay ? gameTakesPlayersUntil(game) : link.exp) < now;
+}
 
 export type JoinRefusal =
   | { kind: "invite_expired"; message: string; redirectTo: "/discover" }

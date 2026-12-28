@@ -1291,6 +1291,21 @@ describe("EditGameModal tells players about a changed schedule, by its dates", (
     expect(sent()).toEqual([["player-1", body]]);
   });
 
+  it("tells players when putting old times right moves the day they were shown", async () => {
+    // Saturday 10 PM in Los Angeles, made all-day before its times were put right: the app shows New York's Sunday.
+    const game = {
+      ...ALL_DAY,
+      date: "2026-12-20T06:00:00.000Z",
+      duration: "60 min",
+      timezone: "America/Los_Angeles",
+    };
+    render(editor(game));
+    await save();
+    expect(sent()).toEqual([
+      ["player-1", "Friday Night Run is now an all-day event on Sat, Dec 19."],
+    ]);
+  });
+
   // Stored in whole days, as a game created all-day: 48 hours from Friday 6 PM are on three.
   it.each<[string, string, string, string]>([
     ["an evening", "60 min", "1440 min", "Today"],

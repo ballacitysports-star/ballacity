@@ -260,6 +260,29 @@ it.each(Object.keys(PLACES))("a timed game keeps its clock time in %s", async (n
   expect(container.textContent).not.toMatch(/All day/);
 });
 
+describe("a guardian's cancel button", () => {
+  const button = async (now: number, r: Row, underWay = false) => {
+    vi.setSystemTime(now);
+    const child = kid(r);
+    db.tables.kids = [{ ...child, upcoming: [{ ...child.upcoming[0], underWay }] }];
+    show(<ChildrenActivitySection />);
+    await screen.findByText("Open run");
+    return !!screen.queryByRole("button", { name: "Cancel spot" });
+  };
+
+  it("stays on an all-day game's day, until the host starts it", async () => {
+    expect(await button(ny(19, "09:00"), row(true))).toBe(true);
+    cleanup();
+    expect(await button(ny(19, "09:00"), row(true), true)).toBe(false);
+  });
+
+  it("goes at a timed game's start, as before", async () => {
+    expect(await button(ny(19, "17:59"), row(false))).toBe(true);
+    cleanup();
+    expect(await button(ny(19, "18:01"), row(false))).toBe(false);
+  });
+});
+
 describe("an all-day game on its day", () => {
   const open = () => {
     vi.setSystemTime(ny(19, "09:00"));
@@ -270,6 +293,15 @@ describe("an all-day game on its day", () => {
     show(PLACES["the games list"]!(open()));
     expect(screen.getByText("$10")).toBeTruthy();
     expect(screen.queryByText("In progress")).toBeNull();
+  });
+
+  it("can still be answered for among the invitations, until its host starts it", async () => {
+    show(PLACES["the invitations"]!(open()));
+    expect(await screen.findByRole("button", { name: "Accept" })).toBeTruthy();
+    cleanup();
+    const { container } = show(PLACES["the invitations"]!({ ...open(), status: "in_progress" }));
+    await new Promise((done) => setTimeout(done, 0));
+    expect(container.textContent).toBe("");
   });
 
   it("can be joined from the gym's events", async () => {

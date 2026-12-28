@@ -92,9 +92,6 @@ const IN_FLOW_EXEMPT: ReadonlySet<JoinState> = new Set<JoinState>([
   "closed_cutoff",
 ]);
 
-/** Over for the database: its end has passed (old_end: the one an all-day game had while it was a timed one). */
-const isOver = (joinState: JoinState) => joinState === "completed" || joinState === "old_end";
-
 export type PayEntryInput = {
   /** The viewer is on the game's roster (their own game_participants row). */
   holdsPlace: boolean;
@@ -179,7 +176,7 @@ function lockBlock(input: PayEntryInput): PayEntryBlock | null {
   if (!gate.locked) return null;
   const block: PayEntryBlock = { kind: "locked", message: gate.reason, joinState: gate.joinState };
   if (gate.joinState === "cancelled") return block;
-  if (isOver(gate.joinState)) return input.holdsPlace ? null : block;
+  if (gate.joinState === "completed") return input.holdsPlace ? null : block;
   if (IN_FLOW_EXEMPT.has(gate.joinState)) {
     return input.holdsPlace || input.paymentIn || input.approved ? null : block;
   }
@@ -200,7 +197,7 @@ export function payEntryBlock(input: PayEntryInput): PayEntryBlock | null {
     };
   }
   // A game that can take no new player at all is said first: asking a parent would not help.
-  if (input.gate.joinState === "cancelled" || isOver(input.gate.joinState)) {
+  if (input.gate.joinState === "cancelled" || input.gate.joinState === "completed") {
     const block = lockBlock(input);
     if (block) return block;
   }
@@ -450,7 +447,7 @@ export function blockOutranksApproval(block: PayEntryBlock, requestPending: bool
  * these whatever the viewer's request or payments say; the game page uses it so its Pay Host link agrees.
  */
 export function gameTakesNoPayment(joinState: JoinState, holdsPlace: boolean): boolean {
-  return joinState === "cancelled" || (isOver(joinState) && !holdsPlace);
+  return joinState === "cancelled" || (joinState === "completed" && !holdsPlace);
 }
 
 /**
@@ -459,7 +456,7 @@ export function gameTakesNoPayment(joinState: JoinState, holdsPlace: boolean): b
  * order creation. A rostered player who still owes for an ended game keeps the host's manual methods.
  */
 export function payPalOffered(joinState: JoinState): boolean {
-  return !isOver(joinState) && joinState !== "cancelled";
+  return joinState !== "completed" && joinState !== "cancelled";
 }
 
 /**

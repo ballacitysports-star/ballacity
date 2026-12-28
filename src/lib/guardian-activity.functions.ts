@@ -17,6 +17,8 @@ export type ChildGame = {
   sport: string;
   date: string;
   allDay?: boolean;
+  /** An all-day game its host has started or closed out: the guardian can no longer cancel. */
+  underWay?: boolean;
   location: string | null;
   /**
    * joined: on the roster · approved: host approved but the spot isn't locked
@@ -237,6 +239,7 @@ export const listChildrenActivity = createServerFn({ method: "GET" })
           ends_at: string | null;
           all_day: boolean | null;
           timezone: string | null;
+          status: string | null;
           location: string | null;
           cancelled_at: string | null;
           cancel_cutoff_min?: number | null;
@@ -263,6 +266,7 @@ export const listChildrenActivity = createServerFn({ method: "GET" })
           sport: g.sport,
           date: g.date,
           allDay: !!g.all_day,
+          underWay: !!g.all_day && (g.status === "in_progress" || g.status === "completed"),
           location: g.location,
           status,
           cancelCutoffMin: normalizeCutoff(g.cancel_cutoff_min),

@@ -2,6 +2,7 @@ import { gameStartDate } from "@/lib/format";
 import { SITE_URL } from "@/lib/seo";
 import { cityForPoint, cityForText, cityLabel, type LaunchCity } from "@/lib/launch-cities";
 import { SPORT_GUIDES } from "@/lib/sports-guide";
+import { isRunningAllDay } from "@/lib/running-games";
 import { openSpotCount } from "@/lib/team-recruiting";
 
 /**
@@ -25,6 +26,11 @@ export type CityGameRow = {
   sport: string;
   date: string;
   all_day?: boolean | null;
+  duration?: string | null;
+  ends_at?: string | null;
+  timezone?: string | null;
+  status?: string | null;
+  completed_at?: string | null;
   location: string;
   neighborhood: string;
   price: number;
@@ -96,11 +102,12 @@ export function isPublicGame(
   return !gameTouchesMinors(g);
 }
 
-/** Whether a game may be shown to anonymous visitors and crawlers. */
+/** Whether a game may be shown to anonymous visitors and crawlers: until it starts, an all-day one until it is over. */
 export function isPublicUpcomingGame(g: CityGameRow, now: Date = new Date()): boolean {
   if (!isPublicGame(g)) return false;
   const t = Date.parse(g.date);
-  return Number.isFinite(t) && t >= now.getTime();
+  if (!Number.isFinite(t)) return false;
+  return t >= now.getTime() || isRunningAllDay(g, now.getTime());
 }
 
 /** Minimal public facts about an eligible game, for its page title and structured data. */

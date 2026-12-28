@@ -1,5 +1,5 @@
 import type { Game } from "@/lib/sample-data";
-import { computeLiveStatus, oldEndPassed } from "@/lib/live-status";
+import { computeLiveStatus } from "@/lib/live-status";
 import { gameEndsAt } from "@/lib/game-time";
 import { USER_ERROR_MESSAGES, errorText, knownErrorMessage } from "@/lib/user-error";
 
@@ -100,17 +100,6 @@ export function resolveGameStatus(
   const start = new Date(game.date).getTime();
   const cutoffMin = Number(game.signupCutoffMin ?? 0);
   const cutoffPassed = cutoffMin > 0 && Number.isFinite(start) && now >= start - cutoffMin * 60_000;
-
-  if (oldEndPassed(game, now)) {
-    return {
-      status: "closed",
-      label: "Signup closed",
-      detail: "Signups closed at the end time this game had before it became an all-day game.",
-      tone: "warn",
-      joinBlocked: true,
-      terminal: false,
-    };
-  }
 
   if (game.joinsClosed || cutoffPassed) {
     return {
