@@ -17,7 +17,7 @@ export type ChildGame = {
   sport: string;
   date: string;
   allDay?: boolean;
-  /** An all-day game its host has started or closed out: the guardian can no longer cancel. */
+  /** An all-day game its host has started: the guardian can no longer cancel. */
   underWay?: boolean;
   location: string | null;
   /**
@@ -247,13 +247,12 @@ export const listChildrenActivity = createServerFn({ method: "GET" })
       ).map((g) => [g.id, g]),
     );
     const now = Date.now();
-    // Not started yet; an all-day game until its last day is over.
+    // Not started yet; an all-day game until its last day is over or its host completed it.
     const isAhead = (g: ChildGame) => {
+      if (!g.allDay) return new Date(g.date).getTime() >= now;
       const row = gameById.get(g.gameId)!;
-      const until = g.allDay
-        ? gameEndsAt({ ...row, endsAt: row.ends_at, allDay: true })
-        : new Date(g.date).getTime();
-      return until >= now;
+      if (row.status === "completed") return false;
+      return gameEndsAt({ ...row, endsAt: row.ends_at, allDay: true }) >= now;
     };
 
     return kids.map((k) => {
@@ -266,7 +265,7 @@ export const listChildrenActivity = createServerFn({ method: "GET" })
           sport: g.sport,
           date: g.date,
           allDay: !!g.all_day,
-          underWay: !!g.all_day && (g.status === "in_progress" || g.status === "completed"),
+          underWay: !!g.all_day && g.status === "in_progress",
           location: g.location,
           status,
           cancelCutoffMin: normalizeCutoff(g.cancel_cutoff_min),

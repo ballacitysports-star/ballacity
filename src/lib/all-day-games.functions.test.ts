@@ -156,10 +156,14 @@ describe("a child's games", () => {
     expect(await at("2026-12-21T05:01:00Z", game())).toEqual(RECENT);
   });
 
-  it("say when an all-day game can no longer be cancelled: once its host started or closed it", async () => {
+  it("say when an all-day game can no longer be cancelled: once its host started it", async () => {
     expect(await underWay(game({ status: null }))).toBe(false);
     expect(await underWay(game({ status: "in_progress" }))).toBe(true);
-    expect(await underWay(game({ status: "completed" }))).toBe(true);
+  });
+
+  it("move an all-day game its host completed to the recent ones, on its day too", async () => {
+    expect(await at("2026-12-19T17:00:00Z", game({ status: "completed" }))).toEqual(RECENT);
+    expect(await at("2026-12-19T17:00:00Z", game({ status: "in_progress" }))).toEqual(UPCOMING);
   });
 
   it("move a timed game to the recent ones at its start, as before", async () => {
