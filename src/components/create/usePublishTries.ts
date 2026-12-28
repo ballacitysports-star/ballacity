@@ -6,6 +6,7 @@ import {
   forgetOnDevice,
   forgetTries,
   loadPublishTries,
+  readAgain,
   type PublishTries,
 } from "@/lib/publish-tries";
 import type { Game } from "@/lib/sample-data";
@@ -37,13 +38,10 @@ export function usePublishTries(userId: string | undefined): {
   forgetPublished: () => void;
 } {
   const ref = useRef<PublishTries | null>(null);
-  // Read from the device again for each press: another tab, or a press the host left by going Back, may have saved one.
+  // Read from the device again for each press.
   const triesFor = (id: string): PublishTries => {
-    const saved = loadPublishTries(id);
     const known = ref.current;
-    if (known?.userId !== id) return (ref.current = saved);
-    known.list.push(...saved.list.filter((t) => !known.list.some((k) => k.id === t.id)));
-    return known;
+    return known?.userId === id ? readAgain(known) : (ref.current = loadPublishTries(id));
   };
   const [published, setPublished] = useState<Game[]>([]);
   const show = (tries: PublishTries, game: Game) => {

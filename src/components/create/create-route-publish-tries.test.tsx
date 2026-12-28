@@ -627,6 +627,34 @@ describe("Host a game: several days and an unclear outcome", () => {
     expect(liveDays()).toEqual([10, 12]);
   });
 
+  it("the host goes Back during the first of two days and publishes the same days again: each day once", async () => {
+    await openWithDays(10, 12);
+    const first = gate();
+    h.next.push(async (r) => {
+      await first.closed;
+      return land(r);
+    });
+    await openStep();
+    fireEvent.click(publishButton());
+    await waitFor(() => expect(h.inserts).toHaveLength(1));
+    // Both ids were on the device before the first day was sent.
+    const kept = JSON.parse(h.inserts[0]!.storage) as Record<string, string>;
+    expect(JSON.parse(kept[TRIES_KEY]!)).toHaveLength(2);
+    cleanup();
+    await openForm();
+    type(venueBox(), "Rucker Park, 155th St");
+    pickDays(10, 12);
+    await publish();
+    expect(toast.success).toHaveBeenCalledWith("Created 2 games");
+    // The first press goes on, and finds both days published.
+    await first.open();
+    await waitFor(() => expect(h.inserts).toHaveLength(4));
+    await waitFor(() => expect(toast.success).toHaveBeenCalledTimes(2));
+    expect(liveDays()).toEqual([10, 12]);
+    expect(sentIds().size).toBe(2);
+    notFailed();
+  });
+
   it("one day live with other details, then a refusal: opens the one to check", async () => {
     await openWithDays(10, 12, 14);
     h.next.push(
@@ -683,6 +711,57 @@ describe("Host a game: tries kept on the device", () => {
     expect(h.rows.size).toBe(1);
     expect(toast.success).toHaveBeenCalledWith("Game published");
     expect(savedTries()).toEqual([]);
+  });
+
+  it("the host goes Back while the address is looked up and publishes the same game again: made once", async () => {
+    const address = gate();
+    h.address = address.closed;
+    await openForm();
+    type(venueBox(), "Rucker Park, 155th St");
+    await openStep();
+    fireEvent.click(publishButton());
+    // Its id is on the device before anything is sent.
+    await waitFor(() => expect(savedTries()).toHaveLength(1));
+    expect(h.inserts).toHaveLength(0);
+    cleanup();
+    h.address = null;
+    await openForm();
+    type(venueBox(), "Rucker Park, 155th St");
+    await publish();
+    expect(h.rows.size).toBe(1);
+    // The first press goes on, and finds the game published.
+    await address.open();
+    await waitFor(() => expect(toast.success).toHaveBeenCalledTimes(2));
+    expect(h.inserts).toHaveLength(2);
+    expect(sentIds().size).toBe(1);
+    expect(h.rows.size).toBe(1);
+    notFailed();
+  });
+
+  it("the same while an earlier try is looked up: the second press takes the id the first one saved", async () => {
+    h.next.push(lost);
+    await unclearPublish();
+    vi.mocked(toast.error).mockClear();
+    await backToEdit();
+    type(venueBox(), "Dyckman Park");
+    const lookUp = gate();
+    h.lookUp = lookUp.closed;
+    h.reads.length = 0;
+    await openStep();
+    fireEvent.click(publishButton());
+    await waitFor(() => expect(h.reads).toHaveLength(1));
+    cleanup();
+    await openForm();
+    type(venueBox(), "Dyckman Park");
+    await openStep();
+    fireEvent.click(publishButton());
+    // The look-up when the form opens, and the one of this press.
+    await waitFor(() => expect(h.reads).toHaveLength(3));
+    await lookUp.open();
+    await waitFor(() => expect(toast.success).toHaveBeenCalledTimes(2));
+    expect(sentIds().size).toBe(2);
+    expect([...h.rows.values()].map((r) => r.location)).toEqual(["Dyckman Park"]);
+    notFailed();
   });
 
   it("never landed, and the next try's answer and look-up are lost too: not called published", async () => {

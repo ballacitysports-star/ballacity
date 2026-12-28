@@ -107,6 +107,7 @@ import {
 import {
   forgetTries,
   idsForGames,
+  keepIds,
   publishedEarlierMessage,
   publishedMessage,
   publishOnce,
@@ -670,9 +671,11 @@ function Create() {
 
       const tries = triesFor(user.id);
       const starts = plans.map((p) => p.startIso);
-      const ids = idsForGames(tries, starts, { sport, location: location.trim() });
+      const where = { sport, location: location.trim() };
       // An earlier game is live after all: nothing is sent until the host, who sees it now, presses again.
-      if (await foundEarlier(tries, ids)) return;
+      if (await foundEarlier(tries, idsForGames(tries, starts, where))) return;
+      // All on the device before the first is sent: a form opened again during this press then takes the same ids.
+      const ids = keepIds(tries, starts, where);
 
       const hostSnap = await hostCard(user, profile);
 

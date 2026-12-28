@@ -5,6 +5,7 @@ import {
   forgetOnDevice,
   forgetTries,
   idsForGames,
+  keepIds,
   loadPublishTries,
   publishOnce,
 } from "./publish-tries";
@@ -63,6 +64,32 @@ describe("idsForGames", () => {
       .mockReturnValue(0.25);
     const ids = idsForGames(loadPublishTries("u1"), [DAY2, DAY3], WHERE);
     expect(new Set(ids).size).toBe(2);
+  });
+});
+
+describe("keepIds", () => {
+  it("puts every id of a press on the device, and one not sent yet is not a game sent before", async () => {
+    const tries = loadPublishTries("u1");
+    const ids = keepIds(tries, [DAY2, DAY3], WHERE);
+    expect(saved()).toEqual(ids);
+    // A form opened again takes the same ids.
+    expect(keepIds(loadPublishTries("u1"), [DAY3, DAY2], WHERE)).toEqual([ids[1], ids[0]]);
+    expect(saved()).toEqual(ids);
+
+    const send = vi.fn(async () => stored(DAY2));
+    const titled = { ...game(DAY2), title: "Friday run" };
+    await expect(publishOnce(tries, ids[0]!, titled, send)).resolves.toMatchObject({
+      outdated: false,
+    });
+    expect(send).toHaveBeenCalledWith(ids[0], false);
+  });
+
+  it("takes the id another form saved after this one read the device", async () => {
+    const [here, there] = [loadPublishTries("u1"), loadPublishTries("u1")];
+    const sent = await unclear(here, DAY3);
+    const ids = keepIds(there, [DAY2], WHERE);
+    expect(keepIds(here, [DAY2, DAY3], WHERE)).toEqual([ids[0], sent]);
+    expect(saved()).toEqual([sent, ids[0]]);
   });
 });
 

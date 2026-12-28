@@ -13,7 +13,7 @@ type Try = {
   id: string;
   /** Its start, sport and place. */
   game: string;
-  /** All the details of each send that may have landed. */
+  /** All the details of each send that may have landed. Empty: its press has not sent it yet. */
   details: string[];
   /** When it was last sent. */
   at: number;
@@ -59,6 +59,13 @@ export function loadPublishTries(userId: string): PublishTries {
   return { userId, list: readTries(userId), live: new Set() };
 }
 
+/** Add what the device holds by now: another tab, or a press the host left by going Back, may have saved a try. */
+export function readAgain(tries: PublishTries): PublishTries {
+  const saved = readTries(tries.userId);
+  tries.list.push(...saved.filter((t) => !tries.list.some((k) => k.id === t.id)));
+  return tries;
+}
+
 function keepTry(tries: PublishTries, change: Omit<Try, "at">): void {
   const next = { ...change, at: Date.now() };
   tries.list = [...tries.list.filter((t) => t.id !== next.id), next];
@@ -98,6 +105,24 @@ export function idsForGames(
   return ids;
 }
 
+/**
+ * The ids of a press (idsForGames), all on the device before its first game is sent. A press goes on when the host
+ * leaves the form, so a form opened again meanwhile has to find the ids of the days still to come. For the same
+ * reason the device is read once more: such a form's press may have saved its ids first.
+ */
+export function keepIds(
+  tries: PublishTries,
+  starts: string[],
+  where: { sport: string; location: string },
+): string[] {
+  const ids = idsForGames(readAgain(tries), starts, where);
+  ids.forEach((id, i) => {
+    if (tries.list.some((t) => t.id === id)) return;
+    keepTry(tries, { id, game: gameOf({ date: starts[i]!, ...where }), details: [] });
+  });
+  return ids;
+}
+
 /** The game found under a try's id is no longer the planned one: cancelled, or moved on its page since. */
 const isOtherGame = (
   found: Partial<PlannedGame> & { cancelledAt?: string | null },
@@ -109,7 +134,7 @@ const isOtherGame = (
   found.location !== plan.location;
 
 /**
- * Publish one game under its id (idsForGames). The try is saved before the game is sent. `send` is told whether an
+ * Publish one game under its id (keepIds). The try is saved before the game is sent. `send` is told whether an
  * earlier send may have landed. `outdated`: one had, and at least one that may be it had other details than these.
  */
 export async function publishOnce<G extends PlannedGame & { alreadyPublished?: boolean }>(
@@ -119,7 +144,8 @@ export async function publishOnce<G extends PlannedGame & { alreadyPublished?: b
   send: (id: string, sentBefore: boolean) => Promise<G>,
 ): Promise<{ game: G; outdated: boolean }> {
   const details = JSON.stringify(plan);
-  const before = tries.list.find((t) => t.id === id);
+  // Sent before: a try that keepIds put there for this press was not.
+  const before = tries.list.find((t) => t.id === id && t.details.length > 0);
   const sent = before?.details ?? [];
   keepTry(tries, {
     id,
