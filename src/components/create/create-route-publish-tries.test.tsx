@@ -626,6 +626,30 @@ describe("Host a game: several days and an unclear outcome", () => {
     expect(savedTries()).toEqual([]);
   });
 
+  it("Start over ends the series: the days published after it start their own", async () => {
+    await openForm();
+    type(titleBox(), "Friday run");
+    await waitFor(() => expect(localStorage.getItem(DRAFT_KEY)).toContain("Friday run"));
+    cleanup();
+    // The draft is back, and with it the Start over button.
+    await openForm();
+    type(venueBox(), "Rucker Park, 155th St");
+    pickDays(10, 12);
+    h.next.push(async (r) => land(r), lost);
+    await publish();
+    await backToEdit();
+    fireEvent.click(screen.getByRole("button", { name: "Start over" }));
+    fireEvent.click(dayButton(12));
+    fireEvent.click(dayButton(20));
+    fireEvent.click(dayButton(21));
+    await publish();
+    expect(liveDays()).toEqual([10, 20, 21]);
+    const [first, , third, fourth] = sent();
+    expect(third!.series_id).toBeTruthy();
+    expect(fourth!.series_id).toBe(third!.series_id);
+    expect(third!.series_id).not.toBe(first!.series_id);
+  });
+
   it("the host goes Back during the press and opens the form again: a day sent since makes no copy", async () => {
     await openWithDays(10, 12);
     const first = gate();
@@ -894,6 +918,41 @@ describe("Host a game: tries kept on the device", () => {
     expect(h.rows.size).toBe(2);
     notFailed();
   });
+
+  it.each([
+    ["the page closes", () => cleanup()],
+    [
+      "another account signs in",
+      (redraw: () => void) => {
+        h.userId = "host-2";
+        redraw();
+      },
+    ],
+  ])(
+    "%s before the look-up on opening answers: the host is told on the next visit",
+    async (_, leave) => {
+      await landedUnseen();
+      const { id } = sent()[0]!;
+      cleanup();
+      const lookUp = gate();
+      h.lookUp = lookUp.closed;
+      h.reads.length = 0;
+      const { redraw } = await openForm();
+      await waitFor(() => expect(h.reads).toEqual([id]));
+      leave(redraw);
+      await lookUp.open();
+      await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+      h.lookUp = null;
+      expect(screen.queryByText(/already published/)).toBeNull();
+      expect(savedTries()).toMatchObject([{ id }]);
+      expect(savedTries()[0]).not.toHaveProperty("told");
+
+      cleanup();
+      h.userId = "host-1";
+      await openForm();
+      await screen.findByText(/was already published\./);
+    },
+  );
 
   it("found with a draft: the try lasts as long as the draft does", async () => {
     await landedUnseen("Friday run");
