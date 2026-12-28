@@ -573,6 +573,57 @@ describe("Host a game: several days and an unclear outcome", () => {
     expect(localStorage.getItem(DRAFT_KEY)).toBeNull();
   });
 
+  it("the missing day, published after the page went, joins the series of the day found published", async () => {
+    await reloadMidway();
+    await openForm();
+    await screen.findByText(/on Mon, Jun 10 was already published\./);
+    type(venueBox(), "Rucker Park, 155th St");
+    pickDays(12);
+    await publish();
+    expect(liveDays()).toEqual([10, 12]);
+    const [first, second] = [...h.rows.values()];
+    expect(first!.series_id).toBeTruthy();
+    expect(second!.series_id).toBe(first!.series_id);
+    // The series opens on its first day.
+    expect(toast.success).toHaveBeenCalledWith("Game published");
+    expect(h.nav).toHaveBeenCalledWith(expect.objectContaining({ params: { gameId: first!.id } }));
+  });
+
+  it("the same days again with the look-up on opening still out: the series of the day the press finds", async () => {
+    await reloadMidway();
+    h.lookUp = new Promise(() => {});
+    await openForm();
+    h.lookUp = null;
+    type(venueBox(), "Rucker Park, 155th St");
+    pickDays(10, 12);
+    await publish();
+    expect(liveDays()).toEqual([10, 12]);
+    const [first, second] = [...h.rows.values()];
+    expect(first!.series_id).toBeTruthy();
+    expect(second!.series_id).toBe(first!.series_id);
+  });
+
+  it("another event on the same form starts its own series, and opens its own first day", async () => {
+    await openWithDays(10, 12);
+    h.next.push(async (r) => land(r), lost);
+    await publish();
+    await backToEdit();
+    fireEvent.click(dayButton(12));
+    fireEvent.click(dayButton(20));
+    fireEvent.click(dayButton(21));
+    type(venueBox(), "Dyckman Park");
+    await publish();
+    expect(liveDays()).toEqual([10, 20, 21]);
+    const [first, , third, fourth] = sent();
+    expect(third!.series_id).toBeTruthy();
+    expect(fourth!.series_id).toBe(third!.series_id);
+    expect(third!.series_id).not.toBe(first!.series_id);
+    expect(toast.success).toHaveBeenCalledWith("Created 2 games");
+    expect(h.nav).toHaveBeenLastCalledWith(
+      expect.objectContaining({ params: { gameId: third!.id } }),
+    );
+  });
+
   it("the same, with the look-up on opening still out: a changed day waits for its own look-up", async () => {
     await reloadMidway();
     h.lookUp = new Promise(() => {});

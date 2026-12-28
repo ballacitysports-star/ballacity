@@ -7,6 +7,7 @@ import {
   keepIds,
   loadPublishTries,
   publishOnce,
+  seriesFor,
   tellFound,
 } from "./publish-tries";
 
@@ -173,6 +174,42 @@ describe("what is kept", () => {
     await publishOnce(tries, id, game(DAY2), taken).catch(() => {});
     expect(idsForGames(tries, [DAY2], WHERE)).not.toContain(id);
     expect(saved()).toEqual([]);
+  });
+});
+
+describe("seriesFor", () => {
+  const live = { id: "host-a", seriesId: "s1", ...WHERE };
+  const own = { id: "s0", firstGameId: null, ...WHERE };
+
+  it("the form's own series, or that of a game found published, while sport and place are the same", () => {
+    expect(seriesFor(null, WHERE, [], false)).toBeNull();
+    expect(seriesFor(null, WHERE, [live], false)).toEqual({
+      id: "s1",
+      firstGameId: "host-a",
+      ...WHERE,
+    });
+    expect(seriesFor(own, WHERE, [live], true)).toBe(own);
+    for (const where of [
+      { ...WHERE, sport: "Soccer" },
+      { ...WHERE, location: "Park" },
+    ]) {
+      expect(seriesFor(own, where, [live], false)).toBeNull();
+      const next = seriesFor(own, where, [live], true)!;
+      expect(next).toMatchObject({ firstGameId: null, ...where });
+      expect(["s0", "s1"]).not.toContain(next.id);
+    }
+  });
+
+  it("a game that repeats, or has no series, gives none to join", () => {
+    const weekly = { ...live, repeat: { freq: "weekly", until: null } };
+    expect(seriesFor(null, WHERE, [weekly], false)).toBeNull();
+    expect(seriesFor(null, WHERE, [{ ...live, seriesId: null }], false)).toBeNull();
+    expect(
+      seriesFor(null, WHERE, [weekly, { ...live, id: "host-b", seriesId: "s2" }], false),
+    ).toMatchObject({
+      id: "s2",
+      firstGameId: "host-b",
+    });
   });
 });
 

@@ -112,6 +112,9 @@ import {
   publishedMessage,
   publishOnce,
   publishUnconfirmedMessage,
+  seriesFor,
+  seriesOf,
+  type Series,
 } from "@/lib/publish-tries";
 import { usePublishTries } from "@/components/create/usePublishTries";
 import { CreateFormNotices, PublishedGames } from "@/components/create/CreateFormNotices";
@@ -490,7 +493,7 @@ function Create() {
   // The games this form has sent, also on an earlier visit, and the ones that turned out to be published.
   const { triesFor, published, foundEarlier, forgetPublished } = usePublishTries(user?.id);
   // Several days share one series, also when the last of them only publish on a later try.
-  const seriesRef = useRef<{ id: string; firstGameId: string | null } | null>(null);
+  const seriesRef = useRef<Series | null>(null);
   useEffect(() => {
     if (!user || !draftChecked) return;
     const t = window.setTimeout(() => {
@@ -659,7 +662,7 @@ function Create() {
 
     let createdCount = 0;
     let totalPlans = 0;
-    let firstGameId = multiDay ? (seriesRef.current?.firstGameId ?? null) : null;
+    let firstGameId: string | null = null;
     // A game of this press that an earlier try had published with other details.
     let earlierGameId: string | null = null;
     try {
@@ -703,8 +706,10 @@ function Create() {
       const cleanPositions = positionsCleanup(positionsNeeded);
       // One shared series id links all sessions of a multi-day event so
       // the feed renders a single card instead of one card per day.
-      if (plans.length > 1) seriesRef.current ??= { id: crypto.randomUUID(), firstGameId: null };
+      const several = plans.length > 1;
+      if (multiDay) seriesRef.current = seriesFor(seriesRef.current, where, published, several);
       const series = multiDay ? seriesRef.current : null;
+      firstGameId = series?.firstGameId ?? null;
       for (const [i, plan] of plans.entries()) {
         const details = {
           sport,
@@ -752,6 +757,8 @@ function Create() {
         createdCount += 1;
         if (!firstGameId) firstGameId = game.id;
         if (series) series.firstGameId = firstGameId;
+        // Found published in a series of its own: the days still to come join that one.
+        if (series && game.alreadyPublished) series.id = seriesOf(game) ?? series.id;
         if (outdated) {
           earlierGameId ??= game.id;
           toast.warning(publishedEarlierMessage(multiDay));

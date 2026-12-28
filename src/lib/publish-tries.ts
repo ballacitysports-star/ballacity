@@ -184,6 +184,31 @@ export async function publishOnce<G extends PlannedGame & { alreadyPublished?: b
   return { game, outdated: !!game.alreadyPublished && sent.some((s) => s !== details) };
 }
 
+/** The series the days of one event share, and the first of them that was published. */
+export type Series = { id: string; firstGameId: string | null; sport: string; location: string };
+type SeriesGame = { id: string; seriesId?: string | null; repeat?: unknown };
+
+/** A game published on an earlier try, when the series it is in is one of several days and not a repeating one. */
+export const seriesOf = (game: SeriesGame) => (game.repeat ? null : game.seriesId || null);
+
+/**
+ * The series for a press: the form's own, or that of a game found published, while sport and place are the same. The
+ * days still missing of an event then join its series, also after a reload. Any other press of several days starts one.
+ */
+export function seriesFor(
+  own: Series | null,
+  where: { sport: string; location: string },
+  published: (SeriesGame & { sport: string; location: string })[],
+  several: boolean,
+): Series | null {
+  const here = (s: { sport: string; location: string }) =>
+    s.sport === where.sport && s.location === where.location;
+  if (own && here(own)) return own;
+  const found = published.find((g) => seriesOf(g) && here(g));
+  if (found) return { id: seriesOf(found)!, firstGameId: found.id, ...where };
+  return several ? { id: crypto.randomUUID(), firstGameId: null, ...where } : null;
+}
+
 /** After a press that published everything it had to: `count` is this press's games, not the ones before it. */
 export function publishedMessage(count: number, repeatNote: string): string {
   return count > 1 ? `Created ${count} games` : `Game published${repeatNote}`;
