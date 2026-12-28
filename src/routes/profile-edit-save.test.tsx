@@ -469,6 +469,29 @@ describe("sports and links another device changed since the form was opened", ()
     await changeSports([{ name: "Soccer", level: soccer }]);
     expect(env.row!.sport_levels).toEqual({ Soccer: soccer });
   });
+
+  it("a primary sport without a level stays, with its positions, when the answer to making another one primary was lost", async () => {
+    env.row = { ...ROW, sport_levels: {} };
+    const copy = { sports: [{ name: "Soccer", positions: ["Goalkeeper"] }, { name: "Golf" }] };
+    window.localStorage.setItem(KEY, JSON.stringify(copy));
+    await open();
+    const [first, second] = env.sports!.sports;
+    env.writeErrors = [{ message: "timeout" }];
+    await changeSports([second!, first!]);
+    // Stored all the same.
+    elsewhere({ sport: "Golf" });
+    fireEvent.click(screen.getAllByRole("button", { name: "Retry" })[0]!);
+    await advance(0);
+    const kept = [
+      { name: "Golf", level: null },
+      { name: "Soccer", level: null, positions: ["Goalkeeper"] },
+    ];
+    expect(storedCopy().sports).toEqual(kept);
+    cleanup();
+    await open();
+    expect(env.sports!.sports).toEqual(kept);
+    expect(env.row).toMatchObject({ sport: "Golf", sport_levels: {} });
+  });
 });
 
 describe("what a save changes beside the profile", () => {

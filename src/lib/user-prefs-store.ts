@@ -463,16 +463,19 @@ export function profileFieldsFromRow(row: ProfileRow): ProfileOverrides {
 }
 
 /**
- * The row's sports: the primary one and those with a level. The copy adds the positions, and sports that never had a
- * level, which the row has no place for. A sport the row did hold (with a level, or first in the copy, so the primary
- * one) and holds no more was removed on another device.
+ * The row's sports: the primary one and those with a level. The copy adds the positions, and the sports without a
+ * level, which the row has no place for. A sport with a level in the copy that the row holds no more was removed on
+ * another device. A sport without a level that is first in the copy, so the primary one, goes only when the row has no
+ * primary sport at all: when another sport is primary now, it may just have moved to second place.
  */
 function sportsFromRow(row: ProfileRow, copy: ProfileOverrides["sports"] = []) {
   const levels = parseSportLevels(row.sport_levels);
   const primary = row.sport ? [row.sport] : [];
   const saved = new Set([...primary, ...Object.keys(levels)]);
   if (!saved.size) return [];
-  const kept = copy.filter((s, i) => saved.has(s.name) || (i > 0 && !s.level?.tier));
+  const kept = copy.filter(
+    (s, i) => saved.has(s.name) || (!s.level?.tier && (i > 0 || Boolean(row.sport))),
+  );
   return [...new Set([...primary, ...kept.map((s) => s.name), ...saved])].map((name) => ({
     ...kept.find((s) => s.name === name),
     name: name as Sport,

@@ -238,18 +238,43 @@ describe("sports", () => {
   });
 
   it("does not bring back a sport removed on another device", async () => {
-    const copy = {
-      // The primary one, without a level: the row held it.
-      sports: [{ name: "Running" }, { name: "Tennis", level: { system: "NTRP", tier: "3.0" } }],
-    };
+    const tennis = { system: "NTRP", tier: "3.0" };
+    // The row held Tennis, with its level, and holds it no more. Running has no level: it may just have moved to
+    // second place.
+    const copy = { sports: [{ name: "Running" }, { name: "Tennis", level: tennis }] };
     const profile = await loadedWith(copy, {});
-    expect(profile.sports).toEqual([{ name: "Soccer", level: soccer }]);
+    expect(profile.sports).toEqual([
+      { name: "Soccer", level: soccer },
+      { name: "Running", level: null },
+    ]);
     cleanup();
     const none = await loadedWith(
       { sports: [{ name: "Soccer", level: soccer }, { name: "Running" }] },
       { sport: null, sport_levels: {} },
     );
     expect(none.sports).toEqual([]);
+    cleanup();
+    // No primary sport in the row: the one this device had first, without a level, was removed.
+    const noPrimary = await loadedWith(
+      { sports: [{ name: "Running" }, { name: "Tennis", level: tennis }, { name: "Golf" }] },
+      { sport: null, sport_levels: { Tennis: tennis } },
+    );
+    expect(noPrimary.sports).toEqual([
+      { name: "Tennis", level: tennis },
+      { name: "Golf", level: null },
+    ]);
+  });
+
+  it("keeps a primary sport without a level, with its positions, when another one was made primary elsewhere", async () => {
+    const profile = await loadedWith(
+      { sports: [{ name: "Soccer", positions: ["Goalkeeper"] }, { name: "Golf" }] },
+      { sport: "Golf", sport_levels: {} },
+    );
+    expect(profile.sports).toEqual([
+      { name: "Golf", level: null },
+      { name: "Soccer", level: null, positions: ["Goalkeeper"] },
+    ]);
+    expect(storedCopy().sports).toEqual(profile.sports);
   });
 });
 
