@@ -1,0 +1,484 @@
+// @vitest-environment jsdom
+import type { ReactNode } from "react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+
+/**
+ * A thread longer than one answer of the server (1,000 rows): it used to be read oldest first with no limit, so the
+ * newest messages were the ones missing. It now opens with the newest page, loads earlier ones on request, and re-reads
+ * everything from the oldest loaded message on after a gap, so that nothing in between is ever missing. The page is
+ * rendered over a database fake that answers as PostgREST does: filters, order, limit, and its own row limit.
+ */
+type Row = Record<string, unknown> & { id: string; created_at: string };
+type Answer = { data: unknown; error: unknown };
+
+const ME = "11111111-1111-4111-8111-111111111111";
+const THEM = "22222222-2222-4222-8222-222222222222";
+
+const db = vi.hoisted(() => ({
+  messages: [] as Row[],
+  reactions: [] as Row[],
+  /** The reads of a table, as they were sent. */
+  sent: [] as { table: string; filters: string[]; limit: number | null }[],
+  /** Holds every read of this table until the test answers it. */
+  hold: null as string | null,
+  held: [] as Array<(failure?: string) => void>,
+  /** Decides whether a read fails. */
+  fails: (_table: string, _filters: string[]): boolean => false,
+  on: [] as { event: string; table: string; cb: (payload: unknown) => void }[],
+  onStatus: null as null | ((status: string) => void),
+}));
+
+vi.mock("@/integrations/supabase/client", () => {
+  const SERVER_ROW_LIMIT = 1000;
+  type Test = (r: Row) => boolean;
+  const compare = (column: string, op: string, value: string): Test => {
+    if (op === "lt") return (r) => String(r[column]) < value;
+    if (op === "gt") return (r) => String(r[column]) > value;
+    if (op === "lte") return (r) => String(r[column]) <= value;
+    return (r) => String(r[column]) >= value;
+  };
+  const from = (table: string) => {
+    const tests: Test[] = [];
+    const filters: string[] = [];
+    const orders: { column: string; up: boolean }[] = [];
+    let limit: number | null = null;
+    let inserted: Row | null = null;
+    let updating = false;
+    const rows = () => {
+      const all =
+        table === "messages" ? db.messages : table === "message_reactions" ? db.reactions : [];
+      return all
+        .filter((r) => tests.every((t) => t(r)))
+        .sort((a, b) => {
+          for (const { column, up } of orders) {
+            const [x, y] = [String(a[column]), String(b[column])];
+            if (x !== y) return x < y === up ? -1 : 1;
+          }
+          return 0;
+        })
+        .slice(0, Math.min(limit ?? SERVER_ROW_LIMIT, SERVER_ROW_LIMIT));
+    };
+    const filter = (name: string, test: Test) => {
+      filters.push(name);
+      tests.push(test);
+      return q;
+    };
+    const one = async (): Promise<Answer> => {
+      if (inserted) return { data: inserted, error: null };
+      if (table === "conversations") return { data: { accepted_by: [ME, THEM] }, error: null };
+      return { data: { id: THEM, display_name: "Jordan" }, error: null };
+    };
+    const q = {
+      select: () => q,
+      update: () => {
+        updating = true;
+        return q;
+      },
+      insert: (values: Row) => {
+        inserted = {
+          ...values,
+          id: "ffffffff-0000-4000-8000-000000000001",
+          created_at: "2026-12-01T00:00:00.000001+00:00",
+          read_at: null,
+        };
+        db.messages = [...db.messages, inserted];
+        return q;
+      },
+      eq: (c: string, v: unknown) => filter(`${c}=${v}`, (r) => r[c] === v),
+      neq: (c: string, v: unknown) => filter(`${c}!=${v}`, (r) => r[c] !== v),
+      is: (c: string, v: unknown) => filter(`${c} is ${v}`, (r) => (r[c] ?? null) === v),
+      like: () => q,
+      in: (c: string, v: string[]) =>
+        filter(`${c} in ${v.length}`, (r) => v.includes(String(r[c]))),
+      lte: (c: string, v: string) => filter(`${c}<=${v}`, compare(c, "lte", v)),
+      gte: (c: string, v: string) => filter(`${c}>=${v}`, compare(c, "gte", v)),
+      or: (expression: string) => {
+        const any = expression.split(",").map((part) => {
+          const [, column, op, value] = /^(\w+)\.(lt|gt)\."?([^"]*)"?$/.exec(part)!;
+          return compare(column!, op!, value!);
+        });
+        return filter(expression, (r) => any.some((t) => t(r)));
+      },
+      order: (column: string, { ascending = true } = {}) => {
+        orders.push({ column, up: ascending });
+        return q;
+      },
+      limit: (n: number) => {
+        limit = n;
+        return q;
+      },
+      maybeSingle: one,
+      single: one,
+      then: (answered: (a: Answer) => unknown, failed?: (e: unknown) => unknown) => {
+        if (updating) return Promise.resolve({ data: null, error: null }).then(answered, failed);
+        if (table === "conversation_participants") {
+          const data = [{ user_id: ME }, { user_id: THEM }];
+          return Promise.resolve({ data, error: null }).then(answered, failed);
+        }
+        db.sent.push({ table, filters, limit });
+        const answer = (failure?: string): Answer =>
+          failure || db.fails(table, filters)
+            ? { data: null, error: { message: failure ?? "timeout" } }
+            : { data: rows(), error: null };
+        const held = db.hold === table;
+        return new Promise<Answer>((resolve) => {
+          if (held) db.held.push((failure) => resolve(answer(failure)));
+          else resolve(answer());
+        }).then(answered, failed);
+      },
+    };
+    return q;
+  };
+  const channel = {
+    on: (_type: string, f: { event: string; table: string }, cb: (payload: unknown) => void) => {
+      db.on.push({ event: f.event, table: f.table, cb });
+      return channel;
+    },
+    subscribe: (cb: (status: string) => void) => {
+      db.onStatus = cb;
+      return channel;
+    },
+    track: async () => "ok",
+    presenceState: () => ({}),
+  };
+  return {
+    supabase: {
+      from,
+      channel: () => channel,
+      removeChannel: () => undefined,
+      auth: { getUser: async () => ({ data: { user: { id: ME } }, error: null }) },
+    },
+  };
+});
+vi.mock("@/lib/current-user-id", () => ({ getCurrentUserId: async () => ME }));
+vi.mock("@tanstack/react-router", () => ({
+  createFileRoute: () => (opts: Record<string, unknown>) => ({
+    options: opts,
+    useParams: () => ({ conversationId: "c1" }),
+    useSearch: () => ({}),
+  }),
+  useNavigate: () => vi.fn(),
+  Link: ({ children }: { children: ReactNode }) => <a href="#">{children}</a>,
+}));
+vi.mock("@/lib/seo", () => ({ pageHead: () => ({}) }));
+const user = { id: ME };
+vi.mock("@/hooks/use-auth", () => ({ useAuth: () => ({ user, loading: false }) }));
+vi.mock("@/lib/child-safety", () => ({
+  useMyChildStatus: () => ({ can: () => ({ allowed: true, reason: null }) }),
+}));
+vi.mock("@/lib/auth-return", () => ({ useAuthSearchHere: () => ({}) }));
+vi.mock("@/lib/notifications", () => ({ createNotification: vi.fn(async () => undefined) }));
+vi.mock("@/lib/message-attachments.functions", () => ({ finalizeMessageAttachment: vi.fn() }));
+vi.mock("@/components/ReportDialog", () => ({ ReportDialog: () => null }));
+vi.mock("@/components/messages/ThreadSafetyDialog", () => ({ ThreadSafetyDialog: () => null }));
+vi.mock("@/components/MessageAttachment", () => ({ MessageAttachment: () => null }));
+vi.mock("@/components/UserAvatar", () => ({ UserAvatar: () => null, UserAvatarById: () => null }));
+vi.mock("@/lib/user-avatars", () => ({ usePrefetchUserAvatars: () => undefined }));
+vi.mock("sonner", () => ({ toast: { error: vi.fn(), success: vi.fn(), message: vi.fn() } }));
+
+// Threads of over a thousand rendered messages.
+vi.setConfig({ testTimeout: 30_000 });
+
+const { Route } = await import("@/routes/messages.$conversationId");
+const Thread = (Route as unknown as { options: { component: () => ReactNode } }).options.component;
+
+const idOf = (n: number) => `${String(n).padStart(8, "0")}-0000-4000-8000-000000000000`;
+const timeOf = (n: number) =>
+  new Date(Date.UTC(2026, 9, 1) + n * 1000).toISOString().replace("Z", "000+00:00");
+const msg = (n: number, over: Partial<Row> = {}): Row => ({
+  id: idOf(n),
+  conversation_id: "c1",
+  sender_id: THEM,
+  body: `m${n}`,
+  read_at: null,
+  created_at: timeOf(n),
+  reply_to_id: null,
+  deleted_at: null,
+  ...over,
+});
+/** Messages 1 to `count`; the thread of a test is always these unless it says otherwise. */
+const thread = (count: number) => Array.from({ length: count }, (_, i) => msg(i + 1));
+const range = (from: number, to: number) =>
+  Array.from({ length: Math.max(0, to - from + 1) }, (_, i) => `m${from + i}`);
+
+let container: HTMLElement;
+/** The messages on screen, top to bottom. */
+const shown = () =>
+  [...container.querySelectorAll(".rounded-2xl.leading-relaxed")].map((el) => el.textContent);
+// By text: a query by role goes through every button of every message.
+const earlierButton = () => screen.queryByText("Earlier messages");
+/** Lets the reads that answer at once answer, one after the other, and React show them. */
+const settle = async () => {
+  for (let i = 0; i < 4; i++)
+    await act(async () => void (await new Promise((r) => setTimeout(r, 0))));
+};
+const answerNext = async (failure?: string) => {
+  await act(async () => db.held.shift()!(failure));
+  await settle();
+};
+const event = (type: "INSERT" | "UPDATE", row: Row, table = "messages") =>
+  act(() => db.on.find((h) => h.event === type && h.table === table)!.cb({ new: row, old: null }));
+const reads = (table = "messages") => db.sent.filter((r) => r.table === table);
+
+async function open() {
+  ({ container } = render(<Thread />));
+  await settle();
+}
+/** The channel is live (again): the thread catches up. */
+async function live() {
+  await act(async () => db.onStatus!("SUBSCRIBED"));
+  await settle();
+}
+async function loadEarlier() {
+  fireEvent.click(earlierButton()!);
+  await settle();
+}
+
+beforeEach(() => {
+  Object.assign(db, { messages: [], reactions: [], sent: [], hold: null, held: [], on: [] });
+  db.fails = () => false;
+});
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
+
+describe("a thread opens with its newest messages", () => {
+  it.each([
+    [0, 0],
+    [199, 0],
+    [200, 0],
+    [201, 1],
+    [1200, 5],
+  ])("of %i messages, the newest first, and all in %i more taps", async (count, taps) => {
+    db.messages = thread(count);
+    await open();
+    expect(shown()).toEqual(range(Math.max(1, count - 199), count));
+    expect(reads()).toHaveLength(1);
+    for (let i = 0; i < taps; i++) await loadEarlier();
+    expect(shown()).toEqual(range(1, count));
+    expect(earlierButton()).toBeNull();
+    expect(reads()).toHaveLength(1 + taps);
+  });
+
+  it("neither skips nor repeats messages sent at the same moment at the edge of a page", async () => {
+    // Messages 190 to 215 of 400 were sent at once; the first page ends at 201.
+    db.messages = thread(400).map((m, i) =>
+      i >= 189 && i <= 214 ? { ...m, created_at: timeOf(190) } : m,
+    );
+    await open();
+    expect(shown()).toEqual(range(201, 400));
+    await loadEarlier();
+    expect(shown()).toEqual(range(1, 400));
+  });
+});
+
+describe("loading earlier messages", () => {
+  it("says it is loading, and says so when it fails, with nothing lost and a way to try again", async () => {
+    db.messages = thread(300);
+    await open();
+    db.hold = "messages";
+    fireEvent.click(earlierButton()!);
+    await settle();
+    const loading = screen.getByText("Loading…") as HTMLButtonElement;
+    expect(loading.disabled).toBe(true);
+    await answerNext("offline");
+    expect(screen.getByRole("alert").textContent).toBe("Couldn't load earlier messages.");
+    expect(shown()).toEqual(range(101, 300));
+    db.hold = null;
+    fireEvent.click(screen.getByText("Try again"));
+    await settle();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(shown()).toEqual(range(1, 300));
+  });
+
+  it("keeps the message the reader was at where it was", async () => {
+    db.messages = [...thread(299), msg(300, { sender_id: ME })];
+    await open();
+    const scroller = container.querySelector<HTMLElement>(".overflow-y-auto")!;
+    // Every row is 50 px high; the row's place follows from the rows above it and how far the list is scrolled.
+    let top = 40;
+    Object.defineProperty(scroller, "scrollTop", { get: () => top, set: (v: number) => (top = v) });
+    Object.defineProperty(scroller, "scrollHeight", { get: () => scroller.children.length * 50 });
+    Object.defineProperty(scroller, "clientHeight", { get: () => 600 });
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      return { top: [...scroller.children].indexOf(this) * 50 - top } as DOMRect;
+    });
+    fireEvent.scroll(scroller);
+    const row = [...scroller.children].find((el) => el.textContent!.includes("m150"))!;
+    const place = () => row.getBoundingClientRect().top;
+    const before = place();
+    await loadEarlier();
+    expect(shown()).toEqual(range(1, 300));
+    expect(place()).toBe(before);
+  });
+
+  it("keeps a message sent, edited or unsent while the page loads", async () => {
+    db.messages = thread(300);
+    await open();
+    db.hold = "messages";
+    fireEvent.click(earlierButton()!);
+    await settle();
+    // The page is answered from before these: the events are newer than its copy of the rows.
+    event("INSERT", msg(301));
+    event("UPDATE", msg(50, { body: "m50 edited" }));
+    event("UPDATE", msg(60, { body: null, deleted_at: timeOf(400) }));
+    event("UPDATE", msg(150, { body: null, deleted_at: timeOf(400) }));
+    await answerNext();
+    const expected = range(1, 301);
+    expected[49] = "m50 edited";
+    expected[59] = "Message unsent";
+    expected[149] = "Message unsent";
+    expect(shown()).toEqual(expected);
+  });
+
+  it("shows the sender's own message at the end, however much is loaded", async () => {
+    db.messages = thread(300);
+    await open();
+    fireEvent.change(screen.getByPlaceholderText("Message…"), { target: { value: "on my way" } });
+    await act(async () => fireEvent.click(screen.getByLabelText("Send")));
+    await settle();
+    await loadEarlier();
+    expect(shown()).toEqual([...range(1, 300), "on my way"]);
+  });
+});
+
+describe("catching up", () => {
+  it("leaves no hole after a gap of more than one page, and picks up edits and unsent messages", async () => {
+    db.messages = thread(300);
+    await open();
+    await live();
+    // While the phone slept: 2,000 more, one edited and one unsent among those on screen, and some sent at the same
+    // moment around the end of the catch-up's first page (1100).
+    db.messages = thread(2300).map((m, i) => {
+      if (i === 149) return { ...m, body: "m150 edited" };
+      if (i === 199) return { ...m, deleted_at: timeOf(1) };
+      return i >= 1094 && i <= 1104 ? { ...m, created_at: timeOf(1095) } : m;
+    });
+    db.sent = [];
+    await live();
+    const expected = range(101, 2300);
+    expected[49] = "m150 edited";
+    expected[99] = "Message unsent";
+    expect(shown()).toEqual(expected);
+    expect(reads().map((r) => r.limit)).toEqual([1000, 1000, 1000]);
+    await loadEarlier();
+    expect(shown().slice(0, 100)).toEqual(range(1, 100));
+  });
+
+  it("shows none of a catch-up that fails part way, and fills the gap with the next one", async () => {
+    db.messages = thread(300);
+    await open();
+    db.messages = thread(1500);
+    db.fails = (table, filters) => table === "messages" && filters.some((f) => f.includes(".gt."));
+    await live();
+    expect(shown()).toEqual(range(101, 300));
+    db.fails = () => false;
+    await live();
+    expect(shown()).toEqual(range(101, 1500));
+  });
+
+  it("closes the gap when the load on mount and the first catch-up are answered far apart", async () => {
+    db.messages = thread(300);
+    db.hold = "messages";
+    await open();
+    await live();
+    expect(db.held).toHaveLength(2);
+    await answerNext();
+    db.messages = thread(700);
+    await answerNext();
+    // The second newest page (501 to 700) does not reach the first (101 to 300): read on from the first.
+    await answerNext();
+    expect(shown()).toEqual(range(101, 700));
+    expect(earlierButton()).toBeTruthy();
+  });
+
+  it("does the same when they are answered the other way round", async () => {
+    db.messages = thread(700);
+    db.hold = "messages";
+    await open();
+    await live();
+    const [mount, catchUp] = db.held.splice(0);
+    await act(async () => catchUp!());
+    await settle();
+    db.messages = thread(300);
+    await act(async () => mount!());
+    await settle();
+    expect(shown()).toEqual(range(501, 700));
+    db.hold = null;
+    db.messages = thread(700);
+    await loadEarlier();
+    expect(shown()).toEqual(range(301, 700));
+  });
+});
+
+describe("a reply to a message further back than what is loaded", () => {
+  it("still says what it answers, and stops saying it once that is unsent", async () => {
+    db.messages = [...thread(299), msg(300, { reply_to_id: idOf(5) })];
+    await open();
+    const quote = () => container.querySelector(".truncate.opacity-80")?.textContent;
+    expect(quote()).toBe("m5");
+    event("UPDATE", msg(5, { body: null, deleted_at: timeOf(400) }));
+    expect(quote()).toBe("Unsent message");
+  });
+
+  it("is read again after a gap", async () => {
+    db.messages = [...thread(299), msg(300, { reply_to_id: idOf(5) })];
+    await open();
+    db.messages = db.messages.map((m) => (m.id === idOf(5) ? { ...m, deleted_at: timeOf(1) } : m));
+    await live();
+    expect(container.querySelector(".truncate.opacity-80")?.textContent).toBe("Unsent message");
+  });
+});
+
+describe("reactions", () => {
+  const like = (n: number): Row => ({
+    id: `r${n}`,
+    created_at: "",
+    message_id: idOf(n),
+    user_id: THEM,
+    emoji: "🔥",
+  });
+  const counted = () => container.querySelectorAll("span.tabular-nums").length;
+
+  it("asks for those of 250 messages in three requests, and a failed one wipes nothing", async () => {
+    db.messages = thread(250);
+    db.reactions = thread(250).map((_, i) => like(i + 1));
+    await open();
+    await loadEarlier();
+    expect(counted()).toBe(250);
+    db.sent = [];
+    db.fails = (table, filters) =>
+      table === "message_reactions" && filters[0] === "message_id in 50";
+    await live();
+    expect(reads("message_reactions").map((r) => r.filters[0])).toEqual([
+      "message_id in 100",
+      "message_id in 100",
+      "message_id in 50",
+    ]);
+    expect(counted()).toBe(250);
+  });
+
+  it("lets an older answer replace nothing, and still uses it for what the newer one did not ask about", async () => {
+    db.messages = thread(250);
+    db.reactions = [like(10), like(200)];
+    await open();
+    expect(counted()).toBe(1);
+    db.hold = "message_reactions";
+    await loadEarlier();
+    // The reactions of messages 1 to 50 are still out when a catch-up asks for all 250.
+    await live();
+    expect(db.held).toHaveLength(4);
+    const [older, ...newer] = db.held.splice(0);
+    db.reactions = [];
+    await act(async () => newer.forEach((answer) => answer()));
+    expect(counted()).toBe(0);
+    db.reactions = [like(10)];
+    await act(async () => older!());
+    await settle();
+    expect(counted()).toBe(0);
+  });
+});
