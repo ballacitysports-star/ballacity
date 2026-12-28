@@ -184,9 +184,17 @@ export async function reviewWaitlistEntry(
 }
 
 /** The signed-in user's waitlist entries across all games, with status. */
-export function useMyWaitlist(): { entries: WaitlistEntry[]; loading: boolean } {
+export function useMyWaitlist(): {
+  entries: WaitlistEntry[];
+  loading: boolean;
+  /** The read failed: no entries is then not "on no waitlist". */
+  failed: boolean;
+  retry: () => void;
+} {
   const [entries, setEntries] = useState<WaitlistEntry[]>([]);
   const [loading, setLoading] = useState(true);
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
@@ -206,13 +214,18 @@ export function useMyWaitlist(): { entries: WaitlistEntry[]; loading: boolean } 
         .order("created_at", { ascending: false });
       if (cancelled) return;
       if (!error && data) setEntries((data as Row[]).map(toEntry));
+      setFailed(!!error);
       setLoading(false);
     };
     void load();
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [attempt]);
 
-  return { entries, loading };
+  const retry = () => {
+    setLoading(true);
+    setAttempt((n) => n + 1);
+  };
+  return { entries, loading, failed, retry };
 }

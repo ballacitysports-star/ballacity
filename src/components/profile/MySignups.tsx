@@ -183,9 +183,10 @@ export function MySignups() {
     })),
   ];
 
-  // A failed read is not "no tryout sign-ups"; a failed refresh keeps them on screen.
+  // A failed read is not "no tryout sign-ups" or "no sessions"; a failed refresh keeps them on screen.
   const tryoutsFailed = !tryouts.data && tryouts.isError;
-  if (!user || (items.length === 0 && !tryoutsFailed)) return null;
+  const sessionsFailed = !sessions.data && sessions.isError;
+  if (!user || (items.length === 0 && !tryoutsFailed && !sessionsFailed)) return null;
 
   const run = async () => {
     if (!target) return;
@@ -227,6 +228,14 @@ export function MySignups() {
           title="Couldn't load your tryout sign-ups."
           description="It's usually temporary — try again in a moment."
           onRetry={() => void tryouts.refetch()}
+        />
+      )}
+      {sessionsFailed && (
+        <ErrorState
+          className="mb-2 rounded-lg px-4 py-5"
+          title="Couldn't load your trainer sessions."
+          description="It's usually temporary — try again in a moment."
+          onRetry={() => void sessions.refetch()}
         />
       )}
       <ul className="space-y-2">

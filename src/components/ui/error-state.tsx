@@ -66,3 +66,40 @@ export function ErrorState({
     </div>
   );
 }
+
+/**
+ * The small version, for a list that keeps showing what it already had: one line says what could not be loaded, beside
+ * the same Try again.
+ */
+export function ErrorLine({
+  children,
+  onRetry,
+  retryBusy = false,
+  className,
+}: {
+  children: ReactNode;
+  onRetry: () => void;
+  retryBusy?: boolean;
+  className?: string;
+}) {
+  return (
+    <div
+      role="alert"
+      className={cn(
+        "flex items-center justify-between gap-3 rounded-2xl border border-border bg-surface px-4 py-1 text-xs text-muted-foreground",
+        className,
+      )}
+    >
+      <span>{children}</span>
+      <button
+        type="button"
+        onClick={onRetry}
+        disabled={retryBusy}
+        aria-busy={retryBusy || undefined}
+        className="min-h-11 shrink-0 px-2 font-semibold text-foreground underline disabled:cursor-not-allowed disabled:opacity-60"
+      >
+        Try again
+      </button>
+    </div>
+  );
+}

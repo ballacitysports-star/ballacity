@@ -1,5 +1,6 @@
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import {
   ArrowLeft,
   CalendarDays,
@@ -19,6 +20,8 @@ import { formatDatedWhen, formatGameWhen } from "@/lib/format";
 import { ShareSheet } from "@/components/ShareSheet";
 import { UnpaidPlayersPanel } from "@/components/payments/UnpaidPlayersPanel";
 import { HostGamesCalendar } from "@/components/games/HostGamesCalendar";
+import { ErrorLine, ErrorState } from "@/components/ui/error-state";
+import { LoadingState } from "@/components/ui/loading-state";
 
 export const Route = createFileRoute("/host")({
   head: () =>
@@ -55,7 +58,6 @@ function HostDashboard() {
       replace: true,
     });
 
-  const [games, setGames] = useState<HostedGame[] | null>(null);
   const [sharingId, setSharingId] = useState<string | null>(null);
 
   const gameShare = (g: HostedGame) => ({
@@ -68,27 +70,29 @@ function HostDashboard() {
     if (!loading && !user) nav({ to: "/auth" });
   }, [loading, user, nav]);
 
-  useEffect(() => {
-    if (!user) return;
-    let alive = true;
-    supabase
-      .from("hosted_games")
-      .select("id, title, date, all_day, price, location, cancelled_at")
-      .eq("host_id", user.id)
-      .order("date", { ascending: false })
-      .limit(50)
-      .then(({ data }) => {
-        if (alive) setGames((data as HostedGame[]) ?? []);
-      });
-    return () => {
-      alive = false;
-    };
-  }, [user]);
+  const gamesQ = useQuery({
+    queryKey: ["host-dashboard-games", user?.id],
+    enabled: !!user,
+    // Offline it fails and says so, rather than wait on "Loading…" for the connection.
+    networkMode: "always",
+    refetchOnReconnect: true,
+    queryFn: async () => {
+      const { data, error } = await supabase
+        .from("hosted_games")
+        .select("id, title, date, all_day, price, location, cancelled_at")
+        .eq("host_id", user!.id)
+        .order("date", { ascending: false })
+        .limit(50);
+      if (error) throw error;
+      return (data ?? []) as HostedGame[];
+    },
+  });
+  const games = gamesQ.data ?? [];
 
   if (loading) return <div className="p-6 text-sm text-muted-foreground">Loading…</div>;
   if (!user) return null;
 
-  const upcoming = (games ?? []).filter(
+  const upcoming = games.filter(
     (g) => !g.cancelled_at && g.date >= new Date().toISOString().slice(0, 10),
   );
 
@@ -137,12 +141,28 @@ function HostDashboard() {
         </button>
       </div>
 
+      {tab !== "payments" && gamesQ.isError && games.length > 0 && (
+        <ErrorLine
+          className="mb-3"
+          onRetry={() => void gamesQ.refetch()}
+          retryBusy={gamesQ.isFetching}
+        >
+          Couldn't refresh your games.
+        </ErrorLine>
+      )}
       {tab === "payments" ? (
         <UnpaidPlayersPanel />
+      ) : gamesQ.isPending ? (
+        <LoadingState label="Loading your games…" />
+      ) : gamesQ.isError && games.length === 0 ? (
+        <ErrorState
+          title="Couldn't load your games."
+          description="It's usually temporary — try again in a moment."
+          onRetry={() => void gamesQ.refetch()}
+          retryBusy={gamesQ.isFetching}
+        />
       ) : tab === "calendar" ? (
-        <HostGamesCalendar games={games ?? []} />
-      ) : games === null ? (
-        <div className="p-4 text-sm text-muted-foreground">Loading…</div>
+        <HostGamesCalendar games={games} />
       ) : games.length === 0 ? (
         <div className="rounded-2xl border border-dashed border-border bg-surface/40 p-6 text-center">
           <div className="font-display text-base font-bold">No games yet</div>

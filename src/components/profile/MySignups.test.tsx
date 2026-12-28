@@ -118,6 +118,20 @@ describe("MySignups", () => {
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
+  it("a failed read of the trainer sessions says so, beside the sign-ups that loaded", async () => {
+    env.tryouts.mockResolvedValue([SIGNUP]);
+    env.sessions.mockRejectedValue(new Error("timeout"));
+    renderSignups();
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("Couldn't load your trainer sessions.");
+    expect(await screen.findByText("Fall tryout")).toBeTruthy();
+
+    env.sessions.mockResolvedValue([]);
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    expect(screen.getByText("Fall tryout")).toBeTruthy();
+  });
+
   it("is left out when every read answered with none", async () => {
     env.sessions.mockResolvedValue([]);
     env.tryouts.mockResolvedValue([]);
