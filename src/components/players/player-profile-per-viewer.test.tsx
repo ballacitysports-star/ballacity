@@ -123,8 +123,8 @@ vi.mock("@/lib/privacy", () => ({ usePublicPrivacyFlags: () => ({ data: undefine
 vi.mock("@/lib/follows", () => ({ useFollow: () => ({ followers: 0, following: 0 }) }));
 vi.mock("@/lib/reviews-db", () => ({ useReviewsFor: () => [] }));
 vi.mock("@/lib/review-subject", () => ({ useReviewSubjectIsAdult: () => null }));
-vi.mock("@/lib/user-prefs-store", () => ({
-  useProfileOverrides: () => ({}),
+vi.mock("@/lib/user-prefs-store", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/user-prefs-store")>()),
   useDistanceUnit: () => "mi",
 }));
 vi.mock("@/components/messages/useMessageOrGuardian", () => ({
@@ -202,6 +202,7 @@ afterEach(() => {
   signedInElsewhere = undefined;
   sessionError = null;
   onCommit = null;
+  window.localStorage.clear();
 });
 
 /** The page, with no quiet retries unless given a client. The app's (src/router.tsx) is `new QueryClient()`: 3. */
@@ -283,6 +284,16 @@ describe("player profile reads per viewer", () => {
     await screen.findByText(PRIVATE);
     expect(screen.queryByText(/Pat Player/)).toBeNull();
     expect(profileReads).toBe(2);
+  });
+
+  it("shows the profile as it is stored, not the copy this browser keeps for a member who used it", async () => {
+    const copy = { name: "Old Name", username: "@old", city: "Boston", bio: "Old bio" };
+    window.localStorage.setItem(`openrun.profile.v2.${USER_ID}`, JSON.stringify(copy));
+    profileAnswer = { data: PROFILE, error: null };
+    renderPage();
+    expect(await screen.findByRole("heading", { level: 1, name: /Pat Player/ })).toBeTruthy();
+    expect(metaLine()).toMatch(/^@pat · Austin/);
+    expect(screen.queryByText(/Old bio/)).toBeNull();
   });
 
   it("never shows one viewer's age to the next: the guardian signs out, the age goes with them", async () => {

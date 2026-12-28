@@ -48,7 +48,7 @@ describe("resolveHostSnapshot — host name under slow profile loading", () => {
   });
 
   it("falls back to user_metadata.display_name (not email prefix) when DB returns null", async () => {
-    // `defaultsFromUser` prefers `user_metadata.display_name`, so this is what
+    // `profileDetails` prefers `user_metadata.display_name`, so this is what
     // `useMyProfile` exposes once the auth user is hydrated, even if the
     // `profiles` row hasn't been inserted yet.
     const fallbackFromUserMetadata = {

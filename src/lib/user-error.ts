@@ -524,8 +524,10 @@ export const FEATURE_ERROR_MESSAGES = {
     "You can only answer for yourself or a child you're the verified parent or guardian of.",
   // cancel_event_registration (20261107180000), the tryout sign-up screens: NOT_ALLOWED, bare.
   signupNotAllowed: "You can only change your own or your linked children's sign-ups.",
-  // ensureOrgForEditing (org-store.ts): the page's last save has no answer yet.
+  // waitForWrites (writes-under-way.ts): the last save of what an editor opens has no answer yet.
   pageStillSaving: "Your last change is still being saved. Please try again in a moment.",
+  // saveProfileRow (profile-payload.ts): someone else has the username, so nothing of the form was stored.
+  usernameTaken: "That username is taken.",
   // reviewJoinRequest (payments.ts): a host's decline that reached a request already approved, e.g. the player accepted
   // the host's invitation meanwhile (WP 5.5).
   declineAlreadyApproved:

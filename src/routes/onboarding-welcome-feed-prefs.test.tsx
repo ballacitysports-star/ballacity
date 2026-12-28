@@ -16,10 +16,8 @@ const env = vi.hoisted(() => ({
   user: { id: "me" },
   profile: {
     name: "Sam",
-    username: "sam",
+    username: "@sam",
     avatar: "S",
-    city: "",
-    bio: "",
     searchRadiusMi: 10,
     sports: [{ name: "Soccer" }, { name: "Tennis" }],
     links: [],
@@ -40,27 +38,29 @@ vi.mock("@tanstack/react-router", () => ({
 vi.mock("sonner", () => ({ toast: { error: env.toastError, success: vi.fn() } }));
 vi.mock("@/lib/analytics", () => ({ trackEvent: vi.fn() }));
 vi.mock("@/hooks/use-auth", () => ({ useAuth: () => ({ user: env.user, loading: false }) }));
-vi.mock("@/lib/birthday-lock", () => ({ useMyBirthdayLock: () => ({ data: null }) }));
 vi.mock("@/components/child/GuardianProfileCard", () => ({
   useIsGuardianAccount: () => ({ isGuardian: false, loading: false }),
 }));
 vi.mock("@/lib/account-type", () => ({
   useAccountType: () => ({ accountType: "player", loading: false, refetch: vi.fn() }),
 }));
-// The real store, feed copy included, but for the profile itself.
+// The real store, feed copy included.
 vi.mock("@/lib/user-prefs-store", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/user-prefs-store")>();
   return {
     ...actual,
-    useMyProfileState: () => ({ profile: env.profile, loaded: true }),
-    setProfileOverrides: vi.fn(),
     setFeedPrefsWhileClientHolds: vi.fn(actual.setFeedPrefsWhileClientHolds),
   };
 });
+vi.mock("@/lib/my-profile", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/my-profile")>()),
+  useProfileToEdit: () => ({ data: env.profile }),
+}));
 vi.mock("@/lib/profile-payload", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/profile-payload")>()),
   saveProfileRow: vi.fn(async () => {
     env.duringProfileSave?.();
+    return env.profile;
   }),
 }));
 vi.mock("@/hooks/use-autosave", () => ({
@@ -102,7 +102,6 @@ vi.mock("@/integrations/supabase/client", () => ({
 }));
 
 import { Route } from "@/routes/onboarding.welcome";
-import { saveProfileRow } from "@/lib/profile-payload";
 import {
   DEFAULT_PREFS,
   getFeedPrefsOwner,
@@ -202,13 +201,12 @@ describe("onboarding: what the save writes into the feed's copy", () => {
     expect(env.toastError).not.toHaveBeenCalled();
   });
 
-  it("still writes the copy for the account when the same save runs again and the profile row is already saved", async () => {
+  it("writes the copy for the account again when the same save runs again", async () => {
     env.duringProfileSave = () => setFeedPrefsFor("me", MY_COPY);
     expect(await renderAndSave()).toBe(true);
     // The feed's read sets the copy back to this account's row; the same save runs again (a retry or a remount).
     setFeedPrefsFor("me", MY_COPY);
     expect(await save()).toBe(true);
-    expect(saveProfileRow).toHaveBeenCalledTimes(1);
     expect(setFeedPrefsWhileClientHolds).toHaveBeenCalledTimes(2);
     expect(setFeedPrefsWhileClientHolds).toHaveBeenLastCalledWith("me", expect.any(Function));
     expect(storedCopy()).toEqual({ ...MY_COPY_SAVED, syncedFor: "me" });

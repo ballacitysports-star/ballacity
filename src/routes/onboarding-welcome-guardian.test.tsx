@@ -4,11 +4,10 @@
  * check behind that used to take a failed read for "not a guardian", which opened the athlete setup for a parent;
  * its reads now have a deadline and a failure is an error, so a player setup with an unknown answer shows the page's
  * own "We couldn't load your account" with Try again. Only the player setup waits on the check: a team, trainer or gym
- * setup, and an account type that did not load, never do (offline included). Rendered from the route with the real
- * useIsGuardianAccount;
- * Supabase, the user, the account-type read and the wizard's own stores are stubbed, and the setup frame
- * (OnboardingShell) is a stub that shows its title, and its content only when it has no step counter (the error
- * page), so the wizard's steps stay out of this test.
+ * setup, and an account type that did not load, never do (offline included). Every setup needs the stored profile, so
+ * offline a team's says the same. Rendered from the route with the real useIsGuardianAccount; Supabase, the user and the
+ * account-type read are stubbed, and the setup frame (OnboardingShell) is a stub that shows its title, and its content
+ * only when it has no step counter (the error page), so the wizard's steps stay out of this test.
  */
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -45,12 +44,6 @@ vi.mock("@/lib/account-type", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/account-type")>()),
   useAccountType: () => ({ accountType: env.type, loading: false, refetch: env.refetchType }),
 }));
-vi.mock("@/lib/user-prefs-store", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/lib/user-prefs-store")>()),
-  useMyProfileState: () => ({ profile: null, loaded: false }),
-  useDistanceUnit: () => "mi",
-}));
-vi.mock("@/lib/birthday-lock", () => ({ useMyBirthdayLock: () => ({ data: undefined }) }));
 vi.mock("@/hooks/use-autosave", () => ({ useAutosave: () => ({ status: "idle" }) }));
 vi.mock("@/components/onboarding/OnboardingShell", () => ({
   OnboardingShell: (p: { title: ReactNode; step?: number; children: ReactNode }) => (
@@ -63,7 +56,10 @@ vi.mock("@/components/onboarding/OnboardingShell", () => ({
 vi.mock("@/integrations/supabase/client", () => {
   const answer = (table: string, signal: AbortSignal | undefined): Promise<unknown> => {
     if (table === "profiles") {
-      return Promise.resolve({ data: { account_type: "player" }, error: null });
+      return Promise.resolve({
+        data: { account_type: "player", display_name: "Sam", avatar_visibility: "public" },
+        error: null,
+      });
     }
     if (table === "managed_accounts") return Promise.resolve({ data: null, count: 0, error: null });
     env.linksCalls += 1;
@@ -88,6 +84,8 @@ vi.mock("@/integrations/supabase/client", () => {
   return {
     supabase: {
       from,
+      // The member's own date of birth.
+      rpc: () => ({ abortSignal: async () => ({ data: null, error: null }) }),
       auth: {
         onAuthStateChange: () => ({ data: { subscription } }),
         getSession: async () => ({ data: { session: null }, error: null }),
@@ -217,17 +215,30 @@ describe("/onboarding/welcome guardian check", () => {
     expect(shown(FAILED_TITLE)).toBe(false);
   });
 
-  it("opens a team setup while offline, without waiting on the guardian check", async () => {
+  it("opens a team setup without waiting on the guardian check", async () => {
     env.type = "team";
-    onlineManager.setOnline(false);
-    env.links = [NO];
+    env.links = ["hang"];
     show();
     await advance(0);
     expect(shown(WIZARD)).toBe(true);
     await advance(60_000);
     expect(shown(WIZARD)).toBe(true);
     expect(screen.queryByRole("status")).toBeNull();
+  });
+
+  it("says it could not load the account for a team setup while offline, and opens it by itself later", async () => {
+    env.type = "team";
+    onlineManager.setOnline(false);
+    env.links = ["hang"];
+    show();
+    await advance(0);
+    expectUnknown();
+    await advance(60_000);
+    expectUnknown();
     expect(env.linksCalls).toBe(0);
+    onlineManager.setOnline(true);
+    await advance(0);
+    expect(shown(WIZARD)).toBe(true);
   });
 
   it("says it could not load the account, not a loader, when the type did not load while offline", async () => {

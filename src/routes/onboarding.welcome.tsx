@@ -5,14 +5,20 @@ import { trackEvent } from "@/lib/analytics";
 import { z } from "zod";
 import { toast } from "sonner";
 import { useQueryClient } from "@tanstack/react-query";
+import type { User } from "@supabase/supabase-js";
 import { useAuth } from "@/hooks/use-auth";
-import { useMyBirthdayLock } from "@/lib/birthday-lock";
+import { useProfileToEdit, type StoredProfile } from "@/lib/my-profile";
+import {
+  buildProfileRow,
+  saveProfileRow,
+  storedProfileRow,
+  validateProfileSafety,
+} from "@/lib/profile-payload";
 import { useIsGuardianAccount } from "@/components/child/GuardianProfileCard";
 import { useAccountType, type AccountType } from "@/lib/account-type";
 import {
+  profileDetails,
   setFeedPrefsWhileClientHolds,
-  setProfileOverrides,
-  useMyProfileState,
   useDistanceUnit,
   type ProfileLink,
 } from "@/lib/user-prefs-store";
@@ -38,6 +44,7 @@ import { OnboardingShell } from "@/components/onboarding/OnboardingShell";
 import { PrimaryCTA } from "@/components/PrimaryCTA";
 import { LoadingState } from "@/components/ui/loading-state";
 import { userErrorMessage } from "@/lib/user-error";
+import { registerWrite } from "@/lib/writes-under-way";
 
 const searchSchema = z.object({
   type: z.enum(["player", "team", "trainer", "gym"]).optional(),
@@ -143,45 +150,72 @@ function OnboardingWelcomePage() {
     }
   }, [sendGuardianAway, nav]);
 
-  if (authLoading || typeLoading || (playerSetup && guardian.loading) || sendGuardianAway) {
-    return (
-      <div className="grid min-h-dvh place-items-center bg-background">
-        <LoadingState label="Loading your account…" />
-      </div>
-    );
+  if (
+    authLoading ||
+    !user ||
+    typeLoading ||
+    (playerSetup && guardian.loading) ||
+    sendGuardianAway
+  ) {
+    return <LoadingAccount />;
   }
   // The lookup finished without an answer (offline, or the request failed): say
   // so and offer a way on, instead of leaving a blank page. The same when the
   // guardian check failed for a player setup.
   if (!type || guardianUnknown) {
     return (
-      <OnboardingShell
-        title="We couldn't load your account"
-        description="Check your connection and try again. Nothing you entered has been lost."
-      >
-        <div className="space-y-2">
-          <PrimaryCTA
-            type="button"
-            onClick={() => {
-              if (!type) refetchType();
-              if (guardian.isError) guardian.refetch();
-            }}
-          >
-            Try again
-          </PrimaryCTA>
-          <button
-            type="button"
-            onClick={() => nav({ to: "/feed" })}
-            className="w-full rounded-full border border-border bg-surface px-4 py-2.5 text-sm font-semibold"
-          >
-            Skip to the feed
-          </button>
-        </div>
-      </OnboardingShell>
+      <AccountNotLoaded
+        onRetry={() => {
+          if (!type) refetchType();
+          if (guardian.isError) guardian.refetch();
+        }}
+      />
     );
   }
 
-  return <OnboardingWizard type={type} />;
+  return <ProfileSetup key={user.id} type={type} user={user} />;
+}
+
+function LoadingAccount() {
+  return (
+    <div className="grid min-h-dvh place-items-center bg-background">
+      <LoadingState label="Loading your account…" />
+    </div>
+  );
+}
+
+function AccountNotLoaded({ onRetry }: { onRetry: () => void }) {
+  const nav = useNavigate();
+  return (
+    <OnboardingShell
+      title="We couldn't load your account"
+      description="Check your connection and try again. What you saved is still there."
+    >
+      <div className="space-y-2">
+        <PrimaryCTA type="button" onClick={onRetry}>
+          Try again
+        </PrimaryCTA>
+        <button
+          type="button"
+          onClick={() => nav({ to: "/feed" })}
+          className="w-full rounded-full border border-border bg-surface px-4 py-2.5 text-sm font-semibold"
+        >
+          Skip to the feed
+        </button>
+      </div>
+    </OnboardingShell>
+  );
+}
+
+/** Opens the setup with the profile as it is stored at that moment. */
+function ProfileSetup({ type, user }: { type: AccountType; user: User }) {
+  const profile = useProfileToEdit("/onboarding/welcome", user.id);
+  if (profile.data) return <OnboardingWizard type={type} user={user} stored={profile.data} />;
+  // A profile that couldn't be read is not an empty one: the setup would save its first guesses over it.
+  if (profile.isError || profile.isPaused) {
+    return <AccountNotLoaded onRetry={() => void profile.refetch()} />;
+  }
+  return <LoadingAccount />;
 }
 
 type GeoState =
@@ -191,12 +225,22 @@ type GeoState =
   | { kind: "denied"; message: string; canRetry: boolean }
   | { kind: "unavailable"; message: string };
 
-function OnboardingWizard({ type }: { type: AccountType }) {
+function OnboardingWizard({
+  type,
+  user,
+  stored,
+}: {
+  type: AccountType;
+  user: User;
+  stored: StoredProfile;
+}) {
   const nav = useNavigate();
   const { next } = Route.useSearch();
   const returnTo = safeNext(next) ?? "/feed";
-  const { user } = useAuth();
-  const { profile, loaded: profileLoaded } = useMyProfileState(user);
+  // Returning members edit what is stored, rather than enter it again.
+  const [profile] = useState(() => profileDetails(user, stored));
+  /** What this form knows to be stored. A save sends only what differs from it. */
+  const [known] = useState(() => storedProfileRow(user.id, stored));
   const queryClient = useQueryClient();
 
   const isPlayer = type === "player";
@@ -209,81 +253,51 @@ function OnboardingWizard({ type }: { type: AccountType }) {
     : ["Basics", "Sports", "Location", "Next steps"];
   const locationStep = stepLabels.indexOf("Location");
 
-  const { data: birthdayLock } = useMyBirthdayLock(Boolean(user));
   const [step, setStep] = useState(0);
   const [saving, setSaving] = useState(false);
-  const [prefilled, setPrefilled] = useState(false);
   const [birthdayError, setBirthdayError] = useState<string | null>(null);
   // Links sit behind a disclosure on the Basics step; a bad one must open it.
-  const [linksOpen, setLinksOpen] = useState(false);
+  const [linksOpen, setLinksOpen] = useState(profile.links.length > 0);
 
   const [basics, setBasics] = useState<ProfileBasicsValue>({
-    name: "",
-    username: "",
-    avatar: "",
-    avatarUrl: undefined,
-    coverUrl: undefined,
-    city: "",
-    bio: "",
-    birthday: "",
-    graduatingClass: "",
+    name: profile.name,
+    username: profile.username,
+    avatar: profile.avatar,
+    avatarUrl: profile.avatarUrl,
+    coverUrl: profile.coverUrl,
+    city: profile.city,
+    bio: profile.bio,
+    birthday: profile.birthday ?? "",
+    graduatingClass: profile.graduatingClass != null ? String(profile.graduatingClass) : "",
   });
-  const [sports, setSports] = useState<SportEntry[]>([]);
-  const [links, setLinks] = useState<ProfileLink[]>([]);
-  const [radius, setRadius] = useState(15); // kilometers (canonical)
+  const [sports, setSports] = useState<SportEntry[]>(() => {
+    // A new account that arrived through a sport hub starts with that sport;
+    // existing sports are never replaced.
+    const arrived = profile.sports.length === 0 ? readSportContext() : null;
+    return arrived ? [{ name: arrived }] : profile.sports;
+  });
+  useEffect(clearSportContext, []);
+  const [links, setLinks] = useState<ProfileLink[]>(profile.links);
+  // Kilometers (canonical).
+  const [radius, setRadius] = useState(() => {
+    // Saved profile radius wins over the local default from a previous device.
+    if (profile.searchRadiusMi != null) return miToKm(profile.searchRadiusMi);
+    try {
+      const r = Number(localStorage.getItem("openrun.default_radius_km"));
+      if (Number.isFinite(r) && r > 0) return r;
+    } catch {
+      /* ignore */
+    }
+    return 15;
+  });
   const unit = useDistanceUnit();
   // Radius controls share the app-wide 12,500 mi ceiling.
   const radiusMi = clampDistanceMi(Math.max(1, kmToMi(radius))) as number;
   const [geo, setGeo] = useState<GeoState>({ kind: "idle" });
   const [attempt, setAttempt] = useState(0);
 
-  // Idempotency guards: one in-flight save at a time, plus the fingerprint of
-  // the last row we successfully persisted for this user.
+  // One in-flight save at a time.
   const inFlightRef = useRef<Promise<boolean> | null>(null);
-  const savedFingerprintRef = useRef<string | null>(null);
-
-  // Prefill from the same profile store Edit profile uses so returning users edit
-  // rather than re-enter. We wait for `profileLoaded` because until the saved row
-  // resolves the store returns auth-derived fallbacks (email local-part as name,
-  // no sports) that would overwrite real data.
-  useEffect(() => {
-    if (!profile || !profileLoaded || prefilled) return;
-    setBasics({
-      name: profile.name ?? "",
-      username: profile.username ?? "",
-      avatar: profile.avatar ?? "",
-      avatarUrl: profile.avatarUrl,
-      coverUrl: profile.coverUrl,
-      city: profile.city ?? "",
-      bio: profile.bio ?? "",
-      birthday: profile.birthday ?? "",
-      graduatingClass: profile.graduatingClass != null ? String(profile.graduatingClass) : "",
-    });
-    // A new account that arrived through a sport hub starts with that sport;
-    // existing sports are never replaced.
-    const arrived = readSportContext();
-    setSports(
-      (profile.sports ?? []).length === 0 && arrived
-        ? [{ name: arrived }]
-        : ((profile.sports ?? []) as SportEntry[]),
-    );
-    clearSportContext();
-    setLinks(profile.links ?? []);
-    if ((profile.links ?? []).length > 0) setLinksOpen(true);
-    // Saved profile radius wins over the local default from a previous device.
-    if (profile.searchRadiusMi != null) {
-      setRadius(miToKm(profile.searchRadiusMi));
-    } else {
-      try {
-        const r = Number(localStorage.getItem("openrun.default_radius_km"));
-        if (Number.isFinite(r) && r > 0) setRadius(r);
-      } catch {
-        /* ignore */
-      }
-    }
-
-    setPrefilled(true);
-  }, [profile, profileLoaded, prefilled]);
 
   const requestLocation = () => {
     if (typeof navigator === "undefined" || !navigator.geolocation) {
@@ -350,10 +364,6 @@ function OnboardingWizard({ type }: { type: AccountType }) {
   }, [geo]);
 
   const runSave = async () => {
-    if (!user) {
-      toast.error("Sign in to save");
-      return false;
-    }
     const trimmedName = basics.name.trim().slice(0, 60);
     if (!trimmedName) {
       toast.error("Name is required");
@@ -380,7 +390,6 @@ function OnboardingWizard({ type }: { type: AccountType }) {
       setStep(0);
       return false;
     }
-    const { validateProfileSafety } = await import("@/lib/profile-payload");
     const safetyErr = validateProfileSafety({
       username: basics.username,
       name: trimmedName,
@@ -391,7 +400,6 @@ function OnboardingWizard({ type }: { type: AccountType }) {
       setStep(0);
       return false;
     }
-    const trimmedCity = basics.city.trim().slice(0, 80);
     const initials = (basics.avatar.trim() || trimmedName.slice(0, 2)).toUpperCase().slice(0, 3);
     if (links.some((l) => validateProfileUrl(l.url) !== null)) {
       toast.error("Fix your profile links");
@@ -399,68 +407,25 @@ function OnboardingWizard({ type }: { type: AccountType }) {
       setStep(0);
       return false;
     }
-    const cleanedLinks = cleanProfileLinks(links);
 
     setSaving(true);
     try {
-      setProfileOverrides(user.id, {
-        name: trimmedName,
-        username: basics.username.trim().slice(0, 30),
-        avatar: initials,
-        avatarUrl: basics.avatarUrl,
-        coverUrl: basics.coverUrl,
-        city: trimmedCity,
-        bio: basics.bio.trim().slice(0, 280),
-        birthday: birthdayClean,
-        graduatingClass: gradClean,
-        sports,
-        links: cleanedLinks,
-      });
-
-      const { supabase } = await import("@/integrations/supabase/client");
-      const { buildProfileRow, profileRowFingerprint, onboardingSaveKey, saveProfileRow } =
-        await import("@/lib/profile-payload");
-
-      const primary = sports[0]?.name;
       const row = buildProfileRow({
-        searchRadiusMi: radiusMi,
         userId: user.id,
         name: trimmedName,
         username: basics.username,
         avatarInitials: initials,
         bio: basics.bio,
-        city: trimmedCity,
+        city: basics.city,
         avatarUrl: basics.avatarUrl,
         coverUrl: basics.coverUrl,
         birthday: birthdayClean,
         graduatingClass: gradClean,
+        searchRadiusMi: radiusMi,
         sports,
-        links: cleanedLinks,
+        links: cleanProfileLinks(links),
       });
-
-      // Idempotency: skip the write entirely when this exact row was already
-      // saved for this user (double taps, retries after a remount, back/next).
-      const fingerprint = profileRowFingerprint(row);
-      let alreadySaved = savedFingerprintRef.current === fingerprint;
-      if (!alreadySaved) {
-        try {
-          alreadySaved = localStorage.getItem(onboardingSaveKey(user.id)) === fingerprint;
-        } catch {
-          /* ignore */
-        }
-      }
-
-      if (!alreadySaved) {
-        // Keyed on the primary key, so a retry updates the same row and can
-        // never insert a second profile for this user.
-        await saveProfileRow(supabase, row);
-        savedFingerprintRef.current = fingerprint;
-        try {
-          localStorage.setItem(onboardingSaveKey(user.id), fingerprint);
-        } catch {
-          /* ignore */
-        }
-      }
+      await saveProfileRow(queryClient, known, row, sports);
 
       try {
         localStorage.setItem("openrun.default_radius_km", String(radius));
@@ -490,7 +455,8 @@ function OnboardingWizard({ type }: { type: AccountType }) {
         maxDistanceMi: radiusMi,
       }));
 
-      await queryClient.invalidateQueries({
+      // The save doesn't wait until they are loaded.
+      void queryClient.invalidateQueries({
         predicate: (q) => {
           const k = q.queryKey?.[0];
           return (
@@ -502,7 +468,7 @@ function OnboardingWizard({ type }: { type: AccountType }) {
       try {
         window.dispatchEvent(
           new CustomEvent("openrun:prefs-updated", {
-            detail: { sport: primary, radiusKm: radius },
+            detail: { sport: sports[0]?.name, radiusKm: radius },
           }),
         );
       } catch {
@@ -525,14 +491,12 @@ function OnboardingWizard({ type }: { type: AccountType }) {
       inFlightRef.current = null;
     });
     inFlightRef.current = p;
-    return p;
+    // The next visit waits for this before it reads the profile.
+    return registerWrite(user.id, p);
   };
 
   const autosave = useAutosave({
     value: { basics, sports, links, radius },
-    // Only after prefill so the debounce can't write placeholder values back
-    // over the saved profile row.
-    enabled: !!user && prefilled,
     validate: () => {
       if (!basics.name.trim()) return "name is required";
       const err = validateBirthday(basics.birthday);
@@ -596,10 +560,11 @@ function OnboardingWizard({ type }: { type: AccountType }) {
         {step === 0 && (
           <Section title="Basics">
             <ProfileBasicsFields
-              userId={user?.id}
+              userId={user.id}
               value={basics}
               birthdayError={birthdayError}
-              birthdayLocked={birthdayLock?.locked === true}
+              // Locked once it is on file; corrections go through support review.
+              birthdayLocked={!!stored.birthday}
               compact
               onChange={(patch) => {
                 setBasics((b) => ({ ...b, ...patch }));

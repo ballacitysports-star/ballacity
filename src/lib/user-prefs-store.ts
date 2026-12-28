@@ -1,12 +1,13 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
 import type { User } from "@supabase/supabase-js";
+import type { SportEntry } from "@/components/profile/ProfileSportsFields";
 import { ME, type Sport } from "@/lib/sample-data";
 import { earnedBadgeIds } from "@/lib/badges";
 import { getDetectedDistanceUnit, type DistanceUnit } from "@/lib/measurement-system";
 import { clampDistanceMi } from "@/lib/distance";
 import { emailLocalPart } from "@/lib/managed-children";
+import { readProfileCopy, useStoredProfile, type StoredProfile } from "@/lib/my-profile";
 
-import { parseSportLevels, type SportLevel } from "@/lib/sport-levels";
 import {
   reliabilityPercent,
   toBadgeStats,
@@ -14,15 +15,10 @@ import {
   EMPTY_PLAYER_STATS,
 } from "@/lib/player-stats";
 
-/** Engine-earned badges first, stored override extras appended (deduped). */
-function mergeBadges(earned: string[], overrides?: string[]): string[] {
-  return Array.from(new Set([...earned, ...(overrides ?? [])]));
-}
-
 import { useAuth } from "@/hooks/use-auth";
 import { supabase } from "@/integrations/supabase/client";
 
-// ---------- Profile overrides ----------
+// ---------- The member's own profile ----------
 export type ProfileLinkType =
   "perfect_game" | "pbr" | "hudl" | "instagram" | "twitter" | "tiktok" | "youtube" | "website";
 
@@ -32,24 +28,8 @@ export type ProfileLink = {
   label?: string;
 };
 
-export type ProfileOverrides = {
-  name?: string;
-  username?: string;
-  avatar?: string; // initials
-  avatarUrl?: string; // data URL or remote URL
-  coverUrl?: string; // hero/cover image data URL or remote URL
-  bio?: string;
-  city?: string;
-  birthday?: string; // ISO date (YYYY-MM-DD)
-  graduatingClass?: number;
-  /** Saved search radius in miles (location preference). */
-  searchRadiusMi?: number;
-  sports?: { name: Sport; positions?: string[]; level?: SportLevel | null }[];
-  badges?: string[];
-  links?: ProfileLink[];
-};
-
-export type MyProfile = {
+/** The details of a profile, filled in for the screens: see `profileDetails`. */
+export type ProfileDetails = {
   name: string;
   username: string;
   avatar: string;
@@ -61,13 +41,12 @@ export type MyProfile = {
   graduatingClass?: number;
   /** Saved search radius in miles (location preference). */
   searchRadiusMi?: number;
-  stats: typeof ME.stats;
-  sports: { name: Sport; positions?: string[]; level?: SportLevel | null }[];
-  badges: string[];
+  sports: SportEntry[];
   links: ProfileLink[];
 };
 
-const PROFILE_KEY_PREFIX = "openrun.profile.v2.";
+export type MyProfile = ProfileDetails & { stats: typeof ME.stats; badges: string[] };
+
 const PREFS_KEY = "openrun.feedPrefs.v1";
 
 // ---------- Feed prefs ----------
@@ -346,45 +325,6 @@ function makeStore<T extends object>(key: string, fallback: T) {
 
 const prefsStore = makeStore<FeedPrefs>(PREFS_KEY, DEFAULT_PREFS);
 
-// ---------- Per-user profile overrides ----------
-function profileKey(userId: string) {
-  return PROFILE_KEY_PREFIX + userId;
-}
-
-export function readOverrides(userId: string | null): ProfileOverrides {
-  if (!userId || typeof window === "undefined") return {};
-  try {
-    const raw = window.localStorage.getItem(profileKey(userId));
-    return raw ? (JSON.parse(raw) as ProfileOverrides) : {};
-  } catch {
-    return {};
-  }
-}
-
-export function useProfileOverrides(userId: string | null | undefined): ProfileOverrides {
-  const [tick, setTick] = useState(0);
-  useEffect(() => {
-    const cb = () => setTick((t) => t + 1);
-    overrideListeners.add(cb);
-    return () => {
-      overrideListeners.delete(cb);
-    };
-  }, []);
-  void tick;
-  return readOverrides(userId ?? null);
-}
-
-const overrideListeners = new Set<() => void>();
-function notifyOverrides() {
-  overrideListeners.forEach((l) => l());
-}
-
-export function setProfileOverrides(userId: string, next: ProfileOverrides) {
-  if (typeof window === "undefined") return;
-  window.localStorage.setItem(profileKey(userId), JSON.stringify(next));
-  notifyOverrides();
-}
-
 // ---------- Defaults derived from auth user ----------
 function initialsFrom(name: string): string {
   const parts = name.trim().split(/\s+/).filter(Boolean);
@@ -393,44 +333,43 @@ function initialsFrom(name: string): string {
   return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
 }
 
-function defaultsFromUser(user: User): MyProfile {
+/** The details in `known`, with what the sign-in says for a name, username and initials that were never filled in. */
+export function profileDetails(user: User, known: StoredProfile): ProfileDetails {
   const meta = (user.user_metadata ?? {}) as Record<string, unknown>;
-  const name =
-    (meta.display_name as string) ||
-    (meta.full_name as string) ||
-    (meta.name as string) ||
-    (emailLocalPart(user.email) ?? "Player");
-
   const emailLocal = emailLocalPart(user.email);
-  const username = emailLocal ? "@" + emailLocal : "@" + user.id.slice(0, 6);
+  const name =
+    known.name ??
+    ((meta.display_name as string) ||
+      (meta.full_name as string) ||
+      (meta.name as string) ||
+      (emailLocal ?? "Player"));
   return {
     name,
-    username,
-    avatar: initialsFrom(name),
-    bio: "",
-    city: "",
-    stats: {
-      played: 0,
-      reliability: 100,
-      sportsmanship: 5,
-      friends: 0,
-      hosted: 0,
-      endorsements: 0,
-    },
-    sports: [],
-    badges: [],
-    links: [],
+    // Suggested only to someone who never saved a form. Each save stores a distance, so when there is one and no
+    // username, the username was removed.
+    username:
+      known.username ??
+      (known.searchRadiusMi === undefined ? "@" + (emailLocal || user.id.slice(0, 6)) : ""),
+    avatar: known.avatar ?? initialsFrom(name),
+    avatarUrl: known.avatarUrl,
+    coverUrl: known.coverUrl,
+    bio: known.bio ?? "",
+    city: known.city ?? "",
+    birthday: known.birthday,
+    graduatingClass: known.graduatingClass,
+    searchRadiusMi: clampDistanceMi(known.searchRadiusMi),
+    sports: known.sports ?? [],
+    links: known.links ?? [],
   };
 }
 
 // ---------- Hooks ----------
 
 /**
- * Profile + whether the saved `profiles` row has finished loading.
+ * The member's own profile, and whether the stored one has been read (or couldn't be).
  *
- * Forms must wait for `loaded` before seeding their fields: until then the
- * returned profile can be a fallback derived from the auth user (email
- * local-part as name, no sports), which would overwrite real saved data.
+ * This is for showing it. Until the stored profile is read, and when that fails, it is this browser's copy, or just what
+ * the sign-in says. A form that started from those would save them over the stored profile: use `useProfileToEdit`.
  */
 export function useMyProfileState(currentUser?: User | null): {
   profile: MyProfile | null;
@@ -440,110 +379,24 @@ export function useMyProfileState(currentUser?: User | null): {
   const user = currentUser === undefined ? authUser : currentUser;
   // Reputation numbers come from the database aggregate, never sample data.
   const activityQuery = usePlayerActivityStats(user?.id);
-  const [tick, setTick] = useState(0);
-  const [loaded, setLoaded] = useState(false);
-  const [dbProfile, setDbProfile] = useState<{
-    display_name?: string | null;
-    username?: string | null;
-    avatar_initials?: string | null;
-    bio?: string | null;
-    city?: string | null;
-    avatar_url?: string | null;
-    cover_url?: string | null;
-    birthday?: string | null;
-    graduating_class?: number | null;
-    search_radius_mi?: number | null;
-    links?: unknown;
-    sport?: string | null;
-    sport_levels?: unknown;
-  } | null>(null);
-
-  useEffect(() => {
-    const cb = () => setTick((t) => t + 1);
-    overrideListeners.add(cb);
-    return () => {
-      overrideListeners.delete(cb);
-    };
-  }, []);
-  useEffect(() => {
-    if (!user) {
-      setDbProfile(null);
-      setLoaded(false);
-      return;
-    }
-    let cancelled = false;
-    setLoaded(false);
-    supabase
-      .from("profiles")
-      .select(
-        "display_name, username, avatar_initials, bio, city, avatar_url, cover_url, graduating_class, search_radius_mi, links, sport, sport_levels",
-      )
-
-      .eq("id", user.id)
-      .maybeSingle()
-      .then(async ({ data }) => {
-        if (cancelled) return;
-        const { data: bday } = await (supabase.rpc as any)("get_my_birthday");
-        if (cancelled) return;
-        setDbProfile({ ...(data as any), birthday: (bday as string | null) ?? null });
-        setLoaded(true);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [user?.id]);
+  const stored = useStoredProfile(user?.id);
   if (!user) return { profile: null, loaded: false };
 
-  const overrides = readOverrides(user.id);
   const activity = activityQuery.data ?? EMPTY_PLAYER_STATS;
-  const base = defaultsFromUser(user);
-  void tick;
-  const dbLinks: ProfileLink[] = Array.isArray(dbProfile?.links)
-    ? (dbProfile!.links as ProfileLink[])
-    : [];
-  // Per-sport levels live in `profiles.sport_levels`, so they follow the user across devices.
-  const dbLevels = parseSportLevels(dbProfile?.sport_levels);
-  const localSports = overrides.sports;
-  const sports = localSports
-    ? localSports.map((s) => ({ ...s, level: s.level ?? dbLevels[s.name] ?? null }))
-    : Object.keys(dbLevels).length
-      ? (Object.keys(dbLevels) as Sport[]).map((name) => ({ name, level: dbLevels[name] }))
-      : dbProfile?.sport
-        ? [{ name: dbProfile.sport as Sport, level: dbLevels[dbProfile.sport] ?? null }]
-        : base.sports;
-
   const profile: MyProfile = {
-    name: overrides.name ?? dbProfile?.display_name ?? base.name,
-    username:
-      overrides.username ??
-      (dbProfile?.username ? `@${dbProfile.username.replace(/^@/, "")}` : base.username),
-    avatar: overrides.avatar ?? dbProfile?.avatar_initials ?? base.avatar,
-    avatarUrl: overrides.avatarUrl ?? dbProfile?.avatar_url ?? undefined,
-    coverUrl: overrides.coverUrl ?? dbProfile?.cover_url ?? undefined,
-    bio: overrides.bio ?? dbProfile?.bio ?? base.bio,
-    city: overrides.city ?? dbProfile?.city ?? base.city,
-    birthday: overrides.birthday ?? dbProfile?.birthday ?? undefined,
-    graduatingClass: overrides.graduatingClass ?? dbProfile?.graduating_class ?? undefined,
-    searchRadiusMi:
-      clampDistanceMi(overrides.searchRadiusMi ?? dbProfile?.search_radius_mi ?? undefined) ??
-      undefined,
+    ...profileDetails(user, stored.data ?? readProfileCopy(user.id) ?? {}),
     stats: {
-      ...base.stats,
+      friends: 0,
       played: activity.gamesAttended,
       hosted: activity.hostedCompleted,
       reliability: reliabilityPercent(activity),
       sportsmanship: activity.reviewAvg,
       endorsements: activity.reviewCount,
     },
-    // Per-sport levels resolved above (local overrides first, then the saved row).
-    sports,
-    // Earned badges come from the badge engine (reliability + sportsmanship);
-    // stored overrides are merged on top as extras.
-    badges: mergeBadges(earnedBadgeIds(toBadgeStats(activity)), overrides.badges),
-
-    links: overrides.links?.length ? overrides.links : dbLinks,
+    // Earned badges come from the badge engine (reliability + sportsmanship).
+    badges: earnedBadgeIds(toBadgeStats(activity)),
   };
-  return { profile, loaded };
+  return { profile, loaded: stored.isFetched };
 }
 
 export function useMyProfile(currentUser?: User | null): MyProfile | null {

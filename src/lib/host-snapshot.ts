@@ -4,7 +4,7 @@
  * Resolution priority for `name`:
  *   1. `profiles.display_name` from the database (freshest source of truth)
  *   2. `user_metadata.display_name` / `full_name` / `name` (already preferred
- *      by `defaultsFromUser` in `user-prefs-store`, exposed via `fallback.name`)
+ *      by `profileDetails` in `user-prefs-store`, exposed via `fallback.name`)
  *   3. `email` local-part fallback (only as a last resort)
  *
  * This helper is intentionally pure so it can be unit-tested with a stubbed

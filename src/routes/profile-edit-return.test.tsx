@@ -22,10 +22,8 @@ const env = vi.hoisted(() => ({
   user: { id: "me" },
   profile: {
     name: "Sam",
-    username: "sam",
+    username: "@sam",
     avatar: "S",
-    city: "",
-    bio: "",
     searchRadiusMi: 12,
     sports: [],
     links: [],
@@ -53,20 +51,23 @@ vi.mock("@/hooks/use-auth", () => ({
   useAuth: () => ({ user: env.user, loading: false }),
   getCurrentUser: async () => env.user,
 }));
-// The real store, feed copy included, but for the profile itself.
+// The real store, feed copy included.
 vi.mock("@/lib/user-prefs-store", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/user-prefs-store")>();
   return {
     ...actual,
-    useMyProfile: () => env.profile,
-    setProfileOverrides: vi.fn(),
     setFeedPrefsWhileClientHolds: vi.fn(actual.setFeedPrefsWhileClientHolds),
   };
 });
+vi.mock("@/lib/my-profile", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/my-profile")>()),
+  useProfileToEdit: () => ({ data: env.profile }),
+}));
 vi.mock("@/lib/profile-payload", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/profile-payload")>()),
   saveProfileRow: vi.fn(async () => {
     env.duringProfileSave?.();
+    return env.profile;
   }),
 }));
 vi.mock("@/lib/availability-sync", () => ({ syncAvailabilitiesFromProfile: vi.fn(async () => 0) }));
@@ -75,7 +76,6 @@ vi.mock("@/lib/trainer-orgs.functions", () => ({ listTrainerOrgs: async () => []
 vi.mock("@/lib/account-profiles", () => ({
   useMyProfiles: () => env.profiles,
 }));
-vi.mock("@/lib/birthday-lock", () => ({ useMyBirthdayLock: () => ({ data: null }) }));
 vi.mock("@/lib/auth-return", () => ({ useAuthSearchHere: () => ({}) }));
 vi.mock("@/hooks/use-autosave", () => ({
   useAutosave: (options: NonNullable<typeof env.autosave>) => {

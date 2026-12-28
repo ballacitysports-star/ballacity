@@ -10,7 +10,7 @@ import {
 } from "@/lib/birthday-lock.functions";
 
 /** The signed-in member's locked date of birth + correction history. */
-export function useMyBirthdayLock(enabled = true) {
+export function useMyBirthdayLock() {
   const fn = useServerFn(getMyBirthdayLock);
   const { session, loading } = useAuth();
   return useQuery({
@@ -18,7 +18,7 @@ export function useMyBirthdayLock(enabled = true) {
     queryFn: () => fn(),
     // Without a hydrated session the request has no bearer token and the
     // server function rejects it as unauthorized.
-    enabled: enabled && !loading && Boolean(session),
+    enabled: !loading && Boolean(session),
     staleTime: 60_000,
   });
 }

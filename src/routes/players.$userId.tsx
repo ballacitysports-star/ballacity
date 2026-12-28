@@ -42,7 +42,7 @@ import { ReputationBadge } from "@/components/ReputationBadge";
 import { computeReputation } from "@/lib/reviews";
 import { useReviewsFor } from "@/lib/reviews-db";
 import { useReviewSubjectIsAdult } from "@/lib/review-subject";
-import { useProfileOverrides, useDistanceUnit } from "@/lib/user-prefs-store";
+import { useDistanceUnit } from "@/lib/user-prefs-store";
 import { ProfileLinksList } from "@/components/ProfileLinks";
 import { ProfileChannelHeader, ChannelPill } from "@/components/profile/ProfileChannelHeader";
 import { ProfileAboutSheet, AboutBlock } from "@/components/profile/ProfileAboutSheet";
@@ -50,7 +50,6 @@ import { ExpandableAboutSection } from "@/components/ExpandableAboutSection";
 import { PlayerShareCard } from "@/components/PlayerShareCard";
 import { AvailabilityIntentBadges } from "@/components/players/AvailabilityIntentBadges";
 import { parseIntents, postTiersForSport } from "@/lib/availability-levels";
-import { BadgeList } from "@/components/BadgeList";
 import { InlineVideoPlayer } from "@/components/InlineVideoPlayer";
 import { listPublicReels } from "@/lib/reels.functions";
 import { PostEngagement } from "@/components/PostEngagement";
@@ -307,7 +306,6 @@ function PlayerProfilePage() {
   const [unfollowOpen, setUnfollowOpen] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
 
-  const overrides = useProfileOverrides(userId);
   const guardianFallback = useMessageOrGuardian();
   const unit = useDistanceUnit();
   const reviews = useReviewsFor(userId);
@@ -440,37 +438,30 @@ function PlayerProfilePage() {
   // never says which.
   if (!profile) return <ProfileUnavailable kind="profile" />;
 
-  const initials =
-    overrides.avatar || profile.avatar_initials || profile.display_name.slice(0, 2).toUpperCase();
-  const displayName = overrides.name || profile.display_name;
-  const username = (
-    overrides.username || (profile.username ? `@${profile.username.replace(/^@/, "")}` : "")
-  ).trim();
-  const bio = overrides.bio ?? profile.bio ?? "";
-  const city = overrides.city ?? profile.city ?? "";
+  const initials = profile.avatar_initials || profile.display_name.slice(0, 2).toUpperCase();
+  const displayName = profile.display_name;
+  const username = (profile.username ? `@${profile.username.replace(/^@/, "")}` : "").trim();
+  const bio = profile.bio ?? "";
+  const city = profile.city ?? "";
   const searchRadiusMi = (profile as any).search_radius_mi as number | null | undefined;
   const sportLevels = parseSportLevels((profile as any).sport_levels);
-  const sportsBase: { name: string }[] = overrides.sports?.length
-    ? overrides.sports
-    : Object.keys(sportLevels).length
-      ? Object.keys(sportLevels).map((name) => ({ name }))
-      : availability?.sports?.length
-        ? availability.sports.map((name) => ({ name }))
-        : profile.sport
-          ? [{ name: profile.sport as any }]
-          : [];
+  const sportsBase: { name: string }[] = Object.keys(sportLevels).length
+    ? Object.keys(sportLevels).map((name) => ({ name }))
+    : availability?.sports?.length
+      ? availability.sports.map((name) => ({ name }))
+      : profile.sport
+        ? [{ name: profile.sport as any }]
+        : [];
   const sportsList = showSports
     ? sportsBase.map((s) => ({
         ...s,
-        level: (s as any).level ?? sportLevels[s.name] ?? null,
+        level: sportLevels[s.name] ?? null,
       }))
     : [];
 
-  const badges = overrides.badges ?? [];
-  const dbLinks = Array.isArray(profile.links) ? (profile.links as any[]) : [];
-  const links = overrides.links?.length ? overrides.links : dbLinks;
-  const avatarUrl = overrides.avatarUrl ?? profile.avatar_url ?? undefined;
-  const coverUrl = overrides.coverUrl ?? profile.cover_url ?? undefined;
+  const links = Array.isArray(profile.links) ? (profile.links as any[]) : [];
+  const avatarUrl = profile.avatar_url ?? undefined;
+  const coverUrl = profile.cover_url ?? undefined;
 
   return (
     <div className="page-shell-flush pb-28">
@@ -713,29 +704,12 @@ function PlayerProfilePage() {
                       </span>
                     )}
                   </div>
-
-                  {"positions" in s &&
-                    Array.isArray((s as any).positions) &&
-                    (s as any).positions.length > 0 && (
-                      <div className="mt-2 flex flex-wrap gap-1.5">
-                        {((s as any).positions as string[]).map((p) => (
-                          <span
-                            key={p}
-                            className="rounded-full border border-lime/30 bg-lime/10 px-2 py-0.5 text-[10px] font-semibold text-lime"
-                          >
-                            {p}
-                          </span>
-                        ))}
-                      </div>
-                    )}
                 </div>
               ))}
             </div>
           </div>
         )}
 
-        {/* Badges — earned from attendance reliability + sportsmanship */}
-        {badges.length > 0 && <BadgeList className="mt-6" badgeIds={badges} />}
         <SkillRatingCard userId={userId} isOwner={user?.id === userId} />
 
         {/* Reviews popup */}

@@ -42,7 +42,7 @@ import { errorText, userErrorMessage } from "@/lib/user-error";
 import { useJoinedGameIds } from "@/lib/games-store";
 import { useQuery } from "@tanstack/react-query";
 import { fetchMyHiddenGames, useHostedGames } from "@/lib/hosted-games-store";
-import { readOverrides, useMyProfile } from "@/lib/user-prefs-store";
+import { useMyProfile } from "@/lib/user-prefs-store";
 import { ProfileLinksList } from "@/components/ProfileLinks";
 import {
   listMyJoinRequests,
@@ -420,58 +420,6 @@ function PlayerProfile() {
     };
   }, [loading, profileUser, me]);
 
-  // Sync locally stored profile overrides up to the server profiles row,
-  // so other users can see this user's avatar, cover, city, bio, and external links.
-  useEffect(() => {
-    if (!profileUser || !me) return;
-    const key = `openrun.profileSync.v1.${profileUser.id}`;
-    if (typeof window === "undefined") return;
-    const local = readOverrides(profileUser.id);
-    const hasLocalData = [
-      "name",
-      "username",
-      "avatar",
-      "bio",
-      "city",
-      "avatarUrl",
-      "coverUrl",
-      "links",
-      "birthday",
-      "graduatingClass",
-    ].some((field) => Object.prototype.hasOwnProperty.call(local, field));
-    if (!hasLocalData) return;
-    const payload = {
-      id: profileUser.id,
-      display_name: local.name ?? me.name,
-      username: (local.username ?? me.username).replace(/^@/, "") || null,
-      avatar_initials: local.avatar ?? me.avatar,
-      bio: (local.bio ?? me.bio) || null,
-      city: (local.city ?? me.city) || null,
-      avatar_url: local.avatarUrl ?? me.avatarUrl ?? null,
-      cover_url: local.coverUrl ?? me.coverUrl ?? null,
-      birthday: local.birthday ?? me.birthday ?? null,
-      graduating_class: local.graduatingClass ?? me.graduatingClass ?? null,
-      links: Array.isArray(local.links) ? local.links : (me.links ?? []),
-    };
-    const signature = JSON.stringify(payload);
-    if (window.localStorage.getItem(key) === signature) return;
-    let cancelled = false;
-    (async () => {
-      try {
-        const { supabase } = await import("@/integrations/supabase/client");
-        const { error } = await supabase
-          .from("profiles")
-          .upsert(payload as any, { onConflict: "id" });
-        if (!cancelled && !error) window.localStorage.setItem(key, signature);
-      } catch {
-        /* ignore */
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [profileUser, me]);
-
   if (loading) return null;
   if (!profileUser || !me) {
     return (
@@ -606,7 +554,7 @@ function PlayerProfile() {
         )}
         <AboutBlock label="Details">
           <ul className="space-y-1 text-sm text-muted-foreground">
-            <li>{me.username}</li>
+            {me.username && <li>{me.username}</li>}
             {me.city && <li>{me.city}</li>}
             {me.birthday && <li>Born {formatBirthday(me.birthday)}</li>}
             {me.graduatingClass && <li>Class of {me.graduatingClass}</li>}

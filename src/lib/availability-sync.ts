@@ -8,7 +8,7 @@ import {
 import { buildSkillFields, parsePostSkillLevels } from "@/lib/availability-levels";
 
 export type ProfileSyncInput = {
-  /** Favorite sports with their per-sport level, straight from the profile form. */
+  /** Favorite sports with their per-sport level. */
   sports: { name: string; level?: SportLevel | null }[];
   city?: string | null;
   /** Location preference in miles. */
