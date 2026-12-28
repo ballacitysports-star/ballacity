@@ -31,7 +31,7 @@ export function PublishedGames({
         </p>
       ))}
       <p>Approval, fee and repeat settings may not be saved. Check them on the game page.</p>
-      {beforePublishing && <p>If this is another game, press Publish to publish it as well.</p>}
+      {beforePublishing && <p>To publish another game, change its time, sport or venue.</p>}
     </div>
   );
 }

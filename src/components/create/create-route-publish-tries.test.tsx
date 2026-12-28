@@ -365,9 +365,7 @@ describe("Host a game: an unclear outcome, then an edit", () => {
       expect(stepNotice()).toMatch(
         /^Your game “.+” on Fri, May 10 was already published\. Open the game/,
       );
-      expect(stepNotice()).toContain(
-        "If this is another game, press Publish to publish it as well.",
-      );
+      expect(stepNotice()).toContain("To publish another game, change its time, sport or venue.");
       expect(publishStep()!.querySelector('[role="alert"] a')!.getAttribute("href")).toBe(
         `/games/${id}`,
       );
@@ -898,9 +896,13 @@ describe("Host a game: tries kept on the device", () => {
     expect(stepNotice()).toBeNull();
     await lookUp.open();
     await waitFor(() => expect(stepNotice()).toContain("“Friday run”"));
+    // True for this form too, which still holds that game: its press opens the game and sends nothing.
+    expect(stepNotice()).toContain("To publish another game, change its time, sport or venue.");
     fireEvent.click(publishButton());
     await waitFor(() => expect(h.nav).toHaveBeenCalled());
     expect(h.rows.size).toBe(1);
+    expect(sent()).toHaveLength(2);
+    expect(toast.success).toHaveBeenCalledTimes(1);
   });
 
   it("another account on this device neither reads nor uses them", async () => {
