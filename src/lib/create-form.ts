@@ -13,7 +13,6 @@ import {
   type ScheduleEntry,
   type WhenRange,
 } from "./game-schedule";
-import { gameIdTaken, newHostedGameId } from "./game-publish";
 import { repeatLabel, untilError, type RepeatChoice } from "./game-series-api";
 import {
   MAX_GAME_PLAYERS,
@@ -269,44 +268,4 @@ export function publishSummaryLines(i: PublishSummaryInput): { label: string; va
     },
     { label: "Cost", value: i.paid ? `$${formatFee(i.price)} per player` : "Free" },
   ];
-}
-
-/** Per game that is not known to be published yet: the id its tries are sent under, and the details first sent. */
-export type PublishTries = Map<string, { id: string; details: string }>;
-
-/**
- * Publish one game of the form under the id of its earlier try, if there was one, so another try can't make a second
- * copy. A game counts as the same while its start, sport and place are. `outdated`: an earlier try had landed already,
- * and the details have changed since it was sent.
- */
-export async function publishOnce<G extends { alreadyPublished?: boolean }>(
-  tries: PublishTries,
-  details: { date: string; sport: string; location: string },
-  send: (id: string) => Promise<G>,
-): Promise<{ game: G; outdated: boolean }> {
-  const key = `${details.date}|${details.sport}|${details.location}`;
-  const now = JSON.stringify(details);
-  const attempt = tries.get(key) ?? { id: newHostedGameId(), details: now };
-  tries.set(key, attempt);
-  try {
-    const game = await send(attempt.id);
-    tries.delete(key);
-    return { game, outdated: !!game.alreadyPublished && attempt.details !== now };
-  } catch (err) {
-    // Someone else's game has this id: the next try takes a new one.
-    if (gameIdTaken(err)) tries.delete(key);
-    throw err;
-  }
-}
-
-/** When publishing got no answer. The open form keeps the ids (PublishTries), so trying again there is safe. */
-export function publishUnconfirmedMessage(created: number, total: number): string {
-  return created > 0
-    ? `${created} of ${total} games were published, but we couldn't confirm the next one. Check your connection and try again on this page. No game will be published twice.`
-    : "We couldn't confirm that your game was published. Check your connection and try again on this page. It won't be published twice.";
-}
-
-/** When an earlier try had landed and the host changed the form since: that game is left as it is. */
-export function publishedEarlierMessage(total: number): string {
-  return `${total > 1 ? "One of these games" : "This game"} was already published on your first try, so changes you made since may be missing. Please check its details.`;
 }

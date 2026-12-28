@@ -102,6 +102,7 @@ vi.mock("@/lib/geocode.functions", () => ({
 vi.mock("@/lib/hosted-games-store", () => ({
   addHostedGame: (a: unknown) => addHostedGame(a),
   fetchHostedGame: async () => null,
+  readHostedGame: async () => null,
 }));
 vi.mock("@/lib/safety-acks", () => ({ recordSafetyAck: (a: unknown) => recordSafetyAck(a) }));
 vi.mock("@/lib/payments", () => ({
@@ -434,7 +435,7 @@ describe("Host a game: one game per publish", () => {
     await openPublishStep();
     await pressPublish();
     expect(toast.error).toHaveBeenCalledWith(
-      "We couldn't confirm that your game was published. Check your connection and try again on this page. It won't be published twice.",
+      "We couldn't confirm that your game was published. Check your connection and try again. It won't be published twice.",
     );
     expect(nav).not.toHaveBeenCalled();
 
@@ -465,7 +466,7 @@ describe("Host a game: one game per publish", () => {
     const [first, second] = sentGames();
     expect(second!.id).toBe(first!.id);
     expect(toast.warning).toHaveBeenCalledWith(
-      "This game was already published on your first try, so changes you made since may be missing. Please check its details.",
+      "This game was already published on an earlier try, so changes you made since may be missing. Please check its details.",
     );
     expect(toast.success).not.toHaveBeenCalled();
     // The fee settings follow the price the game was published with.
@@ -497,7 +498,7 @@ describe("Host a game: one game per publish", () => {
     saveSettings.mockRejectedValueOnce(new Error("Failed to fetch"));
     await pressPublish();
     expect(toast.error).toHaveBeenLastCalledWith(
-      "1 of 3 games were published, but we couldn't confirm the next one. Check your connection and try again on this page. No game will be published twice.",
+      "1 of 3 games were published, but we couldn't confirm the next one. Check your connection and try again. No game will be published twice.",
     );
     expect(nav).not.toHaveBeenCalled();
 

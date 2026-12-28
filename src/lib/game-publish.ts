@@ -1,6 +1,6 @@
 /**
  * A game's id is chosen by the app and is the table's only unique key, so a second try sent under the same id can never
- * make a second game. The "Host a game" form keeps the id of a try until the game is known to be published.
+ * make a second game. The "Host a game" form keeps the id of a try until its outcome is known (publish-tries.ts).
  */
 export const newHostedGameId = () =>
   `host-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;

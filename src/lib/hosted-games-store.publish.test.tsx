@@ -143,6 +143,67 @@ describe("addHostedGame: one game per id", () => {
     await expect(store.addHostedGame(GAME)).resolves.toMatchObject({ id: GAME.id });
   });
 
+  // EPIPE: a failed request can carry a code that looks like the database's own.
+  it.each([
+    ["EPIPE", 0],
+    ["08006", 503],
+    ["57P01", 503],
+    ["57P02", 500],
+    ["PGRST001", 503],
+  ])(
+    "%s with status %s says the connection was lost, not that the game was refused",
+    async (code, status) => {
+      h.onInsert = async () => ({ error: { code, message: "connection lost" }, status });
+      await expect(store.addHostedGame(GAME)).rejects.toMatchObject({
+        name: "GameUnconfirmedError",
+      });
+      expect(h.reads).toEqual([GAME.id]);
+      h.onRead = async () => ({ data: stored(), error: null });
+      await expect(store.addHostedGame(GAME)).resolves.toMatchObject({ alreadyPublished: true });
+    },
+  );
+
+  it("an insert that throws is a lost answer too", async () => {
+    h.onInsert = async () => {
+      throw new TypeError("Failed to fetch");
+    };
+    await expect(store.addHostedGame(GAME)).rejects.toMatchObject({ name: "GameUnconfirmedError" });
+    expect(cards()).toEqual([]);
+    h.onRead = async () => ({ data: stored(), error: null });
+    await expect(store.addHostedGame(GAME)).resolves.toMatchObject({ alreadyPublished: true });
+    expect(cards()).toEqual([GAME.id]);
+  });
+
+  it("an insert that doesn't answer is looked up after its deadline; there, it is a success", async () => {
+    vi.useFakeTimers();
+    h.onInsert = () => new Promise<Answer>(() => {});
+    h.onRead = async () => ({ data: stored(), error: null });
+    const sent = store.addHostedGame(GAME);
+    await vi.advanceTimersByTimeAsync(store.NEW_GAME_WRITE_DEADLINE_MS - 1);
+    expect(h.reads).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(sent).resolves.toMatchObject({ id: GAME.id, alreadyPublished: true });
+    expect(cards()).toEqual([GAME.id]);
+  });
+
+  it("not there after the deadline: unknown. Its late success is found by the next try, as one card", async () => {
+    vi.useFakeTimers();
+    let answer: (a: Answer) => void = () => {};
+    h.onInsert = () => new Promise<Answer>((resolve) => (answer = resolve));
+    const sent = expect(store.addHostedGame(GAME)).rejects.toMatchObject({
+      name: "GameUnconfirmedError",
+    });
+    await vi.advanceTimersByTimeAsync(store.NEW_GAME_WRITE_DEADLINE_MS);
+    await sent;
+    expect(cards()).toEqual([]);
+    answer({ error: null, status: 201 });
+    await vi.advanceTimersByTimeAsync(0);
+    h.onInsert = async () => TAKEN;
+    h.onRead = async () => ({ data: stored(), error: null });
+    await expect(store.addHostedGame(GAME)).resolves.toMatchObject({ alreadyPublished: true });
+    expect(cards()).toEqual([GAME.id]);
+  });
+
   it("a read-back that doesn't answer is given up in time; its late answer still brings the card", async () => {
     vi.useFakeTimers();
     let answer: (a: Answer) => void = () => {};
@@ -191,6 +252,42 @@ describe("addHostedGame: one game per id", () => {
     await expect(store.addHostedGame(GAME)).rejects.toBe(refusal);
     expect(h.reads).toEqual([]);
     expect(cards()).toEqual([]);
+  });
+
+  describe("a refusal of a try that isn't the first", () => {
+    const refusal = { code: "22023", hint: "HOST_GAME_LIMIT", message: "Too many" };
+    const again = { ...GAME, sentBefore: true };
+    beforeEach(() => {
+      h.onInsert = async () => ({ error: refusal, status: 400 });
+    });
+
+    it("the earlier one had landed: a success", async () => {
+      h.onRead = async () => ({ data: stored(), error: null });
+      await expect(store.addHostedGame(again)).resolves.toMatchObject({ alreadyPublished: true });
+    });
+
+    it("no game there: the refusal", async () => {
+      await expect(store.addHostedGame(again)).rejects.toBe(refusal);
+      expect(h.reads).toEqual([GAME.id]);
+    });
+
+    it("the look-up fails: unknown", async () => {
+      h.onRead = async () => ({ data: null, error: { message: "Failed to fetch" } });
+      await expect(store.addHostedGame(again)).rejects.toMatchObject({
+        name: "GameUnconfirmedError",
+      });
+    });
+  });
+
+  it("another try that is answered, with its row in the list already: one card, the row's", async () => {
+    h.onInsert = async () => LOST;
+    await expect(store.addHostedGame(GAME)).rejects.toMatchObject({ name: "GameUnconfirmedError" });
+    h.onRead = async () => ({ data: stored({ joined: 3 }), error: null });
+    await store.readHostedGame(GAME.id);
+    h.onInsert = async () => ({ error: null, status: 201 });
+    await store.addHostedGame(GAME);
+    expect(cards()).toEqual([GAME.id]);
+    expect(store.getHostedGame(GAME.id)!.joined).toBe(3);
   });
 
   it("the row that realtime brought meanwhile stays, and proves the game is published", async () => {

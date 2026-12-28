@@ -98,16 +98,21 @@ import {
   moreOptionsChanged,
   moreOptionsSummary,
   parseSpots,
-  publishedEarlierMessage,
-  publishOnce,
   publishSummaryLines,
-  type PublishTries,
-  publishUnconfirmedMessage,
   skillHint,
   validateCreateForm,
   type CreateField,
   type CreateFieldErrors,
 } from "@/lib/create-form";
+import {
+  idsForGames,
+  publishedEarlierMessage,
+  publishedMessage,
+  publishOnce,
+  publishUnconfirmedMessage,
+} from "@/lib/publish-tries";
+import { usePublishTries } from "@/components/create/usePublishTries";
+import { CreateFormNotices } from "@/components/create/CreateFormNotices";
 import { recordSafetyAck } from "@/lib/safety-acks";
 import { useMyChildStatus } from "@/lib/child-safety";
 import { HOSTING_BLOCKED_MESSAGE } from "@/lib/hosting-policy";
@@ -130,7 +135,7 @@ import {
   type HostAffiliation,
 } from "@/lib/host-affiliations";
 import {
-  clearCreateDraft,
+  forgetCreateDraft,
   loadCreateDraft,
   saveCreateDraft,
   type CreateDraft,
@@ -479,14 +484,17 @@ function Create() {
   const publishedRef = useRef<string | null>(null);
   // Set at once, where the `publishing` state only blocks a second press after the next render.
   const publishingRef = useRef(false);
-  // The games tried and not known to be published yet: another try sends the same id, so it can't publish a second copy.
-  const triesRef = useRef<PublishTries>(new Map());
+  // The games sent and not heard back about, also on an earlier visit, and the ones of those that are published.
+  const { triesFor, published, isPublished } = usePublishTries(user?.id);
+  const draftPublished = draftRestored && isPublished({ sport, title, description });
   // Several days share one series, also when the last of them only publish on a later try.
   const seriesRef = useRef<{ id: string; firstGameId: string | null } | null>(null);
   useEffect(() => {
     if (!user || !draftChecked) return;
     const t = window.setTimeout(() => {
       if (publishedRef.current) return;
+      // Published after all, so not offered again on the next visit.
+      if (draftPublished) return forgetCreateDraft(user.id);
       try {
         saveCreateDraft(window.localStorage, user.id, {
           sport,
@@ -522,6 +530,7 @@ function Create() {
     minAge,
     maxAge,
     signupCutoffMin,
+    draftPublished,
   ]);
   const discardDraft = () => {
     setTitle("");
@@ -536,11 +545,7 @@ function Create() {
     setMaxAge(null);
     setSignupCutoffMin(0);
     setDraftRestored(false);
-    try {
-      if (user) clearCreateDraft(window.localStorage, user.id);
-    } catch {
-      /* ignore */
-    }
+    if (user) forgetCreateDraft(user.id);
   };
 
   const handleLocationChange = (next: string) => {
@@ -651,7 +656,8 @@ function Create() {
     let createdCount = 0;
     let totalPlans = 0;
     let firstGameId = multiDay ? (seriesRef.current?.firstGameId ?? null) : null;
-    let earlierDetails = false;
+    // A game of this press that an earlier try had published with other details.
+    let earlierGameId: string | null = null;
     try {
       // Compute one or many start times, each with its own length (already checked above).
       const plans: GamePlan[] = multiDay
@@ -710,7 +716,9 @@ function Create() {
       // the feed renders a single card instead of one card per day.
       if (plans.length > 1) seriesRef.current ??= { id: crypto.randomUUID(), firstGameId: null };
       const series = multiDay ? seriesRef.current : null;
-      for (const plan of plans) {
+      const tries = triesFor(user.id);
+      const ids = idsForGames(tries, plans, { sport, location: location.trim() });
+      for (const [i, plan] of plans.entries()) {
         const details = {
           sport,
           title: title.trim() || defaultGameTitle(sport),
@@ -741,10 +749,11 @@ function Create() {
           cancelCutoffMin: effectivePolicy.cancelCutoffMin,
           gameRules: effectivePolicy.gameRules || null,
         };
-        const { game, outdated } = await publishOnce(triesRef.current, details, (id) =>
+        const { game, outdated } = await publishOnce(tries, ids[i]!, details, (sentBefore) =>
           addHostedGame({
             ...details,
-            id,
+            id: ids[i],
+            sentBefore,
             hostUserId: user.id,
             host: hostSnap,
             seriesId: series?.id,
@@ -756,7 +765,15 @@ function Create() {
         createdCount += 1;
         if (!firstGameId) firstGameId = game.id;
         if (series) series.firstGameId = firstGameId;
-        earlierDetails ||= outdated;
+        if (outdated) {
+          earlierGameId ??= game.id;
+          toast.warning(publishedEarlierMessage(multiDay));
+        }
+        if (createdCount === totalPlans) {
+          // Before the steps below, which may never answer: a reload then must not offer this game again.
+          publishedRef.current = earlierGameId ?? firstGameId;
+          forgetCreateDraft(user.id);
+        }
         // An earlier try's game keeps the price it was published with; its settings follow that.
         const fee = game.alreadyPublished ? game.price : price;
 
@@ -793,13 +810,7 @@ function Create() {
 
       // Note: do NOT auto-join the host. Hosting ≠ playing; the host
       // sees their published games in the profile's hosted section.
-      publishedRef.current = firstGameId;
       trackEvent("create_game", { count: plans.length });
-      try {
-        clearCreateDraft(window.localStorage, user.id);
-      } catch {
-        /* ignore */
-      }
       // A one-day game set to repeat: the server makes it a series and creates the next dates. The game is already
       // published, so a failure here only leaves it as a single game.
       let repeatNote = "";
@@ -820,13 +831,9 @@ function Create() {
           );
         }
       }
-      if (earlierDetails) toast.warning(publishedEarlierMessage(plans.length));
-      else
-        toast.success(
-          plans.length > 1 ? `Created ${plans.length} games` : `Game published${repeatNote}`,
-        );
-      // A series opens on its first date, not back on the feed, so the host sees it exist.
-      await openGame(firstGameId!, true);
+      if (!earlierGameId) toast.success(publishedMessage(plans.length, repeatNote));
+      // A series opens on its first date, not back on the feed, so the host sees it exist. A game to check comes first.
+      await openGame(earlierGameId ?? firstGameId!, true);
     } catch (err) {
       // Only the days not published stay picked, so pressing Publish again doesn't publish a day twice.
       if (createdCount > 0) setSchedule((days) => normalizeSchedule(days).slice(createdCount));
@@ -841,7 +848,7 @@ function Create() {
         toast.error(
           `Only ${createdCount} of ${totalPlans} games were published.${why ? ` ${why}` : ""} Check your hosted games before trying again.`,
         );
-        await openGame(firstGameId);
+        await openGame(earlierGameId ?? firstGameId);
       } else {
         trackTaskError("publish_game");
         toast.error(`Couldn't publish your game. ${userErrorMessage(err, "Please try again.")}`);
@@ -1078,19 +1085,12 @@ function Create() {
         </div>
       )}
 
-      {draftRestored && (
-        <div
-          role="status"
-          className="mb-4 flex items-center justify-between gap-3 rounded-2xl border border-border bg-surface px-4 py-3 text-xs"
-        >
-          <span className="text-muted-foreground">
-            We kept your unfinished game. Set the date and venue, then publish.
-          </span>
-          <button type="button" onClick={discardDraft} className="shrink-0 font-semibold underline">
-            Start over
-          </button>
-        </div>
-      )}
+      <CreateFormNotices
+        published={published}
+        draftRestored={draftRestored}
+        draftPublished={draftPublished}
+        onStartOver={discardDraft}
+      />
 
       <form
         noValidate
