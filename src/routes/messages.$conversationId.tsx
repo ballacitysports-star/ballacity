@@ -345,14 +345,29 @@ function Thread() {
 
     // A catch-up that failed leaves messages unread that no event will bring.
     let missed = false;
+    // Catch-ups, numbered as they start, and the newest one whose read of the
+    // messages has answered.
+    let catchUps = 0;
+    let caughtUp = 0;
+    // Marking the thread read marks every message of it, also ones that are not
+    // on screen. So it waits for the newest catch-up: while that read is out or
+    // has failed, messages may be missing. An older read still out does not hold
+    // it back: the newest one read everything that one asked for.
+    const markRead = () => {
+      if (caughtUp === catchUps) void markConversationRead(conversationId);
+    };
     const catchUp = async () => {
+      const no = ++catchUps;
       missed = false;
       try {
         const m = await readMessages();
         if (cancelled) return;
+        // An older catch-up may answer after a newer one that failed: no reason
+        // to mark the thread read.
+        caughtUp = Math.max(caughtUp, no);
         // Merged by id, so a message that also arrived as an event shows once.
         setMsgs((prev) => upsertMessages(prev, m));
-        void markConversationRead(conversationId);
+        markRead();
         void loadQuoted([...quotedIds]);
         // The channel keeps reactions fresh too, so a gap missed them as well.
         if (m.length) await loadReactions(m.map((x) => x.id));
@@ -389,7 +404,7 @@ function Thread() {
           // Messages before this one may be missing: read again, and leave marking
           // the thread read to that read, once they are on screen.
           if (missed) void catchUp();
-          else markConversationRead(conversationId);
+          else markRead();
         },
       )
       .on(

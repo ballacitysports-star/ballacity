@@ -492,6 +492,102 @@ describe("catching up", () => {
     expect(db.marked).toBe(marked + 2);
   });
 
+  it("marks nothing read for a message that arrives while a catch-up is out, until its read is in", async () => {
+    db.messages = thread(20);
+    await open();
+    await live();
+    const marked = db.marked;
+    // After a drop: five more were sent, and the catch-up's read is slow.
+    db.messages = thread(26);
+    db.hold = "messages";
+    await live();
+    event("INSERT", msg(26));
+    await settle();
+    expect(shown()).toEqual([...range(1, 20), "m26"]);
+    expect(db.held).toHaveLength(1);
+    expect(db.marked).toBe(marked);
+    await answerNext();
+    expect(shown()).toEqual(range(1, 26));
+    expect(db.marked).toBe(marked + 1);
+  });
+
+  it("marks nothing read for a second message that arrives while the read after a failure is out", async () => {
+    db.messages = thread(20);
+    await open();
+    await live();
+    db.messages = thread(25);
+    db.fails = (table) => table === "messages";
+    await live();
+    db.fails = () => false;
+    const marked = db.marked;
+    db.messages = thread(27);
+    db.hold = "messages";
+    event("INSERT", msg(26));
+    await settle();
+    event("INSERT", msg(27));
+    await settle();
+    // One read for both, and it is still out.
+    expect(db.held).toHaveLength(1);
+    expect(shown()).toEqual([...range(1, 20), "m26", "m27"]);
+    expect(db.marked).toBe(marked);
+    await answerNext("timeout");
+    expect(shown()).toEqual([...range(1, 20), "m26", "m27"]);
+    expect(db.marked).toBe(marked);
+    // The next read answers: everything is on screen, and only now is the thread marked read.
+    db.messages = thread(28);
+    event("INSERT", msg(28));
+    await settle();
+    expect(db.marked).toBe(marked);
+    await answerNext();
+    expect(shown()).toEqual(range(1, 28));
+    expect(db.marked).toBe(marked + 1);
+  });
+
+  it("marks nothing read when an older catch-up answers after a newer one failed", async () => {
+    db.messages = thread(20);
+    await open();
+    await live();
+    const marked = db.marked;
+    db.hold = "messages";
+    await live();
+    await live();
+    const [older, newer] = db.held.splice(0);
+    await act(async () => newer!("timeout"));
+    await settle();
+    // The older one is answered from before five more were sent.
+    await act(async () => older!());
+    await settle();
+    db.messages = thread(25);
+    expect(shown()).toEqual(range(1, 20));
+    expect(db.marked).toBe(marked);
+    db.hold = null;
+    db.messages = thread(26);
+    event("INSERT", msg(26));
+    await settle();
+    expect(shown()).toEqual(range(1, 26));
+    expect(db.marked).toBe(marked + 1);
+  });
+
+  it("still marks the thread read when an older catch-up never answers", async () => {
+    db.messages = thread(20);
+    await open();
+    await live();
+    const marked = db.marked;
+    db.hold = "messages";
+    await live();
+    // A request that is lost has no answer. The next catch-up reads everything it would have.
+    db.messages = thread(25);
+    await live();
+    const [, newer] = db.held.splice(0);
+    await act(async () => newer!());
+    await settle();
+    expect(shown()).toEqual(range(1, 25));
+    expect(db.marked).toBe(marked + 1);
+    event("INSERT", msg(26));
+    await settle();
+    expect(db.marked).toBe(marked + 2);
+  });
+
   it("leaves no hole in a chat whose first loads failed", async () => {
     db.messages = thread(300);
     db.fails = (table) => table === "messages";
