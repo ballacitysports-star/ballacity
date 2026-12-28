@@ -205,12 +205,13 @@ function Thread() {
   useEffect(() => {
     if (loading || !user) return;
     let cancelled = false;
-    // The page starts new with each thread, but not when the account changes.
-    // Messages of the thread we just left must not linger once loads merge by id.
+    // The page starts new with each thread, but not when the account changes:
+    // what was loaded for the account before must not linger, neither its
+    // messages (loads merge by id) nor who the thread is with (the messages no
+    // longer wait for the header's reads).
     setMsgs([]);
     setQuoted([]);
     setEarlier("none");
-    // Nor who it was with: the messages no longer wait for the header's reads.
     setOther(null);
     setIsRequest(false);
     // Reaction reads, numbered as they are sent. The one on mount, the one on

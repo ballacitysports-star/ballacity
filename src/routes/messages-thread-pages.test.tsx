@@ -593,6 +593,28 @@ describe("catching up", () => {
     expect(db.marked).toBe(marked + 2);
   });
 
+  it("marks the thread read with the next message when an older catch-up answers after the newer one", async () => {
+    db.messages = thread(20);
+    await open();
+    await live();
+    db.hold = "messages";
+    await live();
+    await live();
+    const [older, newer] = db.held.splice(0);
+    await act(async () => newer!());
+    await settle();
+    await act(async () => older!());
+    await settle();
+    const marked = db.marked;
+    // Both are in: the older answer must not count as a catch-up still to come.
+    db.hold = null;
+    db.messages = thread(21);
+    event("INSERT", msg(21));
+    await settle();
+    expect(shown()).toEqual(range(1, 21));
+    expect(db.marked).toBe(marked + 1);
+  });
+
   it("asks again by itself after a catch-up that failed, after a pause that grows, and not in a hidden tab", async () => {
     db.messages = thread(20);
     await open();
