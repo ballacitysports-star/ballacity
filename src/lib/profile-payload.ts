@@ -82,7 +82,38 @@ export async function saveProfileRow(
   const { birthday, ...rest } = row as { birthday?: unknown };
   const { error } = await client.from("profiles").upsert(rest, { onConflict: "id" });
   if (error) throw error;
+  await saveBirthday(client, birthday);
+}
 
+/**
+ * Saves only the columns in `changes` to the member's row, so what another device saved in the others stays. `row` is
+ * the whole row, for a member who has none yet.
+ */
+export async function saveProfileChanges(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  client: any,
+  row: Record<string, unknown> & { id: string },
+  changes: Record<string, unknown>,
+): Promise<void> {
+  const { birthday, ...columns } = changes;
+  const update = (patch: Record<string, unknown>) =>
+    client.from("profiles").update(patch).eq("id", row.id).select("avatar_visibility");
+  // With only a birthday to save, the update changes nothing. It still has to find the member's row: the birthday
+  // routine saves for whoever is signed in by then, which is somebody else after an account switch.
+  const { data, error } = await update(Object.keys(columns).length > 0 ? columns : { id: row.id });
+  if (error) throw error;
+  // An update that finds no row is not an error: nothing was saved.
+  if (!data?.length) return saveProfileRow(client, row);
+  // The database keeps a photo that is not shown to everyone when the column is emptied; "" removes it.
+  if (columns.avatar_url === null && (data[0].avatar_visibility ?? "public") !== "public") {
+    const { error: photoError } = await update({ avatar_url: "" });
+    if (photoError) throw photoError;
+  }
+  await saveBirthday(client, birthday);
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function saveBirthday(client: any, birthday: unknown): Promise<void> {
   if (typeof birthday === "string" && /^\d{4}-\d{2}-\d{2}$/.test(birthday)) {
     const { error: bErr } = await client.rpc("set_my_birthday", { _dob: birthday });
     // A locked birthday is expected on every later save: the UI shows it

@@ -9,11 +9,13 @@ import { SPORTS, type Sport } from "@/lib/sample-data";
 import { buildProfileRow, validateProfileSafety } from "@/lib/profile-payload";
 
 import {
-  useMyProfile,
+  useMyProfileState,
   setProfileOverrides,
+  profileFieldsFromRow,
   useFeedPrefs,
   setFeedPrefsWhileClientHolds,
   DEFAULT_PREFS,
+  type MyProfile,
   type ProfileLink,
 } from "@/lib/user-prefs-store";
 import { useMyOrgs } from "@/lib/org-store";
@@ -44,6 +46,7 @@ import { useAutosave } from "@/hooks/use-autosave";
 import { useMyProfiles } from "@/lib/account-profiles";
 import { SaveStatus } from "@/components/SaveStatus";
 import { useMyBirthdayLock } from "@/lib/birthday-lock";
+import { ErrorState } from "@/components/ui/error-state";
 import { LoadingState } from "@/components/ui/loading-state";
 import { useAuthSearchHere } from "@/lib/auth-return";
 import { validateProfileEditSearch } from "@/lib/profile-return";
@@ -65,96 +68,17 @@ export const Route = createFileRoute("/profile/edit")({
 function EditProfile() {
   const { user, loading } = useAuth();
   const authSearch = useAuthSearchHere();
-  const queryClient = useQueryClient();
-  const myOrgs = useMyOrgs();
-
-  const { data: allGyms = [] } = useQuery({
-    queryKey: ["profile-edit", "my-gyms"],
-    queryFn: () => listTrainerOrgs({ data: {} }),
-    staleTime: 30_000,
-  });
   const [confirmedUser, setConfirmedUser] = useState<User | null>(null);
   const profileUser = user ?? confirmedUser;
-  const profile = useMyProfile(profileUser);
-  const prefs = useFeedPrefs();
-  const { active: activeProfile, loading: accountTypeLoading } = useMyProfiles();
-  // Date of birth is locked once saved; corrections go through support review.
-  const { data: birthdayLock } = useMyBirthdayLock(Boolean(profileUser));
-  const showOrgs = !accountTypeLoading && !!activeProfile && activeProfile.kind !== "player";
+  const { profile, loaded, failed, retry } = useMyProfileState(profileUser);
   const nav = useNavigate();
   const { returnTo } = Route.useSearch();
   // Back to where the member came from (already checked by validateSearch), else the profile.
   const leave = () => (returnTo ? nav({ href: returnTo }) : nav({ to: "/profile" }));
 
-  const [name, setName] = useState(profile?.name ?? "");
-  const [username, setUsername] = useState(profile?.username ?? "");
-  const [avatar, setAvatar] = useState(profile?.avatar ?? "");
-  const [avatarUrl, setAvatarUrl] = useState<string | undefined>(profile?.avatarUrl);
-  const [coverUrl, setCoverUrl] = useState<string | undefined>(profile?.coverUrl);
-  const [city, setCity] = useState(profile?.city ?? "");
-  const [bio, setBio] = useState(profile?.bio ?? "");
-  const [birthday, setBirthday] = useState<string>(profile?.birthday ?? "");
-  const [graduatingClass, setGraduatingClass] = useState<string>(
-    profile?.graduatingClass != null ? String(profile.graduatingClass) : "",
-  );
-  const [birthdayError, setBirthdayError] = useState<string | null>(null);
-  // Location preference: saved search radius, canonical in miles.
-  const [searchRadiusMi, setSearchRadiusMi] = useState<number>(
-    profile?.searchRadiusMi ?? prefs.maxDistanceMi ?? 25,
-  );
-  const [sports, setSports] = useState(profile?.sports ?? []);
-  const [links, setLinks] = useState<ProfileLink[]>(profile?.links ?? []);
-  const syncToastShownRef = useRef(false);
-  const [isDirty, setIsDirty] = useState(false);
-  const [linksDirty, setLinksDirty] = useState(false);
-  const profileSignature = profile
-    ? JSON.stringify({
-        name: profile.name,
-        username: profile.username,
-        avatar: profile.avatar,
-        avatarUrl: profile.avatarUrl,
-        coverUrl: profile.coverUrl,
-        city: profile.city,
-        bio: profile.bio,
-        birthday: profile.birthday,
-        graduatingClass: profile.graduatingClass,
-        searchRadiusMi: profile.searchRadiusMi,
-        sports: profile.sports,
-        links: profile.links,
-      })
-    : "";
-
-  const markDirty = () => setIsDirty(true);
-
-  const [preferredSports, setPreferredSports] = useState<Sport[]>(prefs.preferredSports);
-  /** The feed's sports were changed on this screen, so they are the person's own from the next save on. */
-  const feedSportsPicked = useRef(false);
-
-  const toggleSport = (s: Sport) => {
-    markDirty();
-    feedSportsPicked.current = true;
-    setPreferredSports((prev) => (prev.includes(s) ? prev.filter((x) => x !== s) : [...prev, s]));
-  };
-
   useEffect(() => {
     if (user) setConfirmedUser(user);
   }, [user]);
-
-  useEffect(() => {
-    if (!profile || isDirty) return;
-    setName(profile.name);
-    setUsername(profile.username);
-    setAvatar(profile.avatar);
-    setAvatarUrl(profile.avatarUrl);
-    setCoverUrl(profile.coverUrl);
-    setCity(profile.city);
-    setBio(profile.bio);
-    setBirthday(profile.birthday ?? "");
-    setGraduatingClass(profile.graduatingClass != null ? String(profile.graduatingClass) : "");
-    if (profile.searchRadiusMi != null) setSearchRadiusMi(profile.searchRadiusMi);
-    setSports(profile.sports);
-    setLinks(profile.links);
-  }, [profileUser?.id, profileSignature, isDirty]);
 
   useEffect(() => {
     if (loading || profileUser) return;
@@ -167,6 +91,110 @@ function EditProfile() {
       cancelled = true;
     };
   }, [loading, profileUser, nav]);
+
+  if (loading || (profileUser && !loaded && !failed)) {
+    return (
+      <div className="grid min-h-dvh place-items-center">
+        <LoadingState label="Loading your profile…" />
+      </div>
+    );
+  }
+  if (!profileUser) {
+    return (
+      <div className="page-shell-content flex min-h-dvh flex-col items-center justify-center text-center">
+        <h1 className="page-title">Sign in to edit your profile</h1>
+        <p className="mt-2 page-subtitle">Profile changes are saved to your account.</p>
+        <Link
+          to="/auth"
+          search={authSearch}
+          className="mt-6 rounded-full bg-lime-gradient px-6 py-3 text-sm font-bold text-primary-foreground"
+        >
+          Sign in
+        </Link>
+      </div>
+    );
+  }
+  // Without the saved profile there is nothing to edit: a form filled from anything else would be saved over it.
+  if (!loaded || !profile) {
+    return (
+      <div className="page-shell-content flex min-h-dvh flex-col justify-center">
+        <ErrorState
+          title="Couldn't load your profile."
+          onRetry={retry}
+          secondaryAction={
+            <button
+              type="button"
+              onClick={() => void leave()}
+              className="rounded-full border border-border px-5 py-2.5 text-sm font-bold"
+            >
+              Go back
+            </button>
+          }
+        />
+      </div>
+    );
+  }
+  return (
+    <EditProfileForm
+      key={profileUser.id}
+      profileUser={profileUser}
+      profile={profile}
+      leave={leave}
+    />
+  );
+}
+
+/** The form, filled once from the saved profile: from then on it holds what the member sees and changes. */
+function EditProfileForm({
+  profileUser,
+  profile,
+  leave,
+}: {
+  profileUser: User;
+  profile: MyProfile;
+  leave: () => Promise<void>;
+}) {
+  const queryClient = useQueryClient();
+  const myOrgs = useMyOrgs();
+
+  const { data: allGyms = [] } = useQuery({
+    queryKey: ["profile-edit", "my-gyms"],
+    queryFn: () => listTrainerOrgs({ data: {} }),
+    staleTime: 30_000,
+  });
+  const prefs = useFeedPrefs();
+  const { active: activeProfile, loading: accountTypeLoading } = useMyProfiles();
+  // Date of birth is locked once saved; corrections go through support review.
+  const { data: birthdayLock } = useMyBirthdayLock();
+  const showOrgs = !accountTypeLoading && !!activeProfile && activeProfile.kind !== "player";
+
+  const [name, setName] = useState(profile.name);
+  const [username, setUsername] = useState(profile.username);
+  const [avatar, setAvatar] = useState(profile.avatar);
+  const [avatarUrl, setAvatarUrl] = useState<string | undefined>(profile.avatarUrl);
+  const [coverUrl, setCoverUrl] = useState<string | undefined>(profile.coverUrl);
+  const [city, setCity] = useState(profile.city);
+  const [bio, setBio] = useState(profile.bio);
+  const [birthday, setBirthday] = useState<string>(profile.birthday ?? "");
+  const [graduatingClass, setGraduatingClass] = useState<string>(
+    profile.graduatingClass != null ? String(profile.graduatingClass) : "",
+  );
+  const [birthdayError, setBirthdayError] = useState<string | null>(null);
+  // Location preference: saved search radius, canonical in miles.
+  const [searchRadiusMi, setSearchRadiusMi] = useState<number>(
+    profile.searchRadiusMi ?? prefs.maxDistanceMi ?? 25,
+  );
+  const [sports, setSports] = useState(profile.sports);
+  const [links, setLinks] = useState<ProfileLink[]>(profile.links);
+  const syncToastShownRef = useRef(false);
+  const [preferredSports, setPreferredSports] = useState<Sport[]>(prefs.preferredSports);
+  /** The feed's sports were changed on this screen, so they are the person's own from the next save on. */
+  const feedSportsPicked = useRef(false);
+
+  const toggleSport = (s: Sport) => {
+    feedSportsPicked.current = true;
+    setPreferredSports((prev) => (prev.includes(s) ? prev.filter((x) => x !== s) : [...prev, s]));
+  };
 
   const linkErrors = links.map((l) => validateProfileUrl(l.url));
 
@@ -186,62 +214,71 @@ function EditProfile() {
     return null;
   };
 
-  const persist = async () => {
-    if (!profileUser) throw new Error("Sign in to save");
+  /** The whole `profiles` row the form's values make. */
+  const buildRow = () => {
     const trimmedName = name.trim().slice(0, 60);
-    const cleanedLinks = cleanProfileLinks(links);
+    return buildProfileRow({
+      userId: profileUser.id,
+      name: trimmedName,
+      username,
+      avatarInitials: (avatar.trim() || trimmedName.slice(0, 2)).toUpperCase().slice(0, 3),
+      bio,
+      city,
+      avatarUrl,
+      coverUrl,
+      birthday: /^\d{4}-\d{2}-\d{2}$/.test(birthday) ? birthday : undefined,
+      graduatingClass: gradClean,
+      searchRadiusMi,
+      sports,
+      links: cleanProfileLinks(links),
+    });
+  };
+  /**
+   * What the server holds: the form as it was filled, then as last saved. A save sends only what differs from it, so
+   * what another device saved meanwhile stays. The sports are apart: the row has no place for positions.
+   */
+  const savedRow = useRef<Record<string, unknown> | null>(null);
+  savedRow.current ??= buildRow();
+  const savedSports = useRef(profile.sports);
 
-    const trimmedCity = city.trim().slice(0, 80);
-    const birthdayClean = birthday && /^\d{4}-\d{2}-\d{2}$/.test(birthday) ? birthday : undefined;
-    const initials = (avatar.trim() || trimmedName.slice(0, 2)).toUpperCase().slice(0, 3);
+  const persist = async () => {
+    const row = buildRow();
 
     // Minor-safety: refuse identifying usernames before hitting the database.
     const safetyErr = validateProfileSafety({
       username,
-      name: trimmedName,
-      birthday: birthdayClean,
+      name: row.display_name,
+      birthday: row.birthday,
     });
     if (safetyErr) {
       toast.error(safetyErr);
       throw new Error(safetyErr);
     }
 
-    // Persist publicly visible fields so other users can see them.
-    const { supabase } = await import("@/integrations/supabase/client");
-    const profilePayload = buildProfileRow({
-      userId: profileUser.id,
-      name: trimmedName,
-      username,
-      avatarInitials: initials,
-      bio,
-      city: trimmedCity,
-      avatarUrl,
-      coverUrl,
-      birthday: birthdayClean,
-      graduatingClass: gradClean,
-      searchRadiusMi,
-      sports,
-      links: linksDirty ? cleanedLinks : undefined,
-    });
-    const { saveProfileRow } = await import("@/lib/profile-payload");
-    await saveProfileRow(supabase, profilePayload);
+    const saved = savedRow.current ?? {};
+    const changes: Record<string, unknown> = {};
+    for (const [column, value] of Object.entries(row)) {
+      if (JSON.stringify(value) === JSON.stringify(saved[column])) continue;
+      changes[column] = value;
+      // Not known again until this save is accepted: a save that failed may have been stored all the same, so the
+      // next one sends the column again, even when it is back to what it was.
+      delete saved[column];
+    }
+    if (Object.keys(changes).length > 0) {
+      const { supabase } = await import("@/integrations/supabase/client");
+      const { saveProfileChanges } = await import("@/lib/profile-payload");
+      await saveProfileChanges(supabase, row, changes);
+      savedRow.current = row;
+    }
 
     // Only once the server has accepted it: showing refused values as saved
     // would leave them on screen until the next reload.
+    const sportsChanged = JSON.stringify(sports) !== JSON.stringify(savedSports.current);
     setProfileOverrides(profileUser.id, {
-      name: trimmedName,
-      username: username.trim().slice(0, 30),
-      avatar: initials,
-      avatarUrl,
-      coverUrl,
-      city: trimmedCity,
-      bio: bio.trim().slice(0, 280),
-      birthday: birthdayClean,
-      graduatingClass: gradClean,
-      searchRadiusMi,
-      sports,
-      links: cleanedLinks,
+      ...profileFieldsFromRow(changes),
+      ...(sportsChanged ? { sports } : {}),
     });
+    savedSports.current = sports;
     // Keep the feed's distance filter aligned with the profile preference. This screen does not run the feed's sync.
     // What is written is the feed's copy as it is at the time of the write, with the sports shown on this screen
     // (filled from the copy when it opened) and this distance; everything else in it (saved views, active view, other
@@ -264,7 +301,7 @@ function EditProfile() {
     const { syncAvailabilitiesFromProfile } = await import("@/lib/availability-sync");
     const syncedPosts = await syncAvailabilitiesFromProfile({
       sports,
-      city: trimmedCity,
+      city: row.city,
       searchRadiusMi,
     });
     if (syncedPosts > 0) {
@@ -291,6 +328,15 @@ function EditProfile() {
       /* ignore */
     }
 
+    // The chats and lists that show this member keep their name and photo for hours.
+    if ("display_name" in changes || "avatar_initials" in changes || "avatar_url" in changes) {
+      const { invalidateUserAvatar } = await import("@/lib/user-avatars");
+      invalidateUserAvatar(profileUser.id);
+    }
+    // A stored birthday is locked from now on.
+    if (changes.birthday) {
+      await queryClient.invalidateQueries({ queryKey: ["birthday-lock"] });
+    }
     // Same keys onboarding invalidates, so either screen sees fresh values.
     await queryClient.invalidateQueries({
       predicate: (q) => {
@@ -319,34 +365,9 @@ function EditProfile() {
       links,
       preferredSports,
     },
-    enabled: !!profileUser,
     validate,
     save: persist,
   });
-
-  // After every hook: returning earlier would change how many hooks run between renders.
-  if (loading) {
-    return (
-      <div className="grid min-h-dvh place-items-center">
-        <LoadingState label="Loading your profile…" />
-      </div>
-    );
-  }
-  if (!profileUser) {
-    return (
-      <div className="page-shell-content flex min-h-dvh flex-col items-center justify-center text-center">
-        <h1 className="page-title">Sign in to edit your profile</h1>
-        <p className="mt-2 page-subtitle">Profile changes are saved to your account.</p>
-        <Link
-          to="/auth"
-          search={authSearch}
-          className="mt-6 rounded-full bg-lime-gradient px-6 py-3 text-sm font-bold text-primary-foreground"
-        >
-          Sign in
-        </Link>
-      </div>
-    );
-  }
 
   const done = async () => {
     // Leaving with a refused or failed save would drop the edit without a word.
@@ -373,7 +394,6 @@ function EditProfile() {
   };
 
   const reset = () => {
-    markDirty();
     feedSportsPicked.current = true;
     setPreferredSports(DEFAULT_PREFS.preferredSports);
   };
@@ -403,7 +423,7 @@ function EditProfile() {
 
       <Section title="Basics">
         <ProfileBasicsFields
-          userId={profileUser?.id}
+          userId={profileUser.id}
           value={{
             name,
             username,
@@ -418,7 +438,6 @@ function EditProfile() {
           birthdayError={birthdayError}
           birthdayLocked={birthdayLock?.locked === true}
           onChange={(patch) => {
-            markDirty();
             if ("name" in patch) setName(patch.name!);
             if ("username" in patch) setUsername(patch.username!);
             if ("avatar" in patch) setAvatar(patch.avatar!);
@@ -440,7 +459,6 @@ function EditProfile() {
           showCity={false}
           value={{ city, searchRadiusMi }}
           onChange={(patch) => {
-            markDirty();
             if ("city" in patch) setCity(patch.city!);
             if ("searchRadiusMi" in patch) setSearchRadiusMi(patch.searchRadiusMi!);
           }}
@@ -452,7 +470,6 @@ function EditProfile() {
           sports={sports}
           confirmRemoveWithDetails
           onChange={(next) => {
-            markDirty();
             setSports(next);
           }}
         />
@@ -461,7 +478,6 @@ function EditProfile() {
             sports={sports}
             hideAdd
             onChange={(next) => {
-              markDirty();
               setSports(next);
             }}
           />
@@ -472,8 +488,6 @@ function EditProfile() {
         <ProfileLinksFields
           links={links}
           onChange={(next) => {
-            markDirty();
-            setLinksDirty(true);
             setLinks(next);
           }}
         />
@@ -506,7 +520,7 @@ function EditProfile() {
           }
         >
           {(() => {
-            const myGyms = allGyms.filter((g) => g.owner_id === profileUser?.id);
+            const myGyms = allGyms.filter((g) => g.owner_id === profileUser.id);
             const isEmpty = myOrgs.length === 0 && myGyms.length === 0;
             if (isEmpty) {
               return (

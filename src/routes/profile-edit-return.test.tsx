@@ -58,14 +58,14 @@ vi.mock("@/lib/user-prefs-store", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/user-prefs-store")>();
   return {
     ...actual,
-    useMyProfile: () => env.profile,
+    useMyProfileState: () => ({ profile: env.profile, loaded: true, failed: false }),
     setProfileOverrides: vi.fn(),
     setFeedPrefsWhileClientHolds: vi.fn(actual.setFeedPrefsWhileClientHolds),
   };
 });
 vi.mock("@/lib/profile-payload", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/profile-payload")>()),
-  saveProfileRow: vi.fn(async () => {
+  saveProfileChanges: vi.fn(async () => {
     env.duringProfileSave?.();
   }),
 }));
@@ -85,7 +85,13 @@ vi.mock("@/hooks/use-autosave", () => ({
 }));
 vi.mock("@/components/SaveStatus", () => ({ SaveStatus: () => null }));
 vi.mock("@/components/OrgCard", () => ({ OrgCard: () => null }));
-vi.mock("@/components/profile/ProfileBasicsFields", () => ({ ProfileBasicsFields: () => null }));
+vi.mock("@/components/profile/ProfileBasicsFields", () => ({
+  ProfileBasicsFields: ({ onChange }: { onChange: (patch: { bio: string }) => void }) => (
+    <button type="button" onClick={() => onChange({ bio: "New bio" })}>
+      Change bio
+    </button>
+  ),
+}));
 vi.mock("@/components/profile/ProfileSportsFields", () => ({ ProfileSportsFields: () => null }));
 vi.mock("@/components/profile/ProfileLocationFields", () => ({
   ProfileLocationFields: () => null,
@@ -273,6 +279,8 @@ describe("profile edit: what the save writes into the feed's copy", () => {
     setFeedPrefsFor("C", C_COPY);
     env.duringProfileSave = () => setFeedPrefsFor("me", MY_COPY);
     show();
+    // The profile row is saved only when something in it changed.
+    fireEvent.click(screen.getByRole("button", { name: "Change bio" }));
     await pickTennisAndSave();
     expect(setFeedPrefsWhileClientHolds).toHaveBeenCalledTimes(1);
     expect(setFeedPrefsWhileClientHolds).toHaveBeenCalledWith("me", expect.any(Function));

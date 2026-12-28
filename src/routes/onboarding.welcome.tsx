@@ -12,6 +12,7 @@ import { useAccountType, type AccountType } from "@/lib/account-type";
 import {
   setFeedPrefsWhileClientHolds,
   setProfileOverrides,
+  profileFieldsFromRow,
   useMyProfileState,
   useDistanceUnit,
   type ProfileLink,
@@ -36,6 +37,7 @@ import { SaveStatus } from "@/components/SaveStatus";
 import { clearSportContext, readSportContext } from "@/lib/sport-hubs";
 import { OnboardingShell } from "@/components/onboarding/OnboardingShell";
 import { PrimaryCTA } from "@/components/PrimaryCTA";
+import { ErrorState } from "@/components/ui/error-state";
 import { LoadingState } from "@/components/ui/loading-state";
 import { userErrorMessage } from "@/lib/user-error";
 
@@ -196,7 +198,12 @@ function OnboardingWizard({ type }: { type: AccountType }) {
   const { next } = Route.useSearch();
   const returnTo = safeNext(next) ?? "/feed";
   const { user } = useAuth();
-  const { profile, loaded: profileLoaded } = useMyProfileState(user);
+  const {
+    profile,
+    loaded: profileLoaded,
+    failed: profileFailed,
+    retry: retryProfile,
+  } = useMyProfileState(user);
   const queryClient = useQueryClient();
 
   const isPlayer = type === "player";
@@ -403,20 +410,6 @@ function OnboardingWizard({ type }: { type: AccountType }) {
 
     setSaving(true);
     try {
-      setProfileOverrides(user.id, {
-        name: trimmedName,
-        username: basics.username.trim().slice(0, 30),
-        avatar: initials,
-        avatarUrl: basics.avatarUrl,
-        coverUrl: basics.coverUrl,
-        city: trimmedCity,
-        bio: basics.bio.trim().slice(0, 280),
-        birthday: birthdayClean,
-        graduatingClass: gradClean,
-        sports,
-        links: cleanedLinks,
-      });
-
       const { supabase } = await import("@/integrations/supabase/client");
       const { buildProfileRow, profileRowFingerprint, onboardingSaveKey, saveProfileRow } =
         await import("@/lib/profile-payload");
@@ -461,6 +454,9 @@ function OnboardingWizard({ type }: { type: AccountType }) {
           /* ignore */
         }
       }
+
+      // Only once the server has accepted it: a refused save leaves nothing on this device that looks saved.
+      setProfileOverrides(user.id, { ...profileFieldsFromRow(row), sports });
 
       try {
         localStorage.setItem("openrun.default_radius_km", String(radius));
@@ -587,159 +583,168 @@ function OnboardingWizard({ type }: { type: AccountType }) {
         </button>
       }
     >
-      <div>
-        <div className="flex items-center justify-between gap-3">
-          <span className="text-xs font-semibold text-muted-foreground">{stepLabels[step]}</span>
-          <SaveStatus {...autosave} variant="pill" />
-        </div>
+      {/* Until the saved profile is read there is no form: an empty one would be saved over it. */}
+      {!prefilled ? (
+        profileFailed ? (
+          <ErrorState title="Couldn't load your profile." onRetry={retryProfile} />
+        ) : (
+          <LoadingState label="Loading your profile…" />
+        )
+      ) : (
+        <div>
+          <div className="flex items-center justify-between gap-3">
+            <span className="text-xs font-semibold text-muted-foreground">{stepLabels[step]}</span>
+            <SaveStatus {...autosave} variant="pill" />
+          </div>
 
-        {step === 0 && (
-          <Section title="Basics">
-            <ProfileBasicsFields
-              userId={user?.id}
-              value={basics}
-              birthdayError={birthdayError}
-              birthdayLocked={birthdayLock?.locked === true}
-              compact
-              onChange={(patch) => {
-                setBasics((b) => ({ ...b, ...patch }));
-                if ("birthday" in patch) setBirthdayError(validateBirthday(patch.birthday ?? ""));
-              }}
-            />
-            <details
-              open={linksOpen}
-              onToggle={(e) => setLinksOpen(e.currentTarget.open)}
-              className="mt-4 rounded-2xl border border-border bg-surface p-3"
-            >
-              <summary className="cursor-pointer text-sm font-semibold">
-                Add links (optional)
-              </summary>
-              <div className="mt-3">
-                <ProfileLinksFields links={links} onChange={setLinks} />
-              </div>
-            </details>
-          </Section>
-        )}
-
-        {step === 1 && (
-          <Section title="Sports">
-            <SportPicker sports={sports} onChange={setSports} />
-            <div className="mt-5">
-              <ProfileSportsFields sports={sports} onChange={setSports} hideAdd />
-            </div>
-          </Section>
-        )}
-
-        {step === locationStep && (
-          <Section title="Location">
-            <p className="mb-3 text-xs text-muted-foreground">
-              We use your location to show nearby games. You can also skip and set a radius
-              manually.
-            </p>
-
-            {geo.kind === "granted" ? (
-              <div className="rounded-xl border border-border/60 bg-surface p-3">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 text-sm">
-                    <span className="flex h-6 w-6 items-center justify-center rounded-full bg-lime-gradient text-[11px] font-bold text-primary-foreground">
-                      ✓
-                    </span>
-                    <div>
-                      <div className="font-medium text-foreground">Location shared</div>
-                      <div className="text-xs text-muted-foreground">
-                        Accurate to ~{Math.round(geo.accuracy)} m
-                      </div>
-                    </div>
-                  </div>
-                  <button
-                    onClick={requestLocation}
-                    className="rounded-full border border-border/60 px-3 py-1.5 text-xs font-medium"
-                  >
-                    Refresh
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <div className="space-y-2">
-                <button
-                  onClick={requestLocation}
-                  disabled={geo.kind === "requesting"}
-                  className="w-full rounded-full border border-border/60 bg-surface px-4 py-2.5 text-sm font-medium disabled:opacity-60"
-                >
-                  {geo.kind === "requesting"
-                    ? "Requesting location…"
-                    : attempt === 0
-                      ? "Use my location"
-                      : "Try again"}
-                </button>
-
-                {geo.kind === "denied" || geo.kind === "unavailable" ? (
-                  <div className="rounded-xl border border-destructive/40 bg-destructive/5 p-3 text-xs">
-                    <div className="font-semibold text-destructive">Location unavailable</div>
-                    <p className="mt-1 text-muted-foreground">{geo.message}</p>
-                    {geo.kind === "denied" && geo.canRetry ? (
-                      <button
-                        onClick={requestLocation}
-                        className="mt-2 rounded-full border border-border/60 bg-background px-3 py-1 text-xs font-medium"
-                      >
-                        Retry
-                      </button>
-                    ) : null}
-                  </div>
-                ) : null}
-              </div>
-            )}
-
-            <div className="mt-5">
-              <ProfileLocationFields
-                showCity={false}
-                value={{ city: basics.city, searchRadiusMi: radiusMi }}
+          {step === 0 && (
+            <Section title="Basics">
+              <ProfileBasicsFields
+                userId={user?.id}
+                value={basics}
+                birthdayError={birthdayError}
+                birthdayLocked={birthdayLock?.locked === true}
+                compact
                 onChange={(patch) => {
-                  if (patch.searchRadiusMi != null) setRadius(miToKm(patch.searchRadiusMi));
+                  setBasics((b) => ({ ...b, ...patch }));
+                  if ("birthday" in patch) setBirthdayError(validateBirthday(patch.birthday ?? ""));
                 }}
               />
-            </div>
-          </Section>
-        )}
+              <details
+                open={linksOpen}
+                onToggle={(e) => setLinksOpen(e.currentTarget.open)}
+                className="mt-4 rounded-2xl border border-border bg-surface p-3"
+              >
+                <summary className="cursor-pointer text-sm font-semibold">
+                  Add links (optional)
+                </summary>
+                <div className="mt-3">
+                  <ProfileLinksFields links={links} onChange={setLinks} />
+                </div>
+              </details>
+            </Section>
+          )}
 
-        {step === 3 && nextCfg && (
-          <Section title={nextCfg.title}>
-            <ol className="space-y-2">
-              {nextCfg.steps.map((s, i) => (
-                <li
-                  key={s.title}
-                  className="flex items-start gap-3 rounded-2xl border border-border/60 bg-surface p-4"
-                >
-                  <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-lime-gradient text-xs font-bold text-primary-foreground">
-                    {i + 1}
-                  </div>
-                  <div>
-                    <div className="text-sm font-semibold">{s.title}</div>
-                    <div className="mt-1 text-xs text-muted-foreground">{s.body}</div>
-                  </div>
-                </li>
-              ))}
-            </ol>
-          </Section>
-        )}
+          {step === 1 && (
+            <Section title="Sports">
+              <SportPicker sports={sports} onChange={setSports} />
+              <div className="mt-5">
+                <ProfileSportsFields sports={sports} onChange={setSports} hideAdd />
+              </div>
+            </Section>
+          )}
 
-        <div className="mt-6 space-y-2">
-          <PrimaryCTA type="button" onClick={onNext} loading={saving}>
-            {isLast ? (nextCfg ? nextCfg.cta : "Continue to feed") : "Continue"}
-          </PrimaryCTA>
-          {/* The first step is where setup starts: the role was chosen before it. */}
-          {step > 0 ? (
-            <button
-              type="button"
-              onClick={() => setStep((s) => Math.max(0, s - 1))}
-              disabled={saving}
-              className="w-full rounded-full border border-border bg-surface px-4 py-2.5 text-sm font-semibold disabled:opacity-40"
-            >
-              Back
-            </button>
-          ) : null}
+          {step === locationStep && (
+            <Section title="Location">
+              <p className="mb-3 text-xs text-muted-foreground">
+                We use your location to show nearby games. You can also skip and set a radius
+                manually.
+              </p>
+
+              {geo.kind === "granted" ? (
+                <div className="rounded-xl border border-border/60 bg-surface p-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-sm">
+                      <span className="flex h-6 w-6 items-center justify-center rounded-full bg-lime-gradient text-[11px] font-bold text-primary-foreground">
+                        ✓
+                      </span>
+                      <div>
+                        <div className="font-medium text-foreground">Location shared</div>
+                        <div className="text-xs text-muted-foreground">
+                          Accurate to ~{Math.round(geo.accuracy)} m
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      onClick={requestLocation}
+                      className="rounded-full border border-border/60 px-3 py-1.5 text-xs font-medium"
+                    >
+                      Refresh
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  <button
+                    onClick={requestLocation}
+                    disabled={geo.kind === "requesting"}
+                    className="w-full rounded-full border border-border/60 bg-surface px-4 py-2.5 text-sm font-medium disabled:opacity-60"
+                  >
+                    {geo.kind === "requesting"
+                      ? "Requesting location…"
+                      : attempt === 0
+                        ? "Use my location"
+                        : "Try again"}
+                  </button>
+
+                  {geo.kind === "denied" || geo.kind === "unavailable" ? (
+                    <div className="rounded-xl border border-destructive/40 bg-destructive/5 p-3 text-xs">
+                      <div className="font-semibold text-destructive">Location unavailable</div>
+                      <p className="mt-1 text-muted-foreground">{geo.message}</p>
+                      {geo.kind === "denied" && geo.canRetry ? (
+                        <button
+                          onClick={requestLocation}
+                          className="mt-2 rounded-full border border-border/60 bg-background px-3 py-1 text-xs font-medium"
+                        >
+                          Retry
+                        </button>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </div>
+              )}
+
+              <div className="mt-5">
+                <ProfileLocationFields
+                  showCity={false}
+                  value={{ city: basics.city, searchRadiusMi: radiusMi }}
+                  onChange={(patch) => {
+                    if (patch.searchRadiusMi != null) setRadius(miToKm(patch.searchRadiusMi));
+                  }}
+                />
+              </div>
+            </Section>
+          )}
+
+          {step === 3 && nextCfg && (
+            <Section title={nextCfg.title}>
+              <ol className="space-y-2">
+                {nextCfg.steps.map((s, i) => (
+                  <li
+                    key={s.title}
+                    className="flex items-start gap-3 rounded-2xl border border-border/60 bg-surface p-4"
+                  >
+                    <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-lime-gradient text-xs font-bold text-primary-foreground">
+                      {i + 1}
+                    </div>
+                    <div>
+                      <div className="text-sm font-semibold">{s.title}</div>
+                      <div className="mt-1 text-xs text-muted-foreground">{s.body}</div>
+                    </div>
+                  </li>
+                ))}
+              </ol>
+            </Section>
+          )}
+
+          <div className="mt-6 space-y-2">
+            <PrimaryCTA type="button" onClick={onNext} loading={saving}>
+              {isLast ? (nextCfg ? nextCfg.cta : "Continue to feed") : "Continue"}
+            </PrimaryCTA>
+            {/* The first step is where setup starts: the role was chosen before it. */}
+            {step > 0 ? (
+              <button
+                type="button"
+                onClick={() => setStep((s) => Math.max(0, s - 1))}
+                disabled={saving}
+                className="w-full rounded-full border border-border bg-surface px-4 py-2.5 text-sm font-semibold disabled:opacity-40"
+              >
+                Back
+              </button>
+            ) : null}
+          </div>
         </div>
-      </div>
+      )}
     </OnboardingShell>
   );
 }
