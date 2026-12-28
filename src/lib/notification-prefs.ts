@@ -34,7 +34,7 @@ export const CATEGORY_META: Record<
   gameUpdates: {
     label: "Game updates",
     description:
-      "Changes to games you're part of (approvals, declines, join requests, time or venue changes, cancellations) and announcements from your teams.",
+      "Changes to games you're part of (approvals, declines, join requests, players joining or leaving, the waitlist, time or venue changes, cancellations), availability posts you asked about, and announcements from your hosts and teams.",
   },
   nearbyGames: {
     label: "New nearby games",
@@ -51,12 +51,12 @@ export const CATEGORY_META: Record<
   payments: {
     label: "Payment updates",
     description:
-      "When a host confirms or rejects your payment, or a player submits payment for your game.",
+      "When a host confirms or rejects your payment or reminds you to pay, or a player submits payment for your game.",
   },
   safety: {
     label: "Safety & security",
     description:
-      "Reports and blocks about your account, moderation decisions, and sign-in or security notices.",
+      "Reports and blocks about your account, moderation decisions, approvals your child is waiting for, and sign-in or security notices.",
     lockedNote:
       "In-app safety and security alerts always stay on so you never miss a moderation or account-security notice. You can still turn off push for them.",
   },

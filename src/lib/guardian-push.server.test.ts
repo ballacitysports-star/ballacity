@@ -348,6 +348,74 @@ describe("sendGuardianApprovalPush", () => {
     expect(push).toHaveBeenCalledTimes(2);
   });
 
+  it("pushes only to the guardians who left push on for safety notices; the other one's in-app note is still written", async () => {
+    const admin = fakeAdmin({
+      notifications: [],
+      notification_preferences: [
+        { user_id: "mom", prefs: { safety: { inApp: true, push: false } } },
+        {
+          user_id: "dad",
+          prefs: { safety: { inApp: true, push: true }, messages: { push: false } },
+        },
+      ],
+    }) as any;
+    const from = vi.spyOn(admin, "from");
+    const push = vi.fn(async (_m: { userId: string }) => ({ ok: true }));
+    const told = await sendGuardianApprovalPush(
+      admin,
+      { writeNotification: true, messages: msgs },
+      { push },
+    );
+    expect(told).toBe(2);
+    expect(admin.inserted.map((i: any) => i.row.user_id)).toEqual(["mom", "dad"]);
+    expect(push.mock.calls.map(([m]) => m.userId)).toEqual(["dad"]);
+    // One settings read for all of them.
+    expect(from.mock.calls.filter(([t]) => t === "notification_preferences")).toHaveLength(1);
+  });
+
+  it("writes every in-app note and pushes to nobody when the settings cannot be read", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const base = fakeAdmin({ notifications: [] }) as any;
+    const admin = {
+      ...base,
+      from(table: string) {
+        const q = base.from(table);
+        if (table === "notification_preferences")
+          q.in = async () => ({ data: null, error: { message: "timeout" } });
+        return q;
+      },
+    };
+    const push = vi.fn(async () => ({ ok: true }));
+    const plan = { writeNotification: true, messages: msgs };
+    expect(await sendGuardianApprovalPush(admin, plan, { push })).toBe(2);
+    expect(base.inserted).toHaveLength(2);
+    expect(push).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalled();
+    warn.mockRestore();
+  });
+
+  it("writes the in-app notes without waiting for the settings", async () => {
+    const base = fakeAdmin({ notifications: [] }) as any;
+    let answer!: (settings: { data: unknown[]; error: null }) => void;
+    const admin = {
+      ...base,
+      from(table: string) {
+        const q = base.from(table);
+        if (table === "notification_preferences")
+          q.in = () => new Promise((resolve) => (answer = resolve));
+        return q;
+      },
+    };
+    const push = vi.fn(async () => ({ ok: true }));
+    const plan = { writeNotification: true, messages: msgs.slice(0, 1) };
+    const sent = sendGuardianApprovalPush(admin, plan, { push });
+    await vi.waitFor(() => expect(base.inserted).toHaveLength(1));
+    expect(push).not.toHaveBeenCalled();
+    answer({ data: [], error: null });
+    expect(await sent).toBe(1);
+    expect(push).toHaveBeenCalledTimes(1);
+  });
+
   it("a failed push does not stop the next guardian or lose the record", async () => {
     const admin = fakeAdmin({ notifications: [] }) as any;
     const push = vi.fn(async (m: { userId: string }) => {
