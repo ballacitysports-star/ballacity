@@ -932,8 +932,14 @@ export const updateTrainerOrg = createServerFn({ method: "POST" })
     if (data.photos !== undefined) extra.photos = data.photos;
     if (data.hours !== undefined) extra.hours = parseHours(data.hours);
     if (data.timezone !== undefined) extra.timezone = data.timezone;
-    const { error } = await context.supabase.from("trainer_orgs").update(patch).eq("id", data.id);
+    const { data: changed, error } = await context.supabase
+      .from("trainer_orgs")
+      .update(patch)
+      .eq("id", data.id)
+      .select("id");
     if (error) throw new Error(error.message);
+    // Removed since the editor was opened, or not this person's to edit (any more).
+    if (!changed.length) throw new Error("LISTING_NOT_FOUND");
     return { ok: true };
   });
 
