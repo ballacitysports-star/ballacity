@@ -654,14 +654,15 @@ describe("catching up", () => {
     expect(reads()).toHaveLength(++sent);
     await pass(10 * READ_RETRY_MAX_MS);
     expect(reads()).toHaveLength(sent);
-    // Leaving the chat ends it, also after two catch-ups that failed one after the other.
+    // Leaving the chat ends it: after two catch-ups that failed one after the other, and for one that fails later.
     db.hold = "messages";
-    await rejoin();
-    await rejoin();
+    for (let i = 0; i < 3; i++) await rejoin();
+    const stillOut = db.held.pop()!;
     await act(async () => db.held.splice(0).forEach((answer) => answer("timeout")));
     await pass(0);
-    expect(reads()).toHaveLength((sent += 2));
+    expect(reads()).toHaveLength((sent += 3));
     cleanup();
+    await act(async () => stillOut("timeout"));
     await pass(10 * READ_RETRY_MAX_MS);
     expect(reads()).toHaveLength(sent);
   });
