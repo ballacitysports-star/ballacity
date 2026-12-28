@@ -11,12 +11,18 @@ import { useIsGuardianAccount } from "@/components/child/GuardianProfileCard";
 import { useAccountType, type AccountType } from "@/lib/account-type";
 import {
   setFeedPrefsWhileClientHolds,
-  setProfileOverrides,
-  profileFieldsFromRow,
+  suggestedUsername,
   useMyProfileState,
-  useDistanceUnit,
   type ProfileLink,
+  type ProfileOverrides,
 } from "@/lib/user-prefs-store";
+import { validateProfileSafety } from "@/lib/profile-payload";
+import {
+  graduatingYear,
+  profileRowFromForm,
+  saveProfileForm,
+  type SavedProfile,
+} from "@/lib/profile-form-save";
 import { clampDistanceMi, kmToMi, miToKm } from "@/lib/distance";
 import { ProfileLocationFields } from "@/components/profile/ProfileLocationFields";
 import { Section, validateBirthday } from "@/components/profile/ProfileFormPrimitives";
@@ -27,11 +33,7 @@ import {
 } from "@/components/profile/ProfileBasicsFields";
 import { ProfileSportsFields, type SportEntry } from "@/components/profile/ProfileSportsFields";
 import { SportPicker } from "@/components/sports/SportPicker";
-import {
-  ProfileLinksFields,
-  cleanProfileLinks,
-  validateProfileUrl,
-} from "@/components/profile/ProfileLinksFields";
+import { ProfileLinksFields, validateProfileUrl } from "@/components/profile/ProfileLinksFields";
 import { useAutosave } from "@/hooks/use-autosave";
 import { SaveStatus } from "@/components/SaveStatus";
 import { clearSportContext, readSportContext } from "@/lib/sport-hubs";
@@ -183,7 +185,8 @@ function OnboardingWelcomePage() {
     );
   }
 
-  return <OnboardingWizard type={type} />;
+  // Per account: what one member typed is never saved for the next.
+  return <OnboardingWizard key={user?.id} type={type} />;
 }
 
 type GeoState =
@@ -193,17 +196,43 @@ type GeoState =
   | { kind: "denied"; message: string; canRetry: boolean }
   | { kind: "unavailable"; message: string };
 
+/** The Basics fields for a stored profile; what it does not have is empty. */
+function basicsOf(profile: ProfileOverrides): ProfileBasicsValue {
+  return {
+    name: profile.name ?? "",
+    username: profile.username ?? "",
+    avatar: profile.avatar ?? "",
+    avatarUrl: profile.avatarUrl,
+    coverUrl: profile.coverUrl,
+    city: profile.city ?? "",
+    bio: profile.bio ?? "",
+    birthday: profile.birthday ?? "",
+    graduatingClass: profile.graduatingClass != null ? String(profile.graduatingClass) : "",
+  };
+}
+
+/** The miles a radius in kilometers is saved as. Radius controls share the app-wide 12,500 mi ceiling. */
+const radiusInMi = (km: number) => clampDistanceMi(Math.max(1, kmToMi(km)));
+
+/** What the server holds, in the form's own terms, so that only what the form shows differently is saved. */
+function savedProfileOf(userId: string, saved: ProfileOverrides): SavedProfile {
+  const sports = (saved.sports ?? []) as SportEntry[];
+  const row = profileRowFromForm(userId, {
+    ...basicsOf(saved),
+    searchRadiusMi: saved.searchRadiusMi == null ? null : radiusInMi(miToKm(saved.searchRadiusMi)),
+    sports,
+    links: saved.links ?? [],
+  });
+  // Without initials of its own, the row makes none from the name.
+  return { row: saved.avatar ? row : { ...row, avatar_initials: "" }, sports };
+}
+
 function OnboardingWizard({ type }: { type: AccountType }) {
   const nav = useNavigate();
   const { next } = Route.useSearch();
   const returnTo = safeNext(next) ?? "/feed";
   const { user } = useAuth();
-  const {
-    profile,
-    loaded: profileLoaded,
-    failed: profileFailed,
-    retry: retryProfile,
-  } = useMyProfileState(user);
+  const { profile, saved, failed: profileFailed, retry: retryProfile } = useMyProfileState(user);
   const queryClient = useQueryClient();
 
   const isPlayer = type === "player";
@@ -224,48 +253,27 @@ function OnboardingWizard({ type }: { type: AccountType }) {
   // Links sit behind a disclosure on the Basics step; a bad one must open it.
   const [linksOpen, setLinksOpen] = useState(false);
 
-  const [basics, setBasics] = useState<ProfileBasicsValue>({
-    name: "",
-    username: "",
-    avatar: "",
-    avatarUrl: undefined,
-    coverUrl: undefined,
-    city: "",
-    bio: "",
-    birthday: "",
-    graduatingClass: "",
-  });
+  const [basics, setBasics] = useState<ProfileBasicsValue>(() => basicsOf({}));
   const [sports, setSports] = useState<SportEntry[]>([]);
   const [links, setLinks] = useState<ProfileLink[]>([]);
   const [radius, setRadius] = useState(15); // kilometers (canonical)
-  const unit = useDistanceUnit();
-  // Radius controls share the app-wide 12,500 mi ceiling.
-  const radiusMi = clampDistanceMi(Math.max(1, kmToMi(radius))) as number;
+  const radiusMi = radiusInMi(radius);
   const [geo, setGeo] = useState<GeoState>({ kind: "idle" });
   const [attempt, setAttempt] = useState(0);
 
-  // Idempotency guards: one in-flight save at a time, plus the fingerprint of
-  // the last row we successfully persisted for this user.
+  // One save at a time, and each sends only what differs from what the server holds.
   const inFlightRef = useRef<Promise<boolean> | null>(null);
-  const savedFingerprintRef = useRef<string | null>(null);
+  const savedProfile = useRef<SavedProfile | null>(null);
 
   // Prefill from the same profile store Edit profile uses so returning users edit
-  // rather than re-enter. We wait for `profileLoaded` because until the saved row
+  // rather than re-enter. We wait for `saved` because until the saved row
   // resolves the store returns auth-derived fallbacks (email local-part as name,
   // no sports) that would overwrite real data.
   useEffect(() => {
-    if (!profile || !profileLoaded || prefilled) return;
-    setBasics({
-      name: profile.name ?? "",
-      username: profile.username ?? "",
-      avatar: profile.avatar ?? "",
-      avatarUrl: profile.avatarUrl,
-      coverUrl: profile.coverUrl,
-      city: profile.city ?? "",
-      bio: profile.bio ?? "",
-      birthday: profile.birthday ?? "",
-      graduatingClass: profile.graduatingClass != null ? String(profile.graduatingClass) : "",
-    });
+    if (!user || !profile || !saved || prefilled) return;
+    // What the form suggests below (a name, a username, a sport, a radius) is not in here, so the first save sends it.
+    savedProfile.current = savedProfileOf(user.id, saved);
+    setBasics({ ...basicsOf(profile), username: profile.username || suggestedUsername(user) });
     // A new account that arrived through a sport hub starts with that sport;
     // existing sports are never replaced.
     const arrived = readSportContext();
@@ -290,7 +298,7 @@ function OnboardingWizard({ type }: { type: AccountType }) {
     }
 
     setPrefilled(true);
-  }, [profile, profileLoaded, prefilled]);
+  }, [user, profile, saved, prefilled]);
 
   const requestLocation = () => {
     if (typeof navigator === "undefined" || !navigator.geolocation) {
@@ -357,12 +365,11 @@ function OnboardingWizard({ type }: { type: AccountType }) {
   }, [geo]);
 
   const runSave = async () => {
-    if (!user) {
+    if (!user || !savedProfile.current) {
       toast.error("Sign in to save");
       return false;
     }
-    const trimmedName = basics.name.trim().slice(0, 60);
-    if (!trimmedName) {
+    if (!basics.name.trim()) {
       toast.error("Name is required");
       setStep(0);
       return false;
@@ -374,117 +381,65 @@ function OnboardingWizard({ type }: { type: AccountType }) {
       setStep(0);
       return false;
     }
-    const birthdayClean =
-      basics.birthday && /^\d{4}-\d{2}-\d{2}$/.test(basics.birthday) ? basics.birthday : undefined;
-    const gradNum = basics.graduatingClass.trim() ? parseInt(basics.graduatingClass, 10) : NaN;
-    const currentYear = new Date().getFullYear();
-    const gradClean =
-      Number.isFinite(gradNum) && gradNum >= 1950 && gradNum <= currentYear + 15
-        ? gradNum
-        : undefined;
-    if (basics.graduatingClass.trim() && gradClean === undefined) {
+    if (basics.graduatingClass.trim() && !graduatingYear(basics.graduatingClass)) {
       toast.error("Graduating class must be a valid year");
       setStep(0);
       return false;
     }
-    const { validateProfileSafety } = await import("@/lib/profile-payload");
+    const row = profileRowFromForm(user.id, { ...basics, searchRadiusMi: radiusMi, sports, links });
     const safetyErr = validateProfileSafety({
       username: basics.username,
-      name: trimmedName,
-      birthday: birthdayClean,
+      name: row.display_name,
+      birthday: row.birthday,
     });
     if (safetyErr) {
       toast.error(safetyErr);
       setStep(0);
       return false;
     }
-    const trimmedCity = basics.city.trim().slice(0, 80);
-    const initials = (basics.avatar.trim() || trimmedName.slice(0, 2)).toUpperCase().slice(0, 3);
     if (links.some((l) => validateProfileUrl(l.url) !== null)) {
       toast.error("Fix your profile links");
       setLinksOpen(true);
       setStep(0);
       return false;
     }
-    const cleanedLinks = cleanProfileLinks(links);
 
     setSaving(true);
     try {
-      const { supabase } = await import("@/integrations/supabase/client");
-      const { buildProfileRow, profileRowFingerprint, onboardingSaveKey, saveProfileRow } =
-        await import("@/lib/profile-payload");
+      const { columns, addedSports } = await saveProfileForm(savedProfile.current, row, sports);
 
-      const primary = sports[0]?.name;
-      const row = buildProfileRow({
-        searchRadiusMi: radiusMi,
-        userId: user.id,
-        name: trimmedName,
-        username: basics.username,
-        avatarInitials: initials,
-        bio: basics.bio,
-        city: trimmedCity,
-        avatarUrl: basics.avatarUrl,
-        coverUrl: basics.coverUrl,
-        birthday: birthdayClean,
-        graduatingClass: gradClean,
-        sports,
-        links: cleanedLinks,
-      });
-
-      // Idempotency: skip the write entirely when this exact row was already
-      // saved for this user (double taps, retries after a remount, back/next).
-      const fingerprint = profileRowFingerprint(row);
-      let alreadySaved = savedFingerprintRef.current === fingerprint;
-      if (!alreadySaved) {
+      const radiusChanged = "search_radius_mi" in columns;
+      if (radiusChanged) {
         try {
-          alreadySaved = localStorage.getItem(onboardingSaveKey(user.id)) === fingerprint;
+          localStorage.setItem("openrun.default_radius_km", String(radius));
         } catch {
           /* ignore */
         }
       }
 
-      if (!alreadySaved) {
-        // Keyed on the primary key, so a retry updates the same row and can
-        // never insert a second profile for this user.
-        await saveProfileRow(supabase, row);
-        savedFingerprintRef.current = fingerprint;
-        try {
-          localStorage.setItem(onboardingSaveKey(user.id), fingerprint);
-        } catch {
-          /* ignore */
-        }
+      // The feed's copy gets only what this save changed: the sports it added and its radius. This screen does not run
+      // the feed's sync. They go into the copy only while the browser client still holds the account this save was made
+      // for: a save that resumes after a sign-out or an account switch leaves the copy and its owner as they are, and
+      // the rest of the save goes on as before. When the client holds it, the copy is first claimed for this account: a
+      // copy never synced becomes this account's, and one last synced for another account becomes one whose owner cannot
+      // be read. So a no-row first read sent after this adopts these sports and this radius only when it is this
+      // account's and the copy was never synced or already this account's. A first read of this account's that is out
+      // when this lands, and was sent on another account's copy or on one whose owner cannot be read, keeps none of
+      // them: the account gets its row exactly, or the defaults when it has none (src/hooks/use-feed-prefs-sync.ts).
+      if (addedSports.length > 0 || radiusChanged) {
+        await setFeedPrefsWhileClientHolds(user.id, (current) => ({
+          ...current,
+          // A stored sports value that is not a list counts as none, so it is never spread into letters.
+          preferredSports: Array.from(
+            new Set([
+              ...addedSports,
+              ...(Array.isArray(current.preferredSports) ? current.preferredSports : []),
+            ]),
+          ),
+          // `maxDistanceMi` is always stored in miles; `radius` is kilometers.
+          ...(radiusChanged ? { maxDistanceMi: radiusMi } : {}),
+        }));
       }
-
-      // Only once the server has accepted it: a refused save leaves nothing on this device that looks saved.
-      setProfileOverrides(user.id, { ...profileFieldsFromRow(row), sports });
-
-      try {
-        localStorage.setItem("openrun.default_radius_km", String(radius));
-      } catch {
-        /* ignore */
-      }
-
-      // This screen does not run the feed's sync. These sports and this radius go into the feed's copy only while the
-      // browser client still holds the account this save was made for: a save that resumes after a sign-out or an
-      // account switch leaves the copy and its owner as they are, and the rest of the save goes on as before. When the
-      // client holds it, the copy is first claimed for this account: a copy never synced becomes this account's, and
-      // one last synced for another account becomes one whose owner cannot be read. So a no-row first read sent after
-      // this adopts these sports and this radius only when it is this account's and the copy was never synced or
-      // already this account's. A first read of this account's that is out when this lands, and was sent on another
-      // account's copy or on one whose owner cannot be read, keeps none of them: the account gets its row exactly, or
-      // the defaults when it has none (src/hooks/use-feed-prefs-sync.ts).
-      await setFeedPrefsWhileClientHolds(user.id, (current) => ({
-        ...current,
-        // A stored sports value that is not a list counts as none, so it is never spread into letters.
-        preferredSports: Array.from(
-          new Set([
-            ...sports.map((s) => s.name),
-            ...(Array.isArray(current.preferredSports) ? current.preferredSports : []),
-          ]),
-        ),
-        // `maxDistanceMi` is always stored in miles; `radius` is kilometers.
-        maxDistanceMi: radiusMi,
-      }));
 
       await queryClient.invalidateQueries({
         predicate: (q) => {
@@ -498,7 +453,7 @@ function OnboardingWizard({ type }: { type: AccountType }) {
       try {
         window.dispatchEvent(
           new CustomEvent("openrun:prefs-updated", {
-            detail: { sport: primary, radiusKm: radius },
+            detail: { sport: sports[0]?.name, radiusKm: radius },
           }),
         );
       } catch {

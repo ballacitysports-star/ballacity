@@ -449,7 +449,8 @@ export function profileFieldsFromRow(row: ProfileRow): ProfileOverrides {
   for (const [field, column] of Object.entries(COLUMN_OF)) {
     if (column in row) fields[field] = row[column] ?? undefined;
   }
-  if (row.username) fields.username = `@${row.username.replace(/^@/, "")}`;
+  // An empty one is kept as such: without it, the copy would show the one made from the email.
+  if ("username" in row) fields.username = row.username ? `@${row.username.replace(/^@/, "")}` : "";
   if ("links" in row) fields.links = Array.isArray(row.links) ? row.links : [];
   // Never emptied by a save: the server keeps a stored birthday.
   if (row.birthday) fields.birthday = row.birthday;
@@ -474,18 +475,31 @@ function sportsFromRow(row: ProfileRow, copy: ProfileOverrides["sports"] = []) {
   }));
 }
 
-/** Reads the member's saved profile into this device's copy. Rejects when the profile could not be read. */
-async function readMyProfile(userId: string, stillWanted: () => boolean): Promise<void> {
+/**
+ * Reads the member's saved profile into this device's copy. Returns whether there is one; rejects when that could not
+ * be read.
+ */
+async function readMyProfile(userId: string, stillWanted: () => boolean): Promise<boolean> {
   const step = ++profileStep;
-  const { data, error } = await supabase
-    .from("profiles")
-    .select(
-      "display_name, username, avatar_initials, bio, city, avatar_url, avatar_visibility, cover_url, graduating_class, search_radius_mi, links, sport, sport_levels",
-    )
-    .eq("id", userId)
-    .maybeSingle();
+  const read = () =>
+    supabase
+      .from("profiles")
+      .select(
+        "display_name, username, avatar_initials, bio, city, avatar_url, avatar_visibility, cover_url, graduating_class, search_radius_mi, links, sport, sport_levels",
+      )
+      .eq("id", userId)
+      .maybeSingle();
+  let { data, error } = await read();
+  if (!data && !error) {
+    // A request that went out without the member's session (its renewal failed) gets the same empty answer, when the
+    // profile is not public. So only a second one, sent while the client holds the session, says there is none.
+    const { data: held } = await supabase.auth.getSession();
+    if (held.session?.user?.id !== userId) throw new Error("profile read without its session");
+    ({ data, error } = await read());
+  }
   if (error) throw error;
-  if (!stillWanted()) return;
+  const found = Boolean(data);
+  if (!stillWanted()) return found;
 
   const answer: ProfileOverrides = data ? profileFieldsFromRow(data) : {};
   const birthday = await settled((supabase.rpc as any)("get_my_birthday"));
@@ -496,10 +510,10 @@ async function readMyProfile(userId: string, stillWanted: () => boolean): Promis
     if (photo) answer.avatarUrl = (photo.data as ProfileRow[] | null)?.[0]?.avatar_url ?? undefined;
     else delete answer.avatarUrl;
   }
-  if (!stillWanted()) return;
+  if (!stillWanted()) return found;
 
   const notes = notesFor(userId);
-  if (step < notes.read) return;
+  if (step < notes.read) return found;
   notes.read = step;
   const copy = readOverrides(userId);
   if (data) answer.sports = sportsFromRow(data, copy.sports);
@@ -508,6 +522,7 @@ async function readMyProfile(userId: string, stillWanted: () => boolean): Promis
   }
   const next = { ...copy, ...answer };
   if (JSON.stringify(next) !== JSON.stringify(copy)) storeOverrides(userId, next);
+  return found;
 }
 
 /** The answer of a read the profile can do without, or null when it failed. */
@@ -530,6 +545,11 @@ function initialsFrom(name: string): string {
   return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
 }
 
+/** The username suggested to a member who has none. */
+export function suggestedUsername(user: User): string {
+  return "@" + (emailLocalPart(user.email) || user.id.slice(0, 6));
+}
+
 function defaultsFromUser(user: User): MyProfile {
   const meta = (user.user_metadata ?? {}) as Record<string, unknown>;
   const name =
@@ -538,11 +558,9 @@ function defaultsFromUser(user: User): MyProfile {
     (meta.name as string) ||
     (emailLocalPart(user.email) ?? "Player");
 
-  const emailLocal = emailLocalPart(user.email);
-  const username = emailLocal ? "@" + emailLocal : "@" + user.id.slice(0, 6);
   return {
     name,
-    username,
+    username: suggestedUsername(user),
     avatar: initialsFrom(name),
     bio: "",
     city: "",
@@ -562,15 +580,23 @@ function defaultsFromUser(user: User): MyProfile {
 
 // ---------- Hooks ----------
 
+/** How long a screen waits for the saved profile before it says that it could not be loaded. */
+const PROFILE_ANSWER_MS = 15_000;
+
 /**
  * The signed-in member's profile, and whether the saved `profiles` row has been read.
  *
  * Forms must wait for `loaded` before seeding their fields: until then the profile is this device's copy, which can be
  * older than the row, over a fallback derived from the auth user (email local-part as name, no sports), and would
- * overwrite real saved data. `failed`: the row could not be read. It is never `loaded` then, and `retry` reads again.
+ * overwrite real saved data. `failed`: the row could not be read, or there is no answer yet after PROFILE_ANSWER_MS
+ * (one that still comes counts). It is never `loaded` then, and `retry` reads again.
+ *
+ * `saved`: once loaded, what the server holds without any fallback. A field that is empty there is empty or missing,
+ * and a member without a row has none.
  */
 export function useMyProfileState(currentUser?: User | null): {
   profile: MyProfile | null;
+  saved: ProfileOverrides | null;
   loaded: boolean;
   failed: boolean;
   retry: () => void;
@@ -583,7 +609,7 @@ export function useMyProfileState(currentUser?: User | null): {
   const [, setTick] = useState(0);
   const [attempt, setAttempt] = useState(0);
   /** How this hook's read ended, and for whom. */
-  const [read, setRead] = useState<{ userId: string; ok: boolean } | null>(null);
+  const [read, setRead] = useState<{ userId: string; ok: boolean; found?: boolean } | null>(null);
 
   useEffect(() => {
     const cb = () => setTick((t) => t + 1);
@@ -596,19 +622,22 @@ export function useMyProfileState(currentUser?: User | null): {
     setRead(null);
     if (!userId) return;
     let cancelled = false;
-    const end = (ok: boolean) => {
-      if (!cancelled) setRead({ userId, ok });
+    const end = (ok: boolean, found?: boolean) => {
+      clearTimeout(noAnswer);
+      if (!cancelled) setRead({ userId, ok, found });
     };
+    const noAnswer = setTimeout(() => end(false), PROFILE_ANSWER_MS);
     readMyProfile(userId, () => !cancelled).then(
-      () => end(true),
+      (found) => end(true, found),
       () => end(false),
     );
     return () => {
       cancelled = true;
+      clearTimeout(noAnswer);
     };
   }, [userId, attempt]);
   const retry = useCallback(() => setAttempt((n) => n + 1), []);
-  if (!user) return { profile: null, loaded: false, failed: false, retry };
+  if (!user) return { profile: null, saved: null, loaded: false, failed: false, retry };
 
   const answered = read?.userId === user.id ? read : null;
   const overrides = readOverrides(user.id);
@@ -641,7 +670,9 @@ export function useMyProfileState(currentUser?: User | null): {
 
     links: overrides.links ?? base.links,
   };
-  return { profile, loaded: answered?.ok === true, failed: answered?.ok === false, retry };
+  const loaded = answered?.ok === true;
+  const saved = loaded ? (answered.found ? overrides : {}) : null;
+  return { profile, saved, loaded, failed: answered?.ok === false, retry };
 }
 
 export function useMyProfile(currentUser?: User | null): MyProfile | null {

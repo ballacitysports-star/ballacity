@@ -1,14 +1,21 @@
 // @vitest-environment jsdom
 /**
  * The Profile tab shows the member's profile and never saves it: it used to send this device's copy to the server,
- * over what another device had saved since. Rendered from the route with the real store and an old copy.
+ * over what another device had saved since. It and Settings show no username when the saved one is empty. Rendered
+ * from the routes with the real store and an old copy.
  */
 import type { ReactNode } from "react";
 import { afterEach, expect, it, vi } from "vitest";
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
-const env = vi.hoisted(() => ({ writes: [] as unknown[][] }));
+const env = vi.hoisted(() => ({
+  writes: [] as unknown[][],
+  row: { display_name: "New Name", username: "new", bio: "New bio", city: "Austin" } as Record<
+    string,
+    unknown
+  >,
+}));
 
 vi.mock("@tanstack/react-router", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@tanstack/react-router")>()),
@@ -34,7 +41,7 @@ vi.mock("@/integrations/supabase/client", () => {
     const query: Record<string, unknown> = {};
     const answer = () =>
       Promise.resolve({
-        data: table === "profiles" ? { display_name: "New Name", bio: "New bio" } : null,
+        data: table === "profiles" ? env.row : null,
         count: 0,
         error: null,
       });
@@ -77,9 +84,12 @@ vi.mock("@/lib/account-profiles", async (importOriginal) => ({
 }));
 
 import { Route } from "@/routes/_tabs.profile";
+import { Route as SettingsRoute } from "@/routes/settings";
 
-const ProfileTab = (Route as unknown as { options: { component: () => ReactNode } }).options
-  .component;
+const componentOf = (route: unknown) =>
+  (route as { options: { component: () => ReactNode } }).options.component;
+const ProfileTab = componentOf(Route);
+const Settings = componentOf(SettingsRoute);
 
 afterEach(cleanup);
 
@@ -99,3 +109,35 @@ it("shows the saved profile over an old copy, and writes no profile", async () =
   expect(env.writes.filter(([, table]) => table === "profiles")).toEqual([]);
   expect(screen.getByRole("heading", { name: "New Name" })).toBeTruthy();
 });
+
+it.each([
+  ["the Profile tab", ProfileTab],
+  ["Settings", Settings],
+])(
+  "%s shows no username when the saved one is empty, and no empty line for it",
+  async (_name, Page) => {
+    const show = () =>
+      render(
+        <QueryClientProvider client={new QueryClient()}>
+          <Page />
+        </QueryClientProvider>,
+      );
+    show();
+    await waitFor(() => expect(document.body.textContent).toContain("@new"));
+    cleanup();
+    env.row = { ...env.row, username: null };
+    show();
+    await waitFor(() => expect(document.body.textContent).not.toContain("@"));
+    expect(screen.getAllByText("New Name").length).toBeGreaterThan(0);
+    // The Profile tab lists it once more in its About sheet.
+    const about = screen.queryByRole("button", { name: /more$/ });
+    if (about) {
+      fireEvent.click(about);
+      expect((await screen.findByText("Austin")).tagName).toBe("LI");
+    }
+    for (const el of document.querySelectorAll("li, span.block")) {
+      expect(el.textContent?.trim()).not.toBe("");
+    }
+    env.row = { ...env.row, username: "new" };
+  },
+);

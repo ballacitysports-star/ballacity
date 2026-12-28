@@ -1,17 +1,27 @@
 // @vitest-environment jsdom
 /**
  * Edit profile, rendered with the real store, autosave and save: the form opens only on the saved profile, opening it
- * writes nothing, and a save sends only what the member changed. Supabase is a stub that records every write.
+ * writes nothing, and a save sends only what the member changed: to the row, to the open availability posts and to the
+ * feed's preferences. Supabase is a stub that records every write and lets a session change its own row only.
  */
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
-type Basics = { name: string; bio: string; avatarUrl?: string; birthday: string };
+type Basics = {
+  name: string;
+  username: string;
+  city: string;
+  bio: string;
+  avatarUrl?: string;
+  birthday: string;
+};
 type Sports = { name: string; level?: unknown; positions?: string[] }[];
 const env = vi.hoisted(() => ({
   user: { id: "me", email: "sam.local@example.test", user_metadata: {} },
+  /** Whose session the client holds: not always the page's account, right after a switch. */
+  session: "me" as string,
   row: null as Record<string, unknown> | null,
   readError: null as unknown,
   /** The next writes' errors, in order. */
@@ -19,6 +29,9 @@ const env = vi.hoisted(() => ({
   writes: [] as unknown[][],
   basics: null as null | { value: Basics; onChange: (patch: Partial<Basics>) => void },
   sports: null as null | { sports: Sports; onChange: (next: Sports) => void },
+  location: null as null | { onChange: (patch: { searchRadiusMi: number }) => void },
+  /** The signed-in member's availability posts. */
+  posts: [] as Record<string, unknown>[],
 }));
 
 vi.mock("@tanstack/react-router", () => ({
@@ -39,7 +52,10 @@ vi.mock("@/lib/player-stats", async (importOriginal) => ({
   usePlayerActivityStats: () => ({ data: undefined }),
 }));
 vi.mock("@/lib/user-avatars", () => ({ invalidateUserAvatar: vi.fn() }));
-vi.mock("@/lib/availability-sync", () => ({ syncAvailabilitiesFromProfile: async () => 0 }));
+vi.mock("@/lib/availability", () => ({
+  listMyAvailabilities: vi.fn(async () => env.posts),
+  updateAvailability: vi.fn(async () => {}),
+}));
 vi.mock("@/lib/org-store", () => ({ useMyOrgs: () => [] }));
 vi.mock("@/lib/trainer-orgs.functions", () => ({ listTrainerOrgs: async () => [] }));
 vi.mock("@/lib/account-profiles", () => ({
@@ -62,13 +78,18 @@ vi.mock("@/components/sports/SportPicker", () => ({
 }));
 vi.mock("@/components/profile/ProfileSportsFields", () => ({ ProfileSportsFields: () => null }));
 vi.mock("@/components/profile/ProfileLocationFields", () => ({
-  ProfileLocationFields: () => null,
+  ProfileLocationFields: (props: NonNullable<typeof env.location>) => {
+    env.location = props;
+    return null;
+  },
 }));
 vi.mock("@/integrations/supabase/client", () => {
   const write = (kind: string, table: string, value: Record<string, unknown>) => {
     env.writes.push([kind, table, value]);
-    const error = env.writeErrors.shift() ?? null;
-    const found = kind === "upsert" || env.row !== null;
+    const mine = env.session === "me";
+    const refused = kind === "upsert" && !mine ? { message: "row-level security" } : null;
+    const error = env.writeErrors.shift() ?? refused;
+    const found = mine && (kind === "upsert" || env.row !== null);
     if (!error && found) env.row = { ...env.row, ...value };
     const answer = { data: error || !found ? null : [{ ...env.row }], error };
     return Object.assign(Promise.resolve(answer), {
@@ -95,16 +116,21 @@ vi.mock("@/integrations/supabase/client", () => {
         env.writes.push(["rpc", name, args]);
         return { data: null, error: null };
       },
-      auth: { getSession: async () => ({ data: { session: null }, error: null }) },
+      auth: {
+        getSession: async () => ({ data: { session: { user: { id: env.session } } }, error: null }),
+      },
     },
   };
 });
 
 import { Route } from "@/routes/profile.edit";
+import { listMyAvailabilities, updateAvailability } from "@/lib/availability";
 import { invalidateUserAvatar } from "@/lib/user-avatars";
+import { DEFAULT_PREFS, getFeedPrefsSnapshot, setFeedPrefsFor } from "@/lib/user-prefs-store";
 
 const EditProfile = (Route as unknown as { options: { component: () => ReactNode } }).options
   .component;
+const ME_USER = env.user;
 const KEY = "openrun.profile.v2.me";
 const soccer = { system: "Level", tier: "High School" };
 const ROW = {
@@ -123,6 +149,20 @@ const ROW = {
   sport_levels: { Soccer: soccer },
 };
 
+/** An open post that lists a sport no device but the one it was made on knows: it has no level. */
+const POST = {
+  id: "post",
+  user_id: "me",
+  status: "open",
+  sports: ["Soccer", "Running"],
+  skill_level: "High School",
+  skill_levels: {},
+  city: "Austin",
+  travel_radius_km: 48,
+};
+/** What the saves so far changed on the member's posts. */
+const postChanges = () => vi.mocked(updateAvailability).mock.calls;
+
 const advance = (ms: number) => act(async () => void (await vi.advanceTimersByTimeAsync(ms)));
 async function open() {
   render(
@@ -137,6 +177,10 @@ async function change(patch: Partial<Basics>) {
   act(() => env.basics!.onChange(patch));
   await advance(1000);
 }
+async function changeSports(next: Sports) {
+  act(() => env.sports!.onChange(next));
+  await advance(1000);
+}
 const storedCopy = () => JSON.parse(window.localStorage.getItem(KEY) ?? "null");
 
 beforeEach(async () => {
@@ -146,6 +190,8 @@ beforeEach(async () => {
   vi.useFakeTimers();
   window.localStorage.clear();
   Object.assign(env, { row: { ...ROW }, readError: null, basics: null, sports: null });
+  Object.assign(env, { user: ME_USER, session: "me", posts: [POST], location: null });
+  setFeedPrefsFor("me", { ...DEFAULT_PREFS, preferredSports: ["Tennis"], maxDistanceMi: 7 });
   env.writeErrors = [];
   env.writes = [];
 });
@@ -234,9 +280,10 @@ describe("a save in Edit profile", () => {
 
   it("keeps positions on this device, with nothing to send", async () => {
     await open();
-    act(() => env.sports!.onChange([{ name: "Soccer", level: soccer, positions: ["Goalkeeper"] }]));
-    await advance(1000);
+    await changeSports([{ name: "Soccer", level: soccer, positions: ["Goalkeeper"] }]);
     expect(env.writes).toEqual([]);
+    expect(listMyAvailabilities).not.toHaveBeenCalled();
+    expect(getFeedPrefsSnapshot().maxDistanceMi).toBe(7);
     expect(storedCopy().sports).toEqual([
       { name: "Soccer", level: soccer, positions: ["Goalkeeper"] },
     ]);
@@ -263,4 +310,98 @@ describe("a save in Edit profile", () => {
       ["update", "profiles", { avatar_url: "" }],
     ]);
   });
+});
+
+describe("what a save changes beside the profile", () => {
+  it("nothing when only the bio changed, on a phone left open with an older city, sports and radius", async () => {
+    await open();
+    env.posts = [{ ...POST, city: "Dallas", sports: ["Tennis"], travel_radius_km: 10 }];
+    await change({ bio: "Edited" });
+    expect(env.writes).toEqual([["update", "profiles", { bio: "Edited" }]]);
+    expect(listMyAvailabilities).not.toHaveBeenCalled();
+    expect(getFeedPrefsSnapshot()).toMatchObject({ preferredSports: ["Tennis"], maxDistanceMi: 7 });
+  });
+
+  it("only the city on the open posts when the city changed", async () => {
+    await open();
+    env.posts = [{ ...POST, sports: ["Tennis"], travel_radius_km: 10 }];
+    await change({ city: "Dallas" });
+    expect(postChanges()).toEqual([["post", { city: "Dallas" }]]);
+    expect(getFeedPrefsSnapshot().maxDistanceMi).toBe(7);
+  });
+
+  it("the radius on the open posts and in the feed when the radius changed", async () => {
+    await open();
+    act(() => env.location!.onChange({ searchRadiusMi: 10 }));
+    await advance(1000);
+    expect(postChanges()).toEqual([["post", { travel_radius_km: 16 }]]);
+    expect(getFeedPrefsSnapshot()).toMatchObject({
+      preferredSports: ["Tennis"],
+      maxDistanceMi: 10,
+    });
+  });
+
+  it("a changed level's skill, and not the post's other sport this device does not know", async () => {
+    await open();
+    expect(env.sports!.sports.map((s) => s.name)).toEqual(["Soccer"]);
+    await changeSports([{ name: "Soccer", level: { system: "Level", tier: "Rec League" } }]);
+    expect(postChanges()).toEqual([["post", { skill_level: "Rec League" }]]);
+  });
+
+  it("nothing on the posts when the save was refused, and the change with the save that is accepted", async () => {
+    await open();
+    env.writeErrors = [{ message: "timeout" }];
+    await change({ city: "Dallas" });
+    expect(listMyAvailabilities).not.toHaveBeenCalled();
+    await change({ bio: "Edited" });
+    expect(postChanges()).toEqual([["post", { city: "Dallas" }]]);
+  });
+
+  it("a removed sport the row never held, only while the row is still this session's", async () => {
+    window.localStorage.setItem(
+      KEY,
+      JSON.stringify({ sports: [{ name: "Soccer", level: soccer }, { name: "Running" }] }),
+    );
+    await open();
+    env.session = "parent";
+    await changeSports([{ name: "Soccer", level: soccer }]);
+    expect(listMyAvailabilities).not.toHaveBeenCalled();
+
+    env.session = "me";
+    await change({ bio: "Edited" });
+    expect(postChanges()).toEqual([["post", { sports: ["Soccer"] }]]);
+  });
+});
+
+describe("the username", () => {
+  it("cleared here stays cleared, with no name made from the email in its place", async () => {
+    await open();
+    await change({ username: "" });
+    expect(env.writes).toEqual([["update", "profiles", { username: null }]]);
+    cleanup();
+    await open();
+    expect(env.basics!.value.username).toBe("");
+    expect(env.writes).toHaveLength(1);
+  });
+});
+
+it("positions changed right before another account takes over stay with the account they belong to", async () => {
+  const client = new QueryClient();
+  const page = () => (
+    <QueryClientProvider client={client}>
+      <EditProfile />
+    </QueryClientProvider>
+  );
+  const { rerender } = render(page());
+  await advance(0);
+  act(() => env.sports!.onChange([{ name: "Soccer", level: soccer, positions: ["Goalkeeper"] }]));
+  env.user = { id: "kid", email: "kid@example.test", user_metadata: {} };
+  env.session = "kid";
+  rerender(page());
+  await advance(5000);
+  expect(storedCopy().sports[0].positions).toEqual(["Goalkeeper"]);
+  const kid = JSON.parse(window.localStorage.getItem("openrun.profile.v2.kid") ?? "{}");
+  expect(JSON.stringify(kid)).not.toContain("Goalkeeper");
+  expect(env.writes).toEqual([]);
+  expect(listMyAvailabilities).not.toHaveBeenCalled();
 });

@@ -9,6 +9,8 @@ import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 type Answer = { data: unknown; error: unknown };
 const env = vi.hoisted(() => ({
   user: { id: "me", email: "sam.local@example.test", user_metadata: {} },
+  /** Whose session the client holds. */
+  session: "me" as string | null,
   /** What each read of the row answers, in the order they are sent; the last one stays. */
   rows: [] as Array<() => Promise<unknown>>,
   rowReads: 0,
@@ -40,13 +42,22 @@ vi.mock("@/integrations/supabase/client", () => ({
       env.photoReads += 1;
       return env.photo();
     },
+    auth: {
+      getSession: async () => ({
+        data: { session: env.session ? { user: { id: env.session } } : null },
+        error: null,
+      }),
+    },
   },
 }));
 
 import { setProfileOverrides, useMyProfileState } from "@/lib/user-prefs-store";
 import { forgetLoadedData } from "@/lib/per-user-state";
 
+const ME_USER = env.user;
+const KID = { id: "kid", email: "kid@example.test", user_metadata: {} };
 const KEY = "openrun.profile.v2.me";
+const KID_KEY = "openrun.profile.v2.kid";
 const soccer = { system: "Level", tier: "High School" };
 const ROW = {
   display_name: "New Name",
@@ -104,6 +115,8 @@ async function loadedWith(copy: object, over: Record<string, unknown>) {
 beforeEach(() => {
   window.localStorage.clear();
   forgetLoadedData();
+  env.user = ME_USER;
+  env.session = "me";
   env.rows = [row()];
   env.rowReads = 0;
   env.photoReads = 0;
@@ -112,6 +125,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.restoreAllMocks();
 });
 
@@ -154,12 +168,23 @@ describe("the saved row and this device's copy", () => {
     expect(profile.searchRadiusMi).toBeUndefined();
   });
 
-  it("keeps a member without a row as before: the copy over the account's own name", async () => {
-    storeCopy({ bio: "Typed here" });
-    env.rows = [answers(null)];
+  it("shows no username when the saved one is empty, now and at the next first paint", async () => {
+    expect((await loadedWith(OLD_COPY, { username: null })).username).toBe("");
+    cleanup();
+    env.rows = [later().read];
+    expect(show().result.current.profile?.username).toBe("");
+  });
+
+  it("says what is saved without the suggestions made for an empty field", async () => {
+    storeCopy({ name: "Old Name", username: "@old", bio: "Old bio" });
+    env.rows = [answers({ display_name: null, username: null, bio: null, links: null })];
     const { result } = show();
+    expect(result.current.saved).toBeNull();
     await waitFor(() => expect(result.current.loaded).toBe(true));
-    expect(result.current.profile).toMatchObject({ name: "sam.local", bio: "Typed here" });
+    expect(result.current.profile).toMatchObject({ name: "sam.local", bio: "" });
+    expect(result.current.saved?.name).toBeUndefined();
+    expect(result.current.saved?.bio).toBeUndefined();
+    expect(result.current.saved?.username).toBe("");
   });
 
   it("gets the owner's own photo when it is not shown to everyone", async () => {
@@ -290,5 +315,130 @@ describe("a read that failed", () => {
     await waitFor(() => expect(result.current.loaded).toBe(true));
     expect(result.current.failed).toBe(false);
     expect(result.current.profile?.name).toBe("New Name");
+  });
+});
+
+describe("an answer without a profile", () => {
+  it("without the member's session is a failed read, not a member without a profile", async () => {
+    storeCopy(OLD_COPY);
+    for (const session of [null, "parent"]) {
+      env.session = session;
+      env.rowReads = 0;
+      env.rows = [answers(null)];
+      const { result } = show();
+      await waitFor(() => expect(result.current.failed).toBe(true));
+      expect(result.current).toMatchObject({ loaded: false, saved: null });
+      expect(env.rowReads).toBe(1);
+      cleanup();
+    }
+    expect(storedCopy()).toEqual(OLD_COPY);
+  });
+
+  it("is asked for again with the session, and only then means there is none", async () => {
+    storeCopy({ bio: "Typed here" });
+    const second = later();
+    env.rows = [answers(null), second.read];
+    const { result } = show();
+    await waitFor(() => expect(env.rowReads).toBe(2));
+    expect(result.current).toMatchObject({ loaded: false, failed: false });
+    await act(async () => second.answer({ data: null, error: null }));
+    expect(result.current).toMatchObject({ loaded: true, saved: {} });
+    // The copy stays, over the account's own name.
+    expect(result.current.profile).toMatchObject({
+      name: "sam.local",
+      username: "@sam.local",
+      bio: "Typed here",
+    });
+  });
+
+  it("gives way to the profile the second read finds, and to its error", async () => {
+    env.rows = [answers(null), row()];
+    const { result } = show();
+    await waitFor(() => expect(result.current.loaded).toBe(true));
+    expect(result.current.saved).toMatchObject({ name: "New Name", bio: "New bio" });
+    cleanup();
+    env.rows = [answers(null), answers(null, { message: "timeout" })];
+    const failing = show();
+    await waitFor(() => expect(failing.result.current.failed).toBe(true));
+  });
+});
+
+describe("a read that does not answer", () => {
+  const advance = (ms: number) => act(async () => void (await vi.advanceTimersByTimeAsync(ms)));
+
+  it("counts as failed after 15 seconds, and as loaded when the answer still comes", async () => {
+    vi.useFakeTimers();
+    const slow = later();
+    env.rows = [slow.read];
+    const { result } = show();
+    await advance(14_900);
+    expect(result.current).toMatchObject({ loaded: false, failed: false });
+    await advance(200);
+    expect(result.current).toMatchObject({ loaded: false, failed: true });
+    await act(async () => slow.answer({ data: ROW, error: null }));
+    await advance(0);
+    expect(result.current).toMatchObject({ loaded: true, failed: false });
+    expect(result.current.profile?.name).toBe("New Name");
+  });
+
+  it("waits again after Try again, and an answer in time stays", async () => {
+    vi.useFakeTimers();
+    env.rows = [later().read, row()];
+    const { result } = show();
+    await advance(15_100);
+    expect(result.current.failed).toBe(true);
+    act(() => result.current.retry());
+    await advance(0);
+    expect(result.current.loaded).toBe(true);
+    await advance(60_000);
+    expect(result.current).toMatchObject({ loaded: true, failed: false });
+  });
+});
+
+describe("another account signs in", () => {
+  it("an answer that comes after the switch is kept for neither account", async () => {
+    const slow = later();
+    env.rows = [slow.read, later().read];
+    const { rerender } = show();
+    // From here on the birthday is the new account's.
+    env.birthday = answers("2016-05-06");
+    env.user = KID;
+    env.session = "kid";
+    rerender();
+    await act(async () => slow.answer({ data: ROW, error: null }));
+    await act(async () => void (await new Promise((r) => setTimeout(r, 20))));
+    expect(storedCopy()).toBeNull();
+    expect(window.localStorage.getItem(KID_KEY)).toBeNull();
+  });
+
+  it("is not loaded with the previous account's answer, not even for one render", async () => {
+    const seen: { user: string; loaded: boolean; saved: unknown }[] = [];
+    env.rows = [row(), later().read];
+    const { result, rerender } = renderHook(() => {
+      const state = useMyProfileState();
+      seen.push({ user: env.user.id, loaded: state.loaded, saved: state.saved });
+      return state;
+    });
+    await waitFor(() => expect(result.current.loaded).toBe(true));
+    env.user = KID;
+    rerender();
+    const kid = seen.filter((s) => s.user === "kid");
+    expect(kid.length).toBeGreaterThan(0);
+    for (const s of kid) expect(s).toEqual({ user: "kid", loaded: false, saved: null });
+  });
+
+  it("what this page kept in memory is gone after a sign-out", async () => {
+    const { result } = show();
+    await waitFor(() => expect(result.current.loaded).toBe(true));
+    const refused = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("full", "QuotaExceededError");
+    });
+    act(() => setProfileOverrides("me", { bio: "Kept in memory" }));
+    expect(result.current.profile?.bio).toBe("Kept in memory");
+    cleanup();
+    refused.mockRestore();
+    forgetLoadedData();
+    env.rows = [later().read];
+    expect(show().result.current.profile?.bio).toBe("New bio");
   });
 });

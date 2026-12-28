@@ -44,8 +44,11 @@ const SIGNED_IN: Record<string, string> = {
   "src/routes/onboarding.welcome.tsx": "user",
   "src/routes/profile.edit.tsx": "profileUser",
 };
-/** The step a screen outside the feed writes the copy with, awaited, for an account: it checks, claims and writes. */
-const HELD_WRITE = /^\s*await setFeedPrefsWhileClientHolds\((\w+)\.id, /;
+/**
+ * The step a screen outside the feed writes the copy with, awaited, for an account: it checks, claims and writes. The
+ * screen may keep its answer, whether the copy was written.
+ */
+const HELD_WRITE = /^\s*(?:const \w+ = )?await setFeedPrefsWhileClientHolds\((\w+)\.id, /;
 /** A claim: a statement on its own line, for an account. */
 const CLAIM = /^(\s*)claimFeedPrefsCopy\((\w+)\);$/;
 /** The check of the account the browser client holds, awaited. */

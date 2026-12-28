@@ -98,8 +98,8 @@ export async function saveProfileChanges(
   const { birthday, ...columns } = changes;
   const update = (patch: Record<string, unknown>) =>
     client.from("profiles").update(patch).eq("id", row.id).select("avatar_visibility");
-  // With only a birthday to save, the update changes nothing. It still has to find the member's row: the birthday
-  // routine saves for whoever is signed in by then, which is somebody else after an account switch.
+  // Without a column to save, the update changes nothing. It still has to find the member's row: what follows (the
+  // birthday routine, the open posts) goes to whoever is signed in by then, somebody else after an account switch.
   const { data, error } = await update(Object.keys(columns).length > 0 ? columns : { id: row.id });
   if (error) throw error;
   // An update that finds no row is not an error: nothing was saved.
@@ -121,16 +121,3 @@ async function saveBirthday(client: any, birthday: unknown): Promise<void> {
     if (bErr && !String(bErr.message ?? "").includes("BIRTHDAY_LOCKED")) throw bErr;
   }
 }
-
-/**
- * Stable fingerprint of a profile row, used as an idempotency key so repeated
- * onboarding submissions with unchanged data are skipped instead of re-written.
- */
-export function profileRowFingerprint(row: Record<string, unknown>): string {
-  const stable = Object.keys(row)
-    .sort()
-    .map((k) => [k, row[k]] as const);
-  return JSON.stringify(stable);
-}
-
-export const onboardingSaveKey = (userId: string) => `openrun.onboarding_saved.${userId}`;
