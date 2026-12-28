@@ -27,14 +27,13 @@ import { GAMES, SPORTS, POSITIONS_BY_SPORT, type Sport } from "@/lib/sample-data
 import { retryHostedGames, useHostedGames, useHostedGamesStatus } from "@/lib/hosted-games-store";
 import { feedEmptyKind } from "@/lib/feed-empty";
 import { useJoinedGameIds } from "@/lib/games-store";
+import { DEFAULT_PREFS, useMyProfile } from "@/lib/user-prefs-store";
 import {
-  useFeedPrefs,
-  setFeedPrefs,
-  DEFAULT_PREFS,
-  useMyProfile,
-  getFeedPrefsSnapshot,
-} from "@/lib/user-prefs-store";
-import { useDefaultSports, useFeedSportDefault } from "@/lib/default-sports";
+  OWN_SPORTS,
+  useDefaultSports,
+  useFeedSportDefault,
+  useShownFeedPrefs,
+} from "@/lib/default-sports";
 import { clearFilters } from "@/lib/feed-views";
 import { useAuth } from "@/hooks/use-auth";
 import { useUserLocation } from "@/lib/geo";
@@ -163,7 +162,8 @@ function Feed() {
   const hosted = useHostedGames();
   const loadStatus = useHostedGamesStatus();
   const joinedIds = useJoinedGameIds();
-  const prefs = useFeedPrefs();
+  const shownPrefs = useShownFeedPrefs(parseSportList(search.sport));
+  const { prefs, fromLink, change: changePrefs } = shownPrefs;
   const { user: authUser } = useAuth();
   const prefsAnswered = useFeedPrefsSync();
   const profile = useMyProfile();
@@ -208,15 +208,13 @@ function Feed() {
   const hostedIds = useMemo(() => new Set(hosted.map((g) => g.id)), [hosted]);
 
   // One-time hydration: URL wins over the stored prefs so a shared link
-  // reproduces exactly what the sender saw. Runs once on mount.
+  // reproduces exactly what the sender saw. Runs once on mount. Its sports
+  // are not stored: useShownFeedPrefs shows them for this visit.
   const hydratedRef = useRef(false);
   useEffect(() => {
     if (hydratedRef.current) return;
     hydratedRef.current = true;
     const patch: Partial<typeof DEFAULT_PREFS> = {};
-    if (search.sport) {
-      patch.preferredSports = parseSportList(search.sport) as Sport[];
-    }
     if (search.sort === "nearest" || search.sort === "soonest") patch.sortBy = search.sort;
     if (search.dist !== undefined) patch.maxDistanceMi = search.dist;
     const sec = { ...prefs.sections };
@@ -235,7 +233,7 @@ function Feed() {
       }
     }
     if (secTouched) patch.sections = sec;
-    if (Object.keys(patch).length > 0) setFeedPrefs({ ...prefs, ...patch });
+    if (Object.keys(patch).length > 0) changePrefs(patch);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -276,12 +274,12 @@ function Feed() {
     if (!authUser) return;
     if (!router.state.location.pathname.startsWith("/feed")) return;
     try {
-      navigate({ search: next as any, replace: true });
+      navigate({ search: next as any, state: fromLink ? {} : OWN_SPORTS, replace: true });
     } catch (e) {
       console.warn("feed url sync skipped", e);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [q, prefs, positionFilter, viewMode, tab, authUser, feedTypeState]);
+  }, [q, prefs, fromLink, positionFilter, viewMode, tab, authUser, feedTypeState]);
 
   const userCityToken = useMemo(
     () => (profile?.city ?? "").toLowerCase().split(",")[0].trim(),
@@ -300,13 +298,13 @@ function Feed() {
 
   const setChipSport = (s: string | null) => {
     if (s === null) {
-      setFeedPrefs({ ...prefs, preferredSports: [], sportsPicked: true });
+      changePrefs({ preferredSports: [], sportsPicked: true });
     } else {
       const has = prefs.preferredSports.includes(s as Sport);
       const next = has
         ? prefs.preferredSports.filter((x) => x !== s)
         : [...prefs.preferredSports, s as Sport];
-      setFeedPrefs({ ...prefs, preferredSports: next, sportsPicked: true });
+      changePrefs({ preferredSports: next, sportsPicked: true });
     }
     setPositionFilter(null);
   };
@@ -586,7 +584,7 @@ function Feed() {
           className="mb-4"
           onGames={(which) => {
             // Home's shortcuts: everyone's games, or the ones you joined (the "My games" filter), then the list.
-            setFeedPrefs({ ...getFeedPrefsSnapshot(), mineFilter: which });
+            changePrefs({ mineFilter: which });
             requestAnimationFrame(() =>
               document
                 .getElementById("feed-games")
@@ -712,8 +710,8 @@ function Feed() {
                           </div>
                         </section>
                       )}
-                      {prefs.savedViews.length > 0 && <FeedViewsRow compact />}
-                      <FeedPreferencesBody />
+                      {prefs.savedViews.length > 0 && <FeedViewsRow shown={shownPrefs} compact />}
+                      <FeedPreferencesBody shown={shownPrefs} />
                       {tab === "upcoming" && finishedCount > 0 && (
                         <button
                           type="button"
@@ -727,7 +725,7 @@ function Feed() {
                   }
                   onReset={() => {
                     setPositionFilter(null);
-                    setFeedPrefs(clearFilters(prefs));
+                    changePrefs(clearFilters(prefs));
                   }}
                   chips={
                     <SportChips
@@ -851,7 +849,7 @@ function Feed() {
                         <button
                           onClick={() => {
                             setPositionFilter(null);
-                            setFeedPrefs(clearFilters(prefs));
+                            changePrefs(clearFilters(prefs));
                           }}
                           className="inline-flex rounded-full bg-lime px-5 py-2.5 text-sm font-bold text-primary-foreground"
                         >
