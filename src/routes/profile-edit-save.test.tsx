@@ -355,6 +355,22 @@ describe("sports and links another device changed since the form was opened", ()
     expect(names()).toEqual(["Soccer", "Tennis"]);
   });
 
+  it("a level changed here leaves this device its positions and its sports without a level", async () => {
+    env.row = { ...ROW, sport_levels: { Soccer: soccer, Tennis: ntrp } };
+    const copy = [
+      { name: "Soccer", level: soccer, positions: ["Goalkeeper"] },
+      { name: "Tennis", level: ntrp, positions: ["Singles"] },
+      { name: "Golf", level: null },
+    ];
+    window.localStorage.setItem(KEY, JSON.stringify({ sports: copy }));
+    await open();
+    await changeSports(
+      env.sports!.sports.map((s) => (s.name === "Soccer" ? { ...s, level: rec } : s)),
+    );
+    expect(env.row!.sport_levels).toEqual({ Soccer: rec, Tennis: ntrp });
+    expect(storedCopy().sports).toEqual([{ ...copy[0], level: rec }, copy[1], copy[2]]);
+  });
+
   it("a sport added here and one added there are both kept, and neither level goes back", async () => {
     await open();
     elsewhere({ sport_levels: { Soccer: rec, Tennis: ntrp } });
