@@ -25,7 +25,7 @@ type PagedQuery = {
 };
 
 /** Every row `query` matches, page by page in id order. A page that fails ends the list with what was read. */
-async function allRows<T extends { id: string }>(query: () => PagedQuery): Promise<T[]> {
+export async function allRows<T extends { id: string }>(query: () => PagedQuery): Promise<T[]> {
   const rows: T[] = [];
   for (let page = 0; page < MAX_PAGES; page++) {
     const last = rows.at(-1);

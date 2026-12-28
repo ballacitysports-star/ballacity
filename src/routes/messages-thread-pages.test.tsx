@@ -23,6 +23,8 @@ const db = vi.hoisted(() => ({
   /** Holds every read of this table until the test answers it. */
   hold: null as string | null,
   held: [] as Array<(failure?: string) => void>,
+  /** The read of who has accepted the thread waits for this. */
+  header: null as Promise<void> | null,
   /** Decides whether a read fails. */
   fails: (_table: string, _filters: string[]): boolean => false,
   on: [] as { event: string; table: string; cb: (payload: unknown) => void }[],
@@ -66,7 +68,10 @@ vi.mock("@/integrations/supabase/client", () => {
     };
     const one = async (): Promise<Answer> => {
       if (inserted) return { data: inserted, error: null };
-      if (table === "conversations") return { data: { accepted_by: [ME, THEM] }, error: null };
+      if (table === "conversations") {
+        await db.header;
+        return { data: { accepted_by: [ME, THEM] }, error: null };
+      }
       return { data: { id: THEM, display_name: "Jordan" }, error: null };
     };
     const q = {
@@ -180,6 +185,7 @@ vi.mock("sonner", () => ({ toast: { error: vi.fn(), success: vi.fn(), message: v
 // Threads of over a thousand rendered messages.
 vi.setConfig({ testTimeout: 30_000 });
 
+const { toast } = await import("sonner");
 const { Route } = await import("@/routes/messages.$conversationId");
 const Thread = (Route as unknown as { options: { component: () => ReactNode } }).options.component;
 
@@ -237,11 +243,13 @@ async function loadEarlier() {
 
 beforeEach(() => {
   Object.assign(db, { messages: [], reactions: [], sent: [], hold: null, held: [], on: [] });
+  db.header = null;
   db.fails = () => false;
 });
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  vi.clearAllMocks();
 });
 
 describe("a thread opens with its newest messages", () => {
@@ -413,6 +421,73 @@ describe("catching up", () => {
     await loadEarlier();
     expect(shown()).toEqual(range(301, 700));
   });
+
+  it("leaves no hole in a chat that was empty when opened", async () => {
+    await open();
+    await live();
+    for (let n = 1; n <= 5; n++) event("INSERT", msg(n));
+    expect(shown()).toEqual(range(1, 5));
+    db.messages = thread(400);
+    await live();
+    expect(shown()).toEqual(range(201, 400));
+    await loadEarlier();
+    expect(shown()).toEqual(range(1, 400));
+    expect(earlierButton()).toBeNull();
+  });
+
+  it("leaves no hole in a chat whose first loads failed", async () => {
+    db.messages = thread(300);
+    db.fails = (table) => table === "messages";
+    await open();
+    await live();
+    event("INSERT", msg(301));
+    expect(shown()).toEqual(["m301"]);
+    db.fails = () => false;
+    db.messages = thread(700);
+    await live();
+    expect(shown()).toEqual(range(501, 700));
+    await loadEarlier();
+    await loadEarlier();
+    expect(shown()).toEqual(range(101, 700));
+  });
+
+  it("keeps what is on screen when the first page is the whole chat, or older than it", async () => {
+    await open();
+    event("INSERT", msg(1));
+    db.messages = thread(150);
+    db.hold = "messages";
+    await live();
+    event("INSERT", msg(151));
+    await answerNext();
+    expect(shown()).toEqual(range(1, 151));
+    expect(earlierButton()).toBeNull();
+  });
+});
+
+describe("while who the other person is still loads", () => {
+  it("shows the messages, and keeps an unsent one unsent when that answers", async () => {
+    let answerHeader!: () => void;
+    db.header = new Promise((resolve) => (answerHeader = resolve));
+    db.messages = thread(3);
+    db.reactions = [{ id: "r1", created_at: "", message_id: idOf(1), user_id: THEM, emoji: "🔥" }];
+    await open();
+    expect(shown()).toEqual(range(1, 3));
+    event("UPDATE", msg(2, { body: null, deleted_at: timeOf(9) }));
+    await act(async () => answerHeader());
+    await settle();
+    expect(shown()).toEqual(["m1", "Message unsent", "m3"]);
+    // The rest of the load goes on as before.
+    expect(screen.getByText("Jordan")).toBeTruthy();
+    expect(reads("message_reactions")).toHaveLength(1);
+  });
+
+  it("shows the messages also when that fails, and says so", async () => {
+    db.header = Promise.reject(new Error("offline"));
+    db.messages = thread(3);
+    await open();
+    expect(shown()).toEqual(range(1, 3));
+    expect(toast.error).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("a reply to a message further back than what is loaded", () => {
@@ -429,6 +504,38 @@ describe("a reply to a message further back than what is loaded", () => {
     db.messages = [...thread(299), msg(300, { reply_to_id: idOf(5) })];
     await open();
     db.messages = db.messages.map((m) => (m.id === idOf(5) ? { ...m, deleted_at: timeOf(1) } : m));
+    await live();
+    expect(container.querySelector(".truncate.opacity-80")?.textContent).toBe("Unsent message");
+  });
+
+  it.each([
+    ["the thread's next change", () => event("INSERT", msg(301))],
+    ["a catch-up", live],
+  ])("is asked for once, and after a failure again with %s", async (_when, next) => {
+    db.messages = [...thread(299), msg(300, { reply_to_id: idOf(5) })];
+    db.fails = (_table, filters) => filters.includes("id in 1");
+    const quotes = () => reads().filter((r) => r.filters.includes("id in 1"));
+    await open();
+    await settle();
+    expect(quotes()).toHaveLength(1);
+    expect(container.querySelector(".truncate.opacity-80")).toBeNull();
+    db.fails = () => false;
+    await next();
+    await settle();
+    expect(container.querySelector(".truncate.opacity-80")?.textContent).toBe("m5");
+    event("INSERT", msg(302));
+    await settle();
+    expect(quotes()).toHaveLength(2);
+  });
+
+  it("is still read again after a gap when an earlier catch-up could not read it", async () => {
+    db.messages = [...thread(299), msg(300, { reply_to_id: idOf(5) })];
+    await open();
+    db.messages = db.messages.map((m) => (m.id === idOf(5) ? { ...m, deleted_at: timeOf(1) } : m));
+    db.fails = (_table, filters) => filters.includes("id in 1");
+    await live();
+    expect(container.querySelector(".truncate.opacity-80")?.textContent).toBe("m5");
+    db.fails = () => false;
     await live();
     expect(container.querySelector(".truncate.opacity-80")?.textContent).toBe("Unsent message");
   });

@@ -242,6 +242,9 @@ function Thread() {
       if (!loaded) {
         loaded = { from: first, to: first };
         setEarlier(page.hasEarlier ? "more" : "none");
+        // Messages that arrived as events before this page may have others missing
+        // between them and it. They come back with the earlier ones.
+        if (page.hasEarlier) setMsgs((prev) => prev.filter((m) => compareMessages(m, first) >= 0));
         return page.messages;
       }
       // The load on mount and the first catch-up can both be out, and this one
@@ -288,20 +291,37 @@ function Thread() {
       }
     };
     const quotedIds = new Set<string>();
+    // Asked for again with the next change of the thread, not straight away.
+    const failedQuotedIds = new Set<string>();
     const loadQuoted = async (ids: string[]) => {
-      for (const id of ids) quotedIds.add(id);
+      for (const id of ids) {
+        quotedIds.add(id);
+        failedQuotedIds.delete(id);
+      }
       const since = changesSeen;
-      const m = await listMessagesByIds(conversationId, ids);
-      if (!cancelled) setQuoted((prev) => upsertMessages(prev, keepChanges(m, since)));
+      try {
+        const m = await listMessagesByIds(conversationId, ids);
+        if (!cancelled) setQuoted((prev) => upsertMessages(prev, keepChanges(m, since)));
+      } catch {
+        for (const id of ids) failedQuotedIds.add(id);
+      }
     };
     threadRef.current = {
       loadEarlier: () => void loadEarlier(),
-      loadQuoted: (ids) => void loadQuoted(ids.filter((id) => !quotedIds.has(id))),
+      loadQuoted: (ids) =>
+        void loadQuoted(ids.filter((id) => !quotedIds.has(id) || failedQuotedIds.has(id))),
     };
     (async () => {
       try {
         const [m, o, conv] = await Promise.all([
-          readMessages(),
+          readMessages().then((rows) => {
+            // Merge rather than replace: a realtime message can land while this
+            // fetch is in flight, and replacing would drop it. Not held back for
+            // the other two reads: an edit or unsend that arrives meanwhile would
+            // be overwritten by the older copy.
+            setMsgs((prev) => upsertMessages(prev, rows));
+            return rows;
+          }),
           getConversationOther(conversationId),
           supabase
             .from("conversations" as any)
@@ -310,9 +330,6 @@ function Thread() {
             .maybeSingle(),
         ]);
         if (cancelled) return;
-        // Merge rather than replace: a realtime message can land while this
-        // fetch is in flight, and replacing would drop it.
-        setMsgs((prev) => upsertMessages(prev, m));
         setOther(o);
         const accepted: string[] = ((conv.data as any)?.accepted_by ?? []) as string[];
         setIsRequest(!accepted.includes(user.id));

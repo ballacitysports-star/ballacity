@@ -418,7 +418,11 @@ export async function listMessagesFrom(convId: string, from: Message): Promise<M
 
 /** These messages of a thread: the ones a reply answers, when they are further back than what is loaded. */
 export async function listMessagesByIds(convId: string, ids: string[]): Promise<Message[]> {
-  return readByIds<Message>(ids, (part) => messagesOf(convId).in("id", part));
+  return readByIds<Message>(ids, async (part) => {
+    const { data, error } = await messagesOf(convId).in("id", part);
+    if (error) throw error;
+    return { data };
+  });
 }
 
 /**
