@@ -828,6 +828,10 @@ function AuthGate({ children }: { children: React.ReactNode }) {
         <ManagedSessionBanner />
         {children}
         {(user || showsSignedOutBar(pathname)) && <BottomNav />}
+        {/* Never drawn on these pages (install-offer.ts lists where it may show). Mounted for a signed-in member all
+            the same, so installing BallaCity from the browser's menu while on Reels still counts as the Home
+            Screen line's answer, and an answer given in another tab is heard here. */}
+        {user && <PwaInstallPrompt />}
       </>
     );
   }

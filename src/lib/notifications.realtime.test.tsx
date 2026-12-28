@@ -52,7 +52,7 @@ vi.mock("@/lib/notification-prefs", () => ({
   },
 }));
 vi.mock("@/lib/deep-links", () => ({ openDeepLink: () => {} }));
-vi.mock("@/lib/onesignal", () => ({ optInOneSignalPush: vi.fn() }));
+vi.mock("@/lib/onesignal", () => ({ optInOneSignalPushOutcome: vi.fn() }));
 
 import {
   useNotificationPush,

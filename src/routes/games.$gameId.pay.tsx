@@ -125,6 +125,7 @@ import {
   useGamePaymentGuardianReady,
 } from "@/hooks/use-game-payment-guardian-ready";
 import { usePayRosterCount } from "@/hooks/use-pay-roster-count";
+import { recordFirstSuccess } from "@/lib/install-offer-store";
 import {
   loadPayEntry,
   PAY_ENTRY_READ_DEADLINE_MS,
@@ -783,6 +784,10 @@ function PayPage() {
         gameTitle: game?.title ?? "",
         typeName: paymentTypeMeta(paymentType ?? "").name,
       });
+      // The same claim, learned to be in by the page rather than by its form (which was closed or left): it counts
+      // as a first success for the Home Screen and alerts offer here too. Each claim is reported once, by one of
+      // the two.
+      recordFirstSuccess(userId);
       if (!row.payment_method_id) return;
       try {
         window.sessionStorage.removeItem(
@@ -1971,6 +1976,9 @@ function PaymentInstructionsAndProof({
     } catch {
       /* ignore */
     }
+    // Paying a host directly and sending the proof is how a spot is asked for on a paid game with no approval
+    // step: it counts as a first success for the Home Screen and alerts offer, like a request to join.
+    recordFirstSuccess(viewerId);
     onSubmitted();
   };
   // One claim id per proof: a re-send uses it, so the primary key allows one row (usePaymentClaimSend). A claim whose

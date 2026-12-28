@@ -28,7 +28,6 @@ import {
   deleteNotification,
   pushPermissionState,
   requestPushPermission,
-  ensureOneSignalSubscription,
   dismissPushPrompt,
   isPushPromptDismissed,
   useUnreadNotificationCountState,
@@ -38,6 +37,7 @@ import { devicePushSubscriptionState } from "@/lib/onesignal";
 import { isManagedUser } from "@/lib/managed-children";
 import {
   MEMBER_PUSH_COPY,
+  PUSH_UNREACHABLE_NOTE_MS,
   isIosBrowserTab,
   memberPushPrompt,
   type DevicePushSubscription,
@@ -622,14 +622,20 @@ function PrefRow({
   );
 }
 
-/** How often, and how many times, to look again while the push SDK is still loading. */
+/**
+ * How often, and how many times, to look again while the push SDK is still loading: every two seconds at first,
+ * then every five for two minutes more. On a weak connection the SDK can be ready later than the first looks, and
+ * a member who was sent here to try again must find "Turn on" once it is.
+ */
 const DEVICE_CHECK_RETRY_MS = 2000;
 const DEVICE_CHECK_TRIES = 5;
+const DEVICE_CHECK_SLOW_RETRY_MS = 5000;
+const DEVICE_CHECK_SLOW_TRIES = 24;
 
 /**
  * The member's push prompt: "Turn on push notifications" when push is off, not yet allowed, or allowed but this
  * device has no push subscription; a short "blocked" note when the browser blocks it. It uses the app's one enable
- * path (requestPushPermission, and ensureOneSignalSubscription when the browser already allows it).
+ * path (requestPushPermission), which only makes the device's subscription where the browser already allows alerts.
  */
 export function PushPrompt({ managed = false }: { managed?: boolean }) {
   // null until the mount effect has read the browser's permission and the dismissal flag, so the first paint
@@ -668,8 +674,10 @@ export function PushPrompt({ managed = false }: { managed?: boolean }) {
     const run = async () => {
       tries += 1;
       const state = await checkDevice();
-      if (!cancelled && state === "unknown" && tries < DEVICE_CHECK_TRIES) {
-        timer = setTimeout(run, DEVICE_CHECK_RETRY_MS);
+      if (cancelled || state !== "unknown") return;
+      if (tries < DEVICE_CHECK_TRIES) timer = setTimeout(run, DEVICE_CHECK_RETRY_MS);
+      else if (tries < DEVICE_CHECK_TRIES + DEVICE_CHECK_SLOW_TRIES) {
+        timer = setTimeout(run, DEVICE_CHECK_SLOW_RETRY_MS);
       }
     };
     void run();
@@ -694,31 +702,30 @@ export function PushPrompt({ managed = false }: { managed?: boolean }) {
     if (busy) return;
     setBusy(true);
     try {
-      if (perm === "granted") {
-        // Already allowed in the browser: only this device's subscription is missing.
-        if (await ensureOneSignalSubscription()) {
-          setDevice("subscribed");
-          toast.success(MEMBER_PUSH_COPY.enabled);
-        } else {
-          toast.error(MEMBER_PUSH_COPY.failed);
-        }
-        return;
-      }
-      const { permission: result, subscribed } = await requestPushPermission();
+      // One path whatever the browser holds. Already allowed, nothing is asked: only this device's subscription
+      // is made.
+      const { permission: result, subscribed, unreachable } = await requestPushPermission();
       if (result === "granted") {
         setPerm("granted");
         if (subscribed) {
           setDevice("subscribed");
           toast.success(MEMBER_PUSH_COPY.enabled);
         } else {
-          // Allowed in the browser, but this device still has no subscription: not a success. The device
-          // check that follows decides whether to offer the prompt again.
+          // Allowed in the browser, but this device still has no subscription: not a success. Where the push
+          // service could not be used, tapping again on this page rarely helps, and the prompt may be about to
+          // go (the device check after a first yes hides it while the service is not set up): the wording for
+          // that names what helps, not "try again".
           setDevice("not_subscribed");
-          toast.error(MEMBER_PUSH_COPY.failed);
+          if (unreachable) {
+            toast.error(MEMBER_PUSH_COPY.unreachable, { duration: PUSH_UNREACHABLE_NOTE_MS });
+          } else toast.error(MEMBER_PUSH_COPY.failed);
         }
       } else if (result === "denied") {
         setPerm("denied");
         toast(MEMBER_PUSH_COPY.blockedToast);
+      } else if (result === "default") {
+        // Closed without an answer, or it could not be put up this time: a tap never ends with nothing said.
+        toast(MEMBER_PUSH_COPY.notAnswered);
       }
     } catch {
       toast.error(MEMBER_PUSH_COPY.failed);

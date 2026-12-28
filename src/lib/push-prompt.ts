@@ -37,6 +37,12 @@ export function memberPushPrompt(input: {
   return null;
 }
 
+/**
+ * How long the `unreachable` note stays up. It names what to do, in three steps, and a toast's usual four seconds
+ * are gone before most people have read that far.
+ */
+export const PUSH_UNREACHABLE_NOTE_MS = 10_000;
+
 /** Wording for the prompt: no provider or technical terms. */
 export const MEMBER_PUSH_COPY = {
   enableTitle: "Turn on push notifications",
@@ -50,6 +56,15 @@ export const MEMBER_PUSH_COPY = {
   blockedToast:
     "Notifications are blocked. Allow them for BallaCity in your browser or phone settings.",
   failed: "Couldn't turn on push notifications on this device. Please try again.",
+  /**
+   * The push service could not be used from this device: most often a weak or dropped connection, which can leave
+   * it unusable until BallaCity is opened again, and otherwise an ad blocker or a privacy setting. Tapping again
+   * on the same page rarely helps, so this names what does.
+   */
+  unreachable:
+    "Couldn't turn on push notifications on this device. Check your connection, then close and reopen BallaCity. An ad blocker or a privacy setting can also stop them.",
+  /** The browser's question went unanswered, or could not be put up this time. */
+  notAnswered: "Push notifications are still off. Tap Turn on to try again.",
   homeScreenTitle: "Get alerts on your iPhone",
   homeScreenBody:
     "On iPhone and iPad, alerts work once BallaCity is on your Home Screen. Tap Share, choose Add to Home Screen, then open BallaCity from your Home Screen and turn on notifications.",
@@ -57,7 +72,7 @@ export const MEMBER_PUSH_COPY = {
 
 /**
  * Whether this is an iPhone or iPad browser tab rather than BallaCity opened from the Home Screen. iPadOS reports itself
- * as a Mac, so a Mac with a touch screen counts as an iPad (the rule PwaInstallPrompt uses).
+ * as a Mac, so a Mac with a touch screen counts as an iPad (the rule installDevice uses, in install-offer.ts).
  */
 export function isIosBrowserTab(env: {
   userAgent: string;

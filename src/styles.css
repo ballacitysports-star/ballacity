@@ -721,3 +721,11 @@ html[data-debug="1"] [data-render="ssr-stable"]::after {
     calc(var(--help-launcher-clearance, 0px) + 0.5rem)
   );
 }
+
+/* The Home Screen and alerts offer (PwaInstallPrompt) floats above the bottom nav. While it is drawn the page can
+   scroll on by the offer's height above the bottom of the screen, the measurement it publishes for the Help button,
+   so the offer covers nothing that cannot be scrolled clear of it. On <html>: the root layout owns the body's
+   padding. */
+html:has([data-install-offer]) {
+  padding-bottom: var(--help-launcher-clearance, 0px);
+}

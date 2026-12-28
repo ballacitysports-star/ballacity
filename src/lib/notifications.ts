@@ -4,6 +4,7 @@ import { liveChannel, onLive } from "@/lib/realtime-channel";
 import { useAuth } from "@/hooks/use-auth";
 import { isAllowed, readNotifPrefsForAlerts } from "@/lib/notification-prefs";
 import { openDeepLink } from "@/lib/deep-links";
+import type { PushOptIn } from "@/lib/onesignal";
 
 export type Notification = {
   id: string;
@@ -237,12 +238,76 @@ export type PushEnableResult = {
   permission: NotificationPermission | "unsupported";
   /** Whether this device now has a push subscription, so alerts can arrive while the app is closed. */
   subscribed: boolean;
+  /**
+   * Set when the browser allows alerts but the push service could not be used from this device: it could not be
+   * loaded or set up, or did not finish in time (a weak or dropped connection, an ad blocker, a privacy setting).
+   * Tapping again on the same page rarely helps, and the Alerts tab may have no "Turn on" to offer while it
+   * lasts, so a caller must not send the member there to try again before saying what ends it.
+   */
+  unreachable?: true;
 };
+
+declare global {
+  interface Window {
+    /**
+     * Taps ask the browser directly, before the push SDK: its opt-in broke off while the browser had still to be
+     * asked, or it was out of reach and the browser's own question came back unanswered. It stays set until an
+     * opt-in shows the SDK runs, so no later tap waits on that SDK again before asking.
+     */
+    __openrunAskBrowserDirectly?: boolean;
+  }
+}
+
+/** The opt-in once the browser allows alerts, and what it came to. */
+async function optInAllowed(): Promise<PushEnableResult> {
+  const outcome = await pushOptIn();
+  // The push SDK ran its opt-in to the end: it can be given the asking again.
+  if (outcome === "subscribed" || outcome === "not_subscribed") {
+    window.__openrunAskBrowserDirectly = false;
+  }
+  return outcome === "unavailable"
+    ? { permission: "granted", subscribed: false, unreachable: true }
+    : { permission: "granted", subscribed: outcome === "subscribed" };
+}
+
+/** What the browser holds now. Read through a call: it changes while the code waits, and the type checker cannot know. */
+const heldPermission = (): NotificationPermission => window.Notification.permission;
+
+/**
+ * Asks the browser itself. "default" when its question went unanswered, or was never put up.
+ *
+ * Safari does not ask outside a tap, and a tap counts for about five seconds. Asked later than that it answers
+ * "denied" at once and leaves the permission as it was: nobody was asked and nothing is blocked. The permission the
+ * browser holds afterwards is what tells that apart from a real no.
+ */
+async function askBrowser(): Promise<NotificationPermission> {
+  let answer: unknown;
+  try {
+    answer = await window.Notification.requestPermission();
+  } catch {
+    return window.Notification.permission;
+  }
+  const held = window.Notification.permission;
+  if (answer === "denied" && held === "default") return "default";
+  // An old browser that answers through a callback, not a promise: go by what it holds.
+  return answer === "granted" || answer === "denied" || answer === "default" ? answer : held;
+}
 
 /**
  * The app's one way to turn push on for this device: asks the browser if needed and creates the device's push
  * subscription. A "granted" permission alone is not success: the subscription can still fail (a blocked SDK, a
  * failed opt-in), and `subscribed` says whether it exists.
+ *
+ * One tap raises the browser's question at most once. A "default" permission in the answer means it was closed
+ * without an answer, or (rarely) that it could not be put up: the opt-in broke off first or never asked, or the
+ * browser would not ask so long after the tap. The next tap asks again, and where the push SDK was the reason, asks
+ * the browser first.
+ *
+ * It always ends: every wait on the push SDK has a limit (optInOneSignalPushOutcome). Before the question that
+ * limit is short enough for the browser still to be asked in the same tap. Once the browser allows alerts, the
+ * push service has PUSH_OPT_IN_DEADLINE_MS to make the subscription, whichever way the yes came. One attempt gets
+ * that time again: after a yes to the SDK's own question, one that broke off or ended with no subscription is made
+ * once more.
  */
 export async function requestPushPermission(): Promise<PushEnableResult> {
   if (typeof window === "undefined" || !("Notification" in window)) {
@@ -254,29 +319,56 @@ export async function requestPushPermission(): Promise<PushEnableResult> {
   if (window.Notification.permission === "granted") {
     // Already allowed in the browser, but the device may still lack a push subscription
     // (needed for delivery while the app is closed).
-    return { permission: "granted", subscribed: await ensureOneSignalSubscription() };
+    return optInAllowed();
   }
-  // Prompt through OneSignal so permission AND the push subscription are created.
-  if (await ensureOneSignalSubscription()) return { permission: "granted", subscribed: true };
-  let permission: NotificationPermission;
-  try {
-    permission = await window.Notification.requestPermission();
-  } catch {
-    permission = window.Notification.permission;
+  let permission: NotificationPermission = window.Notification.permission;
+  // The push SDK could not be used at all in this tap (blocked, or it never started).
+  let sdkOutOfReach = false;
+  if (!window.__openrunAskBrowserDirectly) {
+    // Prompt through OneSignal so permission AND the push subscription are created.
+    const first = await pushOptIn();
+    if (first === "subscribed") return { permission: "granted", subscribed: true };
+    permission = heldPermission();
+    // The member said yes to the SDK's question and the push service then did not finish in the time it has after
+    // an answer. A second opt-in straight after would wait that long again for the same service.
+    if (permission === "granted" && first === "unavailable") {
+      return { permission, subscribed: false, unreachable: true };
+    }
+    if (permission === "default") {
+      // The SDK's opt-in put the browser's question up itself. Still unanswered after it, the member closed that
+      // question: asking here as well would raise it a second time in the same tap.
+      if (first === "not_subscribed") return { permission, subscribed: false };
+      // The opt-in broke off or never came to an end, and may have put the question up first. Not asked again in
+      // this tap; the next tap asks the browser directly, so nobody is left with no way to be asked.
+      if (first === "failed") {
+        window.__openrunAskBrowserDirectly = true;
+        return { permission, subscribed: false };
+      }
+      // "unavailable": the SDK never reached its opt-in, so nothing has asked yet.
+      sdkOutOfReach = true;
+    }
   }
-  // Allowed now, but the first opt-in failed: try once more and report what actually happened.
-  const subscribed = permission === "granted" ? await ensureOneSignalSubscription() : false;
-  return { permission, subscribed };
+  if (permission === "default") {
+    permission = await askBrowser();
+    // Some browsers only put their question up during a tap, and the wait for a push service that is not ready
+    // uses most of one. Still unanswered after that wait, the question may never have been seen: later taps ask
+    // the browser before anything else. The flag is not cleared here, so that holds for every tap until the
+    // question is answered, not for every other one.
+    if (permission === "default" && sdkOutOfReach) window.__openrunAskBrowserDirectly = true;
+  }
+  if (permission !== "granted") return { permission, subscribed: false };
+  // Allowed now, but there is no subscription yet: try once more and report what actually happened.
+  return optInAllowed();
 }
 
-/** Best-effort opt-in to OneSignal web push for closed-app delivery. */
-export async function ensureOneSignalSubscription(): Promise<boolean> {
+/** The device's push opt-in, and whether it could be tried at all. Never throws. */
+async function pushOptIn(): Promise<PushOptIn> {
   try {
-    const { optInOneSignalPush } = await import("@/lib/onesignal");
-    return await optInOneSignalPush();
+    const { optInOneSignalPushOutcome } = await import("@/lib/onesignal");
+    return await optInOneSignalPushOutcome();
   } catch (e) {
     console.warn("[push] onesignal opt-in failed", e);
-    return false;
+    return "unavailable";
   }
 }
 

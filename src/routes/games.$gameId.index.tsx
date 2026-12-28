@@ -14,6 +14,7 @@ import { GameDayActionSheet } from "@/components/games/GameDayActionSheet";
 import { describeMessagingError } from "@/lib/minor-messaging";
 import { RouteFallback, FALLBACK_ACTION_CLASS } from "@/components/layout/RouteFallback";
 import { trackEvent, trackTaskError } from "@/lib/analytics";
+import { recordFirstSuccess } from "@/lib/install-offer-store";
 import { getPublicGameSeo } from "@/lib/city-pages.functions";
 import { gamePageHead, loadGameSeoWithin } from "@/lib/game-head";
 import { motion, AnimatePresence } from "framer-motion";
@@ -1311,6 +1312,7 @@ function GameDetail() {
         });
         setMyReq(created);
         trackEvent("join_game", { game_id: game.id, kind: "guardian_request" });
+        recordFirstSuccess(user?.id);
         toast.success("Asked your parent. You can join once they say yes.");
       } catch (e) {
         trackTaskError("request_to_join");
@@ -1456,6 +1458,7 @@ function GameDetail() {
         }).catch(() => {});
         void saveMyGameReminderOffsets(game.id, reminderOffsets).catch(() => {});
         trackEvent("join_game", { game_id: game.id, kind: "request" });
+        recordFirstSuccess(user?.id);
         toast.success(
           askBack
             ? "Asked the host to let you back in. You'll be told when they answer."
@@ -1498,6 +1501,7 @@ function GameDetail() {
     }
     void saveMyGameReminderOffsets(game.id, reminderOffsets).catch(() => {});
     trackEvent("join_game", { game_id: game.id, kind: "instant" });
+    recordFirstSuccess(user?.id);
     toast.success(`You're in! See you at ${game.location}.`);
     // Notify host in real time that a new player joined.
     if (gameHostId && user && gameHostId !== user.id) {
@@ -2434,6 +2438,7 @@ function GameDetail() {
                         onClick={async () => {
                           try {
                             await joinWaitlist(game.id, name);
+                            recordFirstSuccess(user?.id);
                             toast.success(`You're on the ${name} waitlist.`);
                             const gameHostId = settings?.host_id ?? game.hostUserId ?? null;
                             if (gameHostId && user && gameHostId !== user.id) {

@@ -108,6 +108,7 @@ import { useMyChildStatus } from "@/lib/child-safety";
 import { HOSTING_BLOCKED_MESSAGE } from "@/lib/hosting-policy";
 import { PreviewGate } from "@/components/public/PreviewGate";
 import { trackEvent, trackTaskError } from "@/lib/analytics";
+import { recordFirstSuccess } from "@/lib/install-offer-store";
 import { trackOpenCreate } from "@/lib/nav-analytics";
 import { BackButton } from "@/components/layout/BackButton";
 import {
@@ -763,6 +764,7 @@ function Create() {
       // Note: do NOT auto-join the host. Hosting ≠ playing; the host
       // sees their published games in the profile's hosted section.
       trackEvent("create_game", { count: plans.length });
+      recordFirstSuccess(user.id);
       publishedRef.current = true;
       try {
         clearCreateDraft(window.localStorage, user.id);
