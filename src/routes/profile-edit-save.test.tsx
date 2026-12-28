@@ -373,6 +373,23 @@ describe("sports and links another device changed since the form was opened", ()
     expect(names()).toEqual(["Soccer", "Volleyball"]);
   });
 
+  it("a sport without a level removed here goes, also when it got a level or was made primary there", async () => {
+    const copy = {
+      sports: [{ name: "Soccer", level: soccer }, { name: "Golf" }, { name: "Running" }],
+    };
+    window.localStorage.setItem(KEY, JSON.stringify(copy));
+    await open();
+    elsewhere({ sport_levels: { Soccer: soccer, Golf: { system: "Self-rated", tier: "Casual" } } });
+    await changeSports(env.sports!.sports.filter((s) => s.name !== "Golf"));
+    expect(env.row!.sport_levels).toEqual({ Soccer: soccer });
+    expect(names()).toEqual(["Soccer", "Running"]);
+
+    elsewhere({ sport: "Running" });
+    await changeSports(env.sports!.sports.filter((s) => s.name !== "Running"));
+    expect(env.row).toMatchObject({ sport: "Soccer", sport_levels: { Soccer: soccer } });
+    expect(names()).toEqual(["Soccer"]);
+  });
+
   it("the level of a sport changed on both devices is the one set here", async () => {
     await open();
     elsewhere({ sport_levels: { Soccer: { system: "Level", tier: "Club / Travel" } } });

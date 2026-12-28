@@ -120,6 +120,10 @@ export async function saveProfileForm(
   const missingFrom = (list: SportEntry[], other: SportEntry[]) =>
     list.map((s) => s.name).filter((name) => !other.some((s) => s.name === name));
   const removedSports = missingFrom(before, sports);
+  // A removed sport changes the levels, also when this form knew no level for it: another device may have given it one
+  // since, or made it the primary sport. The row never held it otherwise, and then the save still has to find the row,
+  // because the sport leaves the member's open posts: that fails once somebody else is signed in.
+  if (removedSports.length > 0) columns.sport_levels = row.sport_levels;
   const levelOf = (s: SportEntry | undefined) => JSON.stringify(serializeSportLevels(s ? [s] : []));
   const changedLevels = sports
     .filter((s) => levelOf(s) !== levelOf(before.find((b) => b.name === s.name)))
@@ -148,9 +152,7 @@ export async function saveProfileForm(
     columns.links = mergeLists(sent, mine.links, cleanProfileLinks(theirs.links), (l) => l.url);
   }
 
-  // A removed sport the row never held changes no column, but it does leave the member's open posts, so the save still
-  // has to find the row: that fails once somebody else is signed in.
-  if (Object.keys(columns).length > 0 || removedSports.length > 0) {
+  if (Object.keys(columns).length > 0) {
     if (listSaved) saved.sent.push(mine);
     await saveProfileChanges(supabase, row, columns);
   }
