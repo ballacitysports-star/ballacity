@@ -14,18 +14,21 @@ vi.mock("@/integrations/supabase/client.server", () => ({
     from: (table: string) => {
       let after = "";
       let limit = 1000;
+      let up = true;
       const q = {
         select: () => q,
         eq: () => q,
         is: () => q,
         gte: () => q,
         gt: (_column: string, id: string) => ((after = id), q),
-        order: () => q,
+        order: (_column: string, { ascending = true } = {}) => ((up = ascending), q),
         limit: (n: number) => ((limit = n), q),
         then: (done: (a: unknown) => unknown) => {
           h.requests[table] = (h.requests[table] ?? 0) + 1;
           const failed = h.requests[table] === h.failAt;
-          const rows = h.tables[table]!.filter((r) => r.id > after).slice(0, Math.min(limit, 1000));
+          const rows = h.tables[table]!.filter((r) => r.id > after)
+            .sort((a, b) => (a.id < b.id === up ? -1 : 1))
+            .slice(0, Math.min(limit, 1000));
           return Promise.resolve(
             failed ? { data: null, error: { message: "timeout" } } : { data: rows, error: null },
           ).then(done);

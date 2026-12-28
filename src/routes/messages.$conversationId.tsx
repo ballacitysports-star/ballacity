@@ -197,6 +197,9 @@ function Thread() {
     setMsgs([]);
     setQuoted([]);
     setEarlier("none");
+    // Nor who it was with: the messages no longer wait for the header's reads.
+    setOther(null);
+    setIsRequest(false);
     // Reaction reads, numbered as they are sent. The one on mount, the one on
     // each SUBSCRIBED and the one for earlier messages can be out at once and
     // answer in either order, and each replaces what is shown for the messages
@@ -340,7 +343,10 @@ function Thread() {
       }
     })();
 
+    // A catch-up that failed leaves messages unread that no event will bring.
+    let missed = false;
     const catchUp = async () => {
+      missed = false;
       try {
         const m = await readMessages();
         if (cancelled) return;
@@ -351,7 +357,8 @@ function Thread() {
         // The channel keeps reactions fresh too, so a gap missed them as well.
         if (m.length) await loadReactions(m.map((x) => x.id));
       } catch {
-        /* the next event or return to the tab tries again */
+        // The next message that arrives, a rejoin or a return to the tab asks again.
+        missed = true;
       }
     };
 
@@ -379,7 +386,10 @@ function Thread() {
           setMsgs((prev) =>
             prev.some((x) => x.id === added.id) ? prev : upsertMessages(prev, [added]),
           );
-          markConversationRead(conversationId);
+          // Messages before this one may be missing: read again, and leave marking
+          // the thread read to that read, once they are on screen.
+          if (missed) void catchUp();
+          else markConversationRead(conversationId);
         },
       )
       .on(

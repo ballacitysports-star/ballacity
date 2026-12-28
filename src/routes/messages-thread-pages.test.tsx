@@ -25,6 +25,13 @@ const db = vi.hoisted(() => ({
   held: [] as Array<(failure?: string) => void>,
   /** The read of who has accepted the thread waits for this. */
   header: null as Promise<void> | null,
+  /** The thread the page shows, and who it is with. */
+  conversation: "c1",
+  name: "Jordan",
+  /** Who has accepted it: a thread I have not accepted is a message request. */
+  accepted: [] as string[],
+  /** How often the thread was marked read. */
+  marked: 0,
   /** Decides whether a read fails. */
   fails: (_table: string, _filters: string[]): boolean => false,
   on: [] as { event: string; table: string; cb: (payload: unknown) => void }[],
@@ -70,9 +77,9 @@ vi.mock("@/integrations/supabase/client", () => {
       if (inserted) return { data: inserted, error: null };
       if (table === "conversations") {
         await db.header;
-        return { data: { accepted_by: [ME, THEM] }, error: null };
+        return { data: { accepted_by: db.accepted }, error: null };
       }
-      return { data: { id: THEM, display_name: "Jordan" }, error: null };
+      return { data: { id: THEM, display_name: db.name }, error: null };
     };
     const q = {
       select: () => q,
@@ -116,7 +123,10 @@ vi.mock("@/integrations/supabase/client", () => {
       maybeSingle: one,
       single: one,
       then: (answered: (a: Answer) => unknown, failed?: (e: unknown) => unknown) => {
-        if (updating) return Promise.resolve({ data: null, error: null }).then(answered, failed);
+        if (updating) {
+          if (table === "messages") db.marked += 1;
+          return Promise.resolve({ data: null, error: null }).then(answered, failed);
+        }
         if (table === "conversation_participants") {
           const data = [{ user_id: ME }, { user_id: THEM }];
           return Promise.resolve({ data, error: null }).then(answered, failed);
@@ -160,7 +170,7 @@ vi.mock("@/lib/current-user-id", () => ({ getCurrentUserId: async () => ME }));
 vi.mock("@tanstack/react-router", () => ({
   createFileRoute: () => (opts: Record<string, unknown>) => ({
     options: opts,
-    useParams: () => ({ conversationId: "c1" }),
+    useParams: () => ({ conversationId: db.conversation }),
     useSearch: () => ({}),
   }),
   useNavigate: () => vi.fn(),
@@ -231,6 +241,17 @@ async function open() {
   ({ container } = render(<Thread />));
   await settle();
 }
+/** Opens the page; the answer takes the same page on to another thread, as a tap on a message alert does. */
+async function openToGoOn() {
+  const page = render(<Thread />);
+  ({ container } = page);
+  await settle();
+  return async (conversation: string, name: string, messages: Row[]) => {
+    Object.assign(db, { conversation, name, messages });
+    page.rerender(<Thread />);
+    await settle();
+  };
+}
 /** The channel is live (again): the thread catches up. */
 async function live() {
   await act(async () => db.onStatus!("SUBSCRIBED"));
@@ -243,6 +264,7 @@ async function loadEarlier() {
 
 beforeEach(() => {
   Object.assign(db, { messages: [], reactions: [], sent: [], hold: null, held: [], on: [] });
+  Object.assign(db, { conversation: "c1", name: "Jordan", accepted: [ME, THEM], marked: 0 });
   db.header = null;
   db.fails = () => false;
 });
@@ -428,11 +450,46 @@ describe("catching up", () => {
     for (let n = 1; n <= 5; n++) event("INSERT", msg(n));
     expect(shown()).toEqual(range(1, 5));
     db.messages = thread(400);
+    db.hold = "messages";
     await live();
-    expect(shown()).toEqual(range(201, 400));
+    // One more arrives while the page is out. It is newer than the page, so it stays.
+    event("INSERT", msg(401));
+    db.hold = null;
+    await answerNext();
+    expect(shown()).toEqual(range(201, 401));
     await loadEarlier();
-    expect(shown()).toEqual(range(1, 400));
+    expect(shown()).toEqual(range(1, 401));
     expect(earlierButton()).toBeNull();
+  });
+
+  it("asks again with the next message after a catch-up that failed, and marks nothing read before", async () => {
+    db.messages = thread(20);
+    await open();
+    await live();
+    // While the phone slept: five more, and the catch-up cannot read them.
+    db.messages = thread(25);
+    db.fails = (table) => table === "messages";
+    await live();
+    expect(shown()).toEqual(range(1, 20));
+    const marked = db.marked;
+    db.messages = thread(26);
+    event("INSERT", msg(26));
+    await settle();
+    expect(shown()).toEqual([...range(1, 20), "m26"]);
+    expect(db.marked).toBe(marked);
+    db.fails = () => false;
+    db.messages = thread(27);
+    event("INSERT", msg(27));
+    await settle();
+    expect(shown()).toEqual(range(1, 27));
+    expect(db.marked).toBe(marked + 1);
+    // Nothing is missing now: the next message is marked read as it arrives, with no read of the thread.
+    db.sent = [];
+    event("INSERT", msg(28));
+    await settle();
+    expect(shown()).toEqual(range(1, 28));
+    expect(reads()).toHaveLength(0);
+    expect(db.marked).toBe(marked + 2);
   });
 
   it("leaves no hole in a chat whose first loads failed", async () => {
@@ -461,6 +518,41 @@ describe("catching up", () => {
     await answerNext();
     expect(shown()).toEqual(range(1, 151));
     expect(earlierButton()).toBeNull();
+  });
+});
+
+describe("going on to another thread in the same page", () => {
+  it("keeps an answer for the thread just left out of the next one", async () => {
+    db.messages = thread(300);
+    db.hold = "messages";
+    const goOn = await openToGoOn();
+    const left = db.held.splice(0);
+    await goOn("c2", "Alex", [...thread(300), msg(900, { conversation_id: "c2" })]);
+    await act(async () => left.forEach((answer) => answer()));
+    await settle();
+    expect(shown()).toEqual([]);
+    while (db.held.length) await answerNext();
+    expect(shown()).toEqual(["m900"]);
+    expect(earlierButton()).toBeNull();
+  });
+
+  it("does not show its messages under the name of the one just left, nor as a request", async () => {
+    db.messages = thread(3);
+    db.accepted = [THEM];
+    const goOn = await openToGoOn();
+    expect(screen.getByText("Jordan")).toBeTruthy();
+    expect(screen.getByText("Message request")).toBeTruthy();
+    let answerHeader!: () => void;
+    db.header = new Promise((resolve) => (answerHeader = resolve));
+    db.accepted = [ME, THEM];
+    await goOn("c2", "Alex", [msg(9, { conversation_id: "c2" })]);
+    expect(shown()).toEqual(["m9"]);
+    expect(screen.queryByText("Jordan")).toBeNull();
+    expect(screen.queryByText("Message request")).toBeNull();
+    await act(async () => answerHeader());
+    await settle();
+    expect(screen.getByText("Alex")).toBeTruthy();
+    expect(screen.queryByText("Message request")).toBeNull();
   });
 });
 
