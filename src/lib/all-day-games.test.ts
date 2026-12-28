@@ -301,6 +301,68 @@ describe("Home's today row", () => {
   it("keeps a timed game's start time", () => {
     expect(detail({ allDay: false, startsAt: TIMED.date }, ny(19, "15:00"))).toMatch(/^6:00 PM/);
   });
+
+  describe("with more than one game", () => {
+    /** A camp from Monday the 14th to Sunday the 20th, and games around it, as the read gives them: by stored start. */
+    const CAMP: TodayGame = {
+      id: "camp",
+      title: "Week camp",
+      startsAt: iso(ny(14, "00:00")),
+      allDay: true,
+      role: "player",
+    };
+    const timed = (id: string, day: number, time: string): TodayGame => ({
+      id,
+      title: id,
+      startsAt: iso(ny(day, time)),
+      role: "player",
+    });
+    const row = (games: TodayGame[], now: number) => {
+      const [today] = buildNeedsAction(
+        {
+          hostRequests: { count: 0, oldestGameId: null, oldestGameTitle: null },
+          unreadMessages: 0,
+          messageRequests: 0,
+          gamesToday: games,
+        },
+        new Date(now),
+      );
+      return `${today!.label}: ${today!.detail}`;
+    };
+
+    it("names tonight's game before an all-day event that runs all week", () => {
+      expect(row([CAMP, timed("Thursday run", 17, "18:00")], ny(17, "15:00"))).toMatch(
+        /^Thursday run: 6:00 PM( EST)? · you're in · \+1 more game$/,
+      );
+    });
+
+    it("names a game that is on before the all-day event of the same day", () => {
+      expect(row([CAMP, timed("Noon run", 17, "12:00")], ny(17, "13:00"))).toMatch(/^Noon run: /);
+    });
+
+    it("names the earlier of two timed games, and the all-day event last", () => {
+      const games = [CAMP, timed("Noon run", 17, "12:00"), timed("Late run", 17, "21:00")];
+      expect(row(games, ny(17, "09:00"))).toMatch(/^Noon run: .* · \+2 more games$/);
+    });
+
+    it("names today's all-day event before a game of tomorrow", () => {
+      expect(row([CAMP, timed("Friday run", 18, "09:00")], ny(17, "15:00"))).toBe(
+        "Week camp: Today · All day · you're in · +1 more game",
+      );
+    });
+
+    it("names tomorrow's game before the all-day event that starts tomorrow", () => {
+      const opens = { ...CAMP, startsAt: iso(ny(18, "00:00")) };
+      expect(row([opens, timed("Friday run", 18, "09:00")], ny(17, "15:00"))).toMatch(
+        /^Friday run: Tomorrow 9:00 AM/,
+      );
+    });
+
+    it("names the all-day event that started first", () => {
+      const second = { ...CAMP, id: "cup", title: "Cup", startsAt: iso(ny(16, "00:00")) };
+      expect(row([second, CAMP], ny(17, "15:00"))).toMatch(/^Week camp: Today · All day/);
+    });
+  });
 });
 
 describe("an all-day game on the availability calendar", () => {
