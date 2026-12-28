@@ -25,8 +25,9 @@ const db = vi.hoisted(() => ({
   held: [] as Array<(failure?: string) => void>,
   /** The read of who has accepted the thread waits for this. */
   header: null as Promise<void> | null,
-  /** The thread the page shows, and who it is with. */
+  /** The thread the page shows, what its link carries, and who it is with. */
   conversation: "c1",
+  search: {} as { draft?: string },
   name: "Jordan",
   /** Who has accepted it: a thread I have not accepted is a message request. */
   accepted: [] as string[],
@@ -171,14 +172,14 @@ vi.mock("@tanstack/react-router", () => ({
   createFileRoute: () => (opts: Record<string, unknown>) => ({
     options: opts,
     useParams: () => ({ conversationId: db.conversation }),
-    useSearch: () => ({}),
+    useSearch: () => db.search,
   }),
   useNavigate: () => vi.fn(),
   Link: ({ children }: { children: ReactNode }) => <a href="#">{children}</a>,
 }));
 vi.mock("@/lib/seo", () => ({ pageHead: () => ({}) }));
-const user = { id: ME };
-vi.mock("@/hooks/use-auth", () => ({ useAuth: () => ({ user, loading: false }) }));
+const auth = { user: { id: ME } };
+vi.mock("@/hooks/use-auth", () => ({ useAuth: () => ({ user: auth.user, loading: false }) }));
 vi.mock("@/lib/child-safety", () => ({
   useMyChildStatus: () => ({ can: () => ({ allowed: true, reason: null }) }),
 }));
@@ -247,8 +248,8 @@ async function openToGoOn() {
   const page = render(<Thread />);
   ({ container } = page);
   await settle();
-  return async (conversation: string, name: string, messages: Row[]) => {
-    Object.assign(db, { conversation, name, messages });
+  return async (conversation: string, name: string, messages: Row[], search = {}) => {
+    Object.assign(db, { conversation, name, messages, search });
     page.rerender(<Thread />);
     await settle();
   };
@@ -266,6 +267,8 @@ async function loadEarlier() {
 beforeEach(() => {
   Object.assign(db, { messages: [], reactions: [], sent: [], hold: null, held: [], on: [] });
   Object.assign(db, { conversation: "c1", name: "Jordan", accepted: [ME, THEM], marked: 0 });
+  db.search = {};
+  auth.user = { id: ME };
   db.header = null;
   db.fails = () => false;
 });
@@ -728,6 +731,62 @@ describe("going on to another thread in the same page", () => {
     await settle();
     expect(screen.getByText("Alex")).toBeTruthy();
     expect(screen.queryByText("Message request")).toBeNull();
+  });
+});
+
+describe("what was open or typed in one thread", () => {
+  const box = () => screen.getByPlaceholderText<HTMLTextAreaElement>("Message…");
+  const replying = () => screen.queryByText(/^Replying to/)?.textContent;
+
+  it("stays there: the next thread starts with no reply in progress and an empty box", async () => {
+    db.messages = thread(3);
+    const goOn = await openToGoOn();
+    fireEvent.click(screen.getAllByLabelText("Reply")[0]!);
+    fireEvent.change(box(), { target: { value: "for Jordan" } });
+    expect(replying()).toBe("Replying to Jordan");
+    await goOn("c2", "Alex", [...thread(3), msg(9, { conversation_id: "c2" })]);
+    expect(replying()).toBeUndefined();
+    expect(box().value).toBe("");
+    fireEvent.change(box(), { target: { value: "for Alex" } });
+    await act(async () => fireEvent.click(screen.getByLabelText("Send")));
+    await settle();
+    expect(db.messages.find((m) => m.body === "for Alex")).toMatchObject({
+      conversation_id: "c2",
+      reply_to_id: null,
+    });
+  });
+
+  it("gives way to the text the link to the next thread carries, which stays once the link has dropped it", async () => {
+    db.messages = thread(3);
+    const goOn = await openToGoOn();
+    fireEvent.change(box(), { target: { value: "for Jordan" } });
+    await goOn("c2", "Alex", [], { draft: "Are you still in for Friday?" });
+    expect(box().value).toBe("Are you still in for Friday?");
+    await goOn("c2", "Alex", []);
+    expect(box().value).toBe("Are you still in for Friday?");
+  });
+});
+
+describe("another account in the same thread", () => {
+  // The page stays as it is then. Only what was loaded for the first account goes.
+  it("is shown neither the messages nor the name loaded for the one before", async () => {
+    db.messages = thread(3);
+    db.accepted = [THEM];
+    const goOn = await openToGoOn();
+    expect(screen.getByText("Jordan")).toBeTruthy();
+    expect(screen.getByText("Message request")).toBeTruthy();
+    // Another account signs in, in another tab. Who this thread is with has not answered yet.
+    let answerHeader!: () => void;
+    db.header = new Promise((resolve) => (answerHeader = resolve));
+    db.hold = "messages";
+    auth.user = { id: THEM };
+    await goOn("c1", "Sam", []);
+    expect(shown()).toEqual([]);
+    expect(screen.queryByText("Jordan")).toBeNull();
+    expect(screen.queryByText("Message request")).toBeNull();
+    await act(async () => answerHeader());
+    while (db.held.length) await answerNext();
+    expect(screen.getByText("Sam")).toBeTruthy();
   });
 });
 

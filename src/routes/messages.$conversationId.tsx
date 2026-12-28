@@ -94,7 +94,7 @@ export const Route = createFileRoute("/messages/$conversationId")({
   // roster). It is never sent automatically — the user still taps Send.
   validateSearch: (s: Record<string, unknown>): { draft?: string } =>
     typeof s.draft === "string" && s.draft.trim() ? { draft: s.draft.slice(0, 1000) } : {},
-  component: Thread,
+  component: ThreadPage,
 });
 
 type Other = {
@@ -103,6 +103,17 @@ type Other = {
   avatar_initials: string | null;
   avatar_url: string | null;
 };
+
+/**
+ * One page per conversation. The router keeps the component mounted when the member goes from one chat to another (a
+ * tap on a message alert), so what was open or typed in the first would carry over into the next: the reply in
+ * progress, an open report, menu or selection, and the text in the box. A message sent then would say it answers a
+ * message of the other chat.
+ */
+function ThreadPage() {
+  const { conversationId } = Route.useParams();
+  return <Thread key={conversationId} />;
+}
 
 function Thread() {
   const { conversationId } = Route.useParams();
@@ -194,6 +205,7 @@ function Thread() {
   useEffect(() => {
     if (loading || !user) return;
     let cancelled = false;
+    // The page starts new with each thread, but not when the account changes.
     // Messages of the thread we just left must not linger once loads merge by id.
     setMsgs([]);
     setQuoted([]);
