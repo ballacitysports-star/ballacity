@@ -5,7 +5,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
  * list of their children's games. They run against a small in-memory database.
  */
 type Row = Record<string, unknown>;
-const h = vi.hoisted(() => ({ tables: {} as Record<string, Row[]> }));
+const h = vi.hoisted(() => ({
+  tables: {} as Record<string, Row[]>,
+  /** What the service role's functions answer, by name. Any other answers true. */
+  answers: {} as Record<string, unknown>,
+}));
 
 vi.mock("@tanstack/react-start", () => ({
   createServerFn: () => {
@@ -75,10 +79,19 @@ vi.mock("@/integrations/supabase/client.server", () => {
     };
     return q;
   };
-  return { supabaseAdmin: { from: query, rpc: async () => ({ data: true, error: null }) } };
+  return {
+    supabaseAdmin: {
+      from: query,
+      rpc: async (name: string) => ({
+        data: name in h.answers ? h.answers[name] : true,
+        error: null,
+      }),
+    },
+  };
 });
 
 import { listChildrenActivity, type ChildActivity } from "./guardian-activity.functions";
+import { getPlayerCard, type PlayerCardData } from "./player-card.functions";
 import { superadminListListings, superadminUpdateListing } from "./superadmin-listings.functions";
 import { CONTENT_KINDS } from "./superadmin.server";
 
@@ -102,6 +115,7 @@ const call = <T>(fn: unknown, data?: unknown) => (fn as (d: unknown) => Promise<
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ["Date"] });
   h.tables = { game_participants: [{ game_id: GAME, user_id: "kid" }] };
+  h.answers = {};
 });
 afterEach(() => {
   vi.useRealTimers();
@@ -168,5 +182,60 @@ describe("a child's games", () => {
 
   it("move a timed game to the recent ones at its start, as before", async () => {
     expect(await at("2026-12-19T05:01:00Z", game({ all_day: false }))).toEqual(RECENT);
+  });
+});
+
+describe("the public card of a member whose schedule is hidden", () => {
+  /** A game everybody may see, as the card needs it. */
+  const open = (over: Row = {}) =>
+    game({ is_private: false, hidden_at: null, org_hidden_at: null, min_age: 18, ...over });
+  const TIMED = {
+    all_day: false,
+    date: "2026-12-19T23:00:00.000Z",
+    duration: "60 min",
+    ends_at: "2026-12-20T01:00:00.000Z",
+  };
+  const listed = async (now: string, row: Row, cohort = "teen_13_15") => {
+    vi.setSystemTime(new Date(now));
+    h.tables.hosted_games = [row];
+    h.tables.profiles = [{ id: "kid", display_name: "Maya" }];
+    h.answers = {
+      profile_visibility_of: "public",
+      public_privacy_flags: [],
+      visible_avatars: [],
+      age_cohort_of: cohort,
+      public_xp_enabled: false,
+    };
+    const card = await call<PlayerCardData>(getPlayerCard, { userId: "kid" });
+    return card.games.map(
+      (g) => `${g.id === GAME ? "the game" : g.id}, ${g.location ?? "no venue"}`,
+    );
+  };
+  const OVER = ["the game, no venue"];
+
+  it("lists an all-day game once its last day is over, not on its days", async () => {
+    expect(await listed("2026-12-18T17:00:00Z", open())).toEqual([]);
+    expect(await listed("2026-12-19T17:00:00Z", open())).toEqual([]);
+    expect(await listed("2026-12-20T17:00:00Z", open())).toEqual([]);
+    expect(await listed("2026-12-20T17:00:00Z", open({ ends_at: null }))).toEqual([]);
+    expect(await listed("2026-12-21T05:01:00Z", open())).toEqual(OVER);
+  });
+
+  it("lists a timed game once it is over, not while it is on", async () => {
+    expect(await listed("2026-12-19T22:00:00Z", open(TIMED))).toEqual([]);
+    expect(await listed("2026-12-19T23:30:00Z", open(TIMED))).toEqual([]);
+    expect(await listed("2026-12-20T00:30:00Z", open(TIMED))).toEqual([]);
+    expect(await listed("2026-12-20T01:01:00Z", open(TIMED))).toEqual(OVER);
+  });
+
+  it("goes by the zone of a game that was made all day later", async () => {
+    const row = open({ ...TIMED, all_day: true, timezone: "America/Los_Angeles" });
+    expect(await listed("2026-12-20T06:00:00Z", row)).toEqual([]);
+    expect(await listed("2026-12-20T08:01:00Z", row)).toEqual(OVER);
+  });
+
+  it("lists every game of a confirmed adult, with its venue, as before", async () => {
+    expect(await listed("2026-12-18T17:00:00Z", open(), "adult")).toEqual(["the game, Main gym"]);
+    expect(await listed("2026-12-19T17:00:00Z", open(), "adult")).toEqual(["the game, Main gym"]);
   });
 });
