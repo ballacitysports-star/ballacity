@@ -52,6 +52,7 @@ function wallClock(at: number, zone: string): number {
  */
 export function allDayEnd(start: number, end: number, zone: string): number {
   const first = wallClock(start, zone);
+  // The stored end is what the other rules go by, so on a day the clocks change it is an hour off midnight.
   if (first % DAY_MS === 0 && end > start && (end - start) % DAY_MS === 0) return end;
   const last = allDayLastDay(start, end, (at) => Math.floor(wallClock(at, zone) / DAY_MS));
   const midnight = (last + 1) * DAY_MS;

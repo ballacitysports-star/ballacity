@@ -4,7 +4,10 @@ import type { Game } from "@/lib/sample-data";
 /** Grace period after a game's computed end time before it counts as finished. */
 const GRACE_MS = 15 * 60 * 1000;
 
-/** How far back to read for an all-day game that is still on: the database counts no game as longer than two weeks. */
+/**
+ * How far back to read for an all-day game that is still on. An event with a stored end can be longer than two weeks:
+ * after 14 days it leaves these lists.
+ */
 export const ALL_DAY_LOOKBACK_MS = 14 * 24 * 60 * 60 * 1000;
 
 /** Parse durations like "90 min", "1.5 h", "2 hours" into minutes (default 90). */
