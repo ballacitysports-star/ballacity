@@ -287,13 +287,22 @@ describe("player profile reads per viewer", () => {
   });
 
   it("shows the profile as it is stored, not the copy this browser keeps for a member who used it", async () => {
-    const copy = { name: "Old Name", username: "@old", city: "Boston", bio: "Old bio" };
+    const copy = {
+      name: "Old Name",
+      username: "@old",
+      city: "Boston",
+      bio: "Old bio",
+      avatarUrl: "https://img.test/old.png",
+      coverUrl: "https://img.test/old-cover.png",
+      sports: [{ name: "Tennis", level: null }],
+    };
     window.localStorage.setItem(`openrun.profile.v2.${USER_ID}`, JSON.stringify(copy));
     profileAnswer = { data: PROFILE, error: null };
     renderPage();
     expect(await screen.findByRole("heading", { level: 1, name: /Pat Player/ })).toBeTruthy();
     expect(metaLine()).toMatch(/^@pat · Austin/);
     expect(screen.queryByText(/Old bio/)).toBeNull();
+    expect(document.body.innerHTML).not.toMatch(/img\.test|Tennis/);
   });
 
   it("never shows one viewer's age to the next: the guardian signs out, the age goes with them", async () => {

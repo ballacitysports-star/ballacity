@@ -77,7 +77,8 @@ vi.mock("@/lib/account-profiles", () => ({
   useMyProfiles: () => env.profiles,
 }));
 vi.mock("@/lib/auth-return", () => ({ useAuthSearchHere: () => ({}) }));
-vi.mock("@/hooks/use-autosave", () => ({
+vi.mock("@/hooks/use-autosave", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/hooks/use-autosave")>()),
   useAutosave: (options: NonNullable<typeof env.autosave>) => {
     env.autosave = options;
     return { status: env.saveStatus, flush: env.flush };
@@ -119,6 +120,8 @@ vi.mock("@/integrations/supabase/client", () => ({
   },
 }));
 
+import { toast } from "sonner";
+import { AUTOSAVE_ERROR_FALLBACK } from "@/hooks/use-autosave";
 import { Route } from "@/routes/profile.edit";
 import { AVAILABILITY_POST_RETURN } from "@/lib/profile-return";
 import {
@@ -208,6 +211,8 @@ describe("profile edit: leaving", () => {
     fireEvent.click(doneButton());
     await waitFor(() => expect(env.flush).toHaveBeenCalled());
     expect(env.navigate).not.toHaveBeenCalled();
+    // Says so, also when the save gave no reason of its own.
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith(AUTOSAVE_ERROR_FALLBACK));
   });
 
   it("without returnTo, Done and Back go to the profile as before", async () => {

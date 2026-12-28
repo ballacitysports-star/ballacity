@@ -2,6 +2,7 @@ import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { pageHead } from "@/lib/seo";
 import { ArrowLeft, Check, Plus, Users, Trophy, BarChart3, CreditCard } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 
 import type { User } from "@supabase/supabase-js";
 import { toast } from "sonner";
@@ -45,7 +46,7 @@ import {
   validateProfileUrl,
 } from "@/components/profile/ProfileLinksFields";
 
-import { useAutosave } from "@/hooks/use-autosave";
+import { AUTOSAVE_ERROR_FALLBACK, useAutosave } from "@/hooks/use-autosave";
 import { useMyProfiles } from "@/lib/account-profiles";
 import { SaveStatus } from "@/components/SaveStatus";
 import { FALLBACK_ACTION_CLASS, RouteFallback } from "@/components/layout/RouteFallback";
@@ -283,6 +284,10 @@ function EditProfileForm({ profileUser, stored }: { profileUser: User; stored: S
     });
   };
 
+  /** Why the last save failed, in the words the screen shows. */
+  const failure = useRef(AUTOSAVE_ERROR_FALLBACK);
+  /** "Done" was pressed by someone who never saved a form: what they are shown is not stored yet, and now has to be. */
+  const [confirmed, setConfirmed] = useState(false);
   const autosave = useAutosave({
     value: {
       name,
@@ -298,21 +303,26 @@ function EditProfileForm({ profileUser, stored }: { profileUser: User; stored: S
       sports,
       links,
       preferredSports,
+      confirmed,
     },
     validate,
     // The next visit waits for this before it reads the profile.
     save: () => registerWrite(profileUser.id, persist()),
+    errorMessage: (e) => {
+      failure.current = userErrorMessage(e, AUTOSAVE_ERROR_FALLBACK);
+      return failure.current;
+    },
   });
 
   const done = async () => {
+    // Someone who never saved a form is shown a suggested username and distance. "Done" stores them as they are shown;
+    // just looking stores nothing. Null: the form knows that no distance is stored. While a save is on its way, it
+    // doesn't know, and that save takes them along.
+    if (known.search_radius_mi === null) flushSync(() => setConfirmed(true));
     // Leaving with a refused or failed save would drop the edit without a word.
     const ok = await autosave.flush();
     if (!ok) {
-      toast.error(
-        validate()
-          ? `Not saved: ${validate()}.`
-          : "Your changes couldn't be saved. Check your connection and try again.",
-      );
+      toast.error(validate() ? `Not saved: ${validate()}.` : failure.current);
       return;
     }
     void leave();

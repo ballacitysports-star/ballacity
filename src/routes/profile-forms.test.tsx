@@ -40,7 +40,14 @@ const h = vi.hoisted(() => ({
   /** While set, reads wait for it before they are answered with what was stored when they were sent. */
   holdReads: null as Promise<void> | null,
   /** What happens to saves: they can be refused, or stored without an answer. */
-  saving: "works" as "works" | "refused" | "username taken" | "answer lost" | "photo stays",
+  saving: "works" as
+    | "works"
+    | "never arrives"
+    | "birthday lost"
+    | "refused"
+    | "username taken"
+    | "answer lost"
+    | "photo stays",
 }));
 
 vi.mock("@/integrations/supabase/client", () => {
@@ -77,6 +84,7 @@ vi.mock("@/integrations/supabase/client", () => {
       single: async () => {
         await h.hold;
         h.saves.push(sent!);
+        if (h.saving === "never arrives") return lost;
         if (h.saving === "refused") {
           return { data: null, error: { message: "Too many changes. Try again later." } };
         }
@@ -100,6 +108,7 @@ vi.mock("@/integrations/supabase/client", () => {
       if (name !== "set_my_birthday") return { data: null, error: null };
       const sent = String(args!._dob);
       h.birthdaysSent.push(sent);
+      if (h.saving === "birthday lost") return { error: { message: "TypeError: Failed to fetch" } };
       const error = h.birthday && h.birthday !== sent ? { message: "BIRTHDAY_LOCKED" } : null;
       h.birthday ??= sent;
       return { data: null, error };
@@ -190,6 +199,15 @@ const profile = (over: Row = {}): Row => ({
   links: [{ type: "website", url: "https://example.com" }],
   ...over,
 });
+/** A profile as sign-up creates it: no username and no distance yet. */
+const justSignedUp = (): Row => ({
+  id: "u-1",
+  display_name: "Sam",
+  avatar_initials: "SA",
+  avatar_visibility: "public",
+  sport_levels: {},
+  links: [],
+});
 const COPY = "openrun.profile.v2.u-1";
 /** What this browser saved some time ago. */
 const olderCopy = {
@@ -214,6 +232,9 @@ const type = (field: HTMLElement, value: string) => fireEvent.change(field, { ta
 const showing = (value: string) => screen.findByDisplayValue<HTMLInputElement>(value, {}, slow);
 const city = () => screen.getByLabelText<HTMLInputElement>("City");
 const press = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
+/** The editor has one at the top and one at the bottom. */
+const pressDone = () => fireEvent.click(screen.getAllByRole("button", { name: "Done" })[0]);
+const NO_CONNECTION = "We couldn't connect. Check your internet connection and try again.";
 const header = () => screen.getByRole("banner").textContent;
 const copy = () => JSON.parse(window.localStorage.getItem(COPY) ?? "null") as Row | null;
 
@@ -269,6 +290,8 @@ function open(path: string) {
   return {
     client,
     go,
+    /** The address of the page that is open. */
+    at: () => router.state.location.pathname,
     /** Leaving saves what was typed last. */
     leave: async () => {
       await go("/");
@@ -489,6 +512,44 @@ describe.each([
     await waitFor(() => expect(h.hiddenPhoto).toBeNull());
   });
 
+  it("keeps a hidden photo that another device added while this form shows none", async () => {
+    h.row = profile({ avatar_url: null });
+    const page = open(path);
+    const name = await showing("Samantha Rivera");
+    h.row!.avatar_visibility = "members";
+    h.hiddenPhoto = "https://img.test/phone.png";
+    type(name, "Samantha R.");
+    await page.leave();
+    await waitFor(() => expect(h.row!.display_name).toBe("Samantha R."));
+    await pause(50);
+    expect(h.hiddenPhoto).toBe("https://img.test/phone.png");
+  });
+
+  it("doesn't blame the username for a lost connection", async () => {
+    open(path);
+    const name = await showing("Samantha Rivera");
+    h.saving = "never arrives";
+    type(name, "Samantha R.");
+    await waitFor(() => expect(h.saves).toHaveLength(1), slow);
+    await pause(50);
+    const said = vi.mocked(toast.error).mock.calls.join() + document.body.textContent;
+    expect(said).not.toContain("That username is taken");
+  });
+
+  it("doesn't call a date of birth saved that got lost, and sends it again", async () => {
+    const page = open(path);
+    await showing("Samantha Rivera");
+    h.saving = "birthday lost";
+    type(screen.getByLabelText("Birthday"), "03/04/1992");
+    await waitFor(() => expect(h.birthdaysSent).toHaveLength(1), slow);
+    await pause(50);
+    expect(screen.queryByText(/^Saved/)).toBeNull();
+    h.saving = "works";
+    type(city(), "Decatur, GA, USA");
+    await page.leave();
+    await waitFor(() => expect(h.birthday).toBe("1992-03-04"), slow);
+  });
+
   it("leaves a removed username empty", async () => {
     const page = open(path);
     type(await showing("@samrivera"), "");
@@ -549,15 +610,7 @@ describe.each([
   });
 
   it("starts a new member off with what the sign-in says, and stores that with the first change", async () => {
-    // As sign-up creates it.
-    h.row = {
-      id: "u-1",
-      display_name: "Sam",
-      avatar_initials: "SA",
-      avatar_visibility: "public",
-      sport_levels: {},
-      links: [],
-    };
+    h.row = justSignedUp();
     const page = open(path);
     await showing("@sam");
     await pause(1000);
@@ -684,7 +737,146 @@ describe("the profile editor", () => {
   });
 });
 
+describe("the profile editor's Done", () => {
+  it("stores what a new member is shown, and only looking stores nothing", async () => {
+    h.row = justSignedUp();
+    const page = open("/profile/edit");
+    await showing("@sam");
+    press("Back to profile");
+    await waitFor(() => expect(page.at()).toBe("/profile"));
+    await pause(50);
+    expect(h.saves).toEqual([]);
+
+    await page.reopen();
+    await showing("@sam");
+    pressDone();
+    await waitFor(() => expect(page.at()).toBe("/profile"), slow);
+    expect(h.saves).toEqual([{ id: "u-1", username: "sam", search_radius_mi: 25 }]);
+  });
+
+  it("sends nothing more once a new member's details are stored", async () => {
+    h.row = justSignedUp();
+    const page = open("/profile/edit");
+    await showing("@sam");
+    type(city(), "Atlanta, GA, USA");
+    await screen.findAllByText(/^Saved/, {}, slow);
+    h.saving = "never arrives";
+    pressDone();
+    await waitFor(() => expect(page.at()).toBe("/profile"), slow);
+    expect(h.saves).toHaveLength(1);
+    expect(h.row).toMatchObject({ username: "sam", search_radius_mi: 25 });
+  });
+
+  it("waits for a new member's first save, which takes what they are shown along", async () => {
+    h.row = justSignedUp();
+    const page = open("/profile/edit");
+    await showing("@sam");
+    holdSaves();
+    type(city(), "Atlanta, GA, USA");
+    // Sent by now, and not answered yet.
+    await pause(1000);
+    pressDone();
+    await pause(50);
+    expect(page.at()).toBe("/profile/edit");
+
+    release();
+    await waitFor(() => expect(page.at()).toBe("/profile"), slow);
+    await pause(50);
+    expect(h.saves).toEqual([
+      { id: "u-1", username: "sam", city: "Atlanta, GA, USA", search_radius_mi: 25 },
+    ]);
+  });
+
+  it("sends nothing for a member who changed nothing", async () => {
+    const page = open("/profile/edit");
+    await showing("Samantha Rivera");
+    pressDone();
+    await waitFor(() => expect(page.at()).toBe("/profile"), slow);
+    await pause(50);
+    expect(h.saves).toEqual([]);
+  });
+
+  it("says why a save failed, and keeps the editor open", async () => {
+    const page = open("/profile/edit");
+    const username = await showing("@samrivera");
+    h.saving = "username taken";
+    type(username, "@taken");
+    pressDone();
+    await waitFor(
+      () => expect(vi.mocked(toast.error).mock.calls).toEqual([["That username is taken."]]),
+      slow,
+    );
+
+    h.saving = "never arrives";
+    pressDone();
+    await waitFor(() => expect(toast.error).toHaveBeenLastCalledWith(NO_CONNECTION), slow);
+    expect(page.at()).toBe("/profile/edit");
+    expect(screen.getByDisplayValue("@taken")).toBeTruthy();
+  });
+
+  it("keeps a new member in the editor until what they are shown is stored", async () => {
+    h.row = justSignedUp();
+    const page = open("/profile/edit");
+    await showing("@sam");
+    h.saving = "never arrives";
+    pressDone();
+    await waitFor(() => expect(toast.error).toHaveBeenLastCalledWith(NO_CONNECTION), slow);
+    expect(page.at()).toBe("/profile/edit");
+
+    h.saving = "works";
+    pressDone();
+    await waitFor(() => expect(page.at()).toBe("/profile"), slow);
+    expect(h.row).toMatchObject({ username: "sam", search_radius_mi: 25 });
+  });
+});
+
 describe("the welcome setup", () => {
+  it("goes on to the feed without a connection once everything is saved", async () => {
+    const page = open("/onboarding/welcome");
+    await showing("Samantha Rivera");
+    type(city(), "Decatur, GA, USA");
+    await screen.findAllByText(/^Saved/, {}, slow);
+    h.saving = "never arrives";
+    press("Continue");
+    press("Continue");
+    press("Continue to feed");
+    await waitFor(() => expect(page.at()).toBe("/feed"), slow);
+    expect(h.saves).toHaveLength(1);
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it("stores what a new member is shown when they go on without typing", async () => {
+    h.row = justSignedUp();
+    const page = open("/onboarding/welcome");
+    await showing("@sam");
+    press("Continue");
+    press("Continue");
+    press("Continue to feed");
+    await waitFor(() => expect(page.at()).toBe("/feed"), slow);
+    // The setup starts at 15 km.
+    expect(h.saves).toEqual([{ id: "u-1", username: "sam", search_radius_mi: 9 }]);
+  });
+
+  it("stays on the step when the last details can't be stored", async () => {
+    const page = open("/onboarding/welcome");
+    await showing("Samantha Rivera");
+    h.saving = "never arrives";
+    type(city(), "Decatur, GA, USA");
+    press("Continue");
+    press("Continue");
+    press("Continue to feed");
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith(NO_CONNECTION), slow);
+    expect(page.at()).toBe("/onboarding/welcome");
+
+    // By now the save that starts by itself has failed as well.
+    await screen.findByRole("button", { name: "Retry" }, slow);
+    const sent = h.saves.length;
+    press("Continue to feed");
+    await waitFor(() => expect(h.saves.length).toBeGreaterThan(sent), slow);
+    await pause(50);
+    expect(page.at()).toBe("/onboarding/welcome");
+  });
+
   it("shows what is stored when it opens, also when the account couldn't be read before", async () => {
     h.accountType = null;
     open("/onboarding/welcome");
@@ -693,6 +885,18 @@ describe("the welcome setup", () => {
     h.accountType = "player";
     press("Try again");
     await showing("Samantha R.");
+  });
+
+  it("opens for the account type of the person who signs in next", async () => {
+    h.accountType = "team";
+    open("/onboarding/welcome");
+    await showing("Samantha Rivera");
+    expect(document.body.textContent).toMatch(/Step 1 of 4/);
+    h.accountType = "player";
+    h.row = profile({ id: "u-2", display_name: "Pat Jones" });
+    signIn("u-2");
+    await showing("Pat Jones");
+    expect(document.body.textContent).toMatch(/Step 1 of 3/);
   });
 
   it("starts with the sport that brought a new member here", async () => {

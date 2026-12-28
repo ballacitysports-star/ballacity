@@ -513,8 +513,9 @@ function OnboardingWizard({
   const isLast = step === stepLabels.length - 1;
 
   const onNext = async () => {
-    // Save once the profile steps are complete (before location/next-steps handoff).
-    if (step === locationStep) {
+    // Save once the profile steps are complete (before location/next-steps handoff). What the pill calls saved is stored
+    // as it is shown, so there is nothing to send: without a connection that would keep the member here for nothing.
+    if (step === locationStep && autosave.status !== "saved") {
       const ok = await save();
       if (!ok) return;
     }
