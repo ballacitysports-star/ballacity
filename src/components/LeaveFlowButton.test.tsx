@@ -64,6 +64,27 @@ describe("LeaveFlowButton on a request that is waiting for the host", () => {
     await waitFor(() => expect(done).toHaveBeenCalled());
   });
 
+  it("offers to keep the request, not a spot: someone who only asked holds none", () => {
+    // A minor's request may still be waiting for a parent. "Keep my spot" would tell them they are in.
+    render(<LeaveFlowButton gameId="g1" gameTitle="Paid run" variant="danger" />);
+    fireEvent.click(screen.getByRole("button", { name: /cancel request/i }));
+    expect(screen.getByRole("button", { name: "Keep my request" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Keep my spot" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Keep my request" }));
+    expect(h.cancel).not.toHaveBeenCalled();
+  });
+
+  it("still offers to keep the spot to someone who holds one", () => {
+    for (const status of ["approved", "payment_submitted", "confirmed", "payment_verified"]) {
+      h.status = status;
+      const view = render(<LeaveFlowButton gameId="g1" gameTitle="Paid run" variant="danger" />);
+      fireEvent.click(screen.getByRole("button", { name: /withdraw from game|leave game/i }));
+      expect(screen.getByRole("button", { name: "Keep my spot" }), status).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "Keep my request" }), status).toBeNull();
+      view.unmount();
+    }
+  });
+
   it("shows nothing when the player has no request or spot", () => {
     h.status = "none";
     const { container } = render(

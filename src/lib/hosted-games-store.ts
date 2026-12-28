@@ -5,6 +5,8 @@ import { normalizeCutoff } from "@/lib/cancel-window";
 import { imageFor, ME, resolveSportAsset, toStoredCover } from "@/lib/sample-data";
 import type { RealtimeChannel } from "@supabase/supabase-js";
 import { supabase } from "@/integrations/supabase/client";
+import { readCurrentUserId } from "@/lib/current-user-id";
+import { readWithin } from "@/lib/read-within";
 import { trackIdentity, type SeenIdentity } from "@/lib/auth-identity";
 import { onPerUserReset } from "@/lib/per-user-state";
 import type { TablesInsert, TablesUpdate } from "@/integrations/supabase/types";
@@ -1025,17 +1027,35 @@ export async function hideGameFromOrg(gameId: string, hidden: boolean): Promise<
  * Hidden games the signed-in person may still see: their own as host, and ones
  * they joined or asked to join when only the host hid them. The feed leaves
  * hidden games out, so this is how the profile keeps listing them. The database
- * decides which rows come back; nothing is filtered by owner here.
+ * decides which rows come back; nothing is filtered by owner here. Without a
+ * known member it throws: never "none hidden".
+ *
+ * It has the time limit the games themselves have (HOSTED_GAMES_READ_DEADLINE_MS): with no answer by then it
+ * throws and its request is dropped, so a read that stalls becomes a failed one that can be sent again, not
+ * placeholders with no end. `outer` (React Query's signal for the read) drops the request sooner.
  */
-export async function fetchMyHiddenGames(): Promise<Game[]> {
-  const { data, error } = await supabase
-    .from("hosted_games")
-    .select("*")
-    .not("hidden_at", "is", null)
-    .order("date", { ascending: true })
-    .limit(200);
-  if (error) throw error;
-  return ((data as DbRow[] | null) ?? []).map(rowToGame);
+export async function fetchMyHiddenGames(outer?: AbortSignal): Promise<Game[]> {
+  return readWithin(
+    async (signal) => {
+      // Asked without a session, the database answers as it would a visitor, and a visitor sees no hidden game: an
+      // empty list with no error. A session that cannot be read (a token that has expired and would not refresh)
+      // is a failed read here, never "none hidden".
+      if (!(await readCurrentUserId())) {
+        throw new Error("Couldn't load your games. Please try again.");
+      }
+      const { data, error } = await supabase
+        .from("hosted_games")
+        .select("*")
+        .not("hidden_at", "is", null)
+        .order("date", { ascending: true })
+        .limit(200)
+        .abortSignal(signal);
+      if (error) throw error;
+      return ((data as DbRow[] | null) ?? []).map(rowToGame);
+    },
+    outer ?? new AbortController().signal,
+    HOSTED_GAMES_READ_DEADLINE_MS,
+  );
 }
 
 export function getHostedGame(id: string): Game | undefined {

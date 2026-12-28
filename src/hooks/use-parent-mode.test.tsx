@@ -90,6 +90,10 @@ function mount() {
       return { isParentMode, loading, isError };
     },
     refetch: () => result.current.refetch(),
+    /** Whether Me is known to list this member's own games under Upcoming. */
+    get upcomingOnMe() {
+      return result.current.upcomingOnMe;
+    },
   };
 }
 async function advance(ms: number) {
@@ -256,6 +260,53 @@ describe("useParentMode", () => {
       await vi.advanceTimersByTimeAsync(0);
     });
     expect(result.current).toEqual({ isParentMode: true, loading: false, isError: false });
+  });
+
+  describe("upcomingOnMe: whether Me is known to list the member's own games", () => {
+    const NO = { count: 0, error: null };
+
+    it("is yes only once the guardian check has said no, for the player profile", async () => {
+      env.links = [NO];
+      const result = mount();
+      // Still asking: not known, so nothing is promised yet.
+      expect(result.upcomingOnMe).toBe(false);
+      await advance(0);
+      expect(result.upcomingOnMe).toBe(true);
+    });
+
+    it("is no for a guardian's account", async () => {
+      env.links = [YES];
+      const result = mount();
+      await advance(0);
+      expect(result.upcomingOnMe).toBe(false);
+    });
+
+    it("is no when the guardian check failed: a guardian's Me has no such list", async () => {
+      env.links = [FAILED];
+      const result = mount();
+      await advance(1000);
+      expect(result.current.isError).toBe(true);
+      expect(result.upcomingOnMe).toBe(false);
+    });
+
+    it.each(["team", "trainer", "gym"])(
+      "is no while a %s profile is in use: Me shows that profile",
+      async (kind) => {
+        env.active = { id: `${kind}:1`, kind };
+        env.links = [NO];
+        const result = mount();
+        await advance(0);
+        expect(result.upcomingOnMe).toBe(false);
+      },
+    );
+
+    it("is no while the profile in use is not known", async () => {
+      env.active = null;
+      env.links = [NO];
+      const result = mount();
+      await advance(0);
+      expect(result.upcomingOnMe).toBe(false);
+    });
   });
 
   it("stays in Parent Mode when a later refresh fails", async () => {

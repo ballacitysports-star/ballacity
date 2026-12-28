@@ -1490,11 +1490,12 @@ export async function withoutGuardianOnly<
   );
 }
 
+/** The signed-in member's own join requests. Without a known user it throws: never "no requests". */
 export async function listMyJoinRequests(
   status?: "pending" | "approved" | "rejected",
 ): Promise<JoinRequest[]> {
   const userId = await getCurrentUserId();
-  if (!userId) return [];
+  if (!userId) throw new Error("Couldn't load your requests. Please try again.");
   let q = supabase
     .from("join_requests")
     .select("*")

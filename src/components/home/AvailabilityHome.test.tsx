@@ -15,6 +15,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 const env = vi.hoisted(() => ({
   user: { id: "me" } as { id: string } | null,
   parentMode: false,
+  guardianAccount: false,
   setting: null as unknown,
   settingError: null as unknown,
   posts: [] as Record<string, unknown>[],
@@ -36,9 +37,13 @@ vi.mock("@tanstack/react-router", () => ({
   }: {
     children: React.ReactNode;
     to?: string;
+    hash?: string;
     "aria-label"?: string;
   }) => (
-    <a href={rest.to ?? "#"} aria-label={rest["aria-label"]}>
+    <a
+      href={`${rest.to ?? "#"}${rest.hash ? `#${rest.hash}` : ""}`}
+      aria-label={rest["aria-label"]}
+    >
       {children}
     </a>
   ),
@@ -47,7 +52,7 @@ vi.mock("@tanstack/react-router", () => ({
 vi.mock("sonner", () => ({ toast: { error: vi.fn(), success: vi.fn() } }));
 vi.mock("@/hooks/use-auth", () => ({ useAuth: () => ({ user: env.user }) }));
 vi.mock("@/hooks/use-parent-mode", () => ({
-  useParentMode: () => ({ isParentMode: env.parentMode }),
+  useParentMode: () => ({ isParentMode: env.parentMode, isGuardianAccount: env.guardianAccount }),
 }));
 vi.mock("@/lib/availability-gate", () => ({
   availabilityGateMessage: (reason: string | null) => (reason ? `Why: ${reason}` : ""),
@@ -137,7 +142,7 @@ const weekly = (id: string, confirmedDaysAgo: number) => ({
 function tree(qc: QueryClient) {
   return (
     <QueryClientProvider client={qc}>
-      <AvailabilityHome onGames={env.games} />
+      <AvailabilityHome onFindGames={env.games} />
     </QueryClientProvider>
   );
 }
@@ -151,6 +156,7 @@ function show() {
 beforeEach(() => {
   env.user = { id: "me" };
   env.parentMode = false;
+  env.guardianAccount = false;
   env.setting = null;
   env.settingError = null;
   env.posts = [];
@@ -173,12 +179,32 @@ describe("AvailabilityHome", () => {
     for (const name of ["Find players", "Invitations"]) {
       expect(screen.getByRole("link", { name })).toBeTruthy();
     }
-    // /discover only redirects to Home, so the games shortcuts use Home's own list.
+    // /discover only redirects to Home, so "Find games" uses Home's own list.
     fireEvent.click(screen.getByRole("button", { name: "Find games" }));
-    fireEvent.click(screen.getByRole("button", { name: "My games" }));
-    expect(env.games.mock.calls).toEqual([["all"], ["joined"]]);
+    expect(env.games).toHaveBeenCalledTimes(1);
+    // "My games" is a place, not a filter: a link to the Upcoming list on Me that leaves Home's list alone.
+    expect(screen.getByRole("link", { name: "My games" }).getAttribute("href")).toBe(
+      "/profile#my-games",
+    );
+    expect(screen.queryByRole("button", { name: "My games" })).toBeNull();
     fireEvent.click(card);
     expect(screen.getByRole("dialog", { name: "I'm available sheet" })).toBeTruthy();
+  });
+
+  it("leaves My games out for a guardian's account acting as a team: its Profile tab is the Parent Center", async () => {
+    // Parent mode is off with a team, trainer or gym profile active, so the section still shows. /profile would
+    // send this account on to the Parent Center, which has no Upcoming list.
+    env.guardianAccount = true;
+    show();
+    await screen.findByRole("button", { name: /I'm available/ });
+    expect(screen.queryByRole("link", { name: "My games" })).toBeNull();
+    const shortcuts = screen.getByRole("navigation", { name: "Shortcuts" });
+    expect(shortcuts.className).toContain("grid-cols-3");
+    expect(shortcuts.className).not.toContain("grid-cols-4");
+    for (const name of ["Find players", "Invitations"]) {
+      expect(screen.getByRole("link", { name })).toBeTruthy();
+    }
+    expect(screen.getByRole("button", { name: "Find games" })).toBeTruthy();
   });
 
   it("a member who cannot post yet gets a dialog saying why, with the next step, and stays on Home", async () => {

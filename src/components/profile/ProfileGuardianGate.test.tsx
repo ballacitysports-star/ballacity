@@ -102,7 +102,7 @@ function reads(overrides: Partial<Record<Table, Behaviour[]>> = {}) {
 
 let qc: QueryClient;
 let container: HTMLElement;
-function show(child: ReactNode = <h2>Pickup</h2>) {
+function show(child: ReactNode = <h2>Upcoming</h2>) {
   // The app's own client (src/router.tsx) has no defaults; the hook sets its own retry.
   qc = new QueryClient();
   ({ container } = render(
@@ -119,7 +119,7 @@ async function advance(ms: number) {
 }
 
 const spinner = () => container.querySelector(".animate-spin");
-const profileShown = () => screen.queryByRole("heading", { name: "Pickup" }) !== null;
+const profileShown = () => screen.queryByRole("heading", { name: "Upcoming" }) !== null;
 
 /** Neither the profile nor the redirect: the tab is waiting. */
 function expectWaiting() {

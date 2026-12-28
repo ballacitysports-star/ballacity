@@ -284,7 +284,7 @@ export async function feedFacts(page: Page, gameId: string): Promise<SurfaceFact
 
 /**
  * The profile's facts: whether it went to /parent (a guardian account), whether the bare spinner
- * that holds the page while the guardian check reads is showing, and whether "Pickup" is there.
+ * that holds the page while the guardian check reads is showing, and whether "Upcoming" is there.
  */
 export const profileFacts: FactsReader = (page) =>
   page.evaluate(() => ({
@@ -292,8 +292,8 @@ export const profileFacts: FactsReader = (page) =>
     "guardian check spinner": Array.from(document.querySelectorAll("svg.animate-spin")).some(
       (s) => !s.closest('[role="status"]') && (s.parentElement?.textContent ?? "").trim() === "",
     ),
-    "pickup heading": Array.from(document.querySelectorAll("h2")).some(
-      (h) => (h.textContent ?? "").trim() === "Pickup",
+    "upcoming heading": Array.from(document.querySelectorAll("h2")).some(
+      (h) => (h.textContent ?? "").trim() === "Upcoming",
     ),
   }));
 

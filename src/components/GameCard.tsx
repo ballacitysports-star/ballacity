@@ -38,7 +38,16 @@ const sportEmoji: Record<string, string> = {
   Running: "🏃",
 };
 
-export function GameCard({ game, index = 0 }: { game: Game; index?: number }) {
+export function GameCard({
+  game,
+  index = 0,
+  onWaitlist = false,
+}: {
+  game: Game;
+  index?: number;
+  /** The viewer is already on this game's waitlist (Me's "Upcoming" list): the card does not ask them to join it. */
+  onWaitlist?: boolean;
+}) {
   const { isParentMode } = useParentMode();
   const joinedByMe = useIsJoined(game.id);
   const liveCount = useLiveParticipantCount(game.id);
@@ -357,24 +366,28 @@ export function GameCard({ game, index = 0 }: { game: Game; index?: number }) {
               </div>
             </div>
           </div>
-          {!joinedByMe && <JoinBlockedReason gate={gate} waitlistHint />}
-          {!isParentMode && !joinedByMe && flowStatus === "none" && gate.waitlistOpen && (
-            <button
-              type="button"
-              onClick={(e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                navigate({
-                  to: "/games/$gameId",
-                  params: { gameId: game.id },
-                  hash: "waitlist",
-                });
-              }}
-              className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-lime/40 bg-lime/10 px-3 py-1.5 text-[11px] font-bold text-lime transition-colors hover:bg-lime/20"
-            >
-              <Users className="h-3.5 w-3.5" /> Join Waitlist
-            </button>
-          )}
+          {!joinedByMe && <JoinBlockedReason gate={gate} waitlistHint={!onWaitlist} />}
+          {!isParentMode &&
+            !joinedByMe &&
+            !onWaitlist &&
+            flowStatus === "none" &&
+            gate.waitlistOpen && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  navigate({
+                    to: "/games/$gameId",
+                    params: { gameId: game.id },
+                    hash: "waitlist",
+                  });
+                }}
+                className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-lime/40 bg-lime/10 px-3 py-1.5 text-[11px] font-bold text-lime transition-colors hover:bg-lime/20"
+              >
+                <Users className="h-3.5 w-3.5" /> Join Waitlist
+              </button>
+            )}
           <div className="mt-auto h-1 overflow-hidden rounded-full bg-secondary">
             <div
               className={`grow-x h-full rounded-full ${spotsLeft <= 2 ? "bg-coral-gradient" : "bg-lime-gradient"}`}

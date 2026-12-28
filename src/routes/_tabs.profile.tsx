@@ -34,27 +34,31 @@ import { computeReputation } from "@/lib/reviews";
 import { useReviewsFor } from "@/lib/reviews-db";
 import { useReviewSubjectIsAdult } from "@/lib/review-subject";
 import { ReputationBadge } from "@/components/ReputationBadge";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { User } from "@supabase/supabase-js";
 import { getCurrentUser, useAuth } from "@/hooks/use-auth";
 import { toast } from "sonner";
 import { errorText, userErrorMessage } from "@/lib/user-error";
 import { useJoinedGameIds } from "@/lib/games-store";
-import { useQuery } from "@tanstack/react-query";
-import { fetchMyHiddenGames, useHostedGames } from "@/lib/hosted-games-store";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useHostedGames } from "@/lib/hosted-games-store";
+import { myHiddenGamesQuery, resendMyHiddenGames } from "@/lib/my-hidden-games-query";
 import { readOverrides, useMyProfile } from "@/lib/user-prefs-store";
 import { ProfileLinksList } from "@/components/ProfileLinks";
 import {
-  listMyJoinRequests,
-  listHostJoinRequests,
   listMyGameRemovals,
   cancelMyJoinRequest,
   reviewJoinRequest,
   type JoinRequest,
 } from "@/lib/payments";
 import { withdrawFromGame } from "@/lib/leave-game";
-import { LeaveFlowButton } from "@/components/LeaveFlowButton";
 import { MySignups } from "@/components/profile/MySignups";
+import { MyUpcomingGames } from "@/components/profile/MyUpcomingGames";
+import { MyGamesProfileNotice } from "@/components/profile/MyGamesProfileNotice";
+import { HashScrollTarget } from "@/components/game-detail/HashScrollTarget";
+import { MY_GAMES_HASH } from "@/lib/my-games-link";
+import { buildMyUpcoming, waitlistOutsideUpcoming } from "@/lib/my-upcoming-games";
+import { useMyWaitlist } from "@/lib/waitlist-store";
 import { groupProfileGames } from "@/lib/game-series";
 import { supabase } from "@/integrations/supabase/client";
 import { liveChannel, onLive } from "@/lib/realtime-channel";
@@ -88,6 +92,8 @@ import { MyWaitlistCard } from "@/components/MyWaitlistCard";
 import { ProfileGuardianGate } from "@/components/profile/ProfileGuardianGate";
 import { PreviewGate } from "@/components/public/PreviewGate";
 import { useAuthSearchHere } from "@/lib/auth-return";
+import { useMyJoinRequests } from "@/hooks/use-my-join-requests";
+import { actOnRow } from "@/lib/request-row-action";
 import { useParentMode } from "@/hooks/use-parent-mode";
 import { useMyChildStatus } from "@/lib/child-safety";
 import { meQuickLinks } from "@/lib/me-quick-links";
@@ -132,6 +138,7 @@ function ProfileRoute() {
           <div className="flex items-center justify-between gap-2 px-4 pt-3">
             <ProfileSwitcher />
           </div>
+          <MyGamesProfileNotice activeName={active.name} />
           <ActiveProfileView profile={active} />
         </div>
       ) : (
@@ -172,11 +179,10 @@ function PlayerProfile() {
   const joinedGameIds = useJoinedGameIds();
   const hosted = useHostedGames();
   // The feed leaves hidden games out; the people linked to one still list it.
+  const queryClient = useQueryClient();
   const hiddenMine = useQuery({
-    queryKey: ["my-hidden-games", profileUser?.id],
+    ...myHiddenGamesQuery(profileUser?.id),
     enabled: !!profileUser,
-    staleTime: 15_000,
-    queryFn: fetchMyHiddenGames,
   });
   const upcomingGroups = useMemo(
     () =>
@@ -188,10 +194,19 @@ function PlayerProfile() {
     [joinedGameIds, hosted, hiddenMine.data, profileUser?.id],
   );
 
-  // Pending / recently-reviewed join requests for player and host views
-  const [myRequests, setMyRequests] = useState<JoinRequest[]>([]);
-  const [hostRequests, setHostRequests] = useState<JoinRequest[]>([]);
-  const [requestsLoading, setRequestsLoading] = useState(true);
+  // Pending / recently-reviewed join requests for player and host views. requestsLoading is for the Requests tab;
+  // the Upcoming list rests on the member's own requests only (myRequestsLoading, myRequestsFailed).
+  const {
+    myRequests,
+    setMyRequests,
+    hostRequests,
+    setHostRequests,
+    requestsLoading,
+    myRequestsLoading,
+    myRequestsFailed,
+    refresh: refreshRequests,
+    claimWrite: claimRequestsWrite,
+  } = useMyJoinRequests(profileUser?.id);
   // The games the host removed the viewer from, among their pending requests to the parent (20261202100000): those
   // wait for the host too, so their line must not say the parent's yes is enough (playerRequestLine).
   const [myRemovedGameIds, setMyRemovedGameIds] = useState<Set<string>>(() => new Set());
@@ -223,33 +238,6 @@ function PlayerProfile() {
     search.req === "host" || search.req === "player" ? search.req : "all";
   const setRequestFilter = (v: "all" | "host" | "player") =>
     profileNav({ search: (p: any) => ({ ...p, req: v === "all" ? "" : v }), replace: true });
-  // Request reads, numbered as they are sent. The read on mount, the one on SUBSCRIBED and those
-  // after each change can be out at once and answer in any order: an answer from a read sent
-  // earlier must not replace a later one's.
-  const requestReads = useRef({ sent: 0, newestApplied: 0 });
-  const refreshRequests = async (opts: { silent?: boolean } = {}) => {
-    if (!profileUser) {
-      setMyRequests([]);
-      setHostRequests([]);
-      return;
-    }
-    if (!opts.silent) setRequestsLoading(true);
-    try {
-      const readNo = ++requestReads.current.sent;
-      const [mine, hosted] = await Promise.all([listMyJoinRequests(), listHostJoinRequests()]);
-      if (readNo < requestReads.current.newestApplied) return;
-      requestReads.current.newestApplied = readNo;
-      setMyRequests(mine);
-      setHostRequests(hosted);
-    } catch {
-      /* ignore */
-    } finally {
-      if (!opts.silent) setRequestsLoading(false);
-    }
-  };
-  useEffect(() => {
-    refreshRequests(); /* eslint-disable-next-line react-hooks/exhaustive-deps */
-  }, [profileUser?.id]);
   useEffect(() => {
     if (!profileUser) return;
     const applyPayload = (
@@ -326,6 +314,19 @@ function PlayerProfile() {
     () => listablePlayerRequests(myRequests, joinedGameIds),
     [myRequests, joinedGameIds],
   );
+  // Upcoming: every game ahead of the member, in one list by date (Home's "My games" opens Me at it).
+  const myWaitlist = useMyWaitlist();
+  const upcoming = useMemo(
+    () =>
+      buildMyUpcoming({
+        pool: [...hosted, ...(hiddenMine.data ?? []), ...GAMES],
+        joinedIds: joinedGameIds,
+        userId: profileUser?.id,
+        requests: listedMine,
+        waitlist: myWaitlist.entries,
+      }),
+    [hosted, hiddenMine.data, joinedGameIds, profileUser?.id, listedMine, myWaitlist.entries],
+  );
   const allRequests = useMemo(() => [...listedMine, ...hostRequests], [listedMine, hostRequests]);
   const filteredRequests = useMemo(() => {
     if (requestFilter === "all") return allRequests;
@@ -336,6 +337,33 @@ function PlayerProfile() {
   const recentlyReviewed = filteredRequests.filter((r) => r.status !== "pending").slice(0, 3);
   const pendingWithGame = pendingRequests.filter((r) => gameLookup.has(r.game_id));
   const reviewedWithGame = recentlyReviewed.filter((r) => gameLookup.has(r.game_id));
+  // The Requests tab shows the rows it has. Placeholders stand in only while its lists are still to come and the
+  // filter in use has nothing to show: a read that is still out never hides rows the tab holds.
+  const requestsWaiting = requestsLoading && pendingWithGame.length + reviewedWithGame.length === 0;
+  // The filters stay in reach once anything is in, so an empty one is no dead end while a read is out.
+  const requestFiltersShown = !requestsLoading || allRequests.length > 0;
+  // A row's action on the Requests tab: `to` is the row as it then reads, or null when it leaves the list. The
+  // rows stay in reach while a read is out, so the tap is put ahead of the reads already out for its list: the
+  // answer of a read sent before it would otherwise put the row back. The requests are read again once the action
+  // has settled.
+  const requestAction = async (
+    list: "mine" | "hosted",
+    row: JoinRequest,
+    to: JoinRequest | null,
+    act: () => Promise<unknown>,
+    done: string,
+    failed: string,
+  ) => {
+    const setRows = list === "mine" ? setMyRequests : setHostRequests;
+    const claim = () => claimRequestsWrite(list);
+    const reread = () => void refreshRequests({ silent: true });
+    try {
+      await actOnRow({ row, to, setRows, claim, act, reread });
+      toast(done);
+    } catch (e) {
+      toast.error(userErrorMessage(e, failed));
+    }
+  };
 
   // Recaps (highlight reels) per finished game, for the Archive status + inline player.
   const [recapsByGame, setRecapsByGame] = useState<Record<string, RecapSummary[]>>({});
@@ -665,13 +693,13 @@ function PlayerProfile() {
                 <p className="text-[10px] text-muted-foreground">Join requests needing action</p>
               </div>
             </div>
-            {pendingWithGame.length > 0 && !requestsLoading && (
+            {pendingWithGame.length > 0 && (
               <span className="rounded-full bg-coral/15 px-2.5 py-1 text-[10px] font-bold text-coral">
                 {pendingWithGame.length}
               </span>
             )}
           </div>
-          {!requestsLoading && (
+          {requestFiltersShown && (
             <Tabs
               value={requestFilter}
               onValueChange={(v) => setRequestFilter(v as "all" | "host" | "player")}
@@ -699,7 +727,7 @@ function PlayerProfile() {
               </TabsList>
             </Tabs>
           )}
-          {requestsLoading ? (
+          {requestsWaiting ? (
             <div className="space-y-3">
               <RequestGameCardSkeleton />
               <RequestGameCardSkeleton />
@@ -728,65 +756,40 @@ function PlayerProfile() {
                       onCancel={
                         isHost
                           ? undefined
-                          : async () => {
-                              const prev = myRequests;
-                              setMyRequests((rs) => rs.filter((x) => x.id !== r.id));
-                              try {
-                                await cancelMyJoinRequest(r.game_id);
-                                toast("Request canceled.");
-                              } catch (e: any) {
-                                setMyRequests(prev);
-                                toast.error(
-                                  userErrorMessage(
-                                    e,
-                                    "Couldn't cancel your request. Please try again.",
-                                  ),
-                                );
-                              }
-                            }
+                          : () =>
+                              requestAction(
+                                "mine",
+                                r,
+                                null,
+                                () => cancelMyJoinRequest(r.game_id),
+                                "Request canceled.",
+                                "Couldn't cancel your request. Please try again.",
+                              )
                       }
                       onApprove={
                         isHost
-                          ? async () => {
-                              const prev = hostRequests;
-                              setHostRequests((rs) =>
-                                rs.map((x) => (x.id === r.id ? { ...x, status: "approved" } : x)),
-                              );
-                              try {
-                                await reviewJoinRequest(r.id, "approved");
-                                toast("Player approved.");
-                              } catch (e: any) {
-                                setHostRequests(prev);
-                                toast.error(
-                                  userErrorMessage(
-                                    e,
-                                    "Couldn't approve this player. Please try again.",
-                                  ),
-                                );
-                              }
-                            }
+                          ? () =>
+                              requestAction(
+                                "hosted",
+                                r,
+                                { ...r, status: "approved" },
+                                () => reviewJoinRequest(r.id, "approved"),
+                                "Player approved.",
+                                "Couldn't approve this player. Please try again.",
+                              )
                           : undefined
                       }
                       onDecline={
                         isHost
-                          ? async () => {
-                              const prev = hostRequests;
-                              setHostRequests((rs) =>
-                                rs.map((x) => (x.id === r.id ? { ...x, status: "rejected" } : x)),
-                              );
-                              try {
-                                await reviewJoinRequest(r.id, "rejected");
-                                toast("Player declined.");
-                              } catch (e: any) {
-                                setHostRequests(prev);
-                                toast.error(
-                                  userErrorMessage(
-                                    e,
-                                    "Couldn't decline this player. Please try again.",
-                                  ),
-                                );
-                              }
-                            }
+                          ? () =>
+                              requestAction(
+                                "hosted",
+                                r,
+                                { ...r, status: "rejected" },
+                                () => reviewJoinRequest(r.id, "rejected"),
+                                "Player declined.",
+                                "Couldn't decline this player. Please try again.",
+                              )
                           : undefined
                       }
                     />
@@ -801,22 +804,15 @@ function PlayerProfile() {
                     onWithdraw={
                       isHost || r.status !== "approved"
                         ? undefined
-                        : async () => {
-                            const prev = myRequests;
-                            setMyRequests((rs) => rs.filter((x) => x.id !== r.id));
-                            try {
-                              await withdrawFromGame(r.game_id, g.title);
-                              toast("You withdrew from the game.");
-                            } catch (e: any) {
-                              setMyRequests(prev);
-                              toast.error(
-                                userErrorMessage(
-                                  e,
-                                  "Couldn't withdraw from this game. Please try again.",
-                                ),
-                              );
-                            }
-                          }
+                        : () =>
+                            requestAction(
+                              "mine",
+                              r,
+                              null,
+                              () => withdrawFromGame(r.game_id, g.title),
+                              "You withdrew from the game.",
+                              "Couldn't withdraw from this game. Please try again.",
+                            )
                     }
                   />
                 );
@@ -865,56 +861,46 @@ function PlayerProfile() {
           )}
         </section>
 
+        {/* Upcoming: hosted, joined, approved, requested and waitlisted games by date. Home's "My games" opens
+            Me here, and the hash goes once the list is in place so Back returns to where the member was. */}
+        <HashScrollTarget
+          id={MY_GAMES_HASH}
+          className={cn("mt-6 scroll-mt-14", activeTab !== "games" && "hidden")}
+          settleMs={1500}
+          onArrived={() => void profileNav({ search: true, replace: true, resetScroll: false })}
+        >
+          <MyUpcomingGames
+            entries={upcoming}
+            // A hidden game the member is linked to is read apart from the rest, and can be the only one. Its first
+            // read and a retry count as loading; a refresh behind the scenes does not. Offline that first read is
+            // never sent (it waits for a connection), which is a read that has not answered, not an empty answer.
+            loading={
+              myRequestsLoading ||
+              myWaitlist.loading ||
+              hiddenMine.isLoading ||
+              (hiddenMine.isError && hiddenMine.isFetching)
+            }
+            failed={
+              myRequestsFailed ||
+              myWaitlist.failed ||
+              (hiddenMine.isError && !hiddenMine.isFetching) ||
+              (hiddenMine.isPending && hiddenMine.isPaused)
+            }
+            removedGameIds={myRemovedGameIds}
+            onChanged={() => void refreshRequests({ silent: true })}
+            onRetry={() => {
+              void refreshRequests();
+              myWaitlist.reload();
+              // Not the query's own refetch: that sends nothing while a first read is still out.
+              void resendMyHiddenGames(queryClient, profileUser?.id);
+            }}
+          />
+        </HashScrollTarget>
+
         {/* Tryouts, camps and trainer sessions — cancellable from here */}
         <div className={activeTab === "games" ? "" : "hidden"}>
           <MySignups />
         </div>
-
-        {/* Pickup / Playing */}
-        <section className={`mt-6 ${activeTab === "games" ? "" : "hidden"}`}>
-          <div className="mb-3 flex items-center justify-between gap-3">
-            <div className="flex items-center gap-2">
-              <span className="grid h-8 w-8 place-items-center rounded-2xl border border-lime/30 bg-lime/10 text-lime">
-                <Users className="h-4 w-4" />
-              </span>
-              <div>
-                <h2 className="section-eyebrow text-foreground">Pickup</h2>
-                <p className="text-[10px] text-muted-foreground">Games you're joining</p>
-              </div>
-            </div>
-            {upcomingGroups.playing.length > 0 && (
-              <span className="rounded-full bg-lime/15 px-2.5 py-1 text-[10px] font-bold text-lime">
-                {upcomingGroups.playing.length}
-              </span>
-            )}
-          </div>
-          {upcomingGroups.playing.length > 0 ? (
-            <InfiniteList
-              items={upcomingGroups.playing}
-              pageSize={6}
-              keyFor={(g) => g.id}
-              renderItem={(g, i) => (
-                <div>
-                  <GameCard game={g} index={i} />
-                  {/* Cancel / withdraw / leave, whichever fits where they are in the flow. */}
-                  <div className="mt-1.5 text-right">
-                    <LeaveFlowButton gameId={g.id} gameTitle={g.title} variant="link" />
-                  </div>
-                </div>
-              )}
-              renderSkeleton={() => <GameCardSkeleton />}
-              resetKey="playing"
-            />
-          ) : (
-            <Link
-              to="/feed"
-              className="block rounded-2xl border border-dashed border-border bg-surface/40 p-5 text-center transition-colors hover:border-lime/40"
-            >
-              <div className="font-display text-base font-bold">No pickup games</div>
-              <p className="text-xs text-muted-foreground mt-1">Join a game to see it here.</p>
-            </Link>
-          )}
-        </section>
 
         {/* Archive — completed games */}
         <section className={`mt-6 ${activeTab === "archive" ? "" : "hidden"}`}>
@@ -1000,7 +986,10 @@ function PlayerProfile() {
         </section>
 
         <div className={activeTab === "games" ? "" : "hidden"}>
-          <MyWaitlistCard />
+          <MyWaitlistCard
+            entries={waitlistOutsideUpcoming(myWaitlist.entries, upcoming)}
+            loading={myWaitlist.loading}
+          />
         </div>
 
         {/* Sports */}

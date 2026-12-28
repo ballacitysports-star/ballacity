@@ -48,6 +48,8 @@ const COPY: Record<
     title: string;
     description: (t: string) => string;
     confirm: string;
+    /** The way out of the dialog. Someone who only asked for a spot has a request to keep, not a spot. */
+    keep: string;
     success: string;
     error: string;
   }
@@ -57,6 +59,7 @@ const COPY: Record<
     title: "Cancel your request?",
     description: (t) => `Cancel your request for a spot in ${t}? You can request again later.`,
     confirm: "Cancel request",
+    keep: "Keep my request",
     success: "Request canceled.",
     error: "Could not cancel request.",
   },
@@ -66,6 +69,7 @@ const COPY: Record<
     description: (t) =>
       `Withdraw from ${t}? Your spot will be released and any pending payment submission will be cleared. If you already paid, contact the host about refunds.`,
     confirm: "Withdraw",
+    keep: "Keep my spot",
     success: "You withdrew from the game.",
     error: "Could not withdraw.",
   },
@@ -75,6 +79,7 @@ const COPY: Record<
     description: (t) =>
       `Leave ${t}? Your spot will be released. If you paid, contact the host about refunds.`,
     confirm: "Leave game",
+    keep: "Keep my spot",
     success: "You left the game.",
     error: "Couldn't leave the game. You still have your spot. Please try again.",
   },
@@ -218,7 +223,7 @@ export function LeaveFlowButton({
             </p>
           )}
           <AlertDialogFooter>
-            <AlertDialogCancel disabled={busy}>Keep my spot</AlertDialogCancel>
+            <AlertDialogCancel disabled={busy}>{copy.keep}</AlertDialogCancel>
             <AlertDialogAction
               disabled={busy}
               onClick={(e) => {

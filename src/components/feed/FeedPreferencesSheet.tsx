@@ -184,7 +184,15 @@ export function FeedViewsRow({ compact = false }: { compact?: boolean }) {
  * (Narrow results), what reorders them (Order), and what only changes the
  * layout (Feed layout).
  */
-export function FeedPreferencesBody() {
+export function FeedPreferencesBody({
+  onClearAll,
+}: {
+  /**
+   * The page's own reset, which also clears what only the page holds (the feed's position filter). Left out, the
+   * button clears the saved filters alone.
+   */
+  onClearAll?: () => void;
+} = {}) {
   const prefs = useFeedPrefs();
   const profile = useMyProfile();
   const hasCity = Boolean(profile?.city?.trim());
@@ -347,7 +355,8 @@ export function FeedPreferencesBody() {
       </FilterSection>
 
       <button
-        onClick={() => setFeedPrefs(clearFilters(prefs))}
+        type="button"
+        onClick={onClearAll ?? (() => setFeedPrefs(clearFilters(prefs)))}
         className="mt-2 w-full rounded-full border border-border bg-surface px-4 py-2.5 text-xs font-bold text-coral"
       >
         Clear all filters

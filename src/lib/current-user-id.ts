@@ -28,3 +28,16 @@ export async function getCurrentUserId(): Promise<string | null> {
     return null;
   }
 }
+
+/**
+ * The same id, for a list whose empty answer is shown as "nothing there". getCurrentUserId answers
+ * null both when nobody is signed in and when the stored session could not be read (an access
+ * token that has expired and whose refresh failed, on a bad connection). Taken as "signed out",
+ * the second would empty a signed-in member's list. This one rejects then, and still answers null
+ * when there is no session at all.
+ */
+export async function readCurrentUserId(): Promise<string | null> {
+  const { data, error } = await supabase.auth.getSession();
+  if (error) throw error;
+  return data.session?.user?.id ?? null;
+}

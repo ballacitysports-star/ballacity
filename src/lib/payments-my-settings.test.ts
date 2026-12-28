@@ -64,6 +64,7 @@ const {
   listMySubmissionsForGame,
   listHostSubmissions,
   listHostJoinRequests,
+  listMyJoinRequests,
   updatePaymentMethod,
   deletePaymentMethod,
   saveReviewerNote,
@@ -183,6 +184,12 @@ describe("the payment lists never answer empty for a failure", () => {
       "listHostJoinRequests",
       () => listHostJoinRequests("pending"),
       "Couldn't load join requests. Please try again.",
+    ],
+    // Me's Upcoming list is built on it: read as "no requests", a requested game would drop out of the list.
+    [
+      "listMyJoinRequests",
+      () => listMyJoinRequests("pending"),
+      "Couldn't load your requests. Please try again.",
     ],
   ] as const;
 

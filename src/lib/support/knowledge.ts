@@ -115,7 +115,7 @@ export const SUPPORT_TOPICS: SupportTopic[] = [
     points: [
       "Find games on the feed or the map. Open one and read the whole post (venue, time, skill level, fee and player limit) before you commit.",
       "Most games need the host's approval, and some hosts allow instant joining. The post shows which, plus the cost and cancellation terms, above the join button.",
-      "If a game is full and the host allows a waitlist, you can join it and take a spot if someone drops. 'My waitlist' shows the host's approval status.",
+      "If a game is full and the host allows a waitlist, you can join it and take a spot if someone drops. It shows as Waitlisted in your Upcoming list on Me, with where it stands.",
       "Before you join you'll be asked to acknowledge that sports carry risk.",
       "You can leave a game. Cancelling after the host's cutoff (2 hours before the start unless the host changed it) is recorded as a late cancel.",
     ],

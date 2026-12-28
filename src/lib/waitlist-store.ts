@@ -1,6 +1,6 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { supabase } from "@/integrations/supabase/client";
-import { getCurrentUserId } from "@/lib/current-user-id";
+import { getCurrentUserId, readCurrentUserId } from "@/lib/current-user-id";
 import { liveChannel, onLive } from "@/lib/realtime-channel";
 
 export type WaitlistStatus = "waiting" | "approved" | "declined";
@@ -183,36 +183,67 @@ export async function reviewWaitlistEntry(
   if (error) throw error;
 }
 
-/** The signed-in user's waitlist entries across all games, with status. */
-export function useMyWaitlist(): { entries: WaitlistEntry[]; loading: boolean } {
+/**
+ * The signed-in user's waitlist entries across all games, with status.
+ *
+ * A read that failed is not an empty waitlist: `failed` says so, and `reload` reads again, so a list built on these
+ * entries never tells a member who is waiting somewhere that they are not.
+ */
+export function useMyWaitlist(): {
+  entries: WaitlistEntry[];
+  loading: boolean;
+  /** The last read failed, so `entries` is not known to be the member's whole waitlist. */
+  failed: boolean;
+  /** Read again, after a failure. */
+  reload: () => void;
+} {
   const [entries, setEntries] = useState<WaitlistEntry[]>([]);
   const [loading, setLoading] = useState(true);
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
     const load = async () => {
-      const uid = await getCurrentUserId();
-      if (!uid) {
-        if (!cancelled) {
+      try {
+        // Rejects when the session could not be read (readCurrentUserId): that is a failed read, caught below,
+        // not a signed-out visitor with no waitlist.
+        const uid = await readCurrentUserId();
+        if (cancelled) return;
+        if (!uid) {
           setEntries([]);
-          setLoading(false);
+          setFailed(false);
+          return;
         }
-        return;
+        const { data, error } = await supabase
+          .from("game_position_waitlist")
+          .select("id, game_id, position, user_id, created_at, status, reviewed_at")
+          .eq("user_id", uid)
+          .order("created_at", { ascending: false });
+        if (cancelled) return;
+        if (error || !data) {
+          setFailed(true);
+          return;
+        }
+        setEntries((data as Row[]).map(toEntry));
+        setFailed(false);
+      } catch {
+        if (!cancelled) setFailed(true);
+      } finally {
+        if (!cancelled) setLoading(false);
       }
-      const { data, error } = await supabase
-        .from("game_position_waitlist")
-        .select("id, game_id, position, user_id, created_at, status, reviewed_at")
-        .eq("user_id", uid)
-        .order("created_at", { ascending: false });
-      if (cancelled) return;
-      if (!error && data) setEntries((data as Row[]).map(toEntry));
-      setLoading(false);
     };
     void load();
     return () => {
       cancelled = true;
     };
+  }, [attempt]);
+
+  const reload = useCallback(() => {
+    setLoading(true);
+    setFailed(false);
+    setAttempt((n) => n + 1);
   }, []);
 
-  return { entries, loading };
+  return { entries, loading, failed, reload };
 }

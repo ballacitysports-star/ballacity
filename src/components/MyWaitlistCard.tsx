@@ -2,15 +2,23 @@ import { useEffect, useState } from "react";
 import { Link } from "@tanstack/react-router";
 import { ListOrdered } from "lucide-react";
 import { supabase } from "@/integrations/supabase/client";
-import { useMyWaitlist } from "@/lib/waitlist-store";
+import type { WaitlistEntry } from "@/lib/waitlist-store";
 import { WaitlistStatusPill } from "@/components/WaitlistManager";
 
 /**
- * "My waitlist" card: every position the signed-in user is waiting on, with the
- * host's approval status (waiting / approved / declined).
+ * "My waitlist" card: positions the signed-in user is waiting on, with the host's approval status (waiting /
+ * approved / declined). Me passes the rows its "Upcoming" list does not already show as Waitlisted (a declined one,
+ * one for a game that is over, and a leftover row for another position of a game they are already in, host or asked
+ * to join), so no row is shown twice and none is lost. Such a game can appear in both: under Upcoming with its label,
+ * and here with the position still waited on.
  */
-export function MyWaitlistCard() {
-  const { entries, loading } = useMyWaitlist();
+export function MyWaitlistCard({
+  entries,
+  loading,
+}: {
+  entries: WaitlistEntry[];
+  loading: boolean;
+}) {
   const [titles, setTitles] = useState<Record<string, string>>({});
   const ids = entries.map((e) => e.gameId).join(",");
 

@@ -22,6 +22,7 @@ import {
   type HomePost,
 } from "@/lib/home-availability";
 import { QuickAvailabilitySheet } from "@/components/availability/QuickAvailabilitySheet";
+import { MY_GAMES_HASH } from "@/lib/my-games-link";
 import { AvailabilityRequiredNotice } from "@/components/availability/AvailabilityRequiredNotice";
 import {
   Dialog,
@@ -51,8 +52,9 @@ export async function fetchHomeAvailabilitySwitch(): Promise<boolean> {
  * availability stands, with "Still available" in one tap when it is about to run out), then four shortcuts: Find
  * players, Find games, My games and Invitations (pending invitations and contact requests to them, counted).
  *
- * "Find games" and "My games" are Home's own games list (/discover only redirects back to Home): `onGames("all")` shows
- * everyone's games, `onGames("joined")` the games the member joined, and Home scrolls to the list.
+ * "Find games" is Home's own games list (/discover only redirects back to Home): `onFindGames` shows everyone's games
+ * and Home scrolls to the list. "My games" is a link to the member's "Upcoming" list on Me (`/profile#my-games`):
+ * the games they host, joined, asked to join or wait on. It never filters Home, so Home keeps showing games to join.
  *
  * Hidden in parent mode (a guardian acting for a child uses the family screens) and when a Super admin turns the
  * `home_availability_first` switch off. The feed below is unchanged.
@@ -64,13 +66,13 @@ export async function fetchHomeAvailabilitySwitch(): Promise<boolean> {
  */
 export function AvailabilityHome({
   className = "",
-  onGames,
+  onFindGames,
 }: {
   className?: string;
-  onGames: (which: "all" | "joined") => void;
+  onFindGames: () => void;
 }) {
   const { user } = useAuth();
-  const { isParentMode } = useParentMode();
+  const { isParentMode, isGuardianAccount } = useParentMode();
   const enabled = useQuery({
     queryKey: ["home-availability-switch"],
     queryFn: fetchHomeAvailabilitySwitch,
@@ -79,7 +81,16 @@ export function AvailabilityHome({
   if (!user || isParentMode) return null;
   if (enabled.isLoading) return <HomeAvailabilitySkeleton className={className} />;
   if (enabled.data !== true) return null;
-  return <Section userId={user.id} className={className} onGames={onGames} />;
+  return (
+    <Section
+      userId={user.id}
+      className={className}
+      onFindGames={onFindGames}
+      // A guardian's account acting as a team, trainer or gym still sees this section, but its Profile tab is the
+      // Parent Center, which has no Upcoming list: "My games" would drop it there with nothing to show.
+      showMyGames={!isGuardianAccount}
+    />
+  );
 }
 
 /** The section's height while the switch loads: the card (112px), the gap (12px) and the shortcuts row (76px). */
@@ -102,11 +113,13 @@ function HomeAvailabilitySkeleton({ className }: { className: string }) {
 function Section({
   userId,
   className,
-  onGames,
+  onFindGames,
+  showMyGames,
 }: {
   userId: string;
   className: string;
-  onGames: (which: "all" | "joined") => void;
+  onFindGames: () => void;
+  showMyGames: boolean;
 }) {
   const qc = useQueryClient();
   const navigate = useNavigate();
@@ -244,24 +257,22 @@ function Section({
         </div>
       )}
 
-      <nav aria-label="Shortcuts" className="mt-3 grid grid-cols-4 gap-2">
+      <nav
+        aria-label="Shortcuts"
+        className={`mt-3 grid gap-2 ${showMyGames ? "grid-cols-4" : "grid-cols-3"}`}
+      >
         <Shortcut to="/players" icon={Users} label="Find players" />
         <button
           type="button"
-          onClick={() => onGames("all")}
+          onClick={onFindGames}
           className="relative flex min-h-[76px] flex-col items-center justify-center gap-1.5 rounded-2xl border border-border bg-surface px-1 text-center"
         >
           <Search className="h-5 w-5 text-lime" aria-hidden />
           <span className="text-[11px] font-semibold leading-tight">Find games</span>
         </button>
-        <button
-          type="button"
-          onClick={() => onGames("joined")}
-          className="relative flex min-h-[76px] flex-col items-center justify-center gap-1.5 rounded-2xl border border-border bg-surface px-1 text-center"
-        >
-          <CalendarDays className="h-5 w-5 text-lime" aria-hidden />
-          <span className="text-[11px] font-semibold leading-tight">My games</span>
-        </button>
+        {showMyGames && (
+          <Shortcut to="/profile" hash={MY_GAMES_HASH} icon={CalendarDays} label="My games" />
+        )}
         <Shortcut to="/availability" icon={Mail} label="Invitations" count={pending} />
       </nav>
 
@@ -308,11 +319,14 @@ function Section({
 
 function Shortcut({
   to,
+  hash,
   icon: Icon,
   label,
   count = 0,
 }: {
   to: string;
+  /** The block of the page to open at (`#<hash>`). */
+  hash?: string;
   icon: typeof Users;
   label: string;
   count?: number;
@@ -321,6 +335,7 @@ function Shortcut({
   return (
     <Link
       to={to as never}
+      hash={hash}
       aria-label={named}
       className="relative flex min-h-[76px] flex-col items-center justify-center gap-1.5 rounded-2xl border border-border bg-surface px-1 text-center"
     >

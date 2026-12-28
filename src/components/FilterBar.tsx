@@ -97,23 +97,12 @@ export function FilterBar({
           </Link>
         )}
       </div>
-      {/* When filters are on, say so in words next to a way out of them — the
-          badge on the filter button alone left people hunting inside the sheet. */}
-      {activeFilterCount > 0 && onReset && (
-        <div className="mt-2 flex items-center gap-2 text-xs">
-          <span className="font-semibold text-lime">
-            {activeFilterCount} filter{activeFilterCount === 1 ? "" : "s"} on
-          </span>
-          <button
-            type="button"
-            onClick={onReset}
-            disabled={resetDisabled}
-            className="font-semibold text-muted-foreground underline underline-offset-2 hover:text-foreground disabled:opacity-50"
-          >
-            Clear all
-          </button>
-        </div>
-      )}
+      <FiltersOnRow
+        count={activeFilterCount}
+        onReset={onReset}
+        disabled={resetDisabled}
+        className="mt-2"
+      />
       {chips && <div className="mt-3">{chips}</div>}
       <FilterSheet
         open={open}
@@ -124,6 +113,40 @@ export function FilterBar({
       >
         {sheet}
       </FilterSheet>
+    </div>
+  );
+}
+
+/**
+ * When filters are on, say so in words next to a way out of them — the badge on the filter button alone left people
+ * hunting inside the sheet. Also shown where there is no filter button at all (the feed's map), so a view narrowed
+ * by filters never looks like everything there is. Draws nothing while no filter is on.
+ */
+export function FiltersOnRow({
+  count,
+  onReset,
+  disabled,
+  className = "",
+}: {
+  count: number;
+  onReset?: () => void;
+  disabled?: boolean;
+  className?: string;
+}) {
+  if (count <= 0 || !onReset) return null;
+  return (
+    <div className={`flex items-center gap-2 text-xs ${className}`}>
+      <span className="font-semibold text-lime">
+        {count} filter{count === 1 ? "" : "s"} on
+      </span>
+      <button
+        type="button"
+        onClick={onReset}
+        disabled={disabled}
+        className="font-semibold text-muted-foreground underline underline-offset-2 hover:text-foreground disabled:opacity-50"
+      >
+        Clear all
+      </button>
     </div>
   );
 }

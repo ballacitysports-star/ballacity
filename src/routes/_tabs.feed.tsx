@@ -20,13 +20,27 @@ import { SportChips } from "@/components/SportChips";
 import { parseSportList, serializeSportList } from "@/lib/sport-filter";
 import { GameCard } from "@/components/GameCard";
 import { GameCardSkeleton } from "@/components/GameCardSkeleton";
-import { FilterBar } from "@/components/FilterBar";
+import { FilterBar, FiltersOnRow } from "@/components/FilterBar";
 import { FeedPreferencesBody, FeedViewsRow } from "@/components/feed/FeedPreferencesSheet";
 import { useFeedPrefsSync } from "@/hooks/use-feed-prefs-sync";
 import { GAMES, SPORTS, POSITIONS_BY_SPORT, type Sport } from "@/lib/sample-data";
-import { retryHostedGames, useHostedGames, useHostedGamesStatus } from "@/lib/hosted-games-store";
-import { feedEmptyKind } from "@/lib/feed-empty";
-import { useJoinedGameIds } from "@/lib/games-store";
+import {
+  HOSTED_GAMES_READ_DEADLINE_MS,
+  retryHostedGames,
+  useHostedGames,
+  useHostedGamesStatus,
+} from "@/lib/hosted-games-store";
+import { myHiddenGamesQuery, resendMyHiddenGames } from "@/lib/my-hidden-games-query";
+import { feedEmptyCopy, feedEmptyKind, mapEmptyView, showsSavedCopyNote } from "@/lib/feed-empty";
+import {
+  feedGamesFor,
+  hasUpcomingOfMine,
+  hiddenGamesRead,
+  mineKnown,
+  mineReadsToRetry,
+} from "@/lib/feed-mine";
+import { countActiveFilters } from "@/lib/feed-views";
+import { retryRosterLoad, useJoinedGameIds, useRosterLoadState } from "@/lib/games-store";
 import {
   useFeedPrefs,
   setFeedPrefs,
@@ -45,11 +59,12 @@ import { motion } from "framer-motion";
 import { zodValidator, fallback } from "@tanstack/zod-adapter";
 import { z } from "zod";
 import { hideFinishedGames, onlyFinishedGames } from "@/lib/game-time";
-import { collapseSeriesGames } from "@/lib/game-series";
 import { LocationAccessDialog } from "@/components/LocationAccessDialog";
 import { PreviewGate } from "@/components/public/PreviewGate";
 import { NeedsActionStrip } from "@/components/home/NeedsActionStrip";
 import { AvailabilityHome } from "@/components/home/AvailabilityHome";
+import { useParentMode } from "@/hooks/use-parent-mode";
+import { useWaitedTooLong } from "@/hooks/use-waited-too-long";
 import { KidsUpcomingSection } from "@/components/home/KidsUpcomingSection";
 import { FeedEventsList, FeedTypeChips } from "@/components/feed/FeedEvents";
 import { NetworkPostsSection } from "@/components/posts/NetworkPostsSection";
@@ -61,7 +76,7 @@ import {
 } from "@/lib/feed-events";
 import { isAppSwitchOn, isEventsV2Enabled, type EventsClient } from "@/lib/events-read";
 import { supabase as feedEventsClient } from "@/integrations/supabase/client";
-import { useQuery as useFeedQuery } from "@tanstack/react-query";
+import { useQuery as useFeedQuery, useQueryClient } from "@tanstack/react-query";
 import { pluralize } from "@/lib/pluralize";
 
 // URL-persisted feed state. Refreshing or sharing the URL preserves search
@@ -165,6 +180,8 @@ function Feed() {
   const joinedIds = useJoinedGameIds();
   const prefs = useFeedPrefs();
   const { user: authUser } = useAuth();
+  // A guardian's Profile tab is the Parent Center, which has no Upcoming list: the empty list must not send them there.
+  const { upcomingOnMe } = useParentMode();
   const prefsAnswered = useFeedPrefsSync();
   const profile = useMyProfile();
   const {
@@ -205,7 +222,12 @@ function Feed() {
   };
 
   const joinedSet = useMemo(() => new Set(joinedIds), [joinedIds]);
-  const hostedIds = useMemo(() => new Set(hosted.map((g) => g.id)), [hosted]);
+  const rosterLoad = useRosterLoadState();
+  // Who the "My games" filter is about: "I host" is the games this member hosts, "I joined" the ones they are in.
+  const viewer = useMemo(
+    () => ({ userId: authUser?.id, joinedIds: joinedSet }),
+    [authUser?.id, joinedSet],
+  );
 
   // One-time hydration: URL wins over the stored prefs so a shared link
   // reproduces exactly what the sender saw. Runs once on mount.
@@ -311,12 +333,24 @@ function Feed() {
     setPositionFilter(null);
   };
 
+  // "My games" first, then multi-day series collapsed so one event never shows duplicate cards (feedGamesFor). Kept
+  // apart from the other filters: when the list is empty, what it says depends on whether this one held a game.
+  const mineGames = useMemo(
+    () => feedGamesFor([...hosted, ...GAMES], tab, prefs.mineFilter, viewer),
+    [hosted, tab, prefs.mineFilter, viewer],
+  );
+  // How many games this list holds before "My games", the other filters and the search. The copy this device saved
+  // also holds finished games, so "some games are saved" does not mean this list has one.
+  const tabGameCount = useMemo(
+    () =>
+      prefs.mineFilter === "all"
+        ? mineGames.length
+        : feedGamesFor([...hosted, ...GAMES], tab, "all", viewer).length,
+    [hosted, tab, prefs.mineFilter, viewer, mineGames],
+  );
   const filtered = useMemo(() => {
-    // Collapse multi-day series first so one event never shows duplicate cards.
-    const pool = collapseSeriesGames([...hosted, ...GAMES], tab);
-    const all = tab === "archive" ? onlyFinishedGames(pool) : hideFinishedGames(pool);
     return (
-      all
+      mineGames
         .filter((g) =>
           prefs.preferredSports.length ? prefs.preferredSports.includes(g.sport) : true,
         )
@@ -325,8 +359,6 @@ function Feed() {
             ? !!(g.positionsNeeded && (g.positionsNeeded[positionFilter] ?? 0) > 0)
             : true,
         )
-        .filter((g) => (prefs.mineFilter === "hosting" ? hostedIds.has(g.id) : true))
-        .filter((g) => (prefs.mineFilter === "joined" ? joinedSet.has(g.id) : true))
         .filter((g) => (prefs.moneyFilter === "free" ? g.price === 0 : true))
         .filter((g) => (prefs.moneyFilter === "paid" ? g.price > 0 : true))
 
@@ -382,7 +414,7 @@ function Feed() {
         })
     );
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [q, hosted, prefs, joinedSet, hostedIds, userCityToken, positionFilter, tab, coords]);
+  }, [q, mineGames, prefs, userCityToken, positionFilter, tab, coords]);
 
   const suggestions = useMemo(() => {
     if (!q) return [] as { label: string; sub: string }[];
@@ -412,12 +444,16 @@ function Feed() {
       ? (chipSelected[0] as Sport)
       : null;
   const finishedCount = useMemo(() => onlyFinishedGames([...hosted, ...GAMES]).length, [hosted]);
-  const activeFilterCount =
-    (prefs.preferredSports.length > 0 ? 1 : 0) +
-    (prefs.maxDistanceMi != null ? 1 : 0) +
-    Object.entries(prefs.sections).filter(
-      ([k, v]) => k in DEFAULT_PREFS.sections && v !== (DEFAULT_PREFS.sections as any)[k],
-    ).length;
+  // What the badge and "N filters on" count: every filter that can hide a game (sport, distance, price, "I host" or
+  // "I joined", a position). The layout switches in the sheet hide nothing, so they are not counted, and "Clear all"
+  // always brings the count to zero.
+  const activeFilterCount = countActiveFilters(prefs) + (positionFilter ? 1 : 0);
+  // "Show all games" on an empty list and "Clear all" on the filter bar: every filter goes, saved views stay. "All
+  // sports" is the member's own choice from here on, so their profile's sports do not come back (clearFilters).
+  const showAllGames = () => {
+    setPositionFilter(null);
+    setFeedPrefs(clearFilters(prefs));
+  };
 
   // Infinite scroll: paginate the main filtered list. Page size scales with
   // viewport so tablets/desktops fill their wider grids in one batch.
@@ -457,13 +493,155 @@ function Feed() {
   }, [hasMore, filtered.length]);
   const visible = useMemo(() => filtered.slice(0, visibleCount), [filtered, visibleCount]);
   const offline = typeof navigator !== "undefined" && navigator.onLine === false;
+  // The "I joined" or "I host" filter narrows both lists, the finished games as well as the ones still to come.
+  const mineFilter = prefs.mineFilter;
+  // A hidden game is left out of this list, and Me still lists it for the people linked to it (the same read, under
+  // the same key). So before this list says a member hosts or has joined nothing still to come, it asks about those
+  // too. Finished games never say that, so they do not ask.
+  const queryClient = useQueryClient();
+  const hiddenMine = useFeedQuery({
+    ...myHiddenGamesQuery(viewer.userId),
+    enabled: tab === "upcoming" && mineFilter !== "all" && !!viewer.userId,
+  });
+  // How that read stands. An answer in hand stays the answer while a later refresh is out or has failed; a first
+  // read waiting for a connection has not answered (hiddenGamesRead).
+  const hiddenAnswer = hiddenMine.data;
+  const hiddenLoad = hiddenGamesRead(hiddenMine);
+  // What is known about the member's own games for this list (mineKnown): the empty list blames a filter or the
+  // member only once every read that could still bring one of their games has answered.
+  const mineState = useMemo(() => {
+    if (mineFilter === "all" || !viewer.userId) return null;
+    return mineKnown({
+      filter: mineFilter,
+      tab,
+      onHand: mineGames.length > 0,
+      joinedCount: viewer.joinedIds.size,
+      games: loadStatus,
+      roster: rosterLoad,
+      hidden: hiddenLoad,
+      hiddenHasOne:
+        hiddenAnswer !== undefined && hasUpcomingOfMine(hiddenAnswer, mineFilter, viewer),
+    });
+  }, [mineFilter, viewer, tab, mineGames, loadStatus, rosterLoad, hiddenLoad, hiddenAnswer]);
+  // The member's places are read with no time limit of their own, and a first read of the hidden games tries
+  // twice. After the wait the games themselves get, placeholders give way to the words for a failed read, with
+  // Try again.
+  const [mineTries, setMineTries] = useState(0);
+  const mineOverdue = useWaitedTooLong(
+    mineState === "loading",
+    HOSTED_GAMES_READ_DEADLINE_MS,
+    mineTries,
+  );
   const emptyKind = feedEmptyKind({
     loading: loadStatus === "loading",
     failed: loadStatus === "error",
-    totalGames: hosted.length,
+    totalGames: tabGameCount,
     query: q,
-    filtersActive: activeFilterCount + (positionFilter ? 1 : 0) > 0,
+    filtersActive: activeFilterCount > 0,
+    mine: mineFilter,
+    tab,
+    mineKnown: mineOverdue ? "error" : mineState,
   });
+  // "Try again" under a list whose own games could not be read: every read that failed is sent again, and one this
+  // list rests on that has been out too long (mineReadsToRetry). The wait then starts over.
+  const retryMine = () => {
+    const again = mineReadsToRetry({
+      filter: mineFilter,
+      tab,
+      games: loadStatus,
+      roster: rosterLoad,
+      hidden: hiddenLoad,
+      overdue: mineOverdue,
+    });
+    if (again.games) retryHostedGames();
+    if (again.roster) retryRosterLoad();
+    // Not the query's own refetch: that sends nothing while a first read is still out (resendMyHiddenGames).
+    if (again.hidden) void resendMyHiddenGames(queryClient, viewer.userId);
+    setMineTries((n) => n + 1);
+  };
+  // What an empty list says, and its one button. The list and the map share it: a filter or a search that hides
+  // every game must say so in either view, with the way out.
+  const emptyCopy =
+    emptyKind === "loading"
+      ? null
+      : feedEmptyCopy(emptyKind, {
+          tab,
+          offline,
+          query: q,
+          mine: mineFilter,
+          upcomingOnMe,
+        });
+  const emptyButtonClass =
+    "inline-flex min-h-11 items-center rounded-full bg-lime px-5 py-2.5 text-sm font-bold text-primary-foreground";
+  const emptyState = emptyCopy && (
+    <EmptyState
+      className={emptyColSpan}
+      icon={
+        emptyKind === "error" || emptyKind === "mine-error" ? (
+          <WifiOff className="h-6 w-6" aria-hidden />
+        ) : emptyKind === "search" ? (
+          <Search className="h-6 w-6" aria-hidden />
+        ) : (
+          <CalendarSearch className="h-6 w-6" aria-hidden />
+        )
+      }
+      title={emptyCopy.title}
+      description={emptyCopy.description}
+      action={
+        emptyCopy.action === "host" ? (
+          <Link to="/create" className={emptyButtonClass}>
+            {emptyCopy.actionLabel}
+          </Link>
+        ) : (
+          <button
+            type="button"
+            onClick={
+              emptyCopy.action === "retry"
+                ? () => retryHostedGames()
+                : emptyCopy.action === "retry-mine"
+                  ? retryMine
+                  : emptyCopy.action === "clear-search"
+                    ? () => setQ("")
+                    : showAllGames
+            }
+            className={emptyButtonClass}
+          >
+            {emptyCopy.actionLabel}
+          </button>
+        )
+      }
+    />
+  );
+  // The map has no filter bar, and its own empty words are about the area in view. So with no game to pin it gives
+  // way to placeholders while a read is out, and to the list's words and button when a filter, a search or a failed
+  // read is why (mapEmptyView).
+  const mapShows = filtered.length === 0 ? mapEmptyView(emptyKind) : "map";
+  // The games shown are the copy this device saved: the read that refreshes them failed. Said above the list and
+  // above the map alike, but not above an empty list that already says a read failed (showsSavedCopyNote).
+  const savedCopyRow = showsSavedCopyNote({
+    failed: loadStatus === "error",
+    savedGames: hosted.length,
+    shown: filtered.length,
+    emptyKind,
+  }) && (
+    <div
+      role="status"
+      className="mb-3 flex items-center justify-between gap-3 rounded-2xl border border-border bg-surface px-4 py-3 text-xs text-muted-foreground"
+    >
+      <span>
+        {offline
+          ? "You're offline. Showing the games saved on this device."
+          : "Couldn't refresh games. Showing what's saved."}
+      </span>
+      <button
+        type="button"
+        onClick={() => retryHostedGames()}
+        className="shrink-0 font-semibold text-foreground underline"
+      >
+        Try again
+      </button>
+    </div>
+  );
 
   // Persist + restore scroll position and pagination depth across refresh /
   // back-forward so the user lands right back where they left off.
@@ -584,9 +762,10 @@ function Feed() {
       {tab !== "archive" && (
         <AvailabilityHome
           className="mb-4"
-          onGames={(which) => {
-            // Home's shortcuts: everyone's games, or the ones you joined (the "My games" filter), then the list.
-            setFeedPrefs({ ...getFeedPrefsSnapshot(), mineFilter: which });
+          onFindGames={() => {
+            // Home's "Find games": everyone's games, then the list. "My games" is a link to the Upcoming list on Me
+            // and never filters this one.
+            setFeedPrefs({ ...getFeedPrefsSnapshot(), mineFilter: "all" });
             requestAnimationFrame(() =>
               document
                 .getElementById("feed-games")
@@ -669,10 +848,21 @@ function Feed() {
           <LocationAccessDialog open={locationDialogOpen} onOpenChange={setLocationDialogOpen} />
 
           {viewMode === "map" ? (
-            <PlayMapView
-              items={filtered}
-              getHref={(g) => ({ to: "/games/$gameId", params: { gameId: g.id } })}
-            />
+            <>
+              {/* The filters themselves are set in the list; here the map says they are on, with the way out. */}
+              <FiltersOnRow count={activeFilterCount} onReset={showAllGames} className="mb-2" />
+              {savedCopyRow}
+              {mapShows === "placeholders" ? (
+                <div className={listContainerClass}>{renderSkeletons(3)}</div>
+              ) : mapShows === "words" ? (
+                emptyState
+              ) : (
+                <PlayMapView
+                  items={filtered}
+                  getHref={(g) => ({ to: "/games/$gameId", params: { gameId: g.id } })}
+                />
+              )}
+            </>
           ) : (
             <>
               <div className="relative mb-3">
@@ -680,7 +870,7 @@ function Feed() {
                   q={q}
                   onQChange={setQ}
                   searchPlaceholder="Search pickup games"
-                  activeFilterCount={activeFilterCount + (positionFilter ? 1 : 0)}
+                  activeFilterCount={activeFilterCount}
                   create={{ to: "/create", label: "Create game" }}
                   sheetTitle="Feed filters"
                   sheet={
@@ -713,7 +903,8 @@ function Feed() {
                         </section>
                       )}
                       {prefs.savedViews.length > 0 && <FeedViewsRow compact />}
-                      <FeedPreferencesBody />
+                      {/* The sheet's own "Clear all filters" is the same reset as the bar's and the empty list's. */}
+                      <FeedPreferencesBody onClearAll={showAllGames} />
                       {tab === "upcoming" && finishedCount > 0 && (
                         <button
                           type="button"
@@ -725,10 +916,7 @@ function Feed() {
                       )}
                     </div>
                   }
-                  onReset={() => {
-                    setPositionFilter(null);
-                    setFeedPrefs(clearFilters(prefs));
-                  }}
+                  onReset={showAllGames}
                   chips={
                     <SportChips
                       multi
@@ -759,25 +947,7 @@ function Feed() {
                   {filtered.length} result{filtered.length === 1 ? "" : "s"} for "{q}"
                 </h2>
               )}
-              {loadStatus === "error" && hosted.length > 0 && (
-                <div
-                  role="status"
-                  className="mb-3 flex items-center justify-between gap-3 rounded-2xl border border-border bg-surface px-4 py-3 text-xs text-muted-foreground"
-                >
-                  <span>
-                    {offline
-                      ? "You're offline. Showing the games saved on this device."
-                      : "Couldn't refresh games. Showing what's saved."}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => retryHostedGames()}
-                    className="shrink-0 font-semibold text-foreground underline"
-                  >
-                    Try again
-                  </button>
-                </div>
-              )}
+              {savedCopyRow}
               <div className={listContainerClass}>
                 {refreshing && filtered.length === 0
                   ? renderSkeletons(3)
@@ -787,80 +957,7 @@ function Feed() {
                   filtered.length === 0 &&
                   emptyKind === "loading" &&
                   renderSkeletons(3)}
-                {!refreshing && filtered.length === 0 && emptyKind !== "loading" && (
-                  <EmptyState
-                    className={emptyColSpan}
-                    icon={
-                      emptyKind === "error" ? (
-                        <WifiOff className="h-6 w-6" aria-hidden />
-                      ) : emptyKind === "search" ? (
-                        <Search className="h-6 w-6" aria-hidden />
-                      ) : (
-                        <CalendarSearch className="h-6 w-6" aria-hidden />
-                      )
-                    }
-                    title={
-                      emptyKind === "error"
-                        ? offline
-                          ? "You're offline"
-                          : "Couldn't load games"
-                        : emptyKind === "search"
-                          ? `No games match "${q}"`
-                          : emptyKind === "none-yet"
-                            ? tab === "archive"
-                              ? "No finished games yet"
-                              : "No games listed yet"
-                            : tab === "archive"
-                              ? "No finished games match your filters"
-                              : "No games match your filters"
-                    }
-                    description={
-                      emptyKind === "error"
-                        ? offline
-                          ? "Reconnect and your games will load."
-                          : "Check your connection and try again."
-                        : emptyKind === "search"
-                          ? "Try a shorter search, or a different sport or city name."
-                          : emptyKind === "none-yet"
-                            ? "Be the first to host one in your area."
-                            : "Your sport, distance, price, or hosting/joined filters are narrowing this down. Clearing them shows everything nearby."
-                    }
-                    action={
-                      emptyKind === "error" ? (
-                        <button
-                          onClick={() => retryHostedGames()}
-                          className="inline-flex rounded-full bg-lime px-5 py-2.5 text-sm font-bold text-primary-foreground"
-                        >
-                          Try again
-                        </button>
-                      ) : emptyKind === "search" ? (
-                        <button
-                          onClick={() => setQ("")}
-                          className="inline-flex rounded-full bg-lime px-5 py-2.5 text-sm font-bold text-primary-foreground"
-                        >
-                          Clear search
-                        </button>
-                      ) : emptyKind === "none-yet" ? (
-                        <Link
-                          to="/create"
-                          className="inline-flex rounded-full bg-lime px-5 py-2.5 text-sm font-bold text-primary-foreground"
-                        >
-                          Host a game
-                        </Link>
-                      ) : (
-                        <button
-                          onClick={() => {
-                            setPositionFilter(null);
-                            setFeedPrefs(clearFilters(prefs));
-                          }}
-                          className="inline-flex rounded-full bg-lime px-5 py-2.5 text-sm font-bold text-primary-foreground"
-                        >
-                          Clear filters
-                        </button>
-                      )
-                    }
-                  />
-                )}
+                {!refreshing && filtered.length === 0 && emptyState}
               </div>
               <InfiniteSentinel ref={sentinelRef} hasMore={hasMore} total={filtered.length} />
             </>

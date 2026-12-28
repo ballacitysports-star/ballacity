@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { claimLocalWrite, claimNewestRead, newReadOrder } from "./read-order";
+import {
+  claimLocalWrite,
+  claimNewestRead,
+  failedReadOutstanding,
+  newReadOrder,
+  noteFailedRead,
+} from "./read-order";
 
 describe("claimNewestRead", () => {
   it("applies answers that arrive in send order", () => {
@@ -32,6 +38,78 @@ describe("claimNewestRead", () => {
     const older = ++order.sent;
     ++order.sent; // sent, then failed: never claimed
     expect(claimNewestRead(order, older)).toBe(true);
+  });
+});
+
+describe("a failed read", () => {
+  it("is outstanding until a read sent after it is applied", () => {
+    const order = newReadOrder();
+    const first = ++order.sent;
+    expect(failedReadOutstanding(order)).toBe(false);
+    noteFailedRead(order, first);
+    expect(failedReadOutstanding(order)).toBe(true);
+    const retry = ++order.sent;
+    expect(claimNewestRead(order, retry)).toBe(true);
+    expect(failedReadOutstanding(order)).toBe(false);
+  });
+
+  it("does not stop an earlier read still out from bringing its rows", () => {
+    // The read on opening is slow and succeeds; the one sent when the live channel joined fails fast.
+    const order = newReadOrder();
+    const onOpening = ++order.sent;
+    const onJoin = ++order.sent;
+    noteFailedRead(order, onJoin);
+    expect(claimNewestRead(order, onOpening)).toBe(true);
+    expect(order.newestApplied).toBe(onOpening);
+    // Those rows may predate what the failed read was sent for, so the failure is still outstanding.
+    expect(failedReadOutstanding(order)).toBe(true);
+  });
+
+  it("ends the same way whichever of the two answers first", () => {
+    const failsFirst = newReadOrder();
+    const a1 = ++failsFirst.sent;
+    const a2 = ++failsFirst.sent;
+    noteFailedRead(failsFirst, a2);
+    claimNewestRead(failsFirst, a1);
+
+    const succeedsFirst = newReadOrder();
+    const b1 = ++succeedsFirst.sent;
+    const b2 = ++succeedsFirst.sent;
+    claimNewestRead(succeedsFirst, b1);
+    noteFailedRead(succeedsFirst, b2);
+
+    expect(failsFirst).toEqual(succeedsFirst);
+    expect(failedReadOutstanding(failsFirst)).toBe(true);
+  });
+
+  it("changes nothing when it is older than the rows now shown", () => {
+    const order = newReadOrder();
+    const older = ++order.sent;
+    const newer = ++order.sent;
+    claimNewestRead(order, newer);
+    noteFailedRead(order, older);
+    expect(failedReadOutstanding(order)).toBe(false);
+    expect(claimNewestRead(order, older)).toBe(false);
+  });
+
+  it("is not hidden by an older failure that arrives late", () => {
+    const order = newReadOrder();
+    const first = ++order.sent;
+    const second = ++order.sent;
+    const third = ++order.sent;
+    noteFailedRead(order, third);
+    noteFailedRead(order, first);
+    expect(order.newestFailed).toBe(third);
+    // A read sent between the two answers: applied, and the newest failure is still outstanding.
+    expect(claimNewestRead(order, second)).toBe(true);
+    expect(failedReadOutstanding(order)).toBe(true);
+  });
+
+  it("leaves an order that never failed as it was made", () => {
+    const order = newReadOrder();
+    claimNewestRead(order, ++order.sent);
+    expect(order).toEqual({ sent: 1, newestApplied: 1 });
+    expect(failedReadOutstanding(order)).toBe(false);
   });
 });
 

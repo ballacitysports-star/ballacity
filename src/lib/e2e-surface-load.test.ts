@@ -179,7 +179,7 @@ describe("formatSurfaceState", () => {
       headings: [
         "Jordan Smith's Friday Night Run",
         "Roster (3/10)7 spots",
-        "Pickup",
+        "Upcoming",
         '2 results for "Friday Night Run"',
         "Jordan's games",
         "Jordan Smith's Friday Night Run",
@@ -190,7 +190,7 @@ describe("formatSurfaceState", () => {
       'status ["7 spots left","Loading…","Only 2 spots left — filling fast","+1 other"]',
     );
     expect(text).toContain(
-      'headings ["Roster (3/10)","Pickup","2 results for the search","+2 other"]',
+      'headings ["Roster (3/10)","Upcoming","2 results for the search","+2 other"]',
     );
     expect(text).not.toMatch(/Jordan|Friday/);
   });
