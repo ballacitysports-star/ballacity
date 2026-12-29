@@ -11,6 +11,10 @@
  * member whose own pick of Everyone was written down in this browser. That the profile was on
  * Everyone when it was hidden does not count. After the tap the member is told who can see the
  * profile now.
+ *
+ * The row says what is stored. The settings hook shows a change at once, before it is stored;
+ * the row does not: while a save is on its way, or waiting for a connection, it keeps what it
+ * said, with "Saving…" on its button.
  * Rendered with the real hook (src/lib/privacy.ts) over a faked table.
  */
 import type { ReactNode } from "react";
@@ -30,6 +34,8 @@ const db = vi.hoisted(() => ({
   /** While set, reads wait for it: an answer that has not come back yet. */
   hold: null as Promise<void> | null,
   upserts: [] as Record<string, unknown>[],
+  /** While set, a save does not answer: the write is on its way. */
+  upsertHold: null as Promise<void> | null,
 }));
 
 vi.mock("@tanstack/react-router", () => ({
@@ -64,6 +70,7 @@ vi.mock("@/integrations/supabase/client", () => ({
         },
         upsert: async (row: Record<string, unknown>) => {
           db.upserts.push(row);
+          if (db.upsertHold) await db.upsertHold;
           return { error: db.upsertError };
         },
       };
@@ -82,7 +89,10 @@ const NOW_HIDDEN =
   "Your profile is hidden. Your availability posts show you as \u201cPlayer\u201d.";
 const MEMBERS_SEE_IT =
   "Signed-in members can now see your name and profile, including your upcoming games.";
-/** Where Hide remembers the setting it replaced, and the key it used before Show was changed. */
+/**
+ * Where a member's own pick of who to be shown to is written down (Hide never writes it), and the key the old Hide
+ * used.
+ */
 const REMEMBERED = "ballacity.picked-shown-to.u1";
 const OLD_REMEMBERED = "ballacity.visibility-before-hide.u1";
 const STAY_HIDDEN = "ballacity.stay-hidden.u1";
@@ -125,6 +135,7 @@ beforeEach(() => {
   db.reads = 0;
   db.hold = null;
   db.upserts = [];
+  db.upsertHold = null;
   window.localStorage.clear();
   vi.mocked(toast.success).mockClear();
   vi.mocked(toast.error).mockClear();
@@ -133,6 +144,19 @@ afterEach(() => {
   cleanup();
   onlineManager.setOnline(true);
 });
+
+/** A save that stays out until `release` is called. */
+function holdSaves() {
+  let release = () => {};
+  db.upsertHold = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return () => release();
+}
+
+const VISIBLE_TO_MEMBERS = { ...STORED, profile_visibility: "members" };
+const HIDDEN_TITLE = "Your profile is hidden";
+const MEMBERS_TITLE = "Visible to signed-in members";
 
 describe("ProfileVisibilityRow", () => {
   it("says Loading…, with no button, while offline before the first answer", async () => {
@@ -233,7 +257,6 @@ describe("ProfileVisibilityRow", () => {
       ),
     ).toBeTruthy();
     expect(screen.queryByText(/and your posts show you/)).toBeNull();
-    expect(NOW_HIDDEN).not.toMatch(/Your posts show/);
     const link = screen.getByRole("link", { name: "Change who can see it" });
     expect(link.getAttribute("href")).toBe("/account/privacy");
     // A link inside small text is one 16 px line high. Measured on a 320 px phone it was 33 px over two lines: the
@@ -336,6 +359,158 @@ describe("ProfileVisibilityRow", () => {
     expect(await screen.findByRole("button", { name: SHOW_TO_MEMBERS })).toBeTruthy();
     expect(screen.getByText("Your profile is hidden")).toBeTruthy();
     expect(db.upserts).toHaveLength(1);
+  });
+
+  // "Your profile is hidden. Only you can open it" is a promise. Until the save has answered, the profile is as
+  // open as it was, and the row must not say otherwise.
+  describe("while a change is being saved", () => {
+    it("Hide: the row keeps what it said, with Saving… on a button that keeps the keyboard", async () => {
+      const release = holdSaves();
+      db.read = { data: VISIBLE_TO_MEMBERS, error: null };
+      renderRow();
+      const button = await screen.findByRole("button", { name: "Hide profile" });
+      button.focus();
+      db.read = { data: { ...STORED, profile_visibility: "private" }, error: null };
+      fireEvent.click(button);
+      await waitFor(() => expect(db.upserts).toHaveLength(1));
+      await settle();
+      // Sent, not stored: still visible, and nothing says hidden or "Player".
+      expect(screen.getByText(MEMBERS_TITLE)).toBeTruthy();
+      expect(screen.queryByText(HIDDEN_TITLE)).toBeNull();
+      expect(screen.queryByText(/Player/)).toBeNull();
+      expect(toast.success).not.toHaveBeenCalled();
+      // The same button, saying that it is saving. Not `disabled`: that would drop the keyboard from it.
+      expect(button.isConnected).toBe(true);
+      expect(button.textContent).toBe("Saving\u2026");
+      expect(button.getAttribute("aria-disabled")).toBe("true");
+      expect((button as HTMLButtonElement).disabled).toBe(false);
+      expect(document.activeElement).toBe(button);
+      expect(screen.queryByRole("button", { name: SHOW_TO_MEMBERS })).toBeNull();
+      // A second press sends nothing more.
+      fireEvent.click(button);
+      await settle();
+      expect(db.upserts).toHaveLength(1);
+
+      release();
+      expect(await screen.findByText(HIDDEN_TITLE)).toBeTruthy();
+      expect(toast.success).toHaveBeenCalledWith(NOW_HIDDEN);
+      expect(button.isConnected).toBe(true);
+      await waitFor(() => expect(button.textContent).toBe(SHOW_TO_MEMBERS));
+      expect(button.getAttribute("aria-disabled")).toBeNull();
+      expect(document.activeElement).toBe(button);
+    });
+
+    it("Show: a hidden profile is not said to be visible before that is stored", async () => {
+      const release = holdSaves();
+      renderRow();
+      const button = await screen.findByRole("button", { name: SHOW_TO_MEMBERS });
+      db.read = { data: VISIBLE_TO_MEMBERS, error: null };
+      fireEvent.click(button);
+      await waitFor(() => expect(db.upserts).toHaveLength(1));
+      await settle();
+      expect(screen.getByText(HIDDEN_TITLE)).toBeTruthy();
+      expect(screen.queryByText(MEMBERS_TITLE)).toBeNull();
+      expect(button.textContent).toBe("Saving\u2026");
+      release();
+      expect(await screen.findByText(MEMBERS_TITLE)).toBeTruthy();
+      expect(toast.success).toHaveBeenCalledWith(MEMBERS_SEE_IT);
+    });
+
+    it("a Hide that is then refused: the row never said hidden, and the button is ready again", async () => {
+      const release = holdSaves();
+      db.upsertError = RAW;
+      db.read = { data: VISIBLE_TO_MEMBERS, error: null };
+      renderRow();
+      const button = await screen.findByRole("button", { name: "Hide profile" });
+      fireEvent.click(button);
+      await waitFor(() => expect(db.upserts).toHaveLength(1));
+      await settle();
+      expect(screen.queryByText(HIDDEN_TITLE)).toBeNull();
+      release();
+      await waitFor(() =>
+        expect(toast.error).toHaveBeenCalledWith(
+          "Couldn't change your profile visibility. Try again.",
+        ),
+      );
+      expect(screen.getByText(MEMBERS_TITLE)).toBeTruthy();
+      expect(screen.queryByText(HIDDEN_TITLE)).toBeNull();
+      await waitFor(() => expect(button.textContent).toBe("Hide profile"));
+      expect(button.getAttribute("aria-disabled")).toBeNull();
+      expect(window.localStorage.getItem(STAY_HIDDEN)).toBeNull();
+    });
+
+    // No connection: the save waits, for as long as there is none. A tab closed meanwhile loses it. The member
+    // must not have been told that the profile is hidden.
+    it("with no connection a Hide waits, and the row goes on saying who can see the profile", async () => {
+      db.read = { data: VISIBLE_TO_MEMBERS, error: null };
+      renderRow();
+      const button = await screen.findByRole("button", { name: "Hide profile" });
+      onlineManager.setOnline(false);
+      db.read = { data: { ...STORED, profile_visibility: "private" }, error: null };
+      fireEvent.click(button);
+      await settle();
+      await settle();
+      expect(db.upserts).toEqual([]);
+      expect(screen.getByText(MEMBERS_TITLE)).toBeTruthy();
+      expect(screen.queryByText(HIDDEN_TITLE)).toBeNull();
+      expect(screen.queryByText(/Player/)).toBeNull();
+      expect(button.textContent).toBe("Saving\u2026");
+      expect(toast.success).not.toHaveBeenCalled();
+      expect(window.localStorage.getItem(STAY_HIDDEN)).toBeNull();
+      onlineManager.setOnline(true);
+      expect(await screen.findByText(HIDDEN_TITLE)).toBeTruthy();
+      expect(db.upserts).toEqual([{ user_id: "u1", profile_visibility: "private" }]);
+      expect(toast.success).toHaveBeenCalledWith(NOW_HIDDEN);
+      expect(window.localStorage.getItem(STAY_HIDDEN)).toBe("1");
+    });
+
+    it("with no connection a Show waits, and the row goes on saying hidden", async () => {
+      renderRow();
+      const button = await screen.findByRole("button", { name: SHOW_TO_MEMBERS });
+      onlineManager.setOnline(false);
+      db.read = { data: VISIBLE_TO_MEMBERS, error: null };
+      fireEvent.click(button);
+      await settle();
+      await settle();
+      expect(db.upserts).toEqual([]);
+      expect(screen.getByText(HIDDEN_TITLE)).toBeTruthy();
+      expect(screen.queryByText(MEMBERS_TITLE)).toBeNull();
+      expect(window.localStorage.getItem(REMEMBERED)).toBeNull();
+      onlineManager.setOnline(true);
+      expect(await screen.findByText(MEMBERS_TITLE)).toBeTruthy();
+      expect(window.localStorage.getItem(REMEMBERED)).toBe("members");
+    });
+
+    it("a row that first shows while a save is on its way says Loading… until the save has answered", async () => {
+      const release = holdSaves();
+      db.read = { data: VISIBLE_TO_MEMBERS, error: null };
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const view = render(
+        <QueryClientProvider client={qc}>
+          <ProfileVisibilityRow />
+        </QueryClientProvider>,
+      );
+      const hide = await screen.findByRole("button", { name: "Hide profile" });
+      db.read = { data: { ...STORED, profile_visibility: "private" }, error: null };
+      fireEvent.click(hide);
+      await waitFor(() => expect(db.upserts).toHaveLength(1));
+      // Me is left and opened again while the save is still out: a new row, which was not there before the tap.
+      view.rerender(<QueryClientProvider client={qc}>{null}</QueryClientProvider>);
+      view.rerender(
+        <QueryClientProvider client={qc}>
+          <ProfileVisibilityRow />
+        </QueryClientProvider>,
+      );
+      await settle();
+      // What was sent is "Only me"; what is stored is not known to this row.
+      expect(screen.getByText("Loading…")).toBeTruthy();
+      expect(screen.queryByText(HIDDEN_TITLE)).toBeNull();
+      expect(screen.queryByText(MEMBERS_TITLE)).toBeNull();
+      expect(screen.queryByRole("button")).toBeNull();
+      release();
+      expect(await screen.findByText(HIDDEN_TITLE)).toBeTruthy();
+      expect(screen.getByRole("button", { name: SHOW_TO_MEMBERS })).toBeTruthy();
+    });
   });
 
   it("is not shown to a member who is not a confirmed adult", async () => {

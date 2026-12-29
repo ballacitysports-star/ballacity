@@ -1,4 +1,4 @@
-import { useCallback } from "react";
+import { useCallback, useState } from "react";
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/hooks/use-auth";
@@ -332,6 +332,23 @@ export function useMyPrivacy() {
     saving,
     update,
   };
+}
+
+/**
+ * The member's profile visibility as it is stored, beside their privacy settings.
+ *
+ * A save shows in the settings at once, before it is stored (see `useMyPrivacy`), and may yet fail, or wait for a
+ * connection for as long as there is none. Whatever tells a member who can see them follows what is stored: while a
+ * save is on its way, `visibility` stays what it was, so nothing says a profile is hidden, or a name shown, while it
+ * is not. Null: not read yet, or first seen while a save was on its way.
+ */
+export function useStoredVisibility() {
+  const privacy = useMyPrivacy();
+  const current = privacy.prefs?.profile_visibility ?? null;
+  // `saving` counts the save from the tap itself, before the change shows in the settings.
+  const [stored, setStored] = useState<ProfileVisibility | null>(privacy.saving ? null : current);
+  if (!privacy.saving && stored !== current) setStored(current);
+  return { ...privacy, visibility: privacy.saving ? stored : current };
 }
 
 export type PublicPrivacyFlags = { show_sports: boolean; show_games_played: boolean };

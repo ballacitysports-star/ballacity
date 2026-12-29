@@ -87,6 +87,21 @@ export function readRememberedVisibility(userId: string): string | null {
   }
 }
 
+/**
+ * Take back what was written down as the member's pick. Show then offers signed-in members, the narrower of the two.
+ *
+ * For a pick of signed-in members that cannot be written down as a choice: one whose save may not have been stored,
+ * or one by a member who is not known to be an adult. An earlier "Everyone" must not outlive it. Taking a note away
+ * is not writing one down, so this is safe for any member. Best effort.
+ */
+export function forgetVisibilityPick(userId: string): void {
+  try {
+    window.localStorage.removeItem(pickedKey(userId));
+  } catch {
+    /* storage unavailable: nothing was written down either */
+  }
+}
+
 /*
  * "Stay hidden": a hidden member who was asked how others should see them and chose to stay hidden is not asked
  * again on every post. Kept per account on this browser; it changes nothing about who can see what.

@@ -1,9 +1,9 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState, type FocusEvent } from "react";
 import { Link } from "@tanstack/react-router";
 import { useAuth } from "@/hooks/use-auth";
 import { useMyChildStatus } from "@/lib/child-safety";
 import { isManagedUser } from "@/lib/managed-children";
-import { useMyPrivacy, type ProfileVisibility } from "@/lib/privacy";
+import { useStoredVisibility } from "@/lib/privacy";
 import {
   isProfileHidden,
   nowVisibleMessage,
@@ -45,23 +45,6 @@ function useChoiceAccount(): string | null {
   const { user } = useAuth();
   const { status } = useMyChildStatus();
   return user && !isManagedUser(user) && status?.cohort === "adult" ? user.id : null;
-}
-
-/**
- * The member's visibility as it is stored, beside their privacy settings.
- *
- * A save shows in the settings at once, before it is stored (useMyPrivacy), and may yet fail, or wait for a
- * connection for as long as there is none. What these notices say about who sees the member follows what is stored:
- * while a save is on its way, `visibility` stays what it was, so no notice says a name is shown while it is not.
- * Null: not read yet, or first seen while a save was on its way.
- */
-function useStoredVisibility() {
-  const privacy = useMyPrivacy();
-  const current = privacy.prefs?.profile_visibility ?? null;
-  // `saving` counts the save from the tap itself, before the change shows in the settings.
-  const [stored, setStored] = useState<ProfileVisibility | null>(privacy.saving ? null : current);
-  if (!privacy.saving && stored !== current) setStored(current);
-  return { ...privacy, visibility: privacy.saving ? stored : current };
 }
 
 export function SeenAsNotice({
@@ -135,7 +118,9 @@ function SeenAs({
   className: string;
   attention: number;
 }) {
-  const { prefs, saving, update, visibility } = useStoredVisibility();
+  // What these notices say about who sees the member follows what is stored (`visibility`), never a save that is
+  // still on its way.
+  const { prefs, saving, update, visibility, refetch } = useStoredVisibility();
   // This notice's own "Show" is on its way: its button says so.
   const [showing, setShowing] = useState(false);
   const stay = useStayHidden(userId);
@@ -152,6 +137,42 @@ function SeenAs({
   useEffect(() => {
     if (moveFocus) rootRef.current?.focus();
   }, [moveFocus]);
+  // What the keyboard is on can also go with no tap: seconds after a save that got no answer, when the read that
+  // follows it answers or fails. A control taken off the page leaves the keyboard nowhere, and no event says so. If
+  // it was inside this notice, it goes to the notice itself. A member who has moved on by then, to type a message
+  // for one, is left where they are; so is the page's scroll.
+  const keyboardInside = useRef(false);
+  const noticeRoot = {
+    ref: rootRef,
+    tabIndex: -1,
+    onFocus: () => {
+      keyboardInside.current = true;
+    },
+    onBlur: (e: FocusEvent<HTMLDivElement>) => {
+      if (!e.currentTarget.contains(e.relatedTarget as Node | null)) keyboardInside.current = false;
+    },
+  };
+  useEffect(() => {
+    const root = rootRef.current;
+    if (!root) {
+      keyboardInside.current = false;
+      return;
+    }
+    const active = document.activeElement;
+    if (keyboardInside.current && (!active || active === document.body)) {
+      root.focus({ preventScroll: true });
+    }
+  });
+  // The read is being tried again from "Couldn't check…" below.
+  const [rechecking, setRechecking] = useState(false);
+  // A Show that got no answer and was stored after all: the settings, read again, say so. It then counts as the
+  // Show it was, by the member's own tap.
+  useEffect(() => {
+    if (!failed || visibility !== "members") return;
+    recordVisibilityChoice(userId, "members");
+    setFailed(false);
+    setShown("members");
+  }, [failed, visibility, userId]);
   // Asked for from outside (the line beside the posting button): come into view, and take the keyboard.
   useEffect(() => {
     const root = rootRef.current;
@@ -162,24 +183,58 @@ function SeenAs({
   }, [attention]);
   const leadId = useId();
 
-  // No answer yet, or a failed read: nothing. The notice is advice; the Me row and the Privacy page say when the
-  // setting could not be loaded, with their own "Try again".
-  if (!prefs || !visibility) return null;
+  const focusable = "rounded-lg outline-none focus-visible:ring-2 focus-visible:ring-ring";
+
+  if (!prefs || !visibility) {
+    // No answer yet, or a failed read: nothing. The notice is advice; the Me row and the Privacy page say when the
+    // setting could not be loaded, with their own "Try again".
+    if (!failed && !shown) return null;
+    // Unless the member has just used this notice: a Show that got no answer, or one that was stored, and then a
+    // read that failed. It does not vanish with what it was saying. Whether the name is shown is not known, so it
+    // says that, and offers the read again.
+    const recheck = async () => {
+      if (rechecking) return;
+      setRechecking(true);
+      try {
+        await refetch();
+      } finally {
+        setRechecking(false);
+      }
+    };
+    return (
+      <div
+        {...noticeRoot}
+        role="group"
+        aria-labelledby={leadId}
+        className={`rounded-2xl border border-border bg-surface px-4 py-3 text-left text-sm ${focusable} ${className}`}
+      >
+        <p id={leadId} role="alert" className="font-semibold">
+          Couldn&apos;t check who can see your profile.
+        </p>
+        <button
+          type="button"
+          onClick={() => void recheck()}
+          aria-disabled={rechecking || undefined}
+          className="mt-3 min-h-11 w-full rounded-full border border-border bg-background px-4 py-2 text-sm font-semibold aria-disabled:opacity-60"
+        >
+          {rechecking ? "Checking…" : "Try again"}
+        </button>
+      </div>
+    );
+  }
 
   const gamesShown = prefs.show_games_played;
   const displayName = name?.trim() || null;
   // In a chat the lines sit under the centred "No messages yet".
   const centred = context === "message";
   const quiet = `text-xs text-muted-foreground ${centred ? "text-center" : ""} ${className}`;
-  const focusable = "rounded-lg outline-none focus-visible:ring-2 focus-visible:ring-ring";
 
   // Said only while the stored setting agrees: after the save the settings are read again, and what the database
   // stored is what counts.
   if (shown && visibility === shown) {
     return (
       <div
-        ref={rootRef}
-        tabIndex={-1}
+        {...noticeRoot}
         className={`text-sm ${centred ? "text-center" : ""} ${focusable} ${className}`}
       >
         <p>{nowVisibleMessage(shown, gamesShown)}</p>
@@ -214,8 +269,7 @@ function SeenAs({
     if (stay && !asking && !stayedHere) return null;
     return (
       <div
-        ref={rootRef}
-        tabIndex={-1}
+        {...noticeRoot}
         className={`flex flex-wrap items-center gap-x-2 ${centred ? "justify-center" : ""} ${focusable} ${quiet}`}
       >
         <span>{hiddenLine(context)}</span>
@@ -264,8 +318,7 @@ function SeenAs({
 
   return (
     <div
-      ref={rootRef}
-      tabIndex={-1}
+      {...noticeRoot}
       role="group"
       aria-labelledby={leadId}
       className={`rounded-2xl border border-border bg-surface px-4 py-3 text-left text-sm ${focusable} ${className}`}

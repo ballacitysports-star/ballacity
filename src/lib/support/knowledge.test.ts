@@ -188,7 +188,10 @@ describe("privacy: what a new member is told about a hidden profile", () => {
   it("limits Player to posts that say you're free, and says where the name still shows", () => {
     expect(t).not.toMatch(/on what you post|your posts show/i);
     expect(t).toContain("Games you host and reels you post can show your name.");
-    const reels = readFileSync("src/lib/highlight-feed.functions.ts", "utf8");
-    expect(reels).toMatch(/display_name/);
+    // A reel names its author from the profile whatever its visibility: "Player" only stands in for a missing name.
+    const reels = readFileSync("src/lib/highlight-feed.functions.ts", "utf8").replace(/\s+/g, " ");
+    expect(reels).toContain(
+      'displayName: (avatar?.display_name as string) ?? (profile?.display_name as string) ?? "Player",',
+    );
   });
 });

@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
-import { readFileSync } from "node:fs";
 import { act } from "react";
 import { beforeEach, describe, expect, it } from "vitest";
 import { cleanup, renderHook } from "@testing-library/react";
+import { isPublicForViewer } from "./root-gate";
 import {
   clearStayHidden,
+  forgetVisibilityPick,
   isProfileHidden,
   nowVisibleMessage,
   readRememberedVisibility,
@@ -86,12 +87,12 @@ describe("nowVisibleMessage", () => {
     expect(nowVisibleMessage("public", true)).not.toMatch(/signed-in members/i);
   });
 
-  it("the card that needs no account really lists upcoming games of a profile shown to everyone", () => {
-    const card = readFileSync("src/lib/player-card.functions.ts", "utf8");
-    // Only a profile shown to everyone has a card, its games only while games are shared, and only public games.
-    expect(card).toContain("const showGames = flags.show_games_played !== false;");
-    expect(card).toMatch(/isPublicGame/);
-    expect(readFileSync("src/lib/root-gate.ts", "utf8")).toContain('"/player-card"');
+  // What that sentence rests on is tested where it is decided. The card opens without an account: below. Only a
+  // profile shown to everyone has a card, and it lists the member's upcoming public games while games are shared:
+  // "the public player card" and "what a member hid, on the public player card" in minor-privacy-floor.test.ts,
+  // and public-game-privacy.test.ts for which games count as public.
+  it("the player card of a profile shown to everyone opens without an account", () => {
+    expect(isPublicForViewer("/player-card/u1", false)).toBe(true);
   });
 });
 
@@ -143,6 +144,24 @@ describe("remembered visibility", () => {
     window.localStorage.setItem(OLD_KEY("u1"), "public");
     expect(readRememberedVisibility("u1")).toBe(null);
     expect(visibilityAfterShow(readRememberedVisibility("u1"))).toBe("members");
+  });
+
+  // For a pick of signed-in members that cannot be written down as a choice (its save may not have been stored, or
+  // the member is not known to be an adult): an earlier Everyone must not outlive it.
+  it("a pick can be taken back: Show then offers signed-in members", () => {
+    rememberVisibility("u1", "public");
+    rememberVisibility("u2", "public");
+    forgetVisibilityPick("u1");
+    expect(readRememberedVisibility("u1")).toBeNull();
+    expect(visibilityAfterShow(readRememberedVisibility("u1"))).toBe("members");
+    // That account only, and nothing else about it.
+    expect(readRememberedVisibility("u2")).toBe("public");
+    rememberStayHidden("u1");
+    forgetVisibilityPick("u1");
+    expect(readStayHidden("u1")).toBe(true);
+    // With nothing written down it is a no-op.
+    forgetVisibilityPick("u3");
+    expect(readRememberedVisibility("u3")).toBeNull();
   });
 
   it("writes under its own key, and takes the old key away", () => {

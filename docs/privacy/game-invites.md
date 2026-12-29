@@ -87,6 +87,16 @@ Show saves `profile_visibility = 'members'` through the same code as the Privacy
   guardian's controls. Nothing is shown before the stored setting has been read.
 - Before the tap the choice says what showing opens (the name, and a profile with the age, teams and upcoming games). After it,
   it says who can see the profile now.
+- Everything said about who sees the member follows what is stored, never a save that is still on its way: the choice and
+  the row on Me keep what they said, with "Saving…" on the button, until the save has answered. That includes a save
+  that waits for a connection.
+- A save that got no answer may or may not have been stored, so the setting is read again. If that read fails too, a notice
+  the member has just used stays, says "Couldn't check who can see your profile." and offers "Try again"; it names neither
+  "Player" nor the name. Before the member has used it, a failed read still shows nothing.
+- What the quick Show goes back to is the member's own pick, written down in the browser. A pick on the Privacy page is
+  written down only for the members the quick Show is offered to (the stored cohort is adult, and the account is not
+  managed). A pick of signed-in members there takes an earlier "Everyone" back at the tap, for any member and whether or
+  not the save then succeeds.
 - When asking a host for a spot, a hidden member is told "The host will see your name on this request": requests have always
   carried the name (`managed_profile_names`).
 - The default for new accounts is unchanged. Whether new adults should start hidden is an open owner decision.

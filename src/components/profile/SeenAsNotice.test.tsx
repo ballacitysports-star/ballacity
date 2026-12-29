@@ -10,6 +10,8 @@
  *   - Show saves profile visibility only, as "signed-in members", and then says who can see the profile now;
  *   - nothing says a name is shown before that is stored: while the save is out (or waiting for a connection) the
  *     choice stays where it is, and after a failed save the keyboard is still on the button that was pressed;
+ *   - a notice the member has just used never vanishes with what it was saying: when the settings cannot be read
+ *     after a Show, it says that it cannot tell who sees the profile, and offers the read again;
  *   - "Stay hidden" saves nothing to the database, and is remembered per account so the question is not repeated.
  * Rendered with the real privacy hook (src/lib/privacy.ts) over a faked table.
  */
@@ -572,6 +574,208 @@ describe("SeenAsNotice: a hidden member about to post", () => {
     expect(await screen.findByRole("alert")).toBeTruthy();
     expect(window.localStorage.getItem(STAY_KEY("u1"))).toBe("1");
     expect(window.localStorage.getItem(REMEMBERED_KEY("u1"))).toBe("public");
+  });
+});
+
+/**
+ * A save that gets no answer at all (a dropped request, a gateway's own error page) may or may not have been
+ * stored. The settings are read again to find out, and that read can fail too: then nothing is known. The notice
+ * used to return nothing in that state, as it does for a read that fails before the member has done anything. The
+ * error line and the button the member had just pressed went with it, a few seconds after the tap.
+ */
+describe("SeenAsNotice: after a Show, when the settings cannot be read", () => {
+  const NO_ANSWER = { message: "Failed to fetch" };
+  const READ_FAILS = { data: null, error: { message: "Bad Gateway" } };
+  const CANNOT_TELL = "Couldn't check who can see your profile.";
+  const NOT_CHANGED = "Couldn't change your profile visibility. Try again.";
+
+  /** Show is pressed with the keyboard on it; the save gets no answer and the read after it fails. */
+  const showWithNoAnswer = async () => {
+    const show = await screen.findByRole("button", { name: SHOW });
+    show.focus();
+    db.upsertError = NO_ANSWER;
+    db.read = READ_FAILS;
+    fireEvent.click(show);
+    await screen.findByText(CANNOT_TELL);
+    return show;
+  };
+
+  it("the notice stays: it says it cannot tell, offers the read again, and claims nothing", async () => {
+    renderNotice("post", "Dana");
+    const show = await showWithNoAnswer();
+    expect(screen.getByRole("alert").textContent).toBe(CANNOT_TELL);
+    expect(screen.getByRole("button", { name: "Try again" })).toBeTruthy();
+    // Neither "Player" nor the name: which of them others read is exactly what is not known.
+    const box = screen.getByRole("group");
+    expect(box.textContent).not.toContain("Player");
+    expect(box.textContent).not.toContain("Dana");
+    expect(screen.queryByText(MEMBERS_SEE_IT)).toBeNull();
+    // The choice is not offered on settings that could not be read.
+    expect(show.isConnected).toBe(false);
+    expect(screen.queryByRole("button", { name: SHOW })).toBeNull();
+    expect(screen.queryByRole("button", { name: STAY })).toBeNull();
+    expect(screen.getAllByRole("button")).toHaveLength(1);
+    // Nothing is written down about a change that may not have happened.
+    expect(window.localStorage.getItem(REMEMBERED_KEY("u1"))).toBeNull();
+    expect(window.localStorage.getItem(STAY_KEY("u1"))).toBeNull();
+  });
+
+  it("the keyboard goes from the button that went to the notice, without scrolling the page", async () => {
+    const focus = vi.spyOn(HTMLElement.prototype, "focus");
+    try {
+      renderNotice("post", "Dana");
+      await showWithNoAnswer();
+      const box = screen.getByRole("group");
+      expect(document.activeElement).toBe(box);
+      expect(focus.mock.contexts.at(-1)).toBe(box);
+      expect(focus.mock.calls.at(-1)).toEqual([{ preventScroll: true }]);
+      expect(box.getAttribute("tabindex")).toBe("-1");
+      // The box is named by what it says.
+      expect(document.getElementById(box.getAttribute("aria-labelledby")!)?.textContent).toBe(
+        CANNOT_TELL,
+      );
+    } finally {
+      focus.mockRestore();
+    }
+  });
+
+  it("a member who has moved on meanwhile is left where they are", async () => {
+    let answerRead = () => {};
+    renderWith(
+      <>
+        <SeenAsNotice context="message" name="Dana" />
+        <input aria-label="Message" />
+      </>,
+    );
+    const show = await screen.findByRole("button", { name: SHOW });
+    show.focus();
+    db.upsertError = NO_ANSWER;
+    db.read = READ_FAILS;
+    // The read after the save is slow to fail.
+    db.hold = new Promise<void>((resolve) => {
+      answerRead = resolve;
+    });
+    fireEvent.click(show);
+    expect((await screen.findByRole("alert")).textContent).toBe(NOT_CHANGED);
+    // They start typing their message.
+    const message = screen.getByRole("textbox", { name: "Message" });
+    message.focus();
+    answerRead();
+    await screen.findByText(CANNOT_TELL);
+    expect(document.activeElement).toBe(message);
+  });
+
+  it("Try again, and the profile is still hidden: the choice is back, saying the change did not go through", async () => {
+    renderNotice("post", "Dana");
+    await showWithNoAnswer();
+    db.read = { data: HIDDEN, error: null };
+    db.upsertError = null;
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("button", { name: SHOW })).toBeTruthy();
+    expect(screen.getByRole("button", { name: STAY })).toBeTruthy();
+    expect(screen.getByRole("alert").textContent).toBe(NOT_CHANGED);
+    expect(screen.getByRole("group").textContent).toContain(POST_LINE);
+    expect(screen.queryByText(CANNOT_TELL)).toBeNull();
+    // "Try again" went; the keyboard is still on the notice.
+    expect(document.activeElement).toBe(screen.getByRole("group"));
+    expect(window.localStorage.getItem(REMEMBERED_KEY("u1"))).toBeNull();
+  });
+
+  it("Try again, and the Show was stored after all: it says who can see the profile, and counts as the member's pick", async () => {
+    window.localStorage.setItem(STAY_KEY("u1"), "1");
+    renderNotice("post", "Dana");
+    fireEvent.click(await screen.findByRole("button", { name: "Change" }));
+    await showWithNoAnswer();
+    db.read = { data: TO_MEMBERS, error: null };
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText(MEMBERS_SEE_IT)).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Change who can see it" })).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByRole("button")).toBeNull();
+    expect(db.upserts).toHaveLength(1);
+    // Their own tap, and now known to be stored.
+    expect(window.localStorage.getItem(REMEMBERED_KEY("u1"))).toBe("members");
+    expect(window.localStorage.getItem(STAY_KEY("u1"))).toBeNull();
+    // What replaced "Try again" has the keyboard.
+    expect(document.activeElement?.textContent).toContain(MEMBERS_SEE_IT);
+  });
+
+  it("Try again shows that it is checking, and a second press reads nothing more", async () => {
+    let answerRead = () => {};
+    renderNotice("post", "Dana");
+    await showWithNoAnswer();
+    const readsBefore = db.reads;
+    db.hold = new Promise<void>((resolve) => {
+      answerRead = resolve;
+    });
+    db.read = { data: HIDDEN, error: null };
+    const again = screen.getByRole("button", { name: "Try again" });
+    fireEvent.click(again);
+    await waitFor(() => expect(again.textContent).toBe("Checking\u2026"));
+    expect(again.getAttribute("aria-disabled")).toBe("true");
+    expect((again as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(again);
+    await settle();
+    expect(db.reads).toBe(readsBefore + 1);
+    answerRead();
+    expect(await screen.findByRole("button", { name: SHOW })).toBeTruthy();
+  });
+
+  it("a read that fails again leaves the box, ready for another try", async () => {
+    renderNotice("post", "Dana");
+    await showWithNoAnswer();
+    const again = screen.getByRole("button", { name: "Try again" });
+    fireEvent.click(again);
+    await waitFor(() => expect(db.reads).toBe(3));
+    await waitFor(() => expect(again.getAttribute("aria-disabled")).toBeNull());
+    expect(again.textContent).toBe("Try again");
+    expect(screen.getByRole("alert").textContent).toBe(CANNOT_TELL);
+  });
+
+  it("a Show that was stored, then a read that fails: the same box, and the read again says who sees the profile", async () => {
+    renderNotice("posted", "Dana");
+    fireEvent.click(await screen.findByRole("button", { name: "Change" }));
+    const show = await screen.findByRole("button", { name: SHOW });
+    db.read = READ_FAILS;
+    fireEvent.click(show);
+    expect((await screen.findByRole("alert")).textContent).toBe(CANNOT_TELL);
+    expect(screen.queryByText(MEMBERS_SEE_IT)).toBeNull();
+    // The save answered, so the pick is on record whatever the read says.
+    expect(db.upserts).toEqual([{ user_id: "u1", profile_visibility: "members" }]);
+    expect(window.localStorage.getItem(REMEMBERED_KEY("u1"))).toBe("members");
+    db.read = { data: TO_MEMBERS, error: null };
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText(MEMBERS_SEE_IT)).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("a Show that got no answer but was stored, with a read that answers: it says so at once", async () => {
+    renderNotice("post", "Dana");
+    const show = await screen.findByRole("button", { name: SHOW });
+    show.focus();
+    db.upsertError = NO_ANSWER;
+    db.read = { data: TO_MEMBERS, error: null };
+    fireEvent.click(show);
+    expect(await screen.findByText(MEMBERS_SEE_IT)).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByText(CANNOT_TELL)).toBeNull();
+    expect(window.localStorage.getItem(REMEMBERED_KEY("u1"))).toBe("members");
+    // The button that was pressed went with the choice: the keyboard is on what replaced it.
+    expect(document.activeElement?.textContent).toContain(MEMBERS_SEE_IT);
+  });
+
+  it("a member who has not used the notice still sees nothing when the read fails", async () => {
+    db.read = READ_FAILS;
+    const { container } = renderNotice("post", "Dana");
+    await waitFor(() => expect(db.reads).toBe(1));
+    await settle();
+    expect(container.textContent).toBe("");
+  });
+
+  it("the box takes the caller's spacing, like every other form of the notice", async () => {
+    renderWith(<SeenAsNotice context="post" name="Dana" className="mt-4" />);
+    await showWithNoAnswer();
+    expect(screen.getByRole("group").className).toContain("mt-4");
   });
 });
 

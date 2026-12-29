@@ -5,7 +5,7 @@ import { ErrorState } from "@/components/ui/error-state";
 import { useAuth } from "@/hooks/use-auth";
 import { useMyChildStatus } from "@/lib/child-safety";
 import { isManagedUser } from "@/lib/managed-children";
-import { useMyPrivacy } from "@/lib/privacy";
+import { useStoredVisibility } from "@/lib/privacy";
 import {
   isProfileHidden,
   nowVisibleMessage,
@@ -31,21 +31,26 @@ const TAP_ROOM = "py-3.5";
  * After the tap, the member is told exactly who can see the profile now. A hidden profile also says what hiding
  * means for the member's availability posts.
  *
+ * The row says what is stored. A save shows in the settings at once, before it is stored, and can fail, or wait for
+ * a connection for as long as there is none: until it has answered the row keeps what it said, with "Saving…" on its
+ * button. "Your profile is hidden" is a promise, and is made only once it is true.
+ *
  * Adults only: a younger member's visibility is governed by their guardian's
  * controls, so no one-tap show is offered to them, nor to an account a guardian manages.
  */
 export function ProfileVisibilityRow() {
   const { user } = useAuth();
   const { status } = useMyChildStatus();
-  const { prefs, isError, refetch, saving, update } = useMyPrivacy();
+  const { prefs, isError, refetch, saving, update, visibility } = useStoredVisibility();
 
   if (!user || isManagedUser(user) || status?.cohort !== "adult") return null;
 
-  // No answer yet, or a failed read: no button, so the defaults are never shown or saved.
-  if (!prefs) {
+  // No answer yet, or a failed read: no button, so the defaults are never shown or saved. Nor in a row that first
+  // shows while a save is on its way: what is stored is not known until that save has answered.
+  if (!prefs || !visibility) {
     return (
       <div className="px-4 pt-3">
-        {isError ? (
+        {!prefs && isError ? (
           <ErrorState
             className="rounded-2xl px-4 py-5"
             title="Couldn't load your profile visibility."
@@ -61,14 +66,15 @@ export function ProfileVisibilityRow() {
     );
   }
 
-  const before = prefs.profile_visibility;
-  const hidden = isProfileHidden(before);
-  const visibleTo = before === "members" ? "Signed-in members" : "Everyone";
+  const hidden = isProfileHidden(visibility);
+  const visibleTo = visibility === "members" ? "Signed-in members" : "Everyone";
   // One answer for the label and for the save: the button never says one thing and sets another.
   const showTo = visibilityAfterShow(readRememberedVisibility(user.id));
   const gamesShown = prefs.show_games_played;
 
   const toggle = async () => {
+    // One save at a time, this row's or another's.
+    if (saving) return;
     const after = hidden ? showTo : "private";
     try {
       await update({ profile_visibility: after });
@@ -118,17 +124,19 @@ export function ProfileVisibilityRow() {
             )}
           </p>
         </div>
+        {/* While a save is on its way the button does nothing. It is not switched off the way a `disabled` button
+            is, which would drop the keyboard from it. */}
         <button
           type="button"
           onClick={toggle}
-          disabled={saving}
-          className={`inline-flex min-h-11 shrink-0 items-center justify-center rounded-full px-4 text-sm font-medium transition-colors disabled:opacity-60 ${
+          aria-disabled={saving || undefined}
+          className={`inline-flex min-h-11 shrink-0 items-center justify-center rounded-full px-4 text-sm font-medium transition-colors aria-disabled:opacity-60 ${
             hidden
               ? "bg-primary text-primary-foreground hover:opacity-90"
               : "bg-surface-2 text-foreground hover:bg-background"
           }`}
         >
-          {hidden ? showProfileLabel(showTo) : "Hide profile"}
+          {saving ? "Saving…" : hidden ? showProfileLabel(showTo) : "Hide profile"}
         </button>
       </div>
     </div>
