@@ -1,6 +1,7 @@
 import { Check } from "lucide-react";
 import { SPORTS, type Sport } from "@/lib/sample-data";
 import { makePrimarySport, orderSportsByPriority } from "@/lib/sport-hubs";
+import { POSTING_STEP, PostingStepTarget } from "@/components/profile/PostingStepTarget";
 
 /** Football covers flag football in the canonical list; say so on the card. */
 const HINT: Partial<Record<Sport, string>> = { Football: "incl. flag" };
@@ -51,7 +52,11 @@ export function SportPicker<T extends { name: Sport; level?: unknown; positions?
   };
 
   return (
-    <div className="space-y-5">
+    <PostingStepTarget
+      id={POSTING_STEP.sports}
+      note="Pick a sport and your level to post."
+      className="space-y-5"
+    >
       <fieldset>
         <legend className="text-sm font-semibold">What sports do you play or follow?</legend>
         <p className="mt-1 text-xs text-muted-foreground">
@@ -127,6 +132,6 @@ export function SportPicker<T extends { name: Sport; level?: unknown; positions?
           </div>
         </fieldset>
       )}
-    </div>
+    </PostingStepTarget>
   );
 }

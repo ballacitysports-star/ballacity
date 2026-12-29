@@ -12,6 +12,7 @@ import {
   scaleForSport,
   parseSportLevels,
   serializeSportLevels,
+  levelNounForSport,
 } from "./sport-levels";
 
 const raw = {
@@ -236,5 +237,18 @@ describe("multiple football levels", () => {
   it("migrates legacy tiers inside a multi selection", () => {
     const raw = { Football: { system: "Level", tier: "Flag Rec", tiers: ["Flag Rec", "College"] } };
     expect(levelTiers(parseSportLevels(raw).Football)).toContain("Full contact Travel / Showcase");
+  });
+});
+
+describe("levelNounForSport", () => {
+  it("names a sport's level in a sentence, lower case", () => {
+    expect(levelNounForSport("Basketball")).toBe("basketball level");
+    expect(levelNounForSport("Tennis")).toBe("tennis level");
+  });
+  it("running's scale is a pace, so it is called one", () => {
+    expect(levelNounForSport("Running")).toBe("running pace");
+  });
+  it("a sport without a scale of its own is still a level", () => {
+    expect(levelNounForSport("Cricket")).toBe("cricket level");
   });
 });

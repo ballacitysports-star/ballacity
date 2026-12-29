@@ -6,7 +6,8 @@ import type { PlayerAvailability } from "./availability";
 import { buildSkillFields, type AvailabilityIntent } from "./availability-levels";
 import { TIME_PRESETS, toDateKey, toMin, type TimeSlot } from "./availability-timeslots";
 import { miToKm } from "./distance";
-import { levelTiers, type SportLevel } from "./sport-levels";
+import type { Sport } from "./sample-data";
+import { levelNounForSport, levelTiers, scaleForSport, type SportLevel } from "./sport-levels";
 
 export type QuickDay = "today" | "tomorrow" | { date: string };
 
@@ -41,6 +42,29 @@ export function quickDefaults(profile: QuickProfile | null, now: Date = new Date
     weekly: false,
     intents: ["pickup"],
     city: profile?.city ?? "",
+  };
+}
+
+/**
+ * The sport chips: the member's own sports and, when the sheet is asking for a sport (`all` given), every other one
+ * after them. A profile with no sport still offers Basketball, as it always has.
+ */
+export function quickSportOptions(own: string[], all: readonly string[] | null): string[] {
+  const mine = Array.from(new Set(own.filter(Boolean)));
+  if (!all) return mine.length ? mine : ["Basketball"];
+  return [...mine, ...all.filter((s) => !mine.includes(s))];
+}
+
+/** The words of the level question for one sport. Running's scale is a pace, so it is asked as one. */
+export function levelQuestion(sport: string): { ask: string; missing: string; help: string } {
+  const scale = scaleForSport(sport as Sport);
+  const noun = levelNounForSport(sport);
+  // Three scales already say under their chips that more than one may be picked.
+  const saysHowMany = /one or more|more than one/i.test(scale.hint ?? "");
+  return {
+    ask: `What's your ${noun}?`,
+    missing: `Add your ${noun} to post.`,
+    help: `${saysHowMany ? "" : "Pick one or more. "}We'll save it to your profile.`,
   };
 }
 

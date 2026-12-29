@@ -2,7 +2,12 @@ import { Link } from "@tanstack/react-router";
 import { UserCog, CalendarClock } from "lucide-react";
 import { toast } from "sonner";
 import { useMyProfiles, useSwitchProfile, type AccountProfile } from "@/lib/account-profiles";
-import { availabilityGateMessage, type AvailabilityGateReason } from "@/lib/availability-gate";
+import {
+  availabilityGateMessage,
+  type AvailabilityGateMissing,
+  type AvailabilityGateReason,
+} from "@/lib/availability-gate";
+import { POSTING_STEP } from "@/components/profile/PostingStepTarget";
 import { useAuthSearchHere } from "@/lib/auth-return";
 import { userErrorMessage } from "@/lib/user-error";
 import { AVAILABILITY_POST_RETURN } from "@/lib/profile-return";
@@ -10,15 +15,23 @@ import { AVAILABILITY_POST_RETURN } from "@/lib/profile-return";
 /**
  * Inline explanation of why the viewer can't post availability yet, with the
  * one-tap fix (switch to the player profile, finish the profile, or sign in).
- * "Complete my profile" brings the member back to posting afterwards (`returnTo`, checked by /profile/edit).
+ * "Complete my profile" opens Edit profile at the field that is missing and brings the member back to posting
+ * afterwards (`returnTo`, checked by /profile/edit).
+ *
+ * A missing sport and level alone no longer reaches this notice from "I'm available": that sheet asks for them
+ * itself. It is still shown for a missing name, and in the full form when a post is edited after every level was
+ * taken off the profile.
  */
 export function AvailabilityRequiredNotice({
   reason,
+  missing,
   onSwitched,
   returnTo = AVAILABILITY_POST_RETURN,
   className = "",
 }: {
   reason: AvailabilityGateReason;
+  /** What an incomplete profile lacks. Left out, the notice speaks of sport and level, as it always has. */
+  missing?: AvailabilityGateMissing;
   /** Called after switching into the player profile succeeds. */
   onSwitched?: () => void;
   /** Where "Complete my profile" returns to once the profile is saved (an internal path). */
@@ -40,7 +53,7 @@ export function AvailabilityRequiredNotice({
       <div className="flex items-start gap-2">
         <CalendarClock className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" aria-hidden />
         <div className="min-w-0">
-          <p className="font-semibold">{availabilityGateMessage(reason)}</p>
+          <p className="font-semibold">{availabilityGateMessage(reason, missing)}</p>
           {reason === "wrong_profile" && (
             <p className="mt-1 text-muted-foreground">
               You're acting as another profile right now. Switch back to your player profile to post
@@ -49,8 +62,12 @@ export function AvailabilityRequiredNotice({
           )}
           {reason === "incomplete_profile" && (
             <p className="mt-1 text-muted-foreground">
-              Hosts match players on sport and level, so add at least one favorite sport with a
-              level first.
+              {/* The why, never the instruction again: the line above already says what to add. */}
+              {missing?.name && !missing.sportLevel
+                ? "Hosts see your name when you ask to join a game."
+                : missing?.name
+                  ? "Hosts see your name when you ask to join a game, and match players on sport and level."
+                  : "Hosts match players on sport and level."}
             </p>
           )}
           <div className="mt-3 flex flex-wrap gap-2">
@@ -89,6 +106,7 @@ export function AvailabilityRequiredNotice({
               <Link
                 to="/profile/edit"
                 search={{ returnTo }}
+                hash={missing?.name ? POSTING_STEP.name : POSTING_STEP.sports}
                 className="inline-flex min-h-11 items-center rounded-full bg-lime-gradient px-4 py-2 text-sm font-bold text-primary-foreground"
               >
                 Complete my profile

@@ -2,6 +2,7 @@ import * as React from "react";
 import { CalendarIcon } from "lucide-react";
 import { ImageUploader } from "@/components/ImageUploader";
 import { LocationAutocomplete } from "@/components/LocationAutocomplete";
+import { POSTING_STEP, PostingStepTarget } from "@/components/profile/PostingStepTarget";
 import {
   Field,
   Input,
@@ -76,9 +77,11 @@ export function ProfileBasicsFields({
           onClear={() => onChange({ avatarUrl: undefined })}
         />
       </Field>
-      <Field label="Display name">
-        <Input value={value.name} onChange={(v) => onChange({ name: v })} maxLength={60} />
-      </Field>
+      <PostingStepTarget id={POSTING_STEP.name} note="Add your name to post." className="space-y-2">
+        <Field label="Display name">
+          <Input value={value.name} onChange={(v) => onChange({ name: v })} maxLength={60} />
+        </Field>
+      </PostingStepTarget>
       <Field label="Username">
         <Input
           value={value.username}

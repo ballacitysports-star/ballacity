@@ -45,7 +45,11 @@ import {
   type PlayerAvailability,
   type ExistingRequestSummary,
 } from "@/lib/availability";
-import { useAvailabilityGate, availabilityGateMessage } from "@/lib/availability-gate";
+import {
+  useAvailabilityGate,
+  availabilityGateMessage,
+  quickPostStep,
+} from "@/lib/availability-gate";
 import { QuickAvailabilitySheet } from "@/components/availability/QuickAvailabilitySheet";
 import { AvailabilityRequiredNotice } from "@/components/availability/AvailabilityRequiredNotice";
 import { PostAvailabilityDialog } from "@/components/availability/PostAvailabilityDialog";
@@ -383,19 +387,23 @@ function PlayersPage() {
   // Availability lives on the player profile — gate posting on having one.
   const availGate = useAvailabilityGate();
   const [gateOpen, setGateOpen] = useState(false);
-  // Set after "Switch to my player profile": ask the posting check again once it settles, so a second reason (an
-  // incomplete player profile) gets its own next step instead of a form that can't be posted.
-  const [recheckGate, setRecheckGate] = useState(false);
-  useEffect(() => {
-    if (!recheckGate || availGate.loading) return;
-    setRecheckGate(false);
-    if (availGate.canPost) setPostOpen(true);
-    else setGateOpen(true);
-  }, [recheckGate, availGate.loading, availGate.canPost]);
   // New posts start with the three-tap "I'm available" sheet; "More options" opens the full form.
   const [quickOpen, setQuickOpen] = useState(false);
+  // Set by a tap that came before the posting check had answered, and after "Switch to my player profile": the
+  // check is asked again once it settles. The sheet opens for anyone who may post and for a member who lacks only a
+  // sport and level (it asks for them); every other reason gets the dialog with its own next step. It is the sheet,
+  // not the full form: the full form cannot save for a profile with no level.
+  const [recheckGate, setRecheckGate] = useState(false);
+  const postStep = quickPostStep(availGate);
+  useEffect(() => {
+    if (!recheckGate || postStep === "wait") return;
+    setRecheckGate(false);
+    if (postStep === "sheet") setQuickOpen(true);
+    else setGateOpen(true);
+  }, [recheckGate, postStep]);
   const openPostFlow = () => {
-    if (availGate.canPost) setQuickOpen(true);
+    if (postStep === "wait") setRecheckGate(true);
+    else if (postStep === "sheet") setQuickOpen(true);
     else setGateOpen(true);
   };
 
@@ -937,11 +945,12 @@ function PlayersPage() {
             <DialogHeader>
               <DialogTitle>Post availability</DialogTitle>
               <DialogDescription className="sr-only">
-                {availabilityGateMessage(availGate.reason)}
+                {availabilityGateMessage(availGate.reason, availGate.missing)}
               </DialogDescription>
             </DialogHeader>
             <AvailabilityRequiredNotice
               reason={availGate.reason}
+              missing={availGate.missing}
               onSwitched={() => {
                 setGateOpen(false);
                 setRecheckGate(true);

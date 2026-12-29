@@ -23,6 +23,8 @@ const env = vi.hoisted(() => ({
   invites: [] as unknown[],
   canPost: true,
   reason: null as null | string,
+  // What an incomplete profile lacks. A missing name is the case the sheet cannot fix.
+  missing: { name: false, sportLevel: false },
   gateLoading: false,
   settingHold: null as Promise<void> | null,
   navigate: vi.fn(),
@@ -54,11 +56,18 @@ vi.mock("@/hooks/use-auth", () => ({ useAuth: () => ({ user: env.user }) }));
 vi.mock("@/hooks/use-parent-mode", () => ({
   useParentMode: () => ({ isParentMode: env.parentMode, isGuardianAccount: env.guardianAccount }),
 }));
+// The rule itself is tested in availability-gate.test.ts. Here the stand-in follows it: the sheet may open for a
+// member who may post, and for one who lacks nothing but a sport with a level.
 vi.mock("@/lib/availability-gate", () => ({
-  availabilityGateMessage: (reason: string | null) => (reason ? `Why: ${reason}` : ""),
+  availabilityGateMessage: (reason: string | null, missing?: { name: boolean }) =>
+    reason ? `Why: ${reason}${missing?.name ? ", name" : ""}` : "",
   useAvailabilityGate: () => ({
     canPost: env.canPost,
     reason: env.reason,
+    missing: env.missing,
+    canStartQuickPost:
+      !env.gateLoading &&
+      (env.canPost || (env.reason === "incomplete_profile" && !env.missing.name)),
     loading: env.gateLoading,
   }),
 }));
@@ -67,13 +76,16 @@ vi.mock("@/lib/availability-gate", () => ({
 vi.mock("@/components/availability/AvailabilityRequiredNotice", () => ({
   AvailabilityRequiredNotice: ({
     reason,
+    missing,
     onSwitched,
   }: {
     reason: string;
+    missing?: { name: boolean; sportLevel: boolean };
     onSwitched?: () => void;
   }) => (
     <div>
       <p>Reason: {reason}</p>
+      <p>Missing name: {String(missing?.name)}</p>
       <a href="/profile/edit">Complete my profile</a>
       <button type="button" onClick={() => onSwitched?.()}>
         Stub: switched
@@ -164,6 +176,7 @@ beforeEach(() => {
   env.invites = [];
   env.canPost = true;
   env.reason = null;
+  env.missing = { name: false, sportLevel: false };
   env.gateLoading = false;
   env.settingHold = null;
 });
@@ -207,16 +220,55 @@ describe("AvailabilityHome", () => {
     expect(screen.getByRole("button", { name: "Find games" })).toBeTruthy();
   });
 
-  it("a member who cannot post yet gets a dialog saying why, with the next step, and stays on Home", async () => {
+  it("a member with no name gets a dialog saying why, with the next step, and stays on Home", async () => {
     env.canPost = false;
     env.reason = "incomplete_profile";
+    env.missing = { name: true, sportLevel: false };
     show();
     fireEvent.click(await screen.findByRole("button", { name: /I'm available/ }));
     const dialog = await screen.findByRole("dialog", { name: "Post your availability" });
     expect(dialog.textContent).toContain("Reason: incomplete_profile");
+    // The notice is told what is missing, so it can name it and open Edit profile at that field.
+    expect(dialog.textContent).toContain("Missing name: true");
     expect(screen.getByRole("link", { name: "Complete my profile" })).toBeTruthy();
     expect(screen.queryByRole("dialog", { name: "I'm available sheet" })).toBeNull();
     expect(env.navigate).not.toHaveBeenCalled();
+  });
+
+  it("a member who lacks only a sport and level gets the sheet, which asks for them: no trip to Edit profile", async () => {
+    env.canPost = false;
+    env.reason = "incomplete_profile";
+    env.missing = { name: false, sportLevel: true };
+    show();
+    fireEvent.click(await screen.findByRole("button", { name: /I'm available/ }));
+    expect(await screen.findByRole("dialog", { name: "I'm available sheet" })).toBeTruthy();
+    expect(screen.queryByRole("dialog", { name: "Post your availability" })).toBeNull();
+    expect(screen.queryByRole("link", { name: "Complete my profile" })).toBeNull();
+    expect(env.navigate).not.toHaveBeenCalled();
+  });
+
+  it("no name and no sport: the name comes first, in the dialog", async () => {
+    env.canPost = false;
+    env.reason = "incomplete_profile";
+    env.missing = { name: true, sportLevel: true };
+    show();
+    fireEvent.click(await screen.findByRole("button", { name: /I'm available/ }));
+    expect(await screen.findByRole("dialog", { name: "Post your availability" })).toBeTruthy();
+    expect(screen.queryByRole("dialog", { name: "I'm available sheet" })).toBeNull();
+  });
+
+  it("a tap while the check loads, for a member who then lacks only a level, opens the sheet", async () => {
+    env.canPost = false;
+    env.gateLoading = true;
+    const view = show();
+    fireEvent.click(await screen.findByRole("button", { name: /I'm available/ }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    env.gateLoading = false;
+    env.reason = "incomplete_profile";
+    env.missing = { name: false, sportLevel: true };
+    view.again();
+    expect(await screen.findByRole("dialog", { name: "I'm available sheet" })).toBeTruthy();
+    expect(screen.queryByRole("dialog", { name: "Post your availability" })).toBeNull();
   });
 
   it("a tap while the posting check loads waits for it, then opens the sheet", async () => {
@@ -247,12 +299,16 @@ describe("AvailabilityHome", () => {
   it("the dialog's description is the reason, so it is read with the title", async () => {
     env.canPost = false;
     env.reason = "incomplete_profile";
+    env.missing = { name: true, sportLevel: false };
     show();
     fireEvent.click(await screen.findByRole("button", { name: /I'm available/ }));
     const dialog = await screen.findByRole("dialog", { name: "Post your availability" });
     const describedBy = dialog.getAttribute("aria-describedby");
     expect(describedBy).toBeTruthy();
-    expect(document.getElementById(describedBy!)?.textContent).toBe("Why: incomplete_profile");
+    // It names what is missing, as the notice under it does.
+    expect(document.getElementById(describedBy!)?.textContent).toBe(
+      "Why: incomplete_profile, name",
+    );
   });
 
   it("wrong profile: after switching to the player profile, the dialog closes and the quick sheet opens", async () => {
@@ -271,18 +327,34 @@ describe("AvailabilityHome", () => {
     );
   });
 
-  it("switched, but the player profile still needs a level: the dialog shows that next step, not the sheet", async () => {
+  it("switched, but the player profile has no name: the dialog shows that next step, not the sheet", async () => {
     env.canPost = false;
     env.reason = "wrong_profile";
     show();
     fireEvent.click(await screen.findByRole("button", { name: /I'm available/ }));
     await screen.findByRole("dialog", { name: "Post your availability" });
     env.reason = "incomplete_profile";
+    env.missing = { name: true, sportLevel: false };
     fireEvent.click(screen.getByRole("button", { name: "Stub: switched" }));
     const dialog = await screen.findByRole("dialog", { name: "Post your availability" });
     await waitFor(() => expect(dialog.textContent).toContain("Reason: incomplete_profile"));
     expect(screen.getByRole("link", { name: "Complete my profile" })).toBeTruthy();
     expect(screen.queryByRole("dialog", { name: "I'm available sheet" })).toBeNull();
+  });
+
+  it("switched, and the player profile lacks only a level: the dialog closes and the sheet asks for it", async () => {
+    env.canPost = false;
+    env.reason = "wrong_profile";
+    show();
+    fireEvent.click(await screen.findByRole("button", { name: /I'm available/ }));
+    await screen.findByRole("dialog", { name: "Post your availability" });
+    env.reason = "incomplete_profile";
+    env.missing = { name: false, sportLevel: true };
+    fireEvent.click(screen.getByRole("button", { name: "Stub: switched" }));
+    expect(await screen.findByRole("dialog", { name: "I'm available sheet" })).toBeTruthy();
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Post your availability" })).toBeNull(),
+    );
   });
 
   it("More options in the sheet opens the full form on My availability & invitations", async () => {
@@ -316,10 +388,19 @@ describe("AvailabilityHome", () => {
 
     env.canPost = false;
     env.reason = "incomplete_profile";
+    env.missing = { name: true, sportLevel: false };
     show();
     fireEvent.click(await screen.findByRole("button", { name: /Add a time/ }));
     expect(await screen.findByRole("dialog", { name: "Post your availability" })).toBeTruthy();
     expect(env.navigate).not.toHaveBeenCalled();
+    cleanup();
+
+    // Every level was taken off the profile after posting: the sheet opens and asks again.
+    env.missing = { name: false, sportLevel: true };
+    show();
+    fireEvent.click(await screen.findByRole("button", { name: /Add a time/ }));
+    expect(await screen.findByRole("dialog", { name: "I'm available sheet" })).toBeTruthy();
+    expect(screen.queryByRole("dialog", { name: "Post your availability" })).toBeNull();
   });
 
   it("running out: Still available in one tap", async () => {

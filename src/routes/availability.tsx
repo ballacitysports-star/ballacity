@@ -62,24 +62,26 @@ function AvailabilityPage() {
   const [editing, setEditing] = useState<PlayerAvailability | null>(null);
   const [reloadTick, setReloadTick] = useState(0);
   // Set after "Switch to my player profile": ask the posting check again once it settles, so a player profile that
-  // still needs a sport and level shows "Complete my profile" instead of a sheet that can't post.
+  // still has no name shows "Complete my profile" instead of a sheet that can't post.
   const [recheckGate, setRecheckGate] = useState(false);
 
-  // Arriving to post (back from "Complete my profile", or Home's "More options"): open it once if the check passes.
+  // Arriving to post (back from "Complete my profile", or Home's "More options"): open it once if the check allows.
   // The flag is cleared either way, so a member who still can't post sees the explanation below and never loops.
+  // The full form saves only for a profile that may post, so "more" opens it only then. The sheet also opens for a
+  // member who lacks nothing but a sport and level: it asks for them itself.
   // Never in parent mode, and not before we know whether it is parent mode: the page redirects to /feed then, and
   // clearing the flag here would race that redirect. Nor when parent mode is not known (parentUnknown).
   useEffect(() => {
     if (!search.compose || gate.loading || parentLoading || parentUnknown || isParentMode) return;
     const which = search.compose;
     void navigate({ search: { compose: "" }, replace: true });
-    if (!gate.canPost) return;
-    if (which === "more") setFormOpen(true);
-    else setQuickOpen(true);
+    if (which === "more" && gate.canPost) setFormOpen(true);
+    else if (gate.canStartQuickPost) setQuickOpen(true);
   }, [
     search.compose,
     gate.loading,
     gate.canPost,
+    gate.canStartQuickPost,
     parentLoading,
     parentUnknown,
     isParentMode,
@@ -89,8 +91,8 @@ function AvailabilityPage() {
   useEffect(() => {
     if (!recheckGate || gate.loading) return;
     setRecheckGate(false);
-    if (gate.canPost) setQuickOpen(true);
-  }, [recheckGate, gate.loading, gate.canPost]);
+    if (gate.canStartQuickPost) setQuickOpen(true);
+  }, [recheckGate, gate.loading, gate.canStartQuickPost]);
 
   // Parent mode is decided by a separate guardian check; nothing here (posting included) shows until it settles.
   if (parentLoading) {
@@ -139,14 +141,17 @@ function AvailabilityPage() {
           Post when you're free to play. Hosts near you can invite you to their games.
         </p>
 
-        {!gate.loading && !gate.canPost && (
+        {/* Only for what the sheet cannot fix (signed out, another profile, no name). A missing sport and level is
+            asked for in the sheet, so that member gets the button. */}
+        {!gate.loading && !gate.canStartQuickPost && (
           <AvailabilityRequiredNotice
             reason={gate.reason}
+            missing={gate.missing}
             returnTo={AVAILABILITY_POST_RETURN}
             onSwitched={() => setRecheckGate(true)}
           />
         )}
-        {gate.canPost && (
+        {gate.canStartQuickPost && (
           <button
             type="button"
             onClick={() => setQuickOpen(true)}

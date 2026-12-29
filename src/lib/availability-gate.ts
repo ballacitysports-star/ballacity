@@ -8,10 +8,23 @@ import { parseTimeSlots } from "@/lib/availability-timeslots";
 
 export type AvailabilityGateReason = null | "signed_out" | "wrong_profile" | "incomplete_profile";
 
+/** What an `incomplete_profile` still lacks. Both false for every other reason. */
+export type AvailabilityGateMissing = { name: boolean; sportLevel: boolean };
+
+const NOTHING_MISSING: AvailabilityGateMissing = { name: false, sportLevel: false };
+
 export type AvailabilityGate = {
   /** True when the viewer may post/edit their player availability. */
   canPost: boolean;
   reason: AvailabilityGateReason;
+  /** What an incomplete profile lacks. Depend on its two fields, not on the object. */
+  missing: AvailabilityGateMissing;
+  /**
+   * True when the "I'm available" sheet may open: the viewer may post, or all that is missing is a sport with a
+   * level, which that sheet asks for and saves to the profile. The rule is the same as ever: nothing is posted
+   * without a name and one sport with a level on the profile. Only where the question is asked has moved.
+   */
+  canStartQuickPost: boolean;
   /** The viewer already has at least one usable open availability post. */
   hasOpenAvailability: boolean;
   loading: boolean;
@@ -47,31 +60,82 @@ export function useAvailabilityGate(): AvailabilityGate {
 
   const loading = authLoading || profilesLoading;
 
-  let reason: AvailabilityGateReason = null;
-  if (!user) reason = "signed_out";
-  else if (active && active.kind !== "player" && active.kind !== "trainer")
-    reason = "wrong_profile";
-  else if (
-    profile &&
-    (!profile.name?.trim() || !(profile.sports ?? []).some((s) => !!s.level?.tier))
-  )
-    reason = "incomplete_profile";
+  const { reason, missing } = availabilityGateReason({
+    signedIn: !!user,
+    activeKind: active?.kind ?? null,
+    profile,
+  });
+  const nameMissing = missing.name;
+  const sportLevelMissing = missing.sportLevel;
+  // One object for as long as the answer is the same, so a caller may pass it on as a prop.
+  const stableMissing = useMemo(
+    () =>
+      nameMissing || sportLevelMissing
+        ? { name: nameMissing, sportLevel: sportLevelMissing }
+        : NOTHING_MISSING,
+    [nameMissing, sportLevelMissing],
+  );
 
   return {
     canPost: !loading && reason === null,
     reason,
+    missing: stableMissing,
+    // The same loading as `canPost`: the posts query is not part of either answer.
+    canStartQuickPost: !loading && canStartQuickPost(reason, missing),
     hasOpenAvailability,
     loading: loading || availQuery.isLoading,
   };
 }
 
-export function availabilityGateMessage(reason: AvailabilityGateReason): string {
+/** Why the viewer may not post, and what an incomplete profile lacks. Pure, so every case can be tested. */
+export function availabilityGateReason(input: {
+  signedIn: boolean;
+  /** The active profile's kind, or null while none is known. */
+  activeKind: string | null;
+  profile: { name?: string | null; sports?: { level?: { tier?: string } | null }[] } | null;
+}): { reason: AvailabilityGateReason; missing: AvailabilityGateMissing } {
+  const { signedIn, activeKind, profile } = input;
+  if (!signedIn) return { reason: "signed_out", missing: NOTHING_MISSING };
+  if (activeKind && activeKind !== "player" && activeKind !== "trainer")
+    return { reason: "wrong_profile", missing: NOTHING_MISSING };
+  if (!profile) return { reason: null, missing: NOTHING_MISSING };
+  const name = !profile.name?.trim();
+  const sportLevel = !(profile.sports ?? []).some((s) => !!s.level?.tier);
+  if (!name && !sportLevel) return { reason: null, missing: NOTHING_MISSING };
+  return { reason: "incomplete_profile", missing: { name, sportLevel } };
+}
+
+/** Whether the quick sheet may open for this answer: see `AvailabilityGate.canStartQuickPost`. */
+export function canStartQuickPost(
+  reason: AvailabilityGateReason,
+  missing: AvailabilityGateMissing,
+): boolean {
+  if (reason === null) return true;
+  return reason === "incomplete_profile" && !missing.name;
+}
+
+/**
+ * What a tap on "post" does for this answer: wait for the check, open the "I'm available" sheet, or explain why not.
+ */
+export function quickPostStep(
+  gate: Pick<AvailabilityGate, "loading" | "canStartQuickPost">,
+): "wait" | "sheet" | "refuse" {
+  if (gate.loading) return "wait";
+  return gate.canStartQuickPost ? "sheet" : "refuse";
+}
+
+export function availabilityGateMessage(
+  reason: AvailabilityGateReason,
+  missing?: AvailabilityGateMissing,
+): string {
   switch (reason) {
     case "signed_out":
       return "Sign in to post your availability.";
     case "wrong_profile":
       return "Availability is posted from your player profile.";
     case "incomplete_profile":
+      if (missing?.name && !missing.sportLevel) return "Add your name to post availability.";
+      if (missing?.name) return "Add your name, a sport and your level to post availability.";
       return "Add your sports and level to post availability.";
     default:
       return "";

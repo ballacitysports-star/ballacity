@@ -153,17 +153,19 @@ function Section({
   const summary = summarizeHomeAvailability((mine.data ?? []) as unknown as HomePost[]);
   const refresh = () => qc.invalidateQueries({ queryKey: ["my-availabilities", userId] });
 
+  // The sheet opens for anyone who may post, and for a member who only lacks a sport with a level: it asks for that
+  // itself. The dialog is left for what the sheet cannot fix (the wrong profile, or no name).
   const post = () => {
     if (gate.loading) setWaiting(true);
-    else if (gate.canPost) setQuickOpen(true);
+    else if (gate.canStartQuickPost) setQuickOpen(true);
     else setGateOpen(true);
   };
   useEffect(() => {
     if (!waiting || gate.loading) return;
     setWaiting(false);
-    if (gate.canPost) setQuickOpen(true);
+    if (gate.canStartQuickPost) setQuickOpen(true);
     else setGateOpen(true);
-  }, [waiting, gate.loading, gate.canPost]);
+  }, [waiting, gate.loading, gate.canStartQuickPost]);
 
   const stillAvailable = async (p: HomePost) => {
     setBusy(true);
@@ -299,14 +301,15 @@ function Section({
             <DialogTitle>Post your availability</DialogTitle>
             {/* The reason, announced with the title when the dialog opens. */}
             <DialogDescription className="sr-only">
-              {availabilityGateMessage(gate.reason)}
+              {availabilityGateMessage(gate.reason, gate.missing)}
             </DialogDescription>
           </DialogHeader>
           <AvailabilityRequiredNotice
             reason={gate.reason}
+            missing={gate.missing}
             onSwitched={() => {
-              // Ask the posting check again: the player profile may still need a sport and level, and that step
-              // belongs in this dialog, not in a sheet that can't post.
+              // Ask the posting check again for the player profile: a missing name belongs in this dialog, a missing
+              // sport and level in the sheet, which asks for them.
               setGateOpen(false);
               setWaiting(true);
             }}

@@ -34,6 +34,8 @@ import {
 import { useAutosave } from "@/hooks/use-autosave";
 import { SaveStatus } from "@/components/SaveStatus";
 import { clearSportContext, readSportContext } from "@/lib/sport-hubs";
+import { SetupLevelPrompt } from "@/components/onboarding/SetupLevelPrompt";
+import { lacksLevel, levelIntro, shouldAskForLevel } from "@/lib/setup-level";
 import { OnboardingShell } from "@/components/onboarding/OnboardingShell";
 import { PrimaryCTA } from "@/components/PrimaryCTA";
 import { LoadingState } from "@/components/ui/loading-state";
@@ -211,6 +213,8 @@ function OnboardingWizard({ type }: { type: AccountType }) {
 
   const { data: birthdayLock } = useMyBirthdayLock(Boolean(user));
   const [step, setStep] = useState(0);
+  // Continue stops once on Sports to say what a level is for: not yet, showing, or done with.
+  const [levelPrompt, setLevelPrompt] = useState<"unasked" | "open" | "closed">("unasked");
   const [saving, setSaving] = useState(false);
   const [prefilled, setPrefilled] = useState(false);
   const [birthdayError, setBirthdayError] = useState<string | null>(null);
@@ -566,6 +570,14 @@ function OnboardingWizard({ type }: { type: AccountType }) {
       else nav({ href: returnTo } as never);
       return;
     }
+    // Once: a player leaving Sports without a level is told what it is for. Continue again, or "Skip for now",
+    // moves on.
+    const asked = levelPrompt !== "unasked";
+    if (shouldAskForLevel({ isPlayer, onSportsStep: step === 1, sports, asked })) {
+      setLevelPrompt("open");
+      return;
+    }
+    if (asked) setLevelPrompt("closed");
     setStep((s) => s + 1);
   };
 
@@ -625,7 +637,29 @@ function OnboardingWizard({ type }: { type: AccountType }) {
           <Section title="Sports">
             <SportPicker sports={sports} onChange={setSports} />
             <div className="mt-5">
-              <ProfileSportsFields sports={sports} onChange={setSports} hideAdd />
+              <ProfileSportsFields
+                sports={sports}
+                onChange={setSports}
+                hideAdd
+                intro={
+                  isPlayer ? (
+                    <p className="mb-3 text-xs text-muted-foreground">
+                      {levelIntro(basics.birthday)}
+                    </p>
+                  ) : undefined
+                }
+                after={
+                  levelPrompt === "open" && lacksLevel(sports) ? (
+                    <SetupLevelPrompt
+                      sports={sports}
+                      onSkip={() => {
+                        setLevelPrompt("closed");
+                        setStep((s) => s + 1);
+                      }}
+                    />
+                  ) : undefined
+                }
+              />
             </div>
           </Section>
         )}

@@ -1,13 +1,38 @@
 // @vitest-environment jsdom
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 
 /**
  * "I'm available" posts exactly what was picked, prefilled from the profile, and respects the posting gate.
+ *
+ * A member whose profile has no sport with a level is asked for one in the sheet, and it is saved to the profile
+ * when they post. The rule is unchanged: nothing is posted without a level on the profile, and a member who already
+ * has one is asked nothing new.
  */
+type Level = { system: string; tier: string; tiers?: string[] };
+type Known = { name: string; level: Level | null };
+type Stored =
+  { status: "idle" | "loading" | "failed"; sports: null } | { status: "ok"; sports: Known[] };
+
+const REC: Level = { system: "Level", tier: "Rec League" };
+/** The same level as the chips build it: every scale lets a member pick more than one tier. */
+const REC_PICKED: Level = { system: "Level", tier: "Rec League", tiers: ["Rec League"] };
+
 const mocks = vi.hoisted(() => ({
   createAvailability: vi.fn(async (_payload: unknown) => "new-id"),
-  gate: { loading: false, canPost: true, reason: null as string | null },
+  gate: {
+    loading: false,
+    canPost: true,
+    canStartQuickPost: true,
+    reason: null as string | null,
+    missing: { name: false, sportLevel: false },
+  },
+  profile: null as null | { sports: { name: string; level?: unknown }[]; city: string },
+  user: { id: "me" } as { id: string } | null,
+  stored: { status: "idle", sports: null } as unknown,
+  retry: vi.fn(),
+  useStored: vi.fn(),
+  save: vi.fn(),
   toastError: vi.fn(),
 }));
 vi.mock("@/lib/availability", () => ({ createAvailability: mocks.createAvailability }));
@@ -15,26 +40,71 @@ vi.mock("@/lib/availability-gate", () => ({
   useAvailabilityGate: () => mocks.gate,
   availabilityGateMessage: () => "Finish your player profile first.",
 }));
-vi.mock("@/lib/user-prefs-store", () => ({
-  useMyProfile: () => ({
-    sports: [{ name: "Basketball", level: { system: "Level", tier: "Rec League" } }],
-    city: "Buford, GA",
-  }),
+vi.mock("@/lib/user-prefs-store", () => ({ useMyProfile: () => mocks.profile }));
+vi.mock("@/hooks/use-auth", () => ({ useAuth: () => ({ user: mocks.user }) }));
+vi.mock("@/integrations/supabase/client", () => ({ supabase: {} }));
+// The reading and the saving are tested in profile-sport-level.test.ts. Here they are stand-ins; what the sheet
+// knows and how it compares levels is the real code.
+vi.mock("@/lib/profile-sport-level", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/profile-sport-level")>()),
+  useStoredSportLevels: (userId: string | null, enabled: boolean) => {
+    mocks.useStored(userId, enabled);
+    return { ...(mocks.stored as Stored), retry: mocks.retry };
+  },
+  saveSportLevelToProfile: mocks.save,
 }));
 vi.mock("sonner", () => ({ toast: { error: mocks.toastError, success: vi.fn() } }));
 
+import { clearSportContext, rememberSportContext } from "@/lib/sport-hubs";
 import { QuickAvailabilitySheet } from "./QuickAvailabilitySheet";
+
+const LEVELED = {
+  sports: [{ name: "Basketball", level: REC }],
+  city: "Buford, GA",
+};
+
+beforeEach(() => {
+  mocks.profile = LEVELED;
+  mocks.user = { id: "me" };
+  mocks.stored = { status: "idle", sports: null };
+  mocks.gate.loading = false;
+  mocks.gate.canPost = true;
+  mocks.gate.canStartQuickPost = true;
+  mocks.gate.reason = null;
+  mocks.gate.missing = { name: false, sportLevel: false };
+  mocks.save.mockImplementation(async (input: { level: Level }) => input.level);
+  clearSportContext();
+});
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.clearAllMocks();
-  mocks.gate.canPost = true;
 });
 
+function sheet(props: Partial<Parameters<typeof QuickAvailabilitySheet>[0]> = {}) {
+  return <QuickAvailabilitySheet open onOpenChange={() => {}} onPosted={() => {}} {...props} />;
+}
+
 function open(onPosted = vi.fn()) {
-  render(<QuickAvailabilitySheet open onOpenChange={() => {}} onPosted={onPosted} />);
+  render(sheet({ onPosted }));
   return onPosted;
 }
+
+/** A member with a name and no sport with a level anywhere: the stored profile was read and has none. */
+function asNewcomer(own: Known[] = []) {
+  mocks.profile = { sports: own, city: "" };
+  mocks.stored = { status: "ok", sports: own };
+  mocks.gate.canPost = false;
+  mocks.gate.reason = "incomplete_profile";
+  mocks.gate.missing = { name: false, sportLevel: true };
+}
+
+const post = () => fireEvent.click(screen.getByRole("button", { name: "Post availability" }));
+const sportChips = () =>
+  within(screen.getByRole("group", { name: "Sport" }))
+    .getAllByRole("button")
+    .map((b) => b.textContent);
 
 describe("QuickAvailabilitySheet", () => {
   it("tomorrow morning, every week: one weekly slot with the profile's sport, level and city", async () => {
@@ -42,7 +112,7 @@ describe("QuickAvailabilitySheet", () => {
     fireEvent.click(screen.getByRole("button", { name: "Tomorrow" }));
     fireEvent.click(screen.getByRole("button", { name: "Morning" }));
     fireEvent.click(screen.getByRole("switch"));
-    fireEvent.click(screen.getByRole("button", { name: "Post availability" }));
+    post();
     await waitFor(() => expect(onPosted).toHaveBeenCalled());
 
     const tomorrow = new Date();
@@ -63,12 +133,42 @@ describe("QuickAvailabilitySheet", () => {
     expect(screen.getByRole("button", { name: "Basketball", pressed: true })).toBeTruthy();
   });
 
+  it("a member who can already post is asked nothing new, and nothing is saved to the profile", async () => {
+    const onPosted = open();
+    // Their own sports only, no level question, and the stored profile is not even looked at.
+    expect(sportChips()).toEqual(["Basketball"]);
+    expect(screen.queryByRole("group", { name: /What's your/ })).toBeNull();
+    expect(mocks.useStored).toHaveBeenLastCalledWith("me", false);
+    fireEvent.click(screen.getByRole("button", { name: "Tomorrow" }));
+    post();
+    await waitFor(() => expect(onPosted).toHaveBeenCalled());
+    expect(mocks.save).not.toHaveBeenCalled();
+  });
+
+  it("a sport on the profile without a level still posts as All Levels when another sport has one", async () => {
+    mocks.profile = {
+      sports: [{ name: "Soccer" }, { name: "Basketball", level: REC }],
+      city: "",
+    };
+    open();
+    expect(screen.getByRole("button", { name: "Soccer", pressed: true })).toBeTruthy();
+    expect(screen.queryByRole("group", { name: /What's your/ })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Tomorrow" }));
+    post();
+    await waitFor(() => expect(mocks.createAvailability).toHaveBeenCalled());
+    expect(mocks.createAvailability.mock.calls[0][0]).toMatchObject({
+      sports: ["Soccer"],
+      skill_level: "All Levels",
+    });
+    expect(mocks.save).not.toHaveBeenCalled();
+  });
+
   it("intents can be changed: drop pickup, add guest", async () => {
     open();
     fireEvent.click(screen.getByRole("button", { name: "Tomorrow" }));
     fireEvent.click(screen.getByRole("button", { name: "Pickup" }));
     fireEvent.click(screen.getByRole("button", { name: "Guest player" }));
-    fireEvent.click(screen.getByRole("button", { name: "Post availability" }));
+    post();
     await waitFor(() => expect(mocks.createAvailability).toHaveBeenCalled());
     expect(mocks.createAvailability.mock.calls[0][0]).toMatchObject({ looking_for: ["guest"] });
   });
@@ -76,10 +176,23 @@ describe("QuickAvailabilitySheet", () => {
   it("refuses when the posting gate is closed, without posting", async () => {
     mocks.gate.canPost = false;
     open();
-    fireEvent.click(screen.getByRole("button", { name: "Post availability" }));
+    post();
     await waitFor(() =>
       expect(mocks.toastError).toHaveBeenCalledWith("Finish your player profile first."),
     );
+    expect(mocks.createAvailability).not.toHaveBeenCalled();
+  });
+
+  it("refuses a member with no name: the sheet cannot fix that, and saves nothing", async () => {
+    asNewcomer();
+    mocks.gate.missing = { name: true, sportLevel: true };
+    open();
+    fireEvent.click(screen.getByRole("button", { name: "Basketball Rec League" }));
+    post();
+    await waitFor(() =>
+      expect(mocks.toastError).toHaveBeenCalledWith("Finish your player profile first."),
+    );
+    expect(mocks.save).not.toHaveBeenCalled();
     expect(mocks.createAvailability).not.toHaveBeenCalled();
   });
 
@@ -89,7 +202,7 @@ describe("QuickAvailabilitySheet", () => {
     );
     const onPosted = open();
     fireEvent.click(screen.getByRole("button", { name: "Tomorrow" }));
-    fireEvent.click(screen.getByRole("button", { name: "Post availability" }));
+    post();
     // WP 4.0: the generic permission sentence, never the raw database text.
     await waitFor(() =>
       expect(mocks.toastError).toHaveBeenCalledWith("You don't have permission to do that."),
@@ -101,11 +214,428 @@ describe("QuickAvailabilitySheet", () => {
     mocks.createAvailability.mockRejectedValueOnce(new Error("Couldn't save"));
     open();
     fireEvent.click(screen.getByRole("button", { name: "Tomorrow" }));
-    fireEvent.click(screen.getByRole("button", { name: "Post availability" }));
+    post();
     await waitFor(() =>
       expect(mocks.toastError).toHaveBeenCalledWith(
         "Couldn't post your availability. Please try again.",
       ),
     );
+  });
+
+  it("every opening starts fresh: nothing picked in the last one is left over", () => {
+    const view = render(sheet());
+    fireEvent.click(screen.getByRole("switch"));
+    expect(screen.getByRole("switch").getAttribute("aria-checked")).toBe("true");
+    view.rerender(sheet({ open: false }));
+    view.rerender(sheet());
+    expect(screen.getByRole("switch").getAttribute("aria-checked")).toBe("false");
+  });
+
+  it("closing is ignored while the post is on its way, so a second post cannot start beside it", async () => {
+    let finish: (id: string) => void = () => {};
+    mocks.createAvailability.mockImplementationOnce(
+      () => new Promise<string>((resolve) => (finish = resolve)),
+    );
+    const onOpenChange = vi.fn();
+    render(sheet({ onOpenChange }));
+    fireEvent.click(screen.getByRole("button", { name: "Tomorrow" }));
+    post();
+    await waitFor(() => expect(mocks.createAvailability).toHaveBeenCalled());
+    expect(screen.getByRole("button", { name: "Posting…" })).toHaveProperty("disabled", true);
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(onOpenChange).not.toHaveBeenCalled();
+    await act(async () => finish("new-id"));
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
+
+  it("the area follows the profile until the member types one", () => {
+    mocks.profile = { sports: LEVELED.sports, city: "" };
+    const view = render(sheet());
+    const area = () => screen.getByPlaceholderText("City, e.g. Buford") as HTMLInputElement;
+    expect(area().value).toBe("");
+    // The profile arrives after the sheet opened.
+    mocks.profile = LEVELED;
+    view.rerender(sheet());
+    expect(area().value).toBe("Buford, GA");
+    fireEvent.change(area(), { target: { value: "Atlanta" } });
+    mocks.profile = { sports: LEVELED.sports, city: "Duluth, GA" };
+    view.rerender(sheet());
+    expect(area().value).toBe("Atlanta");
+  });
+});
+
+describe("QuickAvailabilitySheet: a member with no sport and level yet", () => {
+  it("asks for the sport, Basketball first, and its level, in the sheet", () => {
+    asNewcomer();
+    open();
+    expect(mocks.useStored).toHaveBeenLastCalledWith("me", true);
+    expect(sportChips()).toEqual([
+      "Basketball",
+      "Baseball",
+      "Soccer",
+      "Pickleball",
+      "Volleyball",
+      "Softball",
+      "Football",
+      "Tennis",
+      "Running",
+    ]);
+    expect(screen.getByRole("button", { name: "Basketball", pressed: true })).toBeTruthy();
+    const question = screen.getByRole("group", { name: "What's your basketball level?" });
+    expect(question.textContent).toContain("Pick one or more. We'll save it to your profile.");
+    // The level chips are full-size tap targets, each named with its sport.
+    const chip = within(question).getByRole("button", { name: "Basketball Rec League" });
+    expect(chip.className).toContain("min-h-11");
+    expect(chip.getAttribute("aria-pressed")).toBe("false");
+  });
+
+  it("Post without a level: nothing is saved or posted, the question says what is missing and takes focus", async () => {
+    asNewcomer();
+    const onPosted = open();
+    post();
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toBe("Add your basketball level to post.");
+    const question = screen.getByRole("group", { name: "What's your basketball level?" });
+    expect(document.activeElement).toBe(question);
+    expect(question.getAttribute("aria-describedby")).toContain(alert.id);
+    expect(mocks.save).not.toHaveBeenCalled();
+    expect(mocks.createAvailability).not.toHaveBeenCalled();
+    expect(onPosted).not.toHaveBeenCalled();
+    expect(mocks.toastError).not.toHaveBeenCalled();
+
+    // A second refused tap says it again as a new message, so it is read out again.
+    post();
+    await waitFor(() => expect(screen.getByRole("alert")).not.toBe(alert));
+    // Picking a level clears it.
+    fireEvent.click(screen.getByRole("button", { name: "Basketball Rec League" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("with a level: saves that one sport and level to the profile, then posts with it", async () => {
+    asNewcomer();
+    const onPosted = open();
+    fireEvent.click(screen.getByRole("button", { name: "Basketball Rec League" }));
+    expect(
+      screen.getByRole("button", { name: "Basketball Rec League" }).getAttribute("aria-pressed"),
+    ).toBe("true");
+    fireEvent.click(screen.getByRole("button", { name: "Tomorrow" }));
+    post();
+    await waitFor(() => expect(onPosted).toHaveBeenCalled());
+    expect(mocks.save).toHaveBeenCalledTimes(1);
+    expect(mocks.save).toHaveBeenCalledWith({
+      userId: "me",
+      sport: "Basketball",
+      level: REC_PICKED,
+      known: [],
+      replaces: null,
+    });
+    expect(mocks.createAvailability.mock.calls[0][0]).toMatchObject({
+      sports: ["Basketball"],
+      skill_level: "Rec League",
+      skill_levels: { Basketball: "Rec League" },
+    });
+    // The level went to the profile first: a post is never made on a level the profile does not hold.
+    expect(mocks.save.mock.invocationCallOrder[0]).toBeLessThan(
+      mocks.createAvailability.mock.invocationCallOrder[0],
+    );
+  });
+
+  it("posts the level as the profile holds it after the save, not only what was tapped", async () => {
+    asNewcomer();
+    // Another device added a tier meanwhile: the save keeps it and reports both.
+    mocks.save.mockResolvedValueOnce({
+      system: "Level",
+      tier: "High School",
+      tiers: ["Rec League", "High School"],
+    });
+    open();
+    fireEvent.click(screen.getByRole("button", { name: "Basketball Rec League" }));
+    fireEvent.click(screen.getByRole("button", { name: "Tomorrow" }));
+    post();
+    await waitFor(() => expect(mocks.createAvailability).toHaveBeenCalled());
+    expect(mocks.createAvailability.mock.calls[0][0]).toMatchObject({
+      skill_levels: { Basketball: "Rec League · High School" },
+    });
+  });
+
+  it("the level could not be saved: says so, posts nothing, and stays open with the answer kept", async () => {
+    asNewcomer();
+    mocks.save.mockRejectedValueOnce(new Error("permission denied for table profiles"));
+    const onPosted = open();
+    fireEvent.click(screen.getByRole("button", { name: "Basketball Rec League" }));
+    fireEvent.click(screen.getByRole("button", { name: "Tomorrow" }));
+    post();
+    await waitFor(() =>
+      expect(mocks.toastError).toHaveBeenCalledWith("Couldn't save your level. Please try again."),
+    );
+    expect(mocks.createAvailability).not.toHaveBeenCalled();
+    expect(onPosted).not.toHaveBeenCalled();
+    expect(
+      screen.getByRole("button", { name: "Basketball Rec League" }).getAttribute("aria-pressed"),
+    ).toBe("true");
+    // Trying again saves and posts.
+    post();
+    await waitFor(() => expect(onPosted).toHaveBeenCalled());
+    expect(mocks.save).toHaveBeenCalledTimes(2);
+  });
+
+  it("saved, but the post failed: trying again posts without saving the level a second time", async () => {
+    asNewcomer();
+    mocks.createAvailability.mockRejectedValueOnce(new Error("network down"));
+    const onPosted = open();
+    fireEvent.click(screen.getByRole("button", { name: "Basketball Rec League" }));
+    fireEvent.click(screen.getByRole("button", { name: "Tomorrow" }));
+    post();
+    await waitFor(() => expect(mocks.toastError).toHaveBeenCalled());
+    expect(mocks.save).toHaveBeenCalledTimes(1);
+    // The question stays, with the saved answer shown.
+    expect(screen.getByRole("group", { name: "What's your basketball level?" })).toBeTruthy();
+    post();
+    await waitFor(() => expect(onPosted).toHaveBeenCalled());
+    expect(mocks.save).toHaveBeenCalledTimes(1);
+    expect(mocks.createAvailability).toHaveBeenCalledTimes(2);
+  });
+
+  it("saved, the post failed, and the member changed the answer: the save may take off what this opening saved", async () => {
+    asNewcomer();
+    mocks.createAvailability.mockRejectedValueOnce(new Error("network down"));
+    open();
+    fireEvent.click(screen.getByRole("button", { name: "Basketball Rec League" }));
+    fireEvent.click(screen.getByRole("button", { name: "Tomorrow" }));
+    post();
+    await waitFor(() => expect(mocks.toastError).toHaveBeenCalled());
+    fireEvent.click(screen.getByRole("button", { name: "Basketball Rec League" }));
+    fireEvent.click(screen.getByRole("button", { name: "Basketball High School" }));
+    post();
+    await waitFor(() => expect(mocks.save).toHaveBeenCalledTimes(2));
+    expect(mocks.save.mock.calls[1][0]).toMatchObject({
+      level: { system: "Level", tier: "High School", tiers: ["High School"] },
+      replaces: REC_PICKED,
+    });
+  });
+
+  it("a time that has passed is refused before anything is saved to the profile", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(2026, 5, 10, 22, 0, 0));
+    asNewcomer();
+    open();
+    fireEvent.click(screen.getByRole("button", { name: "Basketball Rec League" }));
+    fireEvent.click(screen.getByRole("button", { name: "Today" }));
+    fireEvent.click(screen.getByRole("button", { name: "Morning" }));
+    post();
+    await waitFor(() =>
+      expect(mocks.toastError).toHaveBeenCalledWith(
+        "Morning has already passed today. Pick another time or day.",
+      ),
+    );
+    expect(mocks.save).not.toHaveBeenCalled();
+    expect(mocks.createAvailability).not.toHaveBeenCalled();
+  });
+
+  it("each sport keeps its own answer, and the sport posted is the one whose level was picked", async () => {
+    asNewcomer();
+    open();
+    fireEvent.click(screen.getByRole("button", { name: "Basketball Rec League" }));
+    fireEvent.click(screen.getByRole("button", { name: "Soccer" }));
+    const question = screen.getByRole("group", { name: "What's your soccer level?" });
+    expect(
+      within(question)
+        .getAllByRole("button")
+        .every((b) => b.getAttribute("aria-pressed") === "false"),
+    ).toBe(true);
+    post();
+    expect((await screen.findByRole("alert")).textContent).toBe("Add your soccer level to post.");
+    fireEvent.click(screen.getByRole("button", { name: "Soccer Club / Travel" }));
+    fireEvent.click(screen.getByRole("button", { name: "Tomorrow" }));
+    post();
+    await waitFor(() => expect(mocks.createAvailability).toHaveBeenCalled());
+    expect(mocks.save).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sport: "Soccer",
+        level: { system: "Level", tier: "Club / Travel", tiers: ["Club / Travel"] },
+      }),
+    );
+    expect(mocks.createAvailability.mock.calls[0][0]).toMatchObject({ sports: ["Soccer"] });
+  });
+
+  it("a sport already on the profile comes first and is the one asked about", () => {
+    asNewcomer([{ name: "Soccer", level: null }]);
+    open();
+    expect(sportChips().slice(0, 3)).toEqual(["Soccer", "Basketball", "Baseball"]);
+    expect(sportChips()).toHaveLength(9);
+    expect(screen.getByRole("button", { name: "Soccer", pressed: true })).toBeTruthy();
+    expect(screen.getByRole("group", { name: "What's your soccer level?" })).toBeTruthy();
+  });
+
+  it("with no sport on the profile, the sport page they came through is the one preselected", () => {
+    rememberSportContext("Pickleball");
+    asNewcomer();
+    open();
+    expect(screen.getByRole("button", { name: "Pickleball", pressed: true })).toBeTruthy();
+    expect(screen.getByRole("group", { name: "What's your pickleball level?" })).toBeTruthy();
+  });
+
+  it("running is asked as a pace, and a scale that already says how many to pick is not told twice", () => {
+    asNewcomer();
+    open();
+    fireEvent.click(screen.getByRole("button", { name: "Running" }));
+    expect(screen.getByRole("group", { name: "What's your running pace?" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Football" }));
+    const football = screen.getByRole("group", { name: "What's your football level?" });
+    expect(football.textContent).toContain("We'll save it to your profile.");
+    expect(football.textContent).not.toContain("Pick one or more.");
+    expect(football.textContent).toContain("you can choose more than one");
+  });
+
+  it("More options is not offered until the profile has a level: the full form could not save", () => {
+    asNewcomer();
+    const onMoreOptions = vi.fn();
+    const view = render(sheet({ onMoreOptions }));
+    expect(screen.queryByRole("button", { name: "More options" })).toBeNull();
+    mocks.gate.canPost = true;
+    mocks.gate.reason = null;
+    view.rerender(sheet({ onMoreOptions }));
+    fireEvent.click(screen.getByRole("button", { name: "More options" }));
+    expect(onMoreOptions).toHaveBeenCalled();
+  });
+
+  it("the question stays for the whole opening, even once the saved level reaches this browser's profile", async () => {
+    asNewcomer();
+    mocks.createAvailability.mockRejectedValueOnce(new Error("network down"));
+    const view = render(sheet());
+    fireEvent.click(screen.getByRole("button", { name: "Basketball Rec League" }));
+    fireEvent.click(screen.getByRole("button", { name: "Tomorrow" }));
+    post();
+    await waitFor(() => expect(mocks.toastError).toHaveBeenCalled());
+    // The save wrote this browser's copy: the profile now has the level, and the check passes.
+    mocks.profile = LEVELED;
+    mocks.gate.canPost = true;
+    mocks.gate.reason = null;
+    view.rerender(sheet());
+    expect(screen.getByRole("group", { name: "What's your basketball level?" })).toBeTruthy();
+    expect(sportChips()).toHaveLength(9);
+    expect(screen.getByRole("button", { name: "Basketball", pressed: true })).toBeTruthy();
+  });
+
+  it("the sports keep their order for the whole opening: a saved sport does not jump to the front", async () => {
+    asNewcomer();
+    mocks.createAvailability.mockRejectedValueOnce(new Error("network down"));
+    const view = render(sheet());
+    const before = sportChips();
+    fireEvent.click(screen.getByRole("button", { name: "Soccer" }));
+    fireEvent.click(screen.getByRole("button", { name: "Soccer Rec League" }));
+    fireEvent.click(screen.getByRole("button", { name: "Tomorrow" }));
+    post();
+    await waitFor(() => expect(mocks.toastError).toHaveBeenCalled());
+    // Saved, and this browser's copy now lists Soccer as the member's own sport.
+    expect(sportChips()).toEqual(before);
+    mocks.profile = { sports: [{ name: "Soccer", level: REC }], city: "" };
+    view.rerender(sheet());
+    expect(sportChips()).toEqual(before);
+    expect(screen.getByRole("button", { name: "Soccer", pressed: true })).toBeTruthy();
+  });
+
+  it("a second sport saved in the same opening is told about the first, for this browser's copy", async () => {
+    asNewcomer();
+    mocks.createAvailability.mockRejectedValue(new Error("network down"));
+    open();
+    fireEvent.click(screen.getByRole("button", { name: "Basketball Rec League" }));
+    fireEvent.click(screen.getByRole("button", { name: "Tomorrow" }));
+    post();
+    await waitFor(() => expect(mocks.toastError).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByRole("button", { name: "Soccer" }));
+    fireEvent.click(screen.getByRole("button", { name: "Soccer Rec League" }));
+    post();
+    await waitFor(() => expect(mocks.save).toHaveBeenCalledTimes(2));
+    expect(mocks.save.mock.calls[1][0]).toMatchObject({
+      sport: "Soccer",
+      known: [{ name: "Basketball", level: REC_PICKED }],
+      replaces: null,
+    });
+    mocks.createAvailability.mockReset();
+    mocks.createAvailability.mockImplementation(async () => "new-id");
+  });
+});
+
+describe("QuickAvailabilitySheet: before the profile is known", () => {
+  beforeEach(() => {
+    mocks.profile = { sports: [], city: "" };
+    mocks.gate.canPost = false;
+    mocks.gate.reason = "incomplete_profile";
+    mocks.gate.missing = { name: false, sportLevel: true };
+  });
+
+  it("while the stored profile is being read: no question yet, and Post waits", () => {
+    mocks.stored = { status: "loading", sports: null };
+    open();
+    expect(screen.getByRole("status", { name: "Loading your sports" })).toBeTruthy();
+    expect(screen.queryByRole("group", { name: "Sport" })).toBeNull();
+    expect(screen.queryByRole("group", { name: /What's your/ })).toBeNull();
+    expect(screen.getByRole("button", { name: "Post availability" })).toHaveProperty(
+      "disabled",
+      true,
+    );
+    // The rest can be filled in meanwhile.
+    expect(screen.getByRole("button", { name: "Tomorrow" })).toBeTruthy();
+  });
+
+  it("the first moment, before the read has started, already waits: no flash of a sheet that could post", () => {
+    mocks.stored = { status: "idle", sports: null };
+    open();
+    expect(screen.getByRole("status", { name: "Loading your sports" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Post availability" })).toHaveProperty(
+      "disabled",
+      true,
+    );
+  });
+
+  it("the profile could not be read: says so with Try again, and never asks as if there were no sport", () => {
+    mocks.stored = { status: "failed", sports: null };
+    open();
+    const alert = screen.getByRole("alert");
+    expect(alert.textContent).toContain("Couldn't load your sports.");
+    expect(screen.queryByRole("group", { name: /What's your/ })).toBeNull();
+    expect(screen.queryByRole("group", { name: "Sport" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Post availability" })).toHaveProperty(
+      "disabled",
+      true,
+    );
+    fireEvent.click(within(alert).getByRole("button", { name: "Try again" }));
+    expect(mocks.retry).toHaveBeenCalledTimes(1);
+    expect(mocks.save).not.toHaveBeenCalled();
+  });
+
+  it("the stored profile has a level this browser's copy lacks: posts with it, asks nothing, saves nothing", async () => {
+    mocks.stored = {
+      status: "ok",
+      sports: [{ name: "Tennis", level: { system: "NTRP", tier: "3.5" } }],
+    };
+    const onPosted = open();
+    expect(sportChips()).toEqual(["Tennis"]);
+    expect(screen.queryByRole("group", { name: /What's your/ })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Tomorrow" }));
+    post();
+    await waitFor(() => expect(onPosted).toHaveBeenCalled());
+    expect(mocks.save).not.toHaveBeenCalled();
+    expect(mocks.createAvailability.mock.calls[0][0]).toMatchObject({
+      sports: ["Tennis"],
+      skill_level: "3.5",
+    });
+    expect(mocks.toastError).not.toHaveBeenCalled();
+  });
+
+  it("signed out (never opened that way): the sheet as it always was, and the gate refuses", async () => {
+    mocks.user = null;
+    mocks.gate.reason = "signed_out";
+    mocks.gate.missing = { name: false, sportLevel: false };
+    open();
+    expect(mocks.useStored).toHaveBeenLastCalledWith(null, true);
+    expect(sportChips()).toEqual(["Basketball"]);
+    post();
+    await waitFor(() =>
+      expect(mocks.toastError).toHaveBeenCalledWith("Finish your player profile first."),
+    );
+    expect(mocks.createAvailability).not.toHaveBeenCalled();
   });
 });

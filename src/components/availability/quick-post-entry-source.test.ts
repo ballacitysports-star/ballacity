@@ -1,0 +1,59 @@
+import { readFileSync } from "node:fs";
+import { describe, expect, it } from "vitest";
+
+/**
+ * Two entries to posting that have no rendered test of their own (Find players is a 1,000-line page; the full form
+ * needs a dozen providers). These pin, in the source, the lines that carry change 4 there:
+ *
+ * - Find players opens the "I'm available" sheet by `quickPostStep`: a member who lacks only a sport and level gets
+ *   the sheet (which asks for them), not the "finish your profile" dialog, and a tap while the check is still
+ *   loading waits for the answer instead of refusing.
+ * - The full form explains a closed gate inline, with "Complete my profile", and says exactly what is missing. Its
+ *   own save stays refused: it has no level question.
+ */
+const players = readFileSync("src/routes/_tabs.players.tsx", "utf8");
+const dialog = readFileSync("src/components/availability/PostAvailabilityDialog.tsx", "utf8");
+const flat = (s: string) => s.replace(/\s+/g, " ");
+
+describe("Find players: Post availability", () => {
+  it("decides by quickPostStep, computed at render so the effect does not run on every render", () => {
+    expect(players).toContain("const postStep = quickPostStep(availGate);");
+    expect(players).not.toMatch(/\[[^\]]*\bavailGate\b[^\].]*\]/);
+  });
+
+  it("a tap waits while the check loads, opens the sheet when it may, and explains otherwise", () => {
+    const body = flat(players);
+    expect(body).toContain(
+      'const openPostFlow = () => { if (postStep === "wait") setRecheckGate(true); else if (postStep === "sheet") setQuickOpen(true); else setGateOpen(true); };',
+    );
+    // The answer to a tap that waited, and to "Switch to my player profile": the same decision.
+    expect(body).toContain(
+      'if (!recheckGate || postStep === "wait") return; setRecheckGate(false); if (postStep === "sheet") setQuickOpen(true); else setGateOpen(true); }, [recheckGate, postStep]);',
+    );
+  });
+
+  it("the dialog says exactly what is missing", () => {
+    expect(flat(players)).toContain("availabilityGateMessage(availGate.reason, availGate.missing)");
+    expect(flat(players)).toMatch(/<AvailabilityRequiredNotice[^>]*missing=\{availGate\.missing\}/);
+  });
+});
+
+describe("the full availability form", () => {
+  it("explains a closed gate at the top of the form, with what is missing", () => {
+    expect(flat(dialog)).toMatch(
+      /!gate\.loading && !gate\.canPost && \( <AvailabilityRequiredNotice reason=\{gate\.reason\} missing=\{gate\.missing\}/,
+    );
+  });
+
+  it("a new post comes back to posting; an edited post comes back to My availability", () => {
+    expect(flat(dialog)).toContain(
+      'returnTo={isEdit ? "/availability" : AVAILABILITY_POST_RETURN}',
+    );
+  });
+
+  it("its save is still refused without a level: the form has no level question", () => {
+    expect(flat(dialog)).toContain(
+      "if (!gate.loading && !gate.canPost) { toast.error(availabilityGateMessage(gate.reason, gate.missing)); return; }",
+    );
+  });
+});

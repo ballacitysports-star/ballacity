@@ -17,7 +17,9 @@ import {
   parseIntents,
   type AvailabilityIntent,
 } from "@/lib/availability-levels";
+import { AvailabilityRequiredNotice } from "@/components/availability/AvailabilityRequiredNotice";
 import { AvailabilitySchedulePicker } from "@/components/availability/AvailabilitySchedulePicker";
+import { AVAILABILITY_POST_RETURN } from "@/lib/profile-return";
 import { useMyBusyBlocks } from "@/lib/availability-conflicts";
 import { parseTimeSlots, type TimeSlot } from "@/lib/availability-timeslots";
 import { errorText, userErrorMessage } from "@/lib/user-error";
@@ -114,7 +116,7 @@ export function PostAvailabilityDialog({
   const save = async () => {
     // Belt-and-braces: a stale dialog or deep link can't bypass the gate.
     if (!gate.loading && !gate.canPost) {
-      toast.error(availabilityGateMessage(gate.reason));
+      toast.error(availabilityGateMessage(gate.reason, gate.missing));
       return;
     }
     if (sports.length === 0 && !note.trim()) {
@@ -156,6 +158,16 @@ export function PostAvailabilityDialog({
           <DialogTitle>{isEdit ? "Edit availability" : "Post availability"}</DialogTitle>
         </DialogHeader>
         <div className="space-y-4">
+          {/* Saving below would be refused: say why here, with the way to fix it, before anything is filled in. It
+              is reached by editing a post after every level was taken off the profile; the page behind no longer
+              shows this notice for that case, because new posts ask for the level in the "I'm available" sheet. */}
+          {!gate.loading && !gate.canPost && (
+            <AvailabilityRequiredNotice
+              reason={gate.reason}
+              missing={gate.missing}
+              returnTo={isEdit ? "/availability" : AVAILABILITY_POST_RETURN}
+            />
+          )}
           <div>
             <Label className="mb-2 block">Sports</Label>
             <div className="flex flex-wrap gap-2">
