@@ -6,6 +6,7 @@ import {
   QueryClientProvider,
   focusManager,
   onlineManager,
+  useQuery,
 } from "@tanstack/react-query";
 
 /**
@@ -30,9 +31,17 @@ const db = vi.hoisted(() => ({
   finishSave: null as null | ((error?: { message: string }) => void),
   /** The same for every save, in the order they were sent: two switches can be on their way at once. */
   saves: [] as Array<(error?: { message: string }) => void>,
+  /** The stored default profile. */
+  defaultId: null as string | null,
+  /** How often anything else the app has loaded was read. */
+  others: 0,
+  /** Who is signed in. */
+  user: "me",
 }));
 
-vi.mock("@/hooks/use-auth", () => ({ useAuth: () => ({ user: { id: "me" }, loading: false }) }));
+vi.mock("@/hooks/use-auth", () => ({
+  useAuth: () => ({ user: { id: db.user }, loading: false }),
+}));
 vi.mock("@/integrations/supabase/client", () => {
   const rows = (table: string, cols: string): unknown[] => {
     if (table === "account_profiles") {
@@ -77,7 +86,7 @@ vi.mock("@/integrations/supabase/client", () => {
             avatar_url: null,
             avatar_initials: "S",
             active_profile_id: db.active,
-            default_profile_id: null,
+            default_profile_id: db.defaultId,
             account_type:
               db.active === "p-team" ? "team" : db.active === "p-coach" ? "trainer" : "player",
           },
@@ -88,11 +97,14 @@ vi.mock("@/integrations/supabase/client", () => {
       };
       return chain;
     },
-    update: (patch: { active_profile_id?: string }) => ({
+    update: (patch: { active_profile_id?: string; default_profile_id?: string | null }) => ({
       eq: () =>
         new Promise((resolve) => {
           db.finishSave = (error) => {
             if (!error && patch.active_profile_id) db.active = patch.active_profile_id;
+            if (!error && patch.default_profile_id !== undefined) {
+              db.defaultId = patch.default_profile_id;
+            }
             resolve({ error: error ?? null });
           };
           db.saves.push(db.finishSave);
@@ -100,11 +112,11 @@ vi.mock("@/integrations/supabase/client", () => {
     }),
   });
   return {
-    supabase: { from, auth: { getUser: async () => ({ data: { user: { id: "me" } } }) } },
+    supabase: { from, auth: { getUser: async () => ({ data: { user: { id: db.user } } }) } },
   };
 });
 
-import { useMyProfiles, useSwitchProfile } from "@/lib/account-profiles";
+import { useMyProfiles, useSetDefaultProfile, useSwitchProfile } from "@/lib/account-profiles";
 
 /** Any part of the app that follows the active profile: the posting check, the sheet, a notice. */
 function Reader({ id }: { id: string }) {
@@ -138,12 +150,38 @@ function ProfileMenu() {
   );
 }
 
+/** The star beside a profile in the menu, and what the list says the default is. */
+function DefaultProfile() {
+  const { profiles, defaultId } = useMyProfiles();
+  const setDefault = useSetDefaultProfile();
+  const team = profiles.find((p) => p.kind === "team");
+  return (
+    <>
+      <button type="button" onClick={() => team && setDefault.mutate(team)}>
+        Start in my team profile
+      </button>
+      <p data-testid="default">{defaultId ?? "none"}</p>
+    </>
+  );
+}
+
+/** Anything else the app has loaded. A switch that is stored has all of it read again. */
+function SomethingElse() {
+  useQuery({
+    queryKey: ["something-else"],
+    queryFn: async () => (db.others += 1),
+  });
+  return null;
+}
+
 function show() {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const tree = (readers: string[]) => (
     <QueryClientProvider client={qc}>
       <Switcher />
       <ProfileMenu />
+      <DefaultProfile />
+      <SomethingElse />
       {readers.map((id) => (
         <Reader key={id} id={id} />
       ))}
@@ -178,6 +216,9 @@ beforeEach(() => {
   db.reads = 0;
   db.finishSave = null;
   db.saves = [];
+  db.defaultId = null;
+  db.others = 0;
+  db.user = "me";
 });
 afterEach(() => {
   cleanup();
@@ -414,6 +455,20 @@ describe("a second switch tapped before the first one is saved", () => {
     expect(says("first")).toBe("player");
   });
 
+  it("both refused, one after the other: the profile from before both is back, before any read has answered", async () => {
+    await tapTwo();
+    await act(async () => db.saves[0]({ message: "connection reset by peer" }));
+    await settle();
+    expect(says("first")).toBe("trainer");
+    db.hold = true;
+    await act(async () => db.saves[1]({ message: "connection reset by peer" }));
+    await waitFor(() => expect(db.held).toHaveLength(1));
+    // Not the player profile, which the list showed at the second tap: its switch was refused a moment ago.
+    expect(says("first")).toBe("team");
+    await release(0);
+    expect(says("first")).toBe("team");
+  });
+
   // Two answers can arrive together. Each of them then finds the other one answered, not still on its way.
   it("both refused in the same moment: the list is read again, and shows what is stored", async () => {
     await tapTwo();
@@ -440,6 +495,94 @@ describe("a second switch tapped before the first one is saved", () => {
   });
 });
 
+describe("a switch still on its way when its member signed out", () => {
+  /** Signing out takes every screen down and empties what was loaded. A save already sent is left to answer. */
+  const signOut = (qc: QueryClient) => {
+    cleanup();
+    const queries = qc.getQueryCache();
+    for (const query of queries.getAll()) {
+      query.reset();
+      queries.remove(query);
+    }
+  };
+  /** What the next member has loaded: something that is not the profiles. */
+  const nextMember = async (qc: QueryClient) => {
+    const before = db.others;
+    render(
+      <QueryClientProvider client={qc}>
+        <SomethingElse />
+      </QueryClientProvider>,
+    );
+    await waitFor(() => expect(db.others).toBeGreaterThan(before));
+    await settle();
+    return db.others;
+  };
+
+  it("stored after the next member arrived: nothing of theirs is read for it", async () => {
+    const view = show();
+    await waitFor(() => expect(says("first")).toBe("team"));
+    tapSwitch();
+    await waitFor(() => expect(db.saves).toHaveLength(1));
+    signOut(view.qc);
+    const loaded = await nextMember(view.qc);
+    await act(async () => db.saves[0]());
+    await settle();
+    expect(db.others).toBe(loaded);
+  });
+
+  it("refused after the next member arrived, with a read of everything owed: that debt is not theirs", async () => {
+    const view = show();
+    await waitFor(() => expect(says("first")).toBe("team"));
+    tapSwitch();
+    await waitFor(() => expect(db.saves).toHaveLength(1));
+    tapMenu("trainer");
+    await waitFor(() => expect(db.saves).toHaveLength(2));
+    // The first is stored and leaves its reads to the second, which is still out at the sign-out.
+    await act(async () => db.saves[0]());
+    await settle();
+    signOut(view.qc);
+    const loaded = await nextMember(view.qc);
+    await act(async () => db.saves[1]({ message: "connection reset by peer" }));
+    await settle();
+    expect(db.others).toBe(loaded);
+  });
+});
+
+describe("what one member's row of switches still owes", () => {
+  it("is not the next member's to pay: their switch on its own, refused, reads the profiles only", async () => {
+    const view = show();
+    await waitFor(() => expect(says("first")).toBe("team"));
+    tapSwitch();
+    await waitFor(() => expect(db.saves).toHaveLength(1));
+    // The second switch waits for a connection. The first is stored, and leaves its reads to it.
+    act(() => onlineManager.setOnline(false));
+    tapMenu("trainer");
+    await waitFor(() => expect(says("first")).toBe("trainer"));
+    await act(async () => db.saves[0]());
+    await settle();
+    // Signed out: a save that was never sent is dropped, so that row never ends.
+    cleanup();
+    view.qc.clear();
+    act(() => onlineManager.setOnline(true));
+
+    db.user = "next";
+    db.active = "p-team";
+    show();
+    await waitFor(() => expect(says("first")).toBe("team"));
+    await settle();
+    const others = db.others;
+    const reads = db.reads;
+    const sent = db.saves.length;
+    tapMenu("trainer");
+    await waitFor(() => expect(db.saves).toHaveLength(sent + 1));
+    await act(async () => db.saves[sent]({ message: "connection reset by peer" }));
+    await waitFor(() => expect(db.reads).toBeGreaterThan(reads));
+    await settle();
+    expect(says("first")).toBe("team");
+    expect(db.others).toBe(others);
+  });
+});
+
 describe("a switch that was dropped with the member who made it", () => {
   it("is not waited for: a later switch that fails still reads the list again", async () => {
     const view = show();
@@ -463,5 +606,278 @@ describe("a switch that was dropped with the member who made it", () => {
     await act(async () => db.saves[0]({ message: "connection reset by peer" }));
     await waitFor(() => expect(says("first")).toBe("team"));
     await waitFor(() => expect(db.reads).toBeGreaterThan(before));
+  });
+});
+
+describe("three switches, the later ones refused while the first is still being saved", () => {
+  const REFUSED = { message: "connection reset by peer" };
+  /** The team's account taps its player profile, then the trainer, then the team again: three saves out. */
+  const tapThree = async () => {
+    show();
+    await waitFor(() => expect(says("first")).toBe("team"));
+    tapSwitch();
+    await waitFor(() => expect(db.saves).toHaveLength(1));
+    tapMenu("trainer");
+    await waitFor(() => expect(db.saves).toHaveLength(2));
+    tapMenu("team");
+    await waitFor(() => expect(db.saves).toHaveLength(3));
+    await waitFor(() => expect(says("first")).toBe("team"));
+  };
+
+  it("the second refused, then the third: the app shows the first one's profile, not the refused second", async () => {
+    await tapThree();
+    const before = db.reads;
+    await act(async () => db.saves[1](REFUSED));
+    await settle();
+    expect(says("first")).toBe("team");
+    await act(async () => db.saves[2](REFUSED));
+    await waitFor(() => expect(says("first")).toBe("player"));
+    await settle();
+    // The list from the third tap showed the trainer, whose save had been refused by then.
+    expect(says("first")).toBe("player");
+    expect(db.reads).toBe(before);
+    // The first one ends the row, and reads.
+    await act(async () => db.saves[0]());
+    await waitFor(() => expect(db.reads).toBeGreaterThan(before));
+    await settle();
+    expect(says("first")).toBe("player");
+  });
+
+  it("the third refused, then the second: the second one's profile while it is out, then the first one's", async () => {
+    await tapThree();
+    const before = db.reads;
+    await act(async () => db.saves[2](REFUSED));
+    await waitFor(() => expect(says("first")).toBe("trainer"));
+    await act(async () => db.saves[1](REFUSED));
+    await waitFor(() => expect(says("first")).toBe("player"));
+    await settle();
+    expect(says("first")).toBe("player");
+    expect(db.reads).toBe(before);
+    // The first one refused as well: nothing was stored. The team is back before the read has said so.
+    db.hold = true;
+    await act(async () => db.saves[0](REFUSED));
+    await waitFor(() => expect(db.held).toHaveLength(1));
+    expect(says("first")).toBe("team");
+    await release(0);
+    expect(says("first")).toBe("team");
+  });
+
+  it("the first refused, then the third: the second one's profile, and after its refusal the one from before them all", async () => {
+    await tapThree();
+    const before = db.reads;
+    await act(async () => db.saves[0](REFUSED));
+    await settle();
+    expect(says("first")).toBe("team");
+    await act(async () => db.saves[2](REFUSED));
+    await waitFor(() => expect(says("first")).toBe("trainer"));
+    await settle();
+    expect(db.reads).toBe(before);
+    // The second one's tap came after the first one's, and its list showed the player profile, refused since.
+    db.hold = true;
+    await act(async () => db.saves[1](REFUSED));
+    await waitFor(() => expect(db.held).toHaveLength(1));
+    expect(says("first")).toBe("team");
+    await release(0);
+    expect(says("first")).toBe("team");
+  });
+
+  it("the second stored, then the third refused: the stored second one's profile shows, not the first one's", async () => {
+    await tapThree();
+    const before = db.reads;
+    await act(async () => db.saves[1]());
+    await settle();
+    // Stored, and it left the reading to the third.
+    expect(db.reads).toBe(before);
+    await act(async () => db.saves[2](REFUSED));
+    await waitFor(() => expect(says("first")).toBe("trainer"));
+    await settle();
+    expect(says("first")).toBe("trainer");
+    expect(db.reads).toBe(before);
+    // The first one ends the row, and its read says what is stored.
+    await act(async () => db.saves[0]());
+    await waitFor(() => expect(db.reads).toBeGreaterThan(before));
+    await settle();
+    expect(says("first")).toBe("player");
+  });
+
+  it("a later one that was stored meanwhile is left alone by an earlier refusal", async () => {
+    await tapThree();
+    // The third is stored while the two before it are out: it leaves the reading to nobody, and shows the team.
+    await act(async () => db.saves[2]());
+    await settle();
+    expect(says("first")).toBe("team");
+    const before = db.reads;
+    // The second is refused. The list shows the stored third, not this refused one, and stays as it is.
+    await act(async () => db.saves[1](REFUSED));
+    await settle();
+    expect(says("first")).toBe("team");
+    expect(db.reads).toBe(before);
+  });
+});
+
+describe("what a row of switches still owes when it ends", () => {
+  it("a stored switch that left its reads to a later one, which is then refused: everything is read all the same", async () => {
+    show();
+    await waitFor(() => expect(says("first")).toBe("team"));
+    tapSwitch();
+    await waitFor(() => expect(db.saves).toHaveLength(1));
+    tapMenu("trainer");
+    await waitFor(() => expect(db.saves).toHaveLength(2));
+    const others = db.others;
+    await act(async () => db.saves[0]());
+    await settle();
+    // Stored, and nothing read for it yet: the trainer's switch is still out.
+    expect(db.others).toBe(others);
+    await act(async () => db.saves[1]({ message: "connection reset by peer" }));
+    await waitFor(() => expect(db.others).toBeGreaterThan(others));
+    await settle();
+    expect(says("first")).toBe("player");
+
+    // That was paid once. A switch on its own that fails reads the profiles, and nothing else.
+    const after = db.others;
+    const reads = db.reads;
+    tapMenu("trainer");
+    await waitFor(() => expect(db.saves).toHaveLength(3));
+    await act(async () => db.saves[2]({ message: "connection reset by peer" }));
+    await waitFor(() => expect(db.reads).toBeGreaterThan(reads));
+    await settle();
+    expect(db.others).toBe(after);
+  });
+});
+
+describe("what a row of switches still owes when it ends, in its other turns", () => {
+  it("a stored switch whose own reading was cut short by a later tap: that one, refused, reads everything", async () => {
+    show();
+    await waitFor(() => expect(says("first")).toBe("team"));
+    tapSwitch();
+    await waitFor(() => expect(db.saves).toHaveLength(1));
+    // Stored, and its read of the list is on its way when the trainer profile is tapped.
+    db.hold = true;
+    await act(async () => db.saves[0]());
+    await waitFor(() => expect(db.held).toHaveLength(1));
+    tapMenu("trainer");
+    await waitFor(() => expect(db.saves).toHaveLength(2));
+    await settle();
+    db.hold = false;
+    const others = db.others;
+    await act(async () => db.saves[1]({ message: "connection reset by peer" }));
+    await waitFor(() => expect(db.others).toBeGreaterThan(others));
+    await settle();
+    expect(says("first")).toBe("player");
+  });
+
+  it("a stored switch that ends the row has paid it: a later one on its own, refused, reads the profiles only", async () => {
+    show();
+    await waitFor(() => expect(says("first")).toBe("team"));
+    tapSwitch();
+    await waitFor(() => expect(db.saves).toHaveLength(1));
+    tapMenu("trainer");
+    await waitFor(() => expect(db.saves).toHaveLength(2));
+    await act(async () => db.saves[0]());
+    await settle();
+    const others = db.others;
+    await act(async () => db.saves[1]());
+    await waitFor(() => expect(db.others).toBeGreaterThan(others));
+    await settle();
+    expect(says("first")).toBe("trainer");
+
+    const after = db.others;
+    const reads = db.reads;
+    tapMenu("team");
+    await waitFor(() => expect(db.saves).toHaveLength(3));
+    await act(async () => db.saves[2]({ message: "connection reset by peer" }));
+    await waitFor(() => expect(db.reads).toBeGreaterThan(reads));
+    await settle();
+    expect(db.others).toBe(after);
+    expect(says("first")).toBe("trainer");
+  });
+});
+
+describe("the default profile saved while a switch is on its way", () => {
+  const tapStar = () =>
+    fireEvent.click(screen.getByRole("button", { name: "Start in my team profile" }));
+
+  it("begins no read, tells the list of the new default, and leaves the switch's profile showing", async () => {
+    show();
+    await waitFor(() => expect(says("first")).toBe("team"));
+    tapStar();
+    await waitFor(() => expect(db.saves).toHaveLength(1));
+    tapSwitch();
+    await waitFor(() => expect(says("first")).toBe("player"));
+    await waitFor(() => expect(db.saves).toHaveLength(2));
+    const before = db.reads;
+    // The star is stored first. A read begun now would answer with the team, from before the switch.
+    await act(async () => db.saves[0]());
+    await waitFor(() => expect(says("default")).toBe("p-team"));
+    await settle();
+    expect(db.reads).toBe(before);
+    expect(says("first")).toBe("player");
+    // The switch reads when it ends, and the stored default is there.
+    await act(async () => db.saves[1]());
+    await waitFor(() => expect(db.reads).toBeGreaterThan(before));
+    await settle();
+    expect(says("first")).toBe("player");
+    expect(says("default")).toBe("p-team");
+  });
+
+  it("a switch refused afterwards goes back to its profile only: the new default stays", async () => {
+    show();
+    await waitFor(() => expect(says("first")).toBe("team"));
+    tapStar();
+    await waitFor(() => expect(db.saves).toHaveLength(1));
+    tapSwitch();
+    await waitFor(() => expect(db.saves).toHaveLength(2));
+    await act(async () => db.saves[0]());
+    await waitFor(() => expect(says("default")).toBe("p-team"));
+    // The read that follows the refusal is held: what shows meanwhile is the list as the app has it.
+    db.hold = true;
+    await act(async () => db.saves[1]({ message: "connection reset by peer" }));
+    await waitFor(() => expect(db.held).toHaveLength(1));
+    expect(says("first")).toBe("team");
+    expect(says("default")).toBe("p-team");
+    await release(0);
+    expect(says("default")).toBe("p-team");
+  });
+
+  it("with no switch on its way, it reads the list as before", async () => {
+    show();
+    await waitFor(() => expect(says("first")).toBe("team"));
+    tapStar();
+    await waitFor(() => expect(db.saves).toHaveLength(1));
+    const before = db.reads;
+    await act(async () => db.saves[0]());
+    await waitFor(() => expect(db.reads).toBeGreaterThan(before));
+    await waitFor(() => expect(says("default")).toBe("p-team"));
+  });
+});
+
+describe("a switch of another account that is still on its way", () => {
+  it("is none of this account's: a refused switch goes back to its own list, and reads it", async () => {
+    const view = show();
+    await waitFor(() => expect(says("first")).toBe("team"));
+    // The member before this one signed out with a switch on its way. The client keeps it until it answers.
+    view.qc.getMutationCache().build(
+      view.qc,
+      { mutationKey: ["switch-active-profile"], mutationFn: () => new Promise(() => {}) },
+      {
+        context: { key: ["my-account-profiles", "someone-else"], turn: 0, back: null },
+        data: undefined,
+        error: null,
+        failureCount: 0,
+        failureReason: null,
+        isPaused: false,
+        status: "pending",
+        variables: { id: "x-gym", kind: "gym" },
+        submittedAt: 0,
+      },
+    );
+    tapMenu("trainer");
+    await waitFor(() => expect(says("first")).toBe("trainer"));
+    await waitFor(() => expect(db.saves).toHaveLength(1));
+    const before = db.reads;
+    await act(async () => db.saves[0]({ message: "connection reset by peer" }));
+    await waitFor(() => expect(db.reads).toBeGreaterThan(before));
+    await settle();
+    expect(says("first")).toBe("team");
   });
 });

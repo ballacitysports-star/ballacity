@@ -141,10 +141,11 @@ function SeenAs({
   const [reconsidering, setReconsidering] = useState(false);
   // The answer whose save ended with nothing known to be stored, while nothing read since has settled it.
   const [failed, setFailed] = useState<Answer | null>(null);
-  // After a tap that takes the tapped button away, the keyboard and a screen reader go to what replaced it. While a
-  // save is on its way, and after one that failed, the buttons stay where they are, so the keyboard does too.
-  // Nothing scrolls for it: right after a tap the notice is on screen, and a member who scrolled on while a slow
-  // save was out (a phone does not put the keyboard on a tapped button, so it is still "here") is not pulled back.
+  // After an answer that takes the tapped button away, the keyboard and a screen reader go to what replaced it.
+  // While a save is on its way, and after one that failed, the buttons stay where they are, so the keyboard does
+  // too. Nothing scrolls for it: what replaces the buttons is no taller than they were, and a member who scrolled
+  // on while a slow save was out (a phone does not put the keyboard on a tapped button, so it is still "here") is
+  // not pulled back. "Change" is the other way round, and does scroll: see `opened`.
   const rootRef = useRef<HTMLDivElement>(null);
   const [moveFocus, setMoveFocus] = useState(0);
   useEffect(() => {
@@ -216,14 +217,18 @@ function SeenAs({
     setReconsidering(false);
     setFailed(null);
   }, [stayedAfterAll, userId]);
-  // Asked for from outside (the line beside the posting button): come into view, and take the keyboard.
+  // "Change" was tapped in the one line this notice shrinks to. The choice opens in its place and is taller: in a
+  // sheet that line is the last thing above the posting button, so the buttons would open out of sight.
+  const [opened, setOpened] = useState(0);
+  // Asked for from outside (the line beside the posting button), or opened again in here: come into view, and take
+  // the keyboard.
   useEffect(() => {
     const root = rootRef.current;
-    if (!attention || !root) return;
+    if (!(attention || opened) || !root) return;
     const calm = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
     root.focus({ preventScroll: true });
     root.scrollIntoView?.({ block: "nearest", behavior: calm ? "auto" : "smooth" });
-  }, [attention]);
+  }, [attention, opened]);
   const leadId = useId();
 
   const focusable = "rounded-lg outline-none focus-visible:ring-2 focus-visible:ring-ring";
@@ -330,7 +335,7 @@ function SeenAs({
           type="button"
           onClick={() => {
             setReconsidering(true);
-            setMoveFocus((n) => n + 1);
+            setOpened((n) => n + 1);
           }}
           className="inline-flex min-h-11 items-center font-semibold text-foreground underline underline-offset-2"
         >

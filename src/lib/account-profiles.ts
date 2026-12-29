@@ -297,39 +297,81 @@ export async function fetchMyProfiles(userId: string): Promise<MyProfilesResult>
 const SWITCH_PROFILE_KEY = ["switch-active-profile"] as const;
 /**
  * The switches of this tab, numbered as they are tapped, whichever button made them. A member can tap a second
- * profile before the first is saved. What shows then is the second, so the end of the first must not put its own
- * answer over it, and neither may read the list while the other is still being saved (useSwitchProfile).
+ * profile before the first is saved. What shows is always the last one tapped that has not been refused. So the end
+ * of an earlier switch must not put its own list, or a read of its own, over a later one that is still being saved;
+ * and a switch that is refused goes back to the one tapped before it, never to one that was refused meanwhile
+ * (useSwitchProfile).
  */
 let switchTurns = 0;
+/** The switch whose profile the list shows: the last one tapped, or the one that a refused switch went back to. */
+let shownTurn = 0;
 /** The switches whose save has answered, while the client still counts them as on their way: until their end is over. */
 const answeredSwitches = new Set<number>();
 /**
- * Whether another switch is still being saved: one tapped after this one, or one tapped before it. Asked of the
- * client and not counted here, so a switch that was dropped with the member who made it, and never answers, is
- * not waited for.
+ * The accounts with a switch that was stored and left its reads to a later one. The switch that ends the row then
+ * reads everything, as a stored switch on its own does, also when it was itself refused.
  */
-function switchesStillOut(qc: QueryClient, turn: number): { newer: boolean; older: boolean } {
-  const held = qc
+const everythingUnread = new Set<string>();
+
+type ProfilesKey = ReturnType<typeof myProfilesKey>;
+/** What a switch changes in the list before it is saved. */
+type ShownProfile = Pick<MyProfilesResult, "activeId" | "active">;
+type SwitchContext = {
+  key: ProfilesKey;
+  turn: number;
+  /**
+   * What the list showed at the tap, and the switch that had put it there: where this switch goes back to if it is
+   * refused. Null when there was no list to change. If that earlier switch is refused first, it writes its own
+   * `back` here, so that nothing goes back to a refused profile.
+   */
+  back: { shown: ShownProfile; turn: number } | null;
+};
+
+/** The list with this profile as the active one: what a switch shows before it is saved. */
+const withActive = (list: MyProfilesResult, profile: AccountProfile): MyProfilesResult => ({
+  ...list,
+  activeId: profile.id,
+  active: list.profiles.find((p) => p.id === profile.id) ?? profile,
+});
+
+/**
+ * The other switches of this account that are still being saved: those tapped after this one, and whether one
+ * tapped before it is among them. Asked of the client and not counted here, so a switch that was dropped with the
+ * member who made it, and never answers, is not waited for. A switch of another account, still on its way after
+ * that member signed out, is none of this account's.
+ */
+function otherSwitchesOut(
+  qc: QueryClient,
+  turn: number,
+  key: ProfilesKey,
+): { newer: Array<SwitchContext | undefined>; older: boolean } {
+  const pending = qc
     .getMutationCache()
     .findAll({ mutationKey: SWITCH_PROFILE_KEY, status: "pending" })
-    // No turn yet: the tap was a moment ago, and its save has not been sent.
-    .map((m) => (m.state.context as { turn?: number } | undefined)?.turn);
-  for (const t of answeredSwitches) if (!held.includes(t)) answeredSwitches.delete(t);
-  const out = held.filter((t) => t === undefined || !answeredSwitches.has(t));
+    .map((m) => m.state.context as SwitchContext | undefined);
+  for (const t of answeredSwitches) {
+    if (!pending.some((c) => c?.turn === t)) answeredSwitches.delete(t);
+  }
+  // No context yet: the tap was a moment ago, and nothing shows for it so far. It is the newest there is.
+  const out = pending.filter((c) => !c || (c.key[1] === key[1] && !answeredSwitches.has(c.turn)));
   return {
-    newer: out.some((t) => t === undefined || t > turn),
-    older: out.some((t) => t !== undefined && t < turn),
+    newer: out.filter((c) => !c || c.turn > turn),
+    older: out.some((c) => c && c.turn < turn),
   };
 }
+/** Whether any switch of this account is still being saved. */
+const aSwitchIsOut = (qc: QueryClient, key: ProfilesKey) =>
+  otherSwitchesOut(qc, 0, key).newer.length > 0;
 
 export function useMyProfiles() {
   const { user, loading } = useAuth();
   const qc = useQueryClient();
   // A switch of profile shows in the app before it is saved (useSwitchProfile). A read begun in between answers
   // with the profile from before the switch, and would put it back on every page until the save ends: a sheet that
-  // has just opened for the player profile would refuse its post. So no read is begun while a switch is on its
-  // way. The switch ends with a read of its own, whether it was saved or not; of several on their way at once,
-  // only the last to be answered reads.
+  // has just opened for the player profile would refuse its post. So no read is begun here while a switch is on
+  // its way. A switch ends with a read of its own, whether it was saved or not. Of several on their way at once,
+  // one that ends while a later one is still out leaves the reading to that one, and so does the latest one when
+  // it is refused while an earlier one is out; whichever ends last always reads (useSwitchProfile).
   const switching = () => qc.isMutating({ mutationKey: SWITCH_PROFILE_KEY }) > 0;
   const query = useQuery({
     queryKey: myProfilesKey(user?.id),
@@ -421,44 +463,79 @@ export function useSwitchProfile() {
       // cancelled puts back what the list held before it, and that must not come after the write below.)
       await qc.cancelQueries({ queryKey: key });
       const prev = qc.getQueryData<MyProfilesResult>(key);
-      if (prev) {
-        qc.setQueryData<MyProfilesResult>(key, {
-          ...prev,
-          activeId: profile.id,
-          active: prev.profiles.find((p) => p.id === profile.id) ?? profile,
-        });
-      }
-      return { prev, key, turn };
+      if (prev) qc.setQueryData<MyProfilesResult>(key, withActive(prev, profile));
+      const context: SwitchContext = {
+        key,
+        turn,
+        back: prev
+          ? { shown: { activeId: prev.activeId, active: prev.active }, turn: shownTurn }
+          : null,
+      };
+      shownTurn = turn;
+      return context;
     },
     onError: (_e, _profile, ctx) => {
-      if (ctx) answeredSwitches.add(ctx.turn);
-      const others = ctx ? switchesStillOut(qc, ctx.turn) : { newer: false, older: false };
-      // A switch tapped after this one is still being saved. What shows is its profile, and it reads the list
-      // when it ends: neither this one's old list nor a read begun now may land on top of it.
-      if (others.newer) return;
-      // Back to the list it came from, unless that one was dropped with the member it belongs to, or a switch
-      // tapped after this one has written the list since.
-      if (ctx?.prev && ctx.turn === switchTurns && qc.getQueryData(ctx.key)) {
-        qc.setQueryData(ctx.key, ctx.prev);
+      if (!ctx) {
+        // Refused before anything was shown for it.
+        void qc.invalidateQueries({ queryKey: key });
+        return;
       }
-      // A switch tapped before this one is still being saved, and the list just put back shows its profile. A read
-      // begun now would answer with the profile from before it. That switch reads when it ends.
-      if (others.older) return;
-      // That list is from before the tap, and the reads that would have refreshed it meanwhile were cancelled or
-      // held back. Read it now. Not waited for: whoever started the switch is told of the failure first.
-      void qc.invalidateQueries({ queryKey: ctx?.key ?? key });
+      answeredSwitches.add(ctx.turn);
+      // The member who made this switch signed out before its save answered, and their list went with them
+      // (dropLoadedQueries). Nothing is put back and nothing is read: what is loaded now is the next member's.
+      if (!qc.getQueryState(ctx.key)) {
+        everythingUnread.delete(ctx.key[1]);
+        return;
+      }
+      const others = otherSwitchesOut(qc, ctx.turn, ctx.key);
+      if (shownTurn === ctx.turn) {
+        // The list shows this switch's profile: back to what it showed at the tap. Only the active profile, so
+        // that whatever else the list was told meanwhile stays.
+        const list = qc.getQueryData<MyProfilesResult>(ctx.key);
+        if (list && ctx.back) {
+          qc.setQueryData<MyProfilesResult>(ctx.key, { ...list, ...ctx.back.shown });
+          shownTurn = ctx.back.turn;
+        }
+      } else {
+        // A switch tapped after this one shows instead. If it is refused too, it must not go back to this
+        // profile: it goes back to where this one would have gone.
+        for (const later of others.newer) {
+          if (later?.back?.turn === ctx.turn) later.back = ctx.back;
+        }
+      }
+      // A switch tapped after this one is still being saved, and it reads the list when it ends. So does one
+      // tapped before it: a read begun now would answer with the profile from before that switch, on top of the
+      // profile it shows.
+      if (others.newer.length > 0 || others.older) return;
+      // What shows now is from before the tap, and the reads that would have refreshed it meanwhile were
+      // cancelled or held back. Read it now, and everything with it if a stored switch left that to this one.
+      // Not waited for: whoever started the switch is told of the failure first.
+      const everything = everythingUnread.delete(ctx.key[1]);
+      void qc.invalidateQueries(everything ? { refetchType: "all" } : { queryKey: ctx.key });
     },
     onSuccess: async (_data, _profile, ctx) => {
       answeredSwitches.add(ctx.turn);
-      // As above: a switch tapped after this one, and still being saved, does the reading when it ends. One that
-      // has ended already is read again here, because the two saves may have been stored in either order.
-      if (switchesStillOut(qc, ctx.turn).newer) return;
+      // As in onError: stored for a member who has signed out since, it reads nothing of the next member's.
+      if (!qc.getQueryState(ctx.key)) {
+        everythingUnread.delete(ctx.key[1]);
+        return;
+      }
+      // A switch tapped after this one, and still being saved, does the reading when it ends. One that has
+      // ended already is read again here, because the two saves may have been stored in either order.
+      if (otherSwitchesOut(qc, ctx.turn, ctx.key).newer.length > 0) {
+        everythingUnread.add(ctx.key[1]);
+        return;
+      }
+      await qc.invalidateQueries({ queryKey: ctx.key });
+      // A switch tapped while that read was out cancelled it, and shows its own profile now.
+      if (otherSwitchesOut(qc, ctx.turn, ctx.key).newer.length > 0) {
+        everythingUnread.add(ctx.key[1]);
+        return;
+      }
+      everythingUnread.delete(ctx.key[1]);
       // `refetchType: "all"` also refreshes queries that are currently
       // unmounted (Settings / profile edit when opened from another tab), so
       // they never mount with pre-switch data.
-      await qc.invalidateQueries({ queryKey: key });
-      // A switch tapped while that read was out cancelled it, and shows its own profile now.
-      if (switchesStillOut(qc, ctx.turn).newer) return;
       await qc.invalidateQueries({ refetchType: "all" });
     },
   });
@@ -484,8 +561,19 @@ export function useSetDefaultProfile() {
   const { user } = useAuth();
   return useMutation({
     mutationFn: (profile: AccountProfile | null) => setDefaultProfile(profile),
-    onSuccess: async () => {
-      await qc.invalidateQueries({ queryKey: myProfilesKey(user?.id) });
+    onSuccess: async (_data, profile) => {
+      const key = myProfilesKey(user?.id);
+      // A read begun while a switch is being saved answers with the profile from before the switch, and would put
+      // it back (see useMyProfiles). The default is stored, so the list is told of it here, and the switch reads
+      // the list when it ends.
+      if (aSwitchIsOut(qc, key)) {
+        qc.setQueryData<MyProfilesResult>(
+          key,
+          (list) => list && { ...list, defaultId: profile?.id ?? null },
+        );
+        return;
+      }
+      await qc.invalidateQueries({ queryKey: key });
     },
   });
 }

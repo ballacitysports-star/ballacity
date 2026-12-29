@@ -595,18 +595,159 @@ describe("/auth: the switch between Sign in and Create account", () => {
       expect(h.toast.dismiss).not.toHaveBeenCalled();
     });
 
-    it("a reset answered after the switch is not said on Create account, on either step", async () => {
+    it("leaving the page takes that toast down too: it is mounted beside the page, and would outlive it", async () => {
       const raised = await refusedSignIn();
-      // Asked for on Sign in; the answer is still out when the visitor goes on.
-      let answer!: (v: { data: object; error: null }) => void;
+      expect(h.toast.dismiss).not.toHaveBeenCalled();
+      cleanup();
+      expect(h.toast.dismiss).toHaveBeenCalledTimes(1);
+      expect(h.toast.dismiss).toHaveBeenCalledWith(raised.id);
+    });
+
+    it("tapped while it fades, with the page gone: no reset is asked for", async () => {
+      const raised = await refusedSignIn();
+      cleanup();
+      await act(async () => raised.action.onClick());
+      expect(h.resetPasswordForEmail).not.toHaveBeenCalled();
+    });
+
+    it("tapped while it fades, on Create account: no reset is asked for", async () => {
+      const raised = await refusedSignIn();
+      fireEvent.click(theSwitch(TO_CREATE));
+      await act(async () => raised.action.onClick());
+      expect(h.resetPasswordForEmail).not.toHaveBeenCalled();
+      expect(screen.queryByRole("alert")).toBeNull();
+    });
+
+    it("Check your inbox takes that toast down, and from there its offer asks for nothing", async () => {
+      const raised = await refusedSignIn();
+      h.signInWithPassword.mockResolvedValue({
+        data: { user: null, session: null },
+        error: { message: "Email not confirmed" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+      fireEvent.click(
+        await screen.findByRole("button", { name: "Send the confirmation email again" }),
+      );
+      await screen.findByRole("heading", { level: 2, name: "Check your inbox" });
+      expect(h.toast.dismiss).toHaveBeenCalledTimes(1);
+      expect(h.toast.dismiss).toHaveBeenCalledWith(raised.id);
+      await act(async () => raised.action.onClick());
+      expect(h.resetPasswordForEmail).not.toHaveBeenCalled();
+    });
+
+    // The toast was raised by an earlier render of the page, and the visitor may have corrected the address since.
+    it("the offer is for the address in the field now, not the one the refused sign-in was sent with", async () => {
+      const raised = await refusedSignIn();
+      fireEvent.change(screen.getByPlaceholderText("Email"), {
+        target: { value: " dana.lee@example.com " },
+      });
+      h.resetPasswordForEmail.mockResolvedValue({ data: {}, error: null });
+      await act(async () => raised.action.onClick());
+      expect(h.resetPasswordForEmail).toHaveBeenCalledTimes(1);
+      expect(h.resetPasswordForEmail.mock.calls[0][0]).toBe("dana.lee@example.com");
+      expect(
+        await screen.findByText(
+          "If dana.lee@example.com has an account, a reset link is on its way.",
+        ),
+      ).toBeTruthy();
+      expect(screen.queryByText(ON_ITS_WAY)).toBeNull();
+    });
+
+    it("with the field emptied since, it asks for the email and sends nothing", async () => {
+      const raised = await refusedSignIn();
+      fireEvent.change(screen.getByPlaceholderText("Email"), { target: { value: "  " } });
+      await act(async () => raised.action.onClick());
+      expect(h.resetPasswordForEmail).not.toHaveBeenCalled();
+      expect(screen.getByRole("alert").textContent).toBe(
+        "Enter your email above, then tap Forgot password.",
+      );
+    });
+
+    type ResetAnswer = { data: object; error: { message: string } | null };
+    /** Asks for the reset from the toast, on Sign in, and holds its answer; gives back how to answer it. */
+    const resetHeld = (raised: { action: { onClick: () => void } }) => {
+      let answer!: (v: ResetAnswer) => void;
       h.resetPasswordForEmail.mockReturnValue(new Promise((resolve) => (answer = resolve)));
       act(() => raised.action.onClick());
+      expect(h.resetPasswordForEmail).toHaveBeenCalledTimes(1);
+      return (v: ResetAnswer) => act(async () => answer(v));
+    };
+
+    it("a reset answered after the switch is not said on the role step, nor on the form that follows", async () => {
+      const raised = await refusedSignIn();
+      const answer = resetHeld(raised);
       fireEvent.click(theSwitch(TO_CREATE));
-      await act(async () => answer({ data: {}, error: null }));
+      await answer({ data: {}, error: null });
       expect(screen.queryByText(ON_ITS_WAY)).toBeNull();
       fireEvent.click(screen.getByRole("button", { name: "Pick player" }));
       fireEvent.click(screen.getByRole("button", { name: "Continue" }));
       expect(screen.getByRole("button", { name: "Create account" })).toBeTruthy();
+      expect(screen.queryByText(ON_ITS_WAY)).toBeNull();
+    });
+
+    it("answered once the visitor is on the Create account form: not said there", async () => {
+      const raised = await refusedSignIn();
+      const answer = resetHeld(raised);
+      fireEvent.click(theSwitch(TO_CREATE));
+      fireEvent.click(screen.getByRole("button", { name: "Pick player" }));
+      fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+      await answer({ data: {}, error: null });
+      expect(screen.getByRole("button", { name: "Create account" })).toBeTruthy();
+      expect(screen.queryByText(ON_ITS_WAY)).toBeNull();
+    });
+
+    it("from a guardian's consent link, where the switch opens the form itself: not said there either", async () => {
+      h.search = { next: "/parent/consent/tok_123" };
+      const raised = await refusedSignIn();
+      const answer = resetHeld(raised);
+      fireEvent.click(theSwitch(TO_CREATE));
+      expect(screen.getByRole("button", { name: "Create account" })).toBeTruthy();
+      await answer({ data: {}, error: null });
+      expect(screen.queryByText(ON_ITS_WAY)).toBeNull();
+    });
+
+    it("a reset that failed after the switch leaves no error on Create account", async () => {
+      const raised = await refusedSignIn();
+      const answer = resetHeld(raised);
+      fireEvent.click(theSwitch(TO_CREATE));
+      fireEvent.click(screen.getByRole("button", { name: "Pick player" }));
+      fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+      await answer({ data: {}, error: { message: "over_email_send_rate_limit" } });
+      expect(screen.getByRole("button", { name: "Create account" })).toBeTruthy();
+      expect(screen.queryByRole("alert")).toBeNull();
+    });
+
+    it("answered once the visitor is back on Sign in: said there", async () => {
+      const raised = await refusedSignIn();
+      const answer = resetHeld(raised);
+      fireEvent.click(theSwitch(TO_CREATE));
+      fireEvent.click(theSwitch(TO_SIGN_IN));
+      await answer({ data: {}, error: null });
+      expect((await screen.findByText(ON_ITS_WAY)).getAttribute("role")).toBe("status");
+    });
+
+    it("a failure answered on Sign in is said there, as before", async () => {
+      const raised = await refusedSignIn();
+      const answer = resetHeld(raised);
+      await answer({ data: {}, error: { message: "over_email_send_rate_limit" } });
+      expect(screen.getByRole("alert").textContent).toBeTruthy();
+      expect(screen.queryByText(ON_ITS_WAY)).toBeNull();
+    });
+
+    // The link under the form asks the same way, and nothing stops the switch while its answer is out.
+    it("the link under the form is held to the same: answered after the switch, not said on Create account", async () => {
+      render(<AuthPage />);
+      fireEvent.change(screen.getByPlaceholderText("Email"), {
+        target: { value: "dana@example.com" },
+      });
+      let answer!: (v: ResetAnswer) => void;
+      h.resetPasswordForEmail.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+      fireEvent.click(screen.getByRole("button", { name: "Forgot password?" }));
+      expect(h.resetPasswordForEmail).toHaveBeenCalledTimes(1);
+      fireEvent.click(theSwitch(TO_CREATE));
+      fireEvent.click(screen.getByRole("button", { name: "Pick player" }));
+      fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+      await act(async () => answer({ data: {}, error: null }));
       expect(screen.queryByText(ON_ITS_WAY)).toBeNull();
     });
   });

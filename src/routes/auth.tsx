@@ -316,6 +316,22 @@ function AuthPage() {
 
   const cleanEmail = email.trim();
 
+  // What the page shows now, for work that is answered later: a reset asked for from the refused sign-in's toast,
+  // which stays up for seconds and outlives the render that raised it, or one whose answer takes a while.
+  const showing = useRef({ signInForm: false, email: "" });
+  useEffect(() => {
+    showing.current = { signInForm: mode === "signin" && !confirmEmail, email: cleanEmail };
+  }, [mode, confirmEmail, cleanEmail]);
+  // That toast is mounted beside the page, not in it. Its "Forgot password" belongs to the Sign in form, so it
+  // goes when the page does; tapped while it fades, it asks for nothing.
+  useEffect(
+    () => () => {
+      showing.current = { signInForm: false, email: "" };
+      toast.dismiss(SIGN_IN_REFUSED_TOAST);
+    },
+    [],
+  );
+
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (busy) return;
@@ -451,20 +467,28 @@ function AuthPage() {
     }
   };
 
+  // Asked for from the link under the Sign in form, and from the refused sign-in's toast seconds later. Either
+  // way it is for the address in the field at the tap, not the one the refused sign-in was sent with. It belongs
+  // to the Sign in form: with that form gone it asks for nothing, and an answer that arrives after the visitor has
+  // gone on, to Create account or to "Check your inbox", is not said there. The email is sent all the same.
   const sendReset = async () => {
-    if (!cleanEmail) {
+    if (!showing.current.signInForm) return;
+    const address = showing.current.email;
+    if (!address) {
       // The error summary takes focus, so the message is announced.
       setErrors((p) => ({ ...p, form: "Enter your email above, then tap Forgot password." }));
       return;
     }
     try {
-      const { error } = await supabase.auth.resetPasswordForEmail(cleanEmail, {
+      const { error } = await supabase.auth.resetPasswordForEmail(address, {
         redirectTo: `${window.location.origin}/reset-password`,
       });
       if (error) throw error;
+      if (!showing.current.signInForm) return;
       setErrors((p) => ({ ...p, form: null }));
-      setNotice(`If ${cleanEmail} has an account, a reset link is on its way.`);
+      setNotice(`If ${address} has an account, a reset link is on its way.`);
     } catch (err) {
+      if (!showing.current.signInForm) return;
       setNotice(null);
       setErrors((p) => ({
         ...p,
@@ -506,8 +530,6 @@ function AuthPage() {
   const goToSignupStep = (step: "type" | "form") => {
     setSignupStep(step);
     setErrors({ type: null, dob: null, email: null, password: null, consent: null, form: null });
-    // The Sign in form's reset line as well, should its answer arrive after the switch.
-    setNotice(null);
     setSwitched((n) => n + 1);
   };
 
@@ -517,6 +539,9 @@ function AuthPage() {
   // for.
   const showConfirmEmail = (address: string) => {
     setConfirmEmail(address);
+    // The refused sign-in's toast can still be up when "Send the confirmation email again" is pressed: its offer
+    // of a reset has no form left to answer on.
+    toast.dismiss(SIGN_IN_REFUSED_TOAST);
     setSwitched((n) => n + 1);
   };
 

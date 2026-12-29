@@ -290,6 +290,46 @@ describe("SeenAsNotice: called into view from beside the posting button", () => 
     }
   });
 
+  // In a sheet the one line is the last thing above the posting button, and the choice that replaces it is taller.
+  it("opened again by its own Change: the choice comes into view and takes the keyboard", async () => {
+    window.localStorage.setItem(STAY_KEY("u1"), "1");
+    tree(0);
+    fireEvent.click(await screen.findByRole("button", { name: "Change" }));
+    const box = await screen.findByRole("group");
+    await waitFor(() => expect(document.activeElement).toBe(box));
+    expect(scrolled).toHaveBeenCalledTimes(1);
+    expect(scrolled).toHaveBeenLastCalledWith({ block: "nearest", behavior: "smooth" });
+    // The notice itself, with both buttons in it.
+    expect(scrolled.mock.contexts[0]).toBe(box);
+    expect(box.contains(screen.getByRole("button", { name: SHOW }))).toBe(true);
+    expect(box.contains(screen.getByRole("button", { name: STAY }))).toBe(true);
+  });
+
+  it("an answer moves the keyboard to what replaced the buttons, and scrolls nothing", async () => {
+    tree(0);
+    const show = await screen.findByRole("button", { name: SHOW });
+    show.focus();
+    db.read = { data: TO_MEMBERS, error: null };
+    fireEvent.click(show);
+    const said = await screen.findByText(MEMBERS_SEE_IT);
+    await waitFor(() => expect(document.activeElement?.contains(said)).toBe(true));
+    expect(document.activeElement).not.toBe(document.body);
+    await settle();
+    expect(scrolled).not.toHaveBeenCalled();
+  });
+
+  it("the same for Stay hidden: the one line takes the keyboard where it is", async () => {
+    tree(0);
+    const stay = await screen.findByRole("button", { name: STAY });
+    stay.focus();
+    fireEvent.click(stay);
+    const change = await screen.findByRole("button", { name: "Change" });
+    await waitFor(() => expect(document.activeElement?.contains(change)).toBe(true));
+    expect(document.activeElement).not.toBe(document.body);
+    await settle();
+    expect(scrolled).not.toHaveBeenCalled();
+  });
+
   it("asked for while nothing is shown (the setting is not read yet): nothing happens, and nothing breaks", async () => {
     let release = () => {};
     db.hold = new Promise<void>((r) => (release = r));
