@@ -74,6 +74,14 @@ function authErrorMessage(err: unknown, fallback: string): string {
   return userErrorMessage(err, fallback);
 }
 
+/**
+ * The switch between "Sign in" and "Create account": a full-width outlined button, the same on both forms. As a line
+ * of small grey text it was easy to miss, and for a visitor who landed on "Sign in" it was the only way to a new
+ * account.
+ */
+const SWITCH_FORM_BUTTON =
+  "min-h-11 w-full rounded-full border border-border bg-surface px-4 py-3 text-sm font-semibold text-foreground transition-colors hover:border-lime/40 disabled:opacity-50";
+
 export const Route = createFileRoute("/auth")({
   head: () =>
     pageHead({
@@ -744,8 +752,9 @@ function AuthPage() {
               Continue
             </button>
             <button
+              type="button"
               onClick={() => switchMode("signin")}
-              className="w-full text-center text-xs text-muted-foreground py-2"
+              className={SWITCH_FORM_BUTTON}
             >
               Already have an account? Sign in
             </button>
@@ -1090,8 +1099,9 @@ function AuthPage() {
             )}
 
             <button
+              type="button"
               onClick={() => switchMode(mode === "signin" ? "signup" : "signin")}
-              className="w-full text-center text-xs text-muted-foreground py-2"
+              className={SWITCH_FORM_BUTTON}
             >
               {mode === "signin"
                 ? "New to BallaCity? Create an account"

@@ -1,0 +1,259 @@
+// @vitest-environment jsdom
+import type { ReactElement, ReactNode } from "react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { defaultParseSearch } from "@tanstack/react-router";
+import { AVAILABILITY_POST_RETURN } from "@/lib/profile-return";
+
+/**
+ * The switch between "Sign in" and "Create account" on /auth. It was one line of small grey text, and for a visitor
+ * who landed on "Sign in" it was the only way to a new account. It is a full-width outlined button now, the same on
+ * both forms and on the role step, and the landing page's posting buttons open "Create account" directly
+ * (`mode=signup`), keeping the posting page as the way on.
+ */
+
+const h = vi.hoisted(() => ({
+  search: {} as Record<string, unknown>,
+  signInWithPassword: vi.fn(),
+  signUp: vi.fn(),
+  resetPasswordForEmail: vi.fn(),
+  signInWithOAuth: vi.fn(),
+  toast: { error: vi.fn(), success: vi.fn(), message: vi.fn() },
+}));
+
+vi.mock("@tanstack/react-router", async (importOriginal) => ({
+  // The real parser is kept: the links are checked as the address bar would hand them over.
+  defaultParseSearch: (await importOriginal<typeof import("@tanstack/react-router")>())
+    .defaultParseSearch,
+  createFileRoute: () => (options: unknown) => ({ options, useSearch: () => h.search }),
+  Link: ({ to, children }: { to: string; children?: ReactNode }) => <a href={to}>{children}</a>,
+}));
+vi.mock("@/hooks/use-auth", () => ({ useAuth: () => ({ user: null, loading: false }) }));
+vi.mock("@/integrations/supabase/client", () => ({
+  supabase: {
+    auth: {
+      signInWithPassword: h.signInWithPassword,
+      signUp: h.signUp,
+      resetPasswordForEmail: h.resetPasswordForEmail,
+      getSession: () => Promise.resolve({ data: { session: null } }),
+      resend: vi.fn(() => Promise.resolve({ error: null })),
+      onAuthStateChange: () => ({ data: { subscription: { unsubscribe: () => {} } } }),
+    },
+    from: () => ({
+      select: () => ({
+        eq: () => ({
+          maybeSingle: () => Promise.resolve({ data: { account_type: "player" }, error: null }),
+        }),
+      }),
+    }),
+  },
+}));
+vi.mock("@/integrations/lovable", () => ({
+  lovable: { auth: { signInWithOAuth: h.signInWithOAuth } },
+}));
+vi.mock("@/lib/auth-signin-telemetry", () => ({ trackSigninEvent: vi.fn() }));
+vi.mock("@/lib/legal-consent", () => ({
+  currentAcceptances: () => [],
+  stashPendingConsent: vi.fn(),
+  usePublishedLegalDocuments: () => ({ published: [] }),
+}));
+vi.mock("@/components/legal/LegalConsent", () => ({
+  LegalConsent: () => null,
+  allAccepted: () => true,
+  emptyConsentValue: {},
+}));
+vi.mock("@/components/RolePicker", () => ({
+  RolePicker: ({ onChange }: { onChange: (setup: string) => void }) => (
+    <button type="button" onClick={() => onChange("player")}>
+      Pick player
+    </button>
+  ),
+}));
+vi.mock("sonner", () => ({ toast: h.toast }));
+
+import { Route } from "@/routes/auth";
+
+const options = (
+  Route as unknown as {
+    options: {
+      component: () => ReactElement;
+      validateSearch: (s: Record<string, unknown>) => { next?: string; mode?: "signup" };
+    };
+  }
+).options;
+const AuthPage = options.component;
+
+const TO_CREATE = "New to BallaCity? Create an account";
+const TO_SIGN_IN = "Already have an account? Sign in";
+
+const heading = () => screen.getByRole("heading", { level: 1 }).textContent;
+const theSwitch = (name: string) => screen.getByRole("button", { name });
+/** Every button on the page whose words offer the other form. */
+const switches = () =>
+  screen
+    .getAllByRole("button")
+    .filter((b) => b.textContent === TO_CREATE || b.textContent === TO_SIGN_IN);
+
+/** A full-width outlined button a thumb can hit, not a line of small grey text. */
+const expectOutlinedButton = (el: HTMLElement) => {
+  const classes = el.className.split(/\s+/);
+  expect(el.tagName).toBe("BUTTON");
+  expect(el.getAttribute("type")).toBe("button");
+  for (const needed of ["w-full", "min-h-11", "rounded-full", "border", "border-border"]) {
+    expect(classes, `the switch is missing ${needed}`).toContain(needed);
+  }
+  expect(classes).toContain("text-sm");
+  expect(classes).not.toContain("text-xs");
+  expect(classes).not.toContain("text-muted-foreground");
+};
+
+beforeEach(() => {
+  h.search = {};
+  for (const fn of [
+    h.signInWithPassword,
+    h.signUp,
+    h.resetPasswordForEmail,
+    h.signInWithOAuth,
+    h.toast.error,
+    h.toast.success,
+    h.toast.message,
+  ]) {
+    fn.mockReset();
+  }
+});
+afterEach(cleanup);
+
+describe("/auth: the switch between Sign in and Create account", () => {
+  it("on Sign in, the way to a new account is a full-width outlined button", () => {
+    render(<AuthPage />);
+    expect(heading()).toBe("Sign in");
+    expectOutlinedButton(theSwitch(TO_CREATE));
+    expect(switches()).toHaveLength(1);
+  });
+
+  it("it opens Create account at the role step, which offers Sign in the same way", () => {
+    render(<AuthPage />);
+    fireEvent.click(theSwitch(TO_CREATE));
+    expect(heading()).toBe("Create account");
+    expect(screen.getByRole("button", { name: "Pick player" })).toBeTruthy();
+    expectOutlinedButton(theSwitch(TO_SIGN_IN));
+    expect(switches()).toHaveLength(1);
+    expect(screen.queryByRole("button", { name: TO_CREATE })).toBeNull();
+  });
+
+  it("the role step's switch goes back to Sign in", () => {
+    render(<AuthPage />);
+    fireEvent.click(theSwitch(TO_CREATE));
+    fireEvent.click(theSwitch(TO_SIGN_IN));
+    expect(heading()).toBe("Sign in");
+    expectOutlinedButton(theSwitch(TO_CREATE));
+  });
+
+  it("the sign-up form offers Sign in the same way, and going back starts sign-up over at the role step", () => {
+    render(<AuthPage />);
+    fireEvent.click(theSwitch(TO_CREATE));
+    fireEvent.click(screen.getByRole("button", { name: "Pick player" }));
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    // The form step: the email field is there, the role picker is not.
+    expect(heading()).toBe("Create account");
+    expect(screen.queryByRole("button", { name: "Pick player" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Create account" })).toBeTruthy();
+    expectOutlinedButton(theSwitch(TO_SIGN_IN));
+    expect(switches()).toHaveLength(1);
+
+    fireEvent.click(theSwitch(TO_SIGN_IN));
+    expect(heading()).toBe("Sign in");
+    fireEvent.click(theSwitch(TO_CREATE));
+    expect(screen.getByRole("button", { name: "Pick player" })).toBeTruthy();
+  });
+
+  it("the switch sits below the form and above the legal links, and is no part of the form", () => {
+    const { container } = render(<AuthPage />);
+    const form = container.querySelector("form");
+    const button = theSwitch(TO_CREATE);
+    expect(form).toBeTruthy();
+    expect(form!.contains(button)).toBe(false);
+    expect(form!.compareDocumentPosition(button) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const legal = screen.getByRole("link", { name: "Terms of Service" });
+    expect(button.compareDocumentPosition(legal) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it("switching sends nothing: no sign-in, no sign-up, no reset email, no toast", () => {
+    render(<AuthPage />);
+    fireEvent.click(theSwitch(TO_CREATE));
+    fireEvent.click(theSwitch(TO_SIGN_IN));
+    fireEvent.click(theSwitch(TO_CREATE));
+    expect(h.signInWithPassword).not.toHaveBeenCalled();
+    expect(h.signUp).not.toHaveBeenCalled();
+    expect(h.resetPasswordForEmail).not.toHaveBeenCalled();
+    expect(h.signInWithOAuth).not.toHaveBeenCalled();
+    expect(h.toast.error).not.toHaveBeenCalled();
+  });
+
+  it("switching clears a message left by the form it leaves", () => {
+    render(<AuthPage />);
+    // An empty sign-in is refused inline.
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    expect(screen.getAllByRole("alert").length).toBeGreaterThan(0);
+    fireEvent.click(theSwitch(TO_CREATE));
+    expect(screen.queryAllByRole("alert")).toEqual([]);
+    fireEvent.click(theSwitch(TO_SIGN_IN));
+    expect(screen.queryAllByRole("alert")).toEqual([]);
+  });
+
+  it("Forgot password stays a quiet link under the Sign in form only", () => {
+    render(<AuthPage />);
+    const forgot = screen.getByRole("button", { name: "Forgot password?" });
+    expect(forgot.className.split(/\s+/)).toContain("underline");
+    fireEvent.click(theSwitch(TO_CREATE));
+    expect(screen.queryByRole("button", { name: "Forgot password?" })).toBeNull();
+  });
+});
+
+describe("/auth?mode=signup: the landing page's posting buttons open Create account", () => {
+  it("opens on Create account, at the role step", () => {
+    h.search = { next: AVAILABILITY_POST_RETURN, mode: "signup" };
+    render(<AuthPage />);
+    expect(heading()).toBe("Create account");
+    expect(screen.getByRole("button", { name: "Pick player" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Continue" })).toBeTruthy();
+    expectOutlinedButton(theSwitch(TO_SIGN_IN));
+  });
+
+  it("a returning member is one tap from Sign in", () => {
+    h.search = { next: AVAILABILITY_POST_RETURN, mode: "signup" };
+    render(<AuthPage />);
+    fireEvent.click(theSwitch(TO_SIGN_IN));
+    expect(heading()).toBe("Sign in");
+    const form = document.querySelector("form")!;
+    expect(within(form).getByLabelText("Email")).toBeTruthy();
+  });
+
+  it("without mode, a link with a way on still opens Sign in (other gated links are for returning members)", () => {
+    h.search = { next: "/games/g1" };
+    render(<AuthPage />);
+    expect(heading()).toBe("Sign in");
+  });
+
+  it("the link the landing page builds keeps both the mode and the posting page", () => {
+    const query = "?" + new URLSearchParams({ next: AVAILABILITY_POST_RETURN, mode: "signup" });
+    expect(query).toBe("?next=%2Favailability%3Fcompose%3Dquick&mode=signup");
+    expect(options.validateSearch(defaultParseSearch(query))).toEqual({
+      next: "/availability?compose=quick",
+      mode: "signup",
+    });
+  });
+
+  it.each(["signin", "SIGNUP", "", "1", "signup "])(
+    "mode=%j is not a way to Create account and is dropped",
+    (mode) => {
+      const query = "?" + new URLSearchParams({ mode });
+      expect(options.validateSearch(defaultParseSearch(query))).toEqual({});
+    },
+  );
+
+  it("a crafted way on is dropped while the mode is kept", () => {
+    const query = "?" + new URLSearchParams({ next: "https://example.com/x", mode: "signup" });
+    expect(options.validateSearch(defaultParseSearch(query))).toEqual({ mode: "signup" });
+  });
+});
