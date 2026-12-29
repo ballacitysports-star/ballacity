@@ -48,8 +48,12 @@ export const createNotificationForUser = createServerFn({ method: "POST" })
     if (error) throw new Error(error.message);
 
     // The push goes from here, with the stored (guarded) text and link, so a push to someone else can carry nothing the
-    // in-app notification could not. Best effort: a provider failure never fails the notification.
+    // in-app notification could not. Only when the recipient's own settings allow a push of this type. Best effort: a
+    // failed settings read or provider never fails the notification.
     try {
+      const { membersWantingPush } = await import("@/lib/notification-prefs.server");
+      const wanted = await membersWantingPush(supabaseAdmin, [data.user_id], row.type);
+      if (!wanted.has(data.user_id)) return { ok: true };
       const { deliverPush } = await import("@/lib/push.server");
       await deliverPush({
         userId: data.user_id,
