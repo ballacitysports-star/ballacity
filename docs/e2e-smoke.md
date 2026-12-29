@@ -78,14 +78,14 @@ remove it from the required checks. Nothing in the repository needs to change.
 
 ## Accessibility gate (P3-5)
 
-`e2e/a11y-public-pages.spec.ts` runs axe (`@axe-core/playwright`, WCAG 2.1 A and AA) on ten public
+`e2e/a11y-public-pages.spec.ts` runs axe (`@axe-core/playwright`, WCAG 2.1 A and AA) on eleven public
 pages, signed out, plus `/` at phone width. A serious or critical violation fails the test.
 Moderate and minor findings are only printed.
 
 - Baseline, 2026-11-09, dev server on the sandbox: 18 public pages scanned. The only serious
   finding was `aria-prohibited-attr` on the skip-link target, on every page. It is fixed in the
   same change. Putting the old target back fails the spec on every page.
-- The 11 tests join `e2e/smoke-set.json` once they have passed in CI, like every other smoke test.
+- The 12 tests join `e2e/smoke-set.json` once they have passed in CI, like every other smoke test.
 - Signed-in pages: `e2e/a11y-signed-in-pages.spec.ts` signs in once as the adult `host` fixture and
   runs the same check on `/feed`, `/discover`, `/teams`, `/players`, `/messages`, `/notifications`,
   `/profile`, `/settings` and `/create`. Its baseline (2026-11-10) found one serious problem on every

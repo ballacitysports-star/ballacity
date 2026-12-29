@@ -263,6 +263,108 @@ describe("/auth: the switch between Sign in and Create account", () => {
     });
   });
 
+  // Sign-up's own two steps replace each other the same way. The landing page's buttons now open the role step, so
+  // "Continue" is on every new account's way. The two steps used to share a place on the page, and the pressed
+  // "Continue" was reused for the button at the same position in the form: it became "Continue with Apple" and
+  // kept the keyboard, past the consent boxes, where a second Enter started an Apple sign-up.
+  describe("where the keyboard goes between sign-up's two steps", () => {
+    const toRoleStep = () => {
+      h.search = { next: AVAILABILITY_POST_RETURN, mode: "signup" };
+      render(<AuthPage />);
+    };
+    const toFormStep = () => {
+      toRoleStep();
+      fireEvent.click(screen.getByRole("button", { name: "Pick player" }));
+      fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    };
+
+    it("Continue: the heading, and the pressed button is gone, not turned into another one", () => {
+      toRoleStep();
+      fireEvent.click(screen.getByRole("button", { name: "Pick player" }));
+      const pressed = screen.getByRole("button", { name: "Continue" });
+      pressed.focus();
+      fireEvent.click(pressed);
+      expect(screen.getByRole("button", { name: "Create account" })).toBeTruthy();
+      expect(pressed.isConnected).toBe(false);
+      expect(pressed.textContent).toBe("Continue");
+      expect(document.activeElement).toBe(h1());
+      expect(heading()).toBe("Create account");
+      // Nothing was started by the tap.
+      expect(h.signInWithOAuth).not.toHaveBeenCalled();
+      expect(h.signUp).not.toHaveBeenCalled();
+    });
+
+    it("no button of the role step is reused for one of the form, or the other way round", () => {
+      toRoleStep();
+      fireEvent.click(screen.getByRole("button", { name: "Pick player" }));
+      const roleStep = screen.getAllByRole("button");
+      fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+      const form = screen.getAllByRole("button");
+      for (const b of roleStep) expect(b.isConnected, b.textContent ?? "").toBe(false);
+      fireEvent.click(screen.getByRole("button", { name: "Change" }));
+      // "Back to role" in the header is no part of either step: it gives way to the link home by itself.
+      for (const b of form) expect(b.isConnected, b.textContent ?? "").toBe(false);
+    });
+
+    it("Continue with no role picked changes nothing: the message shows and the keyboard stays on Continue", () => {
+      toRoleStep();
+      const pressed = screen.getByRole("button", { name: "Continue" });
+      pressed.focus();
+      fireEvent.click(pressed);
+      expect(screen.getByRole("alert").textContent).toBe("Pick a role to continue.");
+      expect(pressed.isConnected).toBe(true);
+      expect(document.activeElement).toBe(pressed);
+      expect(screen.getByRole("button", { name: "Pick player" })).toBeTruthy();
+    });
+
+    it("Change: back at the role step, on the heading", () => {
+      toFormStep();
+      const pressed = screen.getByRole("button", { name: "Change" });
+      pressed.focus();
+      fireEvent.click(pressed);
+      expect(screen.getByRole("button", { name: "Pick player" })).toBeTruthy();
+      expect(pressed.isConnected).toBe(false);
+      expect(document.activeElement).toBe(h1());
+      expect(heading()).toBe("Create account");
+    });
+
+    it("Back to role, in the header: the same", () => {
+      toFormStep();
+      const pressed = screen.getByRole("button", { name: "Back to role" });
+      pressed.focus();
+      fireEvent.click(pressed);
+      expect(screen.getByRole("button", { name: "Pick player" })).toBeTruthy();
+      expect(pressed.isConnected).toBe(false);
+      // The header has the link home again (the stand-in for a link carries no label to ask for it by).
+      expect(screen.queryByRole("button", { name: "Back to role" })).toBeNull();
+      expect(document.activeElement).toBe(h1());
+    });
+
+    it("each time, not only the first: forward, back and forward again", () => {
+      toFormStep();
+      expect(document.activeElement).toBe(h1());
+      const email = screen.getByLabelText("Email");
+      email.focus();
+      fireEvent.click(screen.getByRole("button", { name: "Change" }));
+      expect(document.activeElement).toBe(h1());
+      const again = screen.getByRole("button", { name: "Continue" });
+      again.focus();
+      fireEvent.click(again);
+      expect(document.activeElement).toBe(h1());
+      expect(screen.getByRole("button", { name: "Create account" })).toBeTruthy();
+    });
+
+    it("the role that was picked is kept across the steps", () => {
+      toFormStep();
+      expect(screen.getByText(/Signing up as/).textContent).toMatch(/Signing up as\s+\S/);
+      fireEvent.click(screen.getByRole("button", { name: "Change" }));
+      // Continue goes on without picking again.
+      fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(screen.getByRole("button", { name: "Create account" })).toBeTruthy();
+    });
+  });
+
   it("Forgot password stays a quiet link under the Sign in form only", () => {
     render(<AuthPage />);
     const forgot = screen.getByRole("button", { name: "Forgot password?" });

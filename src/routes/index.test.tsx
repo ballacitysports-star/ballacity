@@ -120,8 +120,8 @@ describe("landing page: basketball-first, availability-first pickup", () => {
     ).toEqual(["Post when you're free", "Get invited", "Show up and play"]);
   });
 
-  // The page is for visitors without an account. Its posting buttons used to open the posting page, which sent
-  // them to "Sign in"; the way to a new account there was one line of small grey text.
+  // The page is for signed-out visitors, most of whom have no account yet. Its posting buttons used to open the
+  // posting page, which sent them to "Sign in"; the way to a new account there was one line of small grey text.
   it("every posting call to action opens Create account and keeps the posting page as the way on", () => {
     render(<Landing />);
     for (const name of POSTING_LINKS) expect(hrefOf(name)).toBe(CREATE_ACCOUNT_TO_POST);

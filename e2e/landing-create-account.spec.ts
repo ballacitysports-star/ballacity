@@ -4,8 +4,9 @@ import { HAS_BACKEND, account } from "./helpers/fixture-auth";
 /**
  * E2E: the landing page's posting buttons open "Create account" and keep the posting page as the way on.
  *
- * The landing page is shown only to visitors without an account, yet its main buttons used to open the posting page,
- * which sent them to "Sign in". The only way from there to a new account was one line of small grey text.
+ * The landing page is shown only to signed-out visitors, most of whom have no account yet. Its main buttons used to
+ * open the posting page, which sent them to "Sign in". The only way from there to a new account was one line of small
+ * grey text.
  *
  * Nothing here creates an account or saves anything: the first tests follow the links and the switch between the two
  * forms, and the last signs a fixture member in from there, which is what a returning member who tapped the main

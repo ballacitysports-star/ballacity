@@ -1,7 +1,7 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { pageHead } from "@/lib/seo";
 import type { User } from "@supabase/supabase-js";
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import { ArrowLeft, Eye, EyeOff } from "lucide-react";
 import { toast } from "sonner";
 import { supabase } from "@/integrations/supabase/client";
@@ -139,7 +139,7 @@ function AuthPage() {
   const emailRef = useRef<HTMLInputElement | null>(null);
   const passwordRef = useRef<HTMLInputElement | null>(null);
   const headingRef = useRef<HTMLHeadingElement | null>(null);
-  // Raised each time the visitor switches between Sign in and Create account.
+  // Raised each time the visitor switches between Sign in and Create account, or between sign-up's two steps.
   const [switched, setSwitched] = useState(0);
   // Never pre-checked: the user must tick each document themselves.
   const [consent, setConsent] = useState(emptyConsentValue);
@@ -337,7 +337,7 @@ function AuthPage() {
         if (!setup || !accountType || !role) {
           setErrors((p) => ({ ...p, type: "Pick a role first." }));
           toast.error("Pick a role first.");
-          setSignupStep("type");
+          goToSignupStep("type");
           return;
         }
         // Age is determined BEFORE the account exists. The date itself is only
@@ -489,6 +489,13 @@ function AuthPage() {
     // Sign-up starts over at the role step, except for a guardian from a consent link, who is never asked for a
     // role (see isGuardianEntry). From that link this switch is the only way to a new account.
     if (nextMode === "signup") setSignupStep(isGuardianEntry ? "form" : "type");
+    setSwitched((n) => n + 1);
+  };
+
+  // Sign-up's two steps, the role and then the form, replace each other the same way: "Continue", "Change" and
+  // "Back to role" each take the pressed button off the page.
+  const goToSignupStep = (step: "type" | "form") => {
+    setSignupStep(step);
     setSwitched((n) => n + 1);
   };
 
@@ -699,7 +706,7 @@ function AuthPage() {
         {mode === "signup" && signupStep === "form" && !confirmEmail && !isGuardianEntry ? (
           <button
             type="button"
-            onClick={() => setSignupStep("type")}
+            onClick={() => goToSignupStep("type")}
             className="grid h-10 w-10 place-items-center rounded-full border border-border bg-surface"
             aria-label="Back to role"
           >
@@ -742,7 +749,9 @@ function AuthPage() {
             }}
           />
         ) : mode === "signup" && signupStep === "type" ? (
-          <>
+          // Keyed apart from the form below. Unkeyed, the two share a place and React reuses a button for the one
+          // at the same position: the pressed "Continue" became "Continue with Apple" and kept the keyboard.
+          <Fragment key="role">
             <RolePicker value={setup} onChange={setSetup} />
             <p className="text-center text-xs text-muted-foreground">
               You can add other profiles later and switch between them anytime.
@@ -762,7 +771,7 @@ function AuthPage() {
                   return;
                 }
                 setErrors((p) => ({ ...p, type: null }));
-                setSignupStep("form");
+                goToSignupStep("form");
               }}
               className="w-full rounded-full bg-lime-gradient px-4 py-3 text-sm font-bold text-primary-foreground disabled:opacity-50"
             >
@@ -775,9 +784,9 @@ function AuthPage() {
             >
               Already have an account? Sign in
             </button>
-          </>
+          </Fragment>
         ) : (
-          <>
+          <Fragment key="form">
             {mode === "signup" && isGuardianEntry ? (
               <div className="rounded-2xl border border-border bg-surface px-4 py-3 text-sm">
                 This account is for supervising your child — you can set up a player profile of your
@@ -794,7 +803,7 @@ function AuthPage() {
                 </span>
                 <button
                   type="button"
-                  onClick={() => setSignupStep("type")}
+                  onClick={() => goToSignupStep("type")}
                   className="text-xs text-muted-foreground underline"
                 >
                   Change
@@ -1142,7 +1151,7 @@ function AuthPage() {
                 Staff sign-in
               </Link>
             </p>
-          </>
+          </Fragment>
         )}
       </div>
     </div>
