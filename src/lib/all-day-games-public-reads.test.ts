@@ -22,13 +22,18 @@ vi.mock("@tanstack/react-start", () => ({
 vi.mock("@/integrations/supabase/auth-middleware", () => ({ requireSupabaseAuth: {} }));
 const fake = vi.hoisted(() => {
   const time = (v: unknown) => (typeof v === "string" ? Date.parse(v) : (v as number));
-  const tests: Record<string, (x: unknown, v: unknown) => boolean> = {
+  /** Which of two values of a column comes first: an id as text, as the database orders it, anything else as a time. */
+  const compare = (x: unknown, v: unknown, column: string) => {
+    if (column !== "id") return time(x) - time(v);
+    return String(x) < String(v) ? -1 : String(x) > String(v) ? 1 : 0;
+  };
+  const tests: Record<string, (x: unknown, v: unknown, column: string) => boolean> = {
     eq: (x, v) => x === v,
     is: (x, v) => (x ?? null) === (v === "null" ? null : v),
-    lt: (x, v) => x != null && time(x) < time(v),
-    lte: (x, v) => x != null && time(x) <= time(v),
-    gt: (x, v) => x != null && time(x) > time(v),
-    gte: (x, v) => x != null && time(x) >= time(v),
+    lt: (x, v, column) => x != null && compare(x, v, column) < 0,
+    lte: (x, v, column) => x != null && compare(x, v, column) <= 0,
+    gt: (x, v, column) => x != null && compare(x, v, column) > 0,
+    gte: (x, v, column) => x != null && compare(x, v, column) >= 0,
     in: (x, v) => (v as unknown[]).includes(x),
   };
   const from = (table: string) => {
@@ -40,7 +45,7 @@ const fake = vi.hoisted(() => {
       const found = (h.tables[table] ?? []).filter((r) => filters.every((f) => f(r)));
       if (order) {
         const { by, up } = order;
-        found.sort((a, b) => (time(a[by]) - time(b[by])) * (up ? 1 : -1));
+        found.sort((a, b) => compare(a[by], b[by], by) * (up ? 1 : -1));
       }
       const names = columns.split(",").map((c) => c.trim());
       return found
@@ -56,7 +61,7 @@ const fake = vi.hoisted(() => {
       or: (list: string) => {
         const parts = list.split(",").map((p) => {
           const [col, op, ...v] = p.split(".");
-          return (r: Row) => tests[op!]!(r[col!], v.join("."));
+          return (r: Row) => tests[op!]!(r[col!], v.join("."), col!);
         });
         filters.push((r) => parts.some((p) => p(r)));
         return q;
@@ -67,7 +72,7 @@ const fake = vi.hoisted(() => {
     };
     for (const [op, test] of Object.entries(tests)) {
       q[op] = (col: string, v: unknown) => {
-        filters.push((r) => test(r[col], v));
+        filters.push((r) => test(r[col], v, col));
         return q;
       };
     }
@@ -159,20 +164,24 @@ describe.each(Object.keys(PLACES))("%s", (place) => {
   };
 
   it("keeps an all-day game until it is over, before the ones still to come", async () => {
-    expect(
-      await listed(
-        timed("tonight", 5),
-        timed("started", -1),
-        allDay("today", 0),
-        allDay("third day of three", -2, 3),
-        allDay("over", -1),
-        allDay("tomorrow", 1),
-        allDay("closed out", 0, 1, { completed_at: iso(NOW) }),
-        // 6 to 7 PM yesterday and 8 to 9 AM today, made all-day with those times left.
-        allDay("evening over", 0, 1, { date: iso(NOW - 16 * 3_600_000), ends_at: null }),
-        game("morning", { all_day: true, date: iso(NOW - 2 * 3_600_000) }),
-      ),
-    ).toEqual(["third day of three", "today", "morning", "tonight", "tomorrow"]);
+    const ids = await listed(
+      timed("tonight", 5),
+      timed("started", -1),
+      allDay("today", 0),
+      allDay("third day of three", -2, 3),
+      allDay("over", -1),
+      allDay("tomorrow", 1),
+      allDay("closed out", 0, 1, { completed_at: iso(NOW) }),
+      // 6 to 7 PM yesterday and 8 to 9 AM today, made all-day with those times left.
+      allDay("evening over", 0, 1, { date: iso(NOW - 16 * 3_600_000), ends_at: null }),
+      game("morning", { all_day: true, date: iso(NOW - 2 * 3_600_000) }),
+    );
+    expect(ids.slice(0, 3)).toEqual(["third day of three", "today", "morning"]);
+    // The sitemap reads the games still to come page by page, by id, and promises no order among them.
+    const toCome = ids.slice(3);
+    expect(place === "the sitemap" ? toCome.sort() : toCome).toEqual(
+      place === "the sitemap" ? ["tomorrow", "tonight"] : ["tonight", "tomorrow"],
+    );
   });
 
   it("lists as many upcoming games as without the running ones", async () => {

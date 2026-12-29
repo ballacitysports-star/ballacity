@@ -9,6 +9,8 @@ const h = vi.hoisted(() => ({
   tables: {} as Record<string, Row[]>,
   /** What the service role's functions answer, by name. Any other answers true. */
   answers: {} as Record<string, unknown>,
+  /** Each request that asked for rows by a list of values: its table, the column, and the list. */
+  lists: [] as { table: string; column: string; values: unknown[] }[],
 }));
 
 vi.mock("@tanstack/react-start", () => ({
@@ -66,6 +68,7 @@ vi.mock("@/integrations/supabase/client.server", () => {
         return q;
       },
       in(c: string, vs: unknown[]) {
+        h.lists.push({ table, column: c, values: vs });
         filters.push((r) => vs.includes(r[c]));
         return q;
       },
@@ -116,6 +119,7 @@ beforeEach(() => {
   vi.useFakeTimers({ toFake: ["Date"] });
   h.tables = { game_participants: [{ game_id: GAME, user_id: "kid" }] };
   h.answers = {};
+  h.lists = [];
 });
 afterEach(() => {
   vi.useRealTimers();
@@ -182,6 +186,24 @@ describe("a child's games", () => {
 
   it("move a timed game to the recent ones at its start, as before", async () => {
     expect(await at("2026-12-19T05:01:00Z", game({ all_day: false }))).toEqual(RECENT);
+  });
+
+  it("are asked for in parts when there are many, and a game of each part is listed", async () => {
+    vi.setSystemTime(new Date("2026-12-18T17:00:00Z"));
+    const ids = Array.from({ length: 150 }, (_, i) => `game-${String(i).padStart(3, "0")}`);
+    h.tables.game_participants = ids.map((id) => ({ game_id: id, user_id: "kid" }));
+    h.tables.hosted_games = [
+      game({ id: ids[0], title: "First" }),
+      game({ id: ids[149], title: "Last", date: "2026-12-20T05:00:00.000Z" }),
+    ];
+    const [kid] = await call<ChildActivity[]>(listChildrenActivity);
+    const asked = h.lists.filter((l) => l.table === "hosted_games" && l.column === "id");
+    expect(asked.map((l) => l.values.length)).toEqual([100, 50]);
+    expect(asked.flatMap((l) => l.values)).toEqual(ids);
+    expect(kid!.upcoming.map((g) => [g.title, g.allDay])).toEqual([
+      ["First", true],
+      ["Last", true],
+    ]);
   });
 });
 

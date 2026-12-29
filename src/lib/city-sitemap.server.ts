@@ -59,6 +59,8 @@ export async function loadCitySitemapEntries() {
       .gte("min_age", 18);
   const [running, games, orgs, gyms] = await Promise.all([
     // One request, newest first: the page loop below reads in id order, and this read goes by date.
+    // The server answers at most 1,000 rows whatever the limit: more all-day games running at once
+    // than that would be cut here.
     mayBeRunningAllDay(listableGames(), now.getTime()).limit(5000),
     allRows<CityGameRow>(() => listableGames().gte("date", now.toISOString())),
     allRows<CityOrgRow>(() =>
