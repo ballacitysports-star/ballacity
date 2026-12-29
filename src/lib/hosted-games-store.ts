@@ -69,7 +69,7 @@ function setLoadStatus(next: HostedGamesLoad) {
   listeners.forEach((l) => l());
 }
 /**
- * How long the identity's load (ensureDbHydrated) may go unanswered before the store reports it failed, so the feed
+ * How long a page of the identity's load (ensureDbHydrated) may go unanswered before the store reports it failed, so the feed
  * shows Try again instead of waiting with no way out. The read is not cancelled: a late answer is used like any other
  * (fetchAll's order rules) and the store reports ready.
  */
@@ -467,25 +467,47 @@ function fullReadCanList(r: DbRow): boolean {
 }
 
 /**
+ * Rows per page of a full read. The server cuts an answer at its own row limit (1,000 unless the project lowers it) and
+ * does not say so, so a page with fewer rows than this is the last one. Never ask for more than that limit.
+ */
+const GAMES_PAGE_ROWS = 1000;
+
+/**
  * Read every game and replace the cache with the answer (keepLaterChanges). False when the read was sent as an identity
  * the store has since left: nothing was applied, and its answer says nothing about the current identity's load.
+ *
+ * The read goes page by page in id order, each page from the last id of the one before, so a game added, moved to
+ * another date or deleted meanwhile never shifts another one out of the read. It is still one read: it counts as sent
+ * when its first page is, it applies once, when complete, and a page that fails fails all of it. `onNextPage` runs as
+ * each page after the first is sent.
  */
-async function fetchAll(): Promise<boolean> {
+async function fetchAll(onNextPage?: () => void): Promise<boolean> {
   const since = changeCount;
   const sentUnder = identity;
   const sentAt = ++readsSent;
-  const { data, error } = await supabase
-    .from("hosted_games")
-    .select("*")
-    // Moderator-hidden games must never surface in the feed or on the map. fullReadCanList states this filter for a
-    // row read by id: change the two together.
-    .is("hidden_at", null)
-    .order("date", { ascending: true });
-  if (error) throw error;
-  if (sentUnder !== identity) return false;
-  if (sentAt < newestFullReadApplied) return true;
+  const rows: DbRow[] = [];
+  for (;;) {
+    let page = supabase
+      .from("hosted_games")
+      .select("*")
+      // Moderator-hidden games must never surface in the feed or on the map. fullReadCanList states this filter for a
+      // row read by id: change the two together.
+      .is("hidden_at", null);
+    const last: DbRow | undefined = rows[rows.length - 1];
+    if (last) page = page.gt("id", last.id);
+    const { data, error } = await page.order("id", { ascending: true }).limit(GAMES_PAGE_ROWS);
+    if (error) throw error;
+    if (sentUnder !== identity) return false;
+    if (sentAt < newestFullReadApplied) return true;
+    const got = (data as DbRow[] | null) ?? [];
+    rows.push(...got);
+    if (got.length < GAMES_PAGE_ROWS) break;
+    onNextPage?.();
+  }
   newestFullReadApplied = sentAt;
-  const games = keepLaterChanges((data as DbRow[] | null)?.map(rowToGame) ?? [], since, sentAt);
+  // The list goes by date. The rows came in id order and the sort is stable, so games at the same time stay in id order.
+  rows.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+  const games = keepLaterChanges(rows.map(rowToGame), since, sentAt);
   // Keep the games only this device holds (no hostUserId, not in the database): this copy is the only one.
   const dbIds = new Set(games.map((g) => g.id));
   const deviceOnly = cache.filter((g) => !dbIds.has(g.id) && !g.hostUserId);
@@ -507,7 +529,19 @@ function ensureDbHydrated() {
   // answer, if it comes, is used like any other; its failure says nothing about the newer load, so only the newest one
   // reports one, and not once an earlier one has loaded the store. A load sent as an identity the store has since left
   // applies nothing (fetchAll), so it does not count as loaded either: startNewIdentity has sent the new identity's.
-  const attempt: Promise<void> = fetchAll()
+  const startDeadline = () => {
+    clearReadDeadline();
+    readDeadline = setTimeout(() => {
+      readDeadline = undefined;
+      if (dbHydratePromise !== attempt || dbHydrated) return;
+      // Not answered in time: say so (Try again), and keep waiting for it. No retry goes beside it.
+      setLoadStatus("error");
+    }, HOSTED_GAMES_READ_DEADLINE_MS);
+  };
+  // Each page has the whole deadline to itself. A load that is no longer the newest leaves the newer one's alone.
+  const attempt: Promise<void> = fetchAll(() => {
+    if (dbHydratePromise === attempt) startDeadline();
+  })
     .then((current) => {
       if (!current) return;
       dbHydrated = true;
@@ -530,13 +564,7 @@ function ensureDbHydrated() {
       setLoadStatus("error");
     });
   dbHydratePromise = attempt;
-  clearReadDeadline();
-  readDeadline = setTimeout(() => {
-    readDeadline = undefined;
-    if (dbHydratePromise !== attempt || dbHydrated) return;
-    // Not answered in time: say so (Try again), and keep waiting for it. No retry goes beside it.
-    setLoadStatus("error");
-  }, HOSTED_GAMES_READ_DEADLINE_MS);
+  startDeadline();
 }
 
 /**
