@@ -74,3 +74,20 @@ No database change; it uses WP 2.0's `game_invite_players`, `game_cancel_invite`
   and "Invite 2 players" invited both ("Invited 2 players."), the panel read "2 waiting", Withdraw moved one to "Withdrawn"; axe
   found no WCAG 2.1 A/AA violation in the sheet or the panel; the test game, posts, invitations and notifications were removed;
   no request reached the production host.
+
+## Telling a hidden member how hosts see them (app only)
+
+No database change, and no change to who can read a name. Every new account starts with a private profile, so on "Invite
+nearby" and in Find Players most new players read "Player", and nothing told them. An adult whose profile is private is now
+told where it matters (`src/components/profile/SeenAsNotice.tsx`): when posting availability ("Others see this post as
+“Player”."), on what they posted, and before a first message, with "Show my name to signed-in members" and "Stay hidden".
+Show saves `profile_visibility = 'members'` through the same code as the Privacy page; nothing else is written.
+
+- Adults only (the stored cohort, failing closed), and never a managed account: a younger member's visibility stays with their
+  guardian's controls. Nothing is shown before the stored setting has been read.
+- Before the tap the choice says what showing opens (the name, and a profile with the age, teams and upcoming games). After it,
+  it says who can see the profile now.
+- When asking a host for a spot, a hidden member is told "The host will see your name on this request": requests have always
+  carried the name (`managed_profile_names`).
+- The default for new accounts is unchanged. Whether new adults should start hidden is an open owner decision.
+

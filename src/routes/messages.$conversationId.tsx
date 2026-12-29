@@ -29,6 +29,7 @@ import {
   MessageRequestBanner,
   MessageRequestSenderNote,
 } from "@/components/messages/MessageRequestNotice";
+import { SeenAsNotice } from "@/components/profile/SeenAsNotice";
 import { toast } from "sonner";
 import { useAuth } from "@/hooks/use-auth";
 import { useMyChildStatus } from "@/lib/child-safety";
@@ -485,6 +486,8 @@ function Thread() {
       }),
     [requestView, problem, messagingDecision.allowed, blockedByMe],
   );
+  // Before a first message that will arrive as a request: the sender is told how the other person will see them.
+  const tellsHowSeen = composer.notice === "sender-note" && requestView.opening;
   // The header when nobody can be named. "Player" for a thread that was read and has nobody else in it, the name
   // the inbox gives it: after a decline the other person is gone from the conversation, and the sender's screen
   // must not say so. "Chat" where there is no thread to show, and "Loading…" only while a read is out.
@@ -770,9 +773,12 @@ function Thread() {
           // Only a thread that was read and can be written in is "no messages yet": not one still loading, one
           // that failed to load, or one this member is no longer in.
           composer.canSend ? (
-            <p className="mt-10 text-center text-sm text-muted-foreground">
-              No messages yet — say hi 👋
-            </p>
+            <>
+              <p className="mt-10 text-center text-sm text-muted-foreground">
+                No messages yet — say hi 👋
+              </p>
+              {tellsHowSeen && <SeenAsNotice context="message" className="mt-4" />}
+            </>
           ) : null
         ) : (
           msgs.map((m) => {

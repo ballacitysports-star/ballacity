@@ -6,6 +6,10 @@
  * included), an error with "Try again" on a failed read, and no button, so nothing is written.
  * Hide and Show save profile visibility only, never the rest of the row, and a save the read
  * after it could not confirm shows the same error rather than the value sent.
+ *
+ * The button says what it does: "Show to signed-in members", and "Show to everyone" only for a
+ * member who had chosen Everyone before hiding. After the tap the member is told who can see the
+ * profile now.
  * Rendered with the real hook (src/lib/privacy.ts) over a faked table.
  */
 import type { ReactNode } from "react";
@@ -16,6 +20,10 @@ import { QueryClient, QueryClientProvider, onlineManager } from "@tanstack/react
 type Answer = { data: unknown; error: unknown };
 const db = vi.hoisted(() => ({
   cohort: "adult" as string,
+  /** Set for an account a guardian manages. */
+  managed: false,
+  /** While set, a save is refused with it. */
+  upsertError: null as unknown,
   read: { data: null, error: null } as Answer,
   reads: 0,
   /** While set, reads wait for it: an answer that has not come back yet. */
@@ -24,9 +32,14 @@ const db = vi.hoisted(() => ({
 }));
 
 vi.mock("@tanstack/react-router", () => ({
-  Link: ({ children }: { children: ReactNode }) => <a href="#">{children}</a>,
+  Link: ({ children, to }: { children: ReactNode; to: string }) => <a href={to}>{children}</a>,
 }));
-vi.mock("@/hooks/use-auth", () => ({ useAuth: () => ({ user: { id: "u1" }, loading: false }) }));
+vi.mock("@/hooks/use-auth", () => ({
+  useAuth: () => ({
+    user: { id: "u1", app_metadata: db.managed ? { managed: true } : {} },
+    loading: false,
+  }),
+}));
 vi.mock("@/lib/child-safety", () => ({
   useMyChildStatus: () => ({ status: { cohort: db.cohort } }),
 }));
@@ -46,7 +59,7 @@ vi.mock("@/integrations/supabase/client", () => ({
         },
         upsert: async (row: Record<string, unknown>) => {
           db.upserts.push(row);
-          return { error: null };
+          return { error: db.upsertError };
         },
       };
       return q;
@@ -57,6 +70,16 @@ vi.mock("@/integrations/supabase/client", () => ({
 import { DEFAULT_PRIVACY } from "@/lib/privacy";
 import { toast } from "sonner";
 import { ProfileVisibilityRow } from "./ProfileVisibilityRow";
+
+const SHOW_TO_MEMBERS = "Show to signed-in members";
+const SHOW_TO_EVERYONE = "Show to everyone";
+const NOW_HIDDEN = "Your profile is hidden. Your posts show you as \u201cPlayer\u201d.";
+const MEMBERS_SEE_IT =
+  "Signed-in members can now see your name and profile, including your upcoming games.";
+/** Where Hide remembers the setting it replaced, and the key it used before Show was changed. */
+const REMEMBERED = "ballacity.shown-to-before-hide.u1";
+const OLD_REMEMBERED = "ballacity.visibility-before-hide.u1";
+const STAY_HIDDEN = "ballacity.stay-hidden.u1";
 
 const RAW = { message: "permission denied for table privacy_preferences", code: "42501" };
 const TITLE = "Couldn't load your profile visibility.";
@@ -85,10 +108,13 @@ const settle = () =>
 
 const toggleButton = () =>
   screen.queryByRole("button", { name: "Hide profile" }) ??
-  screen.queryByRole("button", { name: "Show profile" });
+  screen.queryByRole("button", { name: SHOW_TO_MEMBERS }) ??
+  screen.queryByRole("button", { name: SHOW_TO_EVERYONE });
 
 beforeEach(() => {
   db.cohort = "adult";
+  db.managed = false;
+  db.upsertError = null;
   db.read = { data: STORED, error: null };
   db.reads = 0;
   db.hold = null;
@@ -122,7 +148,7 @@ describe("ProfileVisibilityRow", () => {
     expect(screen.getByText("Loading…")).toBeTruthy();
     expect(toggleButton()).toBeNull();
     await act(async () => answer());
-    expect(await screen.findByRole("button", { name: "Show profile" })).toBeTruthy();
+    expect(await screen.findByRole("button", { name: SHOW_TO_MEMBERS })).toBeTruthy();
     expect(db.upserts).toEqual([]);
   });
 
@@ -135,19 +161,93 @@ describe("ProfileVisibilityRow", () => {
     expect(screen.queryByText(/Visible to/)).toBeNull();
     db.read = { data: STORED, error: null };
     fireEvent.click(screen.getByRole("button", { name: "Try again" }));
-    expect(await screen.findByRole("button", { name: "Show profile" })).toBeTruthy();
+    expect(await screen.findByRole("button", { name: SHOW_TO_MEMBERS })).toBeTruthy();
     expect(screen.getByText("Your profile is hidden")).toBeTruthy();
     expect(db.upserts).toEqual([]);
   });
 
-  it("shows the stored setting and saves Show as profile visibility only", async () => {
+  it("shows the stored setting and saves Show as profile visibility only: signed-in members, never Everyone unasked", async () => {
     renderRow();
-    fireEvent.click(await screen.findByRole("button", { name: "Show profile" }));
-    await waitFor(() =>
-      expect(toast.success).toHaveBeenCalledWith("Your profile is visible again"),
-    );
+    fireEvent.click(await screen.findByRole("button", { name: SHOW_TO_MEMBERS }));
+    // After the tap: exactly who can see the profile now, upcoming games included.
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith(MEMBERS_SEE_IT));
+    expect(toast.success).toHaveBeenCalledTimes(1);
     // Nothing else is sent: the other stored settings stay as the database has them.
+    expect(db.upserts).toEqual([{ user_id: "u1", profile_visibility: "members" }]);
+  });
+
+  it("offers Show to everyone only to a member who had chosen Everyone before hiding, and restores that", async () => {
+    window.localStorage.setItem(REMEMBERED, "public");
+    renderRow();
+    fireEvent.click(await screen.findByRole("button", { name: SHOW_TO_EVERYONE }));
+    await waitFor(() =>
+      expect(toast.success).toHaveBeenCalledWith(
+        "Anyone can now see your name and profile, even without an account. Signed-in members also see your upcoming games.",
+      ),
+    );
     expect(db.upserts).toEqual([{ user_id: "u1", profile_visibility: "public" }]);
+    // Shown: nothing is left to restore, and the member is no longer counted as staying hidden.
+    expect(window.localStorage.getItem(REMEMBERED)).toBeNull();
+    expect(window.localStorage.getItem(STAY_HIDDEN)).toBeNull();
+  });
+
+  it("does not take the old Show's stored value as a choice: it made profiles public unasked", async () => {
+    window.localStorage.setItem(OLD_REMEMBERED, "public");
+    renderRow();
+    fireEvent.click(await screen.findByRole("button", { name: SHOW_TO_MEMBERS }));
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith(MEMBERS_SEE_IT));
+    expect(screen.queryByRole("button", { name: SHOW_TO_EVERYONE })).toBeNull();
+    expect(db.upserts).toEqual([{ user_id: "u1", profile_visibility: "members" }]);
+    expect(window.localStorage.getItem(OLD_REMEMBERED)).toBeNull();
+  });
+
+  it("leaves upcoming games out of what it says when the member does not share their games", async () => {
+    db.read = { data: { ...STORED, show_games_played: false }, error: null };
+    renderRow();
+    fireEvent.click(await screen.findByRole("button", { name: SHOW_TO_MEMBERS }));
+    await waitFor(() =>
+      expect(toast.success).toHaveBeenCalledWith(
+        "Signed-in members can now see your name and profile.",
+      ),
+    );
+  });
+
+  it("a hidden profile says what hiding means for posts and for hosts, with a way to Privacy", async () => {
+    renderRow();
+    await screen.findByRole("button", { name: SHOW_TO_MEMBERS });
+    expect(
+      screen.getByText(
+        /Only you can open it, and your posts show you as \u201cPlayer\u201d\. Hosts of games you join still see your name\./,
+      ),
+    ).toBeTruthy();
+    const link = screen.getByRole("link", { name: "Change who can see it" });
+    expect(link.getAttribute("href")).toBe("/account/privacy");
+  });
+
+  it("a visible profile says who sees it, with Hide profile and the way to Privacy", async () => {
+    db.read = { data: { ...STORED, profile_visibility: "public" }, error: null };
+    renderRow();
+    expect(await screen.findByText("Visible to everyone")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Hide profile" })).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Privacy settings" }).getAttribute("href")).toBe(
+      "/account/privacy",
+    );
+    expect(screen.queryByText(/Player/)).toBeNull();
+  });
+
+  it("a save that fails says so, changes nothing remembered, and keeps the button", async () => {
+    db.upsertError = RAW;
+    renderRow();
+    fireEvent.click(await screen.findByRole("button", { name: SHOW_TO_MEMBERS }));
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith(
+        "Couldn't change your profile visibility. Try again.",
+      ),
+    );
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(window.localStorage.getItem(STAY_HIDDEN)).toBeNull();
+    expect(window.localStorage.getItem(REMEMBERED)).toBeNull();
+    expect(await screen.findByRole("button", { name: SHOW_TO_MEMBERS })).toBeTruthy();
   });
 
   it("Hide saves Only me as profile visibility only and remembers the setting it replaced; Show puts it back", async () => {
@@ -156,15 +256,31 @@ describe("ProfileVisibilityRow", () => {
     expect(await screen.findByText("Visible to signed-in members")).toBeTruthy();
     db.read = { data: { ...STORED, profile_visibility: "private" }, error: null };
     fireEvent.click(screen.getByRole("button", { name: "Hide profile" }));
-    await waitFor(() => expect(toast.success).toHaveBeenCalledWith("Your profile is hidden"));
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith(NOW_HIDDEN));
     expect(db.upserts).toEqual([{ user_id: "u1", profile_visibility: "private" }]);
+    // Hiding is a choice to stay hidden: the notices on posts do not ask about it again.
+    expect(window.localStorage.getItem(REMEMBERED)).toBe("members");
+    expect(window.localStorage.getItem(STAY_HIDDEN)).toBe("1");
     // The row reads again after the save.
     await waitFor(() => expect(db.reads).toBe(2));
-    fireEvent.click(await screen.findByRole("button", { name: "Show profile" }));
-    await waitFor(() =>
-      expect(toast.success).toHaveBeenCalledWith("Your profile is visible again"),
-    );
+    fireEvent.click(await screen.findByRole("button", { name: SHOW_TO_MEMBERS }));
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith(MEMBERS_SEE_IT));
     expect(db.upserts[1]).toEqual({ user_id: "u1", profile_visibility: "members" });
+    expect(window.localStorage.getItem(REMEMBERED)).toBeNull();
+    expect(window.localStorage.getItem(STAY_HIDDEN)).toBeNull();
+  });
+
+  it("Hide from Everyone remembers it, and the button then says Show to everyone and does that", async () => {
+    db.read = { data: { ...STORED, profile_visibility: "public" }, error: null };
+    renderRow();
+    const hide = await screen.findByRole("button", { name: "Hide profile" });
+    db.read = { data: { ...STORED, profile_visibility: "private" }, error: null };
+    fireEvent.click(hide);
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith(NOW_HIDDEN));
+    expect(window.localStorage.getItem(REMEMBERED)).toBe("public");
+    fireEvent.click(await screen.findByRole("button", { name: SHOW_TO_EVERYONE }));
+    await waitFor(() => expect(db.upserts).toHaveLength(2));
+    expect(db.upserts[1]).toEqual({ user_id: "u1", profile_visibility: "public" });
   });
 
   it("a save the read after it could not confirm shows the error with Try again, not the value sent; Try again shows what is stored", async () => {
@@ -173,7 +289,7 @@ describe("ProfileVisibilityRow", () => {
     const hide = await screen.findByRole("button", { name: "Hide profile" });
     db.read = { data: null, error: RAW };
     fireEvent.click(hide);
-    await waitFor(() => expect(toast.success).toHaveBeenCalledWith("Your profile is hidden"));
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith(NOW_HIDDEN));
     await waitFor(() => expect(db.reads).toBe(2));
     expect(await screen.findByText(TITLE)).toBeTruthy();
     expect(toggleButton()).toBeNull();
@@ -181,7 +297,7 @@ describe("ProfileVisibilityRow", () => {
     expect(db.upserts).toEqual([{ user_id: "u1", profile_visibility: "private" }]);
     db.read = { data: { ...STORED, profile_visibility: "private" }, error: null };
     fireEvent.click(screen.getByRole("button", { name: "Try again" }));
-    expect(await screen.findByRole("button", { name: "Show profile" })).toBeTruthy();
+    expect(await screen.findByRole("button", { name: SHOW_TO_MEMBERS })).toBeTruthy();
     expect(screen.getByText("Your profile is hidden")).toBeTruthy();
     expect(db.upserts).toHaveLength(1);
   });
@@ -191,5 +307,13 @@ describe("ProfileVisibilityRow", () => {
     const { container } = renderRow();
     await settle();
     expect(container.textContent).toBe("");
+  });
+
+  it("is not shown on an account a guardian manages, whatever its stored age group", async () => {
+    db.managed = true;
+    const { container } = renderRow();
+    await settle();
+    expect(container.textContent).toBe("");
+    expect(db.upserts).toEqual([]);
   });
 });

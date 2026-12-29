@@ -42,6 +42,8 @@ import {
 } from "lucide-react";
 import { ReportDialog } from "@/components/ReportDialog";
 import { RiskAcknowledgmentDialog } from "@/components/safety/RiskAcknowledgmentDialog";
+import { HostSeesNameNotice } from "@/components/profile/SeenAsNotice";
+import { joinButtonAsksHost } from "@/lib/join-asks-host";
 import { JoinGameDialog } from "@/components/game-detail/JoinGameDialog";
 import { isFreeInstantJoin, joinTapRoute, recordAckThenJoin } from "@/lib/join-dialog";
 import { JOIN_REQUEST_OWN_TEXT } from "@/lib/join-request-text";
@@ -1739,6 +1741,31 @@ function GameDetail() {
   ];
 
   const reportedHostId = settings?.host_id ?? game.hostUserId ?? null;
+  // True only where the main button reads "Request Spot" (or a removed player's ask): see joinButtonAsksHost. The
+  // inputs are the ones the button itself is built from, further down.
+  const asksHostForSpot = joinButtonAsksHost({
+    isParentMode,
+    isHost,
+    joined,
+    isPending,
+    isConfirmed,
+    requiresApproval,
+    isApproved,
+    parentAsk: !!parentAsk,
+    waitingOnParent: !!myWait?.onParent && !myWait.onHost,
+    spotsLeft,
+    locked:
+      gate.locked ||
+      unpaidOnGameTakingNoPayment({
+        joinState: gate.joinState,
+        holdsPlace: joined,
+        isPaid,
+        paymentCleared,
+        pending: isPending,
+      }),
+    consentBlocked: !participationDecision.allowed,
+    checking: checkingRiskAck || joinPolicyPending,
+  });
 
   return (
     <div className="pb-32">
@@ -1751,7 +1778,9 @@ function GameDetail() {
         gameTitle={game.title}
         submitting={processing}
         onConfirm={() => void confirmRiskAck()}
-      />
+      >
+        {asksHostForSpot && <HostSeesNameNotice />}
+      </RiskAcknowledgmentDialog>
       <JoinGameDialog
         open={joinDialog !== null}
         onOpenChange={(v) => {
@@ -3171,6 +3200,8 @@ function GameDetail() {
               🎂 {ageNotice}
             </p>
           )}
+          {/* Only beside "Request Spot": a hidden member's name goes to the host with the request. */}
+          {asksHostForSpot && <HostSeesNameNotice className="mb-2" />}
           <div className="flex items-center gap-2">
             <button
               disabled={messaging || !messagingDecision.allowed}

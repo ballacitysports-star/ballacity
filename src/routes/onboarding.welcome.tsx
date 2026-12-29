@@ -588,7 +588,13 @@ function OnboardingWizard({ type }: { type: AccountType }) {
       step={step + 1}
       steps={stepLabels.length}
       title="Set up your profile"
-      description="Add the basics so people can find and trust you. You can change any of it later."
+      // A player's profile starts hidden, so "people can find you" would not be true of it. What is true: a host
+      // sees who is asking to join.
+      description={
+        isPlayer
+          ? "Add the basics so hosts know who's asking to join. You can change any of it later."
+          : "Add the basics so people can find and trust you. You can change any of it later."
+      }
       footer={
         <button
           type="button"

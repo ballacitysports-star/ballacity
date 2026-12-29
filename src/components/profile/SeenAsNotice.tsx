@@ -1,0 +1,271 @@
+import { useEffect, useId, useRef, useState } from "react";
+import { Link } from "@tanstack/react-router";
+import { useAuth } from "@/hooks/use-auth";
+import { useMyChildStatus } from "@/lib/child-safety";
+import { isManagedUser } from "@/lib/managed-children";
+import { useMyPrivacy } from "@/lib/privacy";
+import {
+  isProfileHidden,
+  nowVisibleMessage,
+  recordVisibilityChoice,
+  rememberStayHidden,
+  useStayHidden,
+  whatShowingOpens,
+  type ShownVisibility,
+} from "@/lib/profile-visibility";
+import { useMyProfile } from "@/lib/user-prefs-store";
+
+/**
+ * How others see a member, said where it matters: when they post that they're free, on what they posted, and before
+ * a first message.
+ *
+ * Every new account starts with a hidden profile, and a hidden member's posts and chats show "Player" instead of
+ * their name. Nothing told them. A host deciding who to invite saw "Player", and the member never learned why
+ * nobody answered. This says it, and lets them choose: "Show my name to signed-in members", or "Stay hidden".
+ *
+ * It changes no rule. The default stays hidden, a hidden profile still reads "Player" to everyone who could not see
+ * it before, and Show saves the same "Profile visibility" setting as the Privacy page, which the database enforces.
+ *
+ * Confirmed adults only, and never an account a guardian manages: a younger member's visibility is governed by their
+ * guardian's controls, so they are offered no way to widen it here. Nothing is shown until the stored setting has
+ * been read, so the defaults are never shown or saved.
+ */
+export type SeenAsContext =
+  /** About to post availability: the choice, or one quiet line. */
+  | "post"
+  /** One post already up (Home's card). */
+  | "posted"
+  /** The list of posts already up (My availability). */
+  | "posts"
+  /** About to send a first message. */
+  | "message";
+
+/** The id of the account that may be offered the choice, or null. */
+function useChoiceAccount(): string | null {
+  const { user } = useAuth();
+  const { status } = useMyChildStatus();
+  return user && !isManagedUser(user) && status?.cohort === "adult" ? user.id : null;
+}
+
+export function SeenAsNotice({
+  context,
+  name,
+  className = "",
+}: {
+  context: SeenAsContext;
+  /**
+   * The member's display name, when the caller already has it. `null`: not known, say "your name". Left out: the
+   * notice reads it itself.
+   */
+  name?: string | null;
+  className?: string;
+}) {
+  const userId = useChoiceAccount();
+  if (!userId) return null;
+  return name === undefined ? (
+    <WithOwnName userId={userId} context={context} className={className} />
+  ) : (
+    <SeenAs userId={userId} context={context} name={name} className={className} />
+  );
+}
+
+function WithOwnName(props: { userId: string; context: SeenAsContext; className: string }) {
+  const profile = useMyProfile();
+  return <SeenAs {...props} name={profile?.name ?? null} />;
+}
+
+const PLAYER = "\u201cPlayer\u201d";
+
+/** What others see now, for a hidden member. */
+function hiddenLine(context: SeenAsContext): string {
+  switch (context) {
+    case "message":
+      return `This chat shows you as ${PLAYER}, but message alerts show your name.`;
+    case "posts":
+      return `Others see your posts as ${PLAYER}.`;
+    default:
+      return `Others see this post as ${PLAYER}.`;
+  }
+}
+
+function SeenAs({
+  userId,
+  context,
+  name,
+  className,
+}: {
+  userId: string;
+  context: SeenAsContext;
+  name: string | null;
+  className: string;
+}) {
+  const { prefs, saving, update } = useMyPrivacy();
+  const stay = useStayHidden(userId);
+  // What this notice did in this visit: showed the profile, or was told to leave it hidden.
+  const [shown, setShown] = useState<ShownVisibility | null>(null);
+  const [stayedHere, setStayedHere] = useState(false);
+  // "Change" was tapped: the choice is open again.
+  const [reconsidering, setReconsidering] = useState(false);
+  const [failed, setFailed] = useState(false);
+  // After a tap the button that was tapped is gone: the keyboard and a screen reader go to what replaced it.
+  const rootRef = useRef<HTMLDivElement>(null);
+  const [moveFocus, setMoveFocus] = useState(0);
+  useEffect(() => {
+    if (moveFocus) rootRef.current?.focus();
+  }, [moveFocus]);
+  const leadId = useId();
+
+  // No answer yet, or a failed read: nothing. The notice is advice; the Me row and the Privacy page say when the
+  // setting could not be loaded, with their own "Try again".
+  if (!prefs) return null;
+
+  const gamesShown = prefs.show_games_played;
+  const displayName = name?.trim() || null;
+  // In a chat the lines sit under the centred "No messages yet".
+  const centred = context === "message";
+  const quiet = `text-xs text-muted-foreground ${centred ? "text-center" : ""} ${className}`;
+  const focusable = "rounded-lg outline-none focus-visible:ring-2 focus-visible:ring-ring";
+
+  // Said only while the stored setting agrees: after the save the settings are read again, and what the database
+  // stored is what counts.
+  if (shown && prefs.profile_visibility === shown) {
+    return (
+      <div
+        ref={rootRef}
+        tabIndex={-1}
+        className={`text-sm ${centred ? "text-center" : ""} ${focusable} ${className}`}
+      >
+        <p>{nowVisibleMessage(shown, gamesShown)}</p>
+        <Link
+          to="/account/privacy"
+          className="inline-flex min-h-11 items-center text-xs font-semibold underline underline-offset-2"
+        >
+          Change who can see it
+        </Link>
+      </div>
+    );
+  }
+
+  if (!isProfileHidden(prefs.profile_visibility)) {
+    // Not hidden: one quiet line where the member is about to be seen, and nothing on what is already up.
+    if (!displayName || (context !== "post" && context !== "message")) return null;
+    return (
+      <p className={quiet}>
+        {context === "message"
+          ? `This chat shows you as \u201c${displayName}\u201d.`
+          : `Others see this post as \u201c${displayName}\u201d.`}
+      </p>
+    );
+  }
+
+  const asking = context === "post" || context === "message";
+  const choiceOpen = reconsidering || (asking && !stay);
+
+  if (!choiceOpen) {
+    // Already answered "Stay hidden": said once more in passing where they are about to be seen, and no longer on
+    // what is already up. An answer given in this very notice stays in view, so the tap is seen to have landed.
+    if (stay && !asking && !stayedHere) return null;
+    return (
+      <div
+        ref={rootRef}
+        tabIndex={-1}
+        className={`flex flex-wrap items-center gap-x-2 ${centred ? "justify-center" : ""} ${focusable} ${quiet}`}
+      >
+        <span>{hiddenLine(context)}</span>
+        <button
+          type="button"
+          onClick={() => {
+            setReconsidering(true);
+            setMoveFocus((n) => n + 1);
+          }}
+          className="inline-flex min-h-11 items-center font-semibold text-foreground underline underline-offset-2"
+        >
+          Change
+        </button>
+      </div>
+    );
+  }
+
+  const show = async () => {
+    setFailed(false);
+    try {
+      await update({ profile_visibility: "members" });
+      recordVisibilityChoice(userId, "private", "members");
+      setShown("members");
+      setMoveFocus((n) => n + 1);
+    } catch {
+      setFailed(true);
+    }
+  };
+  const stayHidden = () => {
+    rememberStayHidden(userId);
+    setStayedHere(true);
+    setReconsidering(false);
+    setFailed(false);
+    setMoveFocus((n) => n + 1);
+  };
+
+  return (
+    <div
+      ref={rootRef}
+      tabIndex={-1}
+      role="group"
+      aria-labelledby={leadId}
+      className={`rounded-2xl border border-border bg-surface px-4 py-3 text-left text-sm ${focusable} ${className}`}
+    >
+      <p id={leadId} className="font-semibold">
+        Your profile is hidden. {hiddenLine(context)}
+      </p>
+      <p className="mt-1 text-xs text-muted-foreground">
+        {whatShowingOpens(displayName, gamesShown)}
+      </p>
+      {failed && (
+        <p role="alert" className="mt-2 text-xs font-semibold text-destructive">
+          Couldn&apos;t change your profile visibility. Try again.
+        </p>
+      )}
+      {/* Stacked, each as wide as the box: two full-size targets that can wrap their words on a narrow phone. */}
+      <div className="mt-3 flex flex-col gap-2">
+        <button
+          type="button"
+          onClick={() => void show()}
+          disabled={saving}
+          className="min-h-11 w-full rounded-full bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground disabled:opacity-60"
+        >
+          Show my name to signed-in members
+        </button>
+        <button
+          type="button"
+          onClick={stayHidden}
+          disabled={saving}
+          className="min-h-11 w-full rounded-full border border-border bg-background px-4 py-2 text-sm font-semibold disabled:opacity-60"
+        >
+          Stay hidden
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * For a hidden member about to ask a host for a spot: the host will see their name on the request. That is how
+ * requests have always worked (a host decides knowing who is asking); a member who was told they are "Player"
+ * everywhere should hear it before they ask, not find out after.
+ *
+ * The same members as SeenAsNotice, and only while the profile is hidden.
+ */
+export function HostSeesNameNotice({ className = "" }: { className?: string }) {
+  const userId = useChoiceAccount();
+  if (!userId) return null;
+  return <HostSeesName className={className} />;
+}
+
+function HostSeesName({ className }: { className: string }) {
+  const { prefs } = useMyPrivacy();
+  if (!prefs || !isProfileHidden(prefs.profile_visibility)) return null;
+  return (
+    <p role="note" className={`text-xs text-muted-foreground ${className}`}>
+      Your profile is hidden. The host will see your name on this request, even if you stay hidden.
+    </p>
+  );
+}

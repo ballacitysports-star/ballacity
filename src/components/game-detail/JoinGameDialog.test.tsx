@@ -186,4 +186,43 @@ describe("RiskAcknowledgmentDialog (request, parent ask and pay page) is unchang
     fireEvent.click(agree);
     expect(onConfirm).toHaveBeenCalledTimes(1);
   });
+
+  it("shows a line it is given under the acknowledgment and above the buttons, and changes nothing else", () => {
+    render(
+      <RiskAcknowledgmentDialog
+        open
+        onOpenChange={() => {}}
+        gameTitle="Friday pickup"
+        onConfirm={() => {}}
+      >
+        <p role="note">The host will see your name on this request.</p>
+      </RiskAcknowledgmentDialog>,
+    );
+    const dialog = screen.getByRole("dialog", { name: /before you join/i });
+    const note = screen.getByRole("note");
+    expect(dialog.contains(note)).toBe(true);
+    const after = Node.DOCUMENT_POSITION_FOLLOWING;
+    const box = screen.getByRole("checkbox", { name: RISK_ACKNOWLEDGMENT.checkboxLabel });
+    const agree = screen.getByRole("button", { name: /^agree & join$/i });
+    expect(box.compareDocumentPosition(note) & after).toBeTruthy();
+    expect(note.compareDocumentPosition(agree) & after).toBeTruthy();
+    // Still unticked and still held until ticked.
+    expect(box.getAttribute("aria-checked")).toBe("false");
+    expect((agree as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("given nothing, or a condition that does not hold, shows nothing extra", () => {
+    render(
+      <RiskAcknowledgmentDialog
+        open
+        onOpenChange={() => {}}
+        gameTitle="Friday pickup"
+        onConfirm={() => {}}
+      >
+        {false}
+      </RiskAcknowledgmentDialog>,
+    );
+    expect(screen.queryByRole("note")).toBeNull();
+    expect(screen.getByRole("button", { name: /^agree & join$/i })).toBeTruthy();
+  });
 });

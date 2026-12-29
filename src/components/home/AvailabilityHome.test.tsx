@@ -137,6 +137,17 @@ vi.mock("@/components/availability/QuickAvailabilitySheet", () => ({
     ) : null,
 }));
 
+// What the notice says and saves is tested in SeenAsNotice.test.tsx. Here: when the card shows it.
+vi.mock("@/components/profile/SeenAsNotice", () => ({
+  SeenAsNotice: ({ context, name }: { context: string; name?: string | null }) => (
+    <div
+      data-testid="seen-as"
+      data-context={context}
+      data-name={name === undefined ? "(left out)" : String(name)}
+    />
+  ),
+}));
+
 import { AvailabilityHome } from "./AvailabilityHome";
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -401,6 +412,40 @@ describe("AvailabilityHome", () => {
     fireEvent.click(await screen.findByRole("button", { name: /Add a time/ }));
     expect(await screen.findByRole("dialog", { name: "I'm available sheet" })).toBeTruthy();
     expect(screen.queryByRole("dialog", { name: "Post your availability" })).toBeNull();
+  });
+
+  it("listed: the card says how others see the member on that post", async () => {
+    env.posts = [weekly("a", 1)];
+    show();
+    const title = await screen.findByText("You're available");
+    const notice = screen.getByTestId("seen-as");
+    expect(notice.getAttribute("data-context")).toBe("posted");
+    // No name is passed: the card has none to give, and the notice then says "your name".
+    expect(notice.getAttribute("data-name")).toBe("null");
+    // In the card, under its summary line.
+    expect(title.parentElement?.contains(notice)).toBe(true);
+    expect(screen.getAllByTestId("seen-as")).toHaveLength(1);
+  });
+
+  it("running out but still listed: others still see the post, so the card still says how", async () => {
+    env.posts = [weekly("soon", 12)];
+    show();
+    expect(await screen.findByText("Still available to play?")).toBeTruthy();
+    expect(screen.getByTestId("seen-as").getAttribute("data-context")).toBe("posted");
+  });
+
+  it("not listed any more, or nothing posted: nobody sees a post, and nothing is said about how", async () => {
+    env.posts = [weekly("gone", 40)];
+    show();
+    expect(await screen.findByText("Still available to play?")).toBeTruthy();
+    expect(screen.getByText(/Not listed/)).toBeTruthy();
+    expect(screen.queryByTestId("seen-as")).toBeNull();
+    cleanup();
+
+    env.posts = [];
+    show();
+    expect(await screen.findByRole("button", { name: /I'm available/ })).toBeTruthy();
+    expect(screen.queryByTestId("seen-as")).toBeNull();
   });
 
   it("running out: Still available in one tap", async () => {

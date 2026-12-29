@@ -22,6 +22,11 @@ const db = vi.hoisted(() => ({
   hold: null as Promise<void> | null,
   upserts: [] as Record<string, unknown>[],
   upsertOptions: [] as unknown[],
+  /** While set, a save is refused with it. */
+  upsertError: null as unknown,
+  /** The member's age group, and whether a guardian manages the account. */
+  category: "adult" as string,
+  managed: false,
 }));
 
 vi.mock("@tanstack/react-router", () => ({
@@ -30,7 +35,12 @@ vi.mock("@tanstack/react-router", () => ({
     <a href={to ?? "#"}>{children}</a>
   ),
 }));
-vi.mock("@/hooks/use-auth", () => ({ useAuth: () => ({ user: { id: "u1" }, loading: false }) }));
+vi.mock("@/hooks/use-auth", () => ({
+  useAuth: () => ({
+    user: { id: "u1", app_metadata: db.managed ? { managed: true } : {} },
+    loading: false,
+  }),
+}));
 vi.mock("@/components/RequireAuth", () => ({
   withRequireAuth: (component: unknown) => component,
 }));
@@ -38,7 +48,7 @@ vi.mock("@/components/layout/BackHeader", () => ({
   BackHeader: ({ title }: { title: string }) => <h1>{title}</h1>,
 }));
 vi.mock("@/lib/seo", () => ({ pageHead: () => ({}) }));
-vi.mock("@/lib/youth-features", () => ({ useMyAgeCategory: () => ({ category: "adult" }) }));
+vi.mock("@/lib/youth-features", () => ({ useMyAgeCategory: () => ({ category: db.category }) }));
 vi.mock("@/lib/avatar-privacy", async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
   useAvatarVisibility: () => ({ value: "public", saving: false, update: vi.fn() }),
@@ -69,7 +79,7 @@ vi.mock("@/integrations/supabase/client", () => ({
         upsert: async (row: Record<string, unknown>, options: unknown) => {
           db.upserts.push(row);
           db.upsertOptions.push(options);
-          return { error: null };
+          return { error: db.upsertError };
         },
       };
       return q;
@@ -120,6 +130,10 @@ beforeEach(() => {
   db.hold = null;
   db.upserts = [];
   db.upsertOptions = [];
+  db.upsertError = null;
+  db.category = "adult";
+  db.managed = false;
+  window.localStorage.clear();
   vi.mocked(toast.success).mockClear();
   vi.mocked(toast.error).mockClear();
 });
@@ -364,5 +378,76 @@ describe("/account/privacy: rows that do not need the privacy read", () => {
     await screen.findByRole("switch", { name: "Private account" });
     expectIndependentRows();
     expect(screen.getByRole("radiogroup", { name: "Profile visibility" })).toBeTruthy();
+  });
+});
+
+/**
+ * The quick Hide / Show on Me and the "how others see you" notices keep two notes on this browser: what the profile
+ * was shown to before it was hidden, and that the member chose to stay hidden. A choice made here, on the page that
+ * owns the setting, keeps them in step, for the members who have that quick control: confirmed adults.
+ */
+describe("/account/privacy: a visibility chosen here is remembered like one chosen on Me", () => {
+  const REMEMBERED = "ballacity.shown-to-before-hide.u1";
+  const STAY_HIDDEN = "ballacity.stay-hidden.u1";
+  const choose = async (option: string) => {
+    const radios = await screen.findByRole("radiogroup", { name: "Profile visibility" });
+    fireEvent.click(within(radios).getByText(option));
+  };
+
+  it("Only me, from Everyone: remembered as hiding from Everyone, and as choosing to stay hidden", async () => {
+    db.read = { data: { ...STORED, profile_visibility: "public" }, error: null };
+    renderPage(PrivacyPage);
+    await choose("Only me");
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith("Privacy settings saved"));
+    expect(db.upserts).toEqual([{ user_id: "u1", profile_visibility: "private" }]);
+    expect(window.localStorage.getItem(REMEMBERED)).toBe("public");
+    expect(window.localStorage.getItem(STAY_HIDDEN)).toBe("1");
+  });
+
+  it("a shown setting chosen by a hidden member clears both notes", async () => {
+    window.localStorage.setItem(REMEMBERED, "public");
+    window.localStorage.setItem(STAY_HIDDEN, "1");
+    renderPage(PrivacyPage);
+    await choose("Signed-in members");
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith("Privacy settings saved"));
+    expect(window.localStorage.getItem(REMEMBERED)).toBeNull();
+    expect(window.localStorage.getItem(STAY_HIDDEN)).toBeNull();
+  });
+
+  it("a save of another setting touches neither note", async () => {
+    window.localStorage.setItem(REMEMBERED, "public");
+    window.localStorage.setItem(STAY_HIDDEN, "1");
+    renderPage(PrivacyPage);
+    fireEvent.click(await screen.findByRole("switch", { name: "Show online status" }));
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith("Privacy settings saved"));
+    expect(window.localStorage.getItem(REMEMBERED)).toBe("public");
+    expect(window.localStorage.getItem(STAY_HIDDEN)).toBe("1");
+  });
+
+  it("a save that fails records nothing", async () => {
+    db.read = { data: { ...STORED, profile_visibility: "public" }, error: null };
+    db.upsertError = RAW;
+    renderPage(PrivacyPage);
+    await choose("Only me");
+    await waitFor(() => expect(toast.error).toHaveBeenCalled());
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(window.localStorage.getItem(REMEMBERED)).toBeNull();
+    expect(window.localStorage.getItem(STAY_HIDDEN)).toBeNull();
+  });
+
+  it.each([
+    ["a teen", { category: "teen", managed: false }],
+    ["a member whose age group is not known", { category: "unknown", managed: false }],
+    ["an account a guardian manages", { category: "adult", managed: true }],
+  ])("nothing is recorded for %s: they have no quick Show", async (_who, who) => {
+    db.category = who.category;
+    db.managed = who.managed;
+    db.read = { data: { ...STORED, profile_visibility: "members" }, error: null };
+    renderPage(PrivacyPage);
+    await choose("Only me");
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith("Privacy settings saved"));
+    expect(db.upserts).toEqual([{ user_id: "u1", profile_visibility: "private" }]);
+    expect(window.localStorage.getItem(REMEMBERED)).toBeNull();
+    expect(window.localStorage.getItem(STAY_HIDDEN)).toBeNull();
   });
 });

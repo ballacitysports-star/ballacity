@@ -56,4 +56,17 @@ describe("the full availability form", () => {
       "if (!gate.loading && !gate.canPost) { toast.error(availabilityGateMessage(gate.reason, gate.missing)); return; }",
     );
   });
+
+  // Change 5. A new post says how others will see it, at the end of the fields. An edit does not: saving an edit
+  // tells the people who showed interest that the post changed, by the member's name, so "others see this post as
+  // Player" would not be the whole truth there.
+  it("says how others will see a new post, after the note and before the buttons, and not on an edit", () => {
+    const line = '{!isEdit && <SeenAsNotice context="post" name={myProfile?.name ?? null} />}';
+    const body = flat(dialog);
+    const at = body.indexOf(line);
+    expect(at).toBeGreaterThan(-1);
+    expect(body.indexOf("<SeenAsNotice", at + line.length)).toBe(-1);
+    expect(body.indexOf('id="note"')).toBeLessThan(at);
+    expect(at).toBeLessThan(body.indexOf("<DialogFooter>"));
+  });
 });

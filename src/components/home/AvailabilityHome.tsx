@@ -24,6 +24,7 @@ import {
 import { QuickAvailabilitySheet } from "@/components/availability/QuickAvailabilitySheet";
 import { MY_GAMES_HASH } from "@/lib/my-games-link";
 import { AvailabilityRequiredNotice } from "@/components/availability/AvailabilityRequiredNotice";
+import { SeenAsNotice } from "@/components/profile/SeenAsNotice";
 import {
   Dialog,
   DialogContent,
@@ -228,6 +229,8 @@ function Section({
                 {sportsLabel(summary.post.sports)} · {summary.listing.label}
                 {summary.count > 1 ? ` · and ${summary.count - 1} more` : ""}
               </p>
+              {/* Only for a post others can really see: how they see the member who posted it. */}
+              {summary.listing.state === "listed" && <SeenAsNotice context="posted" name={null} />}
             </div>
           </div>
           <div className="mt-3 flex flex-wrap gap-2">

@@ -4,12 +4,14 @@ import { toast } from "sonner";
 import { ErrorState } from "@/components/ui/error-state";
 import { useAuth } from "@/hooks/use-auth";
 import { useMyChildStatus } from "@/lib/child-safety";
+import { isManagedUser } from "@/lib/managed-children";
 import { useMyPrivacy } from "@/lib/privacy";
 import {
-  clearRememberedVisibility,
   isProfileHidden,
+  nowVisibleMessage,
   readRememberedVisibility,
-  rememberVisibility,
+  recordVisibilityChoice,
+  showProfileLabel,
   visibilityAfterShow,
 } from "@/lib/profile-visibility";
 
@@ -18,15 +20,20 @@ import {
  * "Profile visibility" setting as Account → Privacy, which the database
  * enforces, so a hidden profile is hidden for real and not just in the UI.
  *
+ * The button says what it does. Show sets "signed-in members", and "everyone" only for a member who had chosen
+ * Everyone before hiding; it used to make every profile public, under a label that only said "Show profile". After
+ * the tap, the member is told exactly who can see the profile now. A hidden profile also says what hiding means for
+ * what the member posts.
+ *
  * Adults only: a younger member's visibility is governed by their guardian's
- * controls, so no one-tap "show everyone" is offered to them.
+ * controls, so no one-tap show is offered to them, nor to an account a guardian manages.
  */
 export function ProfileVisibilityRow() {
   const { user } = useAuth();
   const { status } = useMyChildStatus();
   const { prefs, isError, refetch, saving, update } = useMyPrivacy();
 
-  if (!user || status?.cohort !== "adult") return null;
+  if (!user || isManagedUser(user) || status?.cohort !== "adult") return null;
 
   // No answer yet, or a failed read: no button, so the defaults are never shown or saved.
   if (!prefs) {
@@ -48,22 +55,23 @@ export function ProfileVisibilityRow() {
     );
   }
 
-  const hidden = isProfileHidden(prefs.profile_visibility);
-  const visibleTo = prefs.profile_visibility === "members" ? "Signed-in members" : "Everyone";
+  const before = prefs.profile_visibility;
+  const hidden = isProfileHidden(before);
+  const visibleTo = before === "members" ? "Signed-in members" : "Everyone";
+  // One answer for the label and for the save: the button never says one thing and sets another.
+  const showTo = visibilityAfterShow(readRememberedVisibility(user.id));
+  const gamesShown = prefs.show_games_played;
 
   const toggle = async () => {
+    const after = hidden ? showTo : "private";
     try {
-      if (hidden) {
-        await update({
-          profile_visibility: visibilityAfterShow(readRememberedVisibility(user.id)),
-        });
-        clearRememberedVisibility(user.id);
-        toast.success("Your profile is visible again");
-      } else {
-        rememberVisibility(user.id, prefs.profile_visibility);
-        await update({ profile_visibility: "private" });
-        toast.success("Your profile is hidden");
-      }
+      await update({ profile_visibility: after });
+      recordVisibilityChoice(user.id, before, after);
+      toast.success(
+        after === "private"
+          ? "Your profile is hidden. Your posts show you as \u201cPlayer\u201d."
+          : nowVisibleMessage(after, gamesShown),
+      );
     } catch {
       toast.error("Couldn't change your profile visibility. Try again.");
     }
@@ -71,19 +79,29 @@ export function ProfileVisibilityRow() {
 
   return (
     <div className="px-4 pt-3">
-      <div className="flex items-center gap-3 rounded-2xl border border-border bg-surface p-3">
+      {/* Wraps: the button drops under the text on a narrow phone instead of squeezing it. */}
+      <div className="flex flex-wrap items-center gap-3 rounded-2xl border border-border bg-surface p-3">
         {hidden ? (
           <EyeOff className="h-5 w-5 shrink-0 text-muted-foreground" aria-hidden />
         ) : (
           <Eye className="h-5 w-5 shrink-0 text-muted-foreground" aria-hidden />
         )}
-        <div className="min-w-0 flex-1" aria-live="polite">
+        <div className="min-w-[12rem] flex-1" aria-live="polite">
           <p className="text-sm font-semibold">
             {hidden ? "Your profile is hidden" : `Visible to ${visibleTo.toLowerCase()}`}
           </p>
           <p className="text-xs text-muted-foreground">
             {hidden ? (
-              "Only you can open it. You can still join games."
+              <>
+                Only you can open it, and your posts show you as “Player”. Hosts of games you join
+                still see your name.{" "}
+                <Link
+                  to="/account/privacy"
+                  className="font-semibold text-foreground underline underline-offset-2"
+                >
+                  Change who can see it
+                </Link>
+              </>
             ) : (
               <>
                 <Link to="/account/privacy" className="underline underline-offset-2">
@@ -104,7 +122,7 @@ export function ProfileVisibilityRow() {
               : "bg-surface-2 text-foreground hover:bg-background"
           }`}
         >
-          {hidden ? "Show profile" : "Hide profile"}
+          {hidden ? showProfileLabel(showTo) : "Hide profile"}
         </button>
       </div>
     </div>

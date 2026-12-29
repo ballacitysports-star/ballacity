@@ -96,6 +96,12 @@ is the stricter one. What remains open from the flip day is **new** engagement: 
 games, posts and reels, as on any adult's (the insert policies are unchanged; a reel is a draft until the person posts it).
 The notice says so, and it is listed in section 7 as an owner decision.
 
+One-tap saves release the hold as well. The quick Hide / Show on Me, and "Show my name to signed-in members" offered to a
+hidden adult who posts availability or opens a chat (`ProfileVisibilityRow`, `SeenAsNotice`), save `profile_visibility` from
+the person's own session, which is a save by the person themself. The choice names what showing opens before the tap (the
+age, teams and upcoming games on the profile); it does not look for an open hold. A separate confirmation for a person who
+has one would be a further owner decision.
+
 Why not smaller: a missing privacy row, the reels, the posts, what others said on the person's content, their age and their
 roster row would all widen the day the cohort moves, which is exactly what the owner ruled out. Why not bigger: only the
 three readers above are touched (and the two read policies that call one of them), each answering exactly as before for every

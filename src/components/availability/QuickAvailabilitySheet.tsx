@@ -10,6 +10,7 @@ import {
   SheetHeader,
   SheetTitle,
 } from "@/components/ui/sheet";
+import { SeenAsNotice } from "@/components/profile/SeenAsNotice";
 import { TierChips } from "@/components/sports/TierChips";
 import { useAuth } from "@/hooks/use-auth";
 import { createAvailability } from "@/lib/availability";
@@ -471,6 +472,9 @@ function QuickAvailabilityBody({
               </span>
             )}
           </label>
+
+          {/* How others will see this post: a hidden member is "Player" to them, and can choose here. */}
+          <SeenAsNotice context="post" name={profile?.name ?? null} />
         </div>
       </div>
 

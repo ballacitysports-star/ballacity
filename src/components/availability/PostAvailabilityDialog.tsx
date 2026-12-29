@@ -19,6 +19,7 @@ import {
 } from "@/lib/availability-levels";
 import { AvailabilityRequiredNotice } from "@/components/availability/AvailabilityRequiredNotice";
 import { AvailabilitySchedulePicker } from "@/components/availability/AvailabilitySchedulePicker";
+import { SeenAsNotice } from "@/components/profile/SeenAsNotice";
 import { AVAILABILITY_POST_RETURN } from "@/lib/profile-return";
 import { useMyBusyBlocks } from "@/lib/availability-conflicts";
 import { parseTimeSlots, type TimeSlot } from "@/lib/availability-timeslots";
@@ -304,6 +305,9 @@ export function PostAvailabilityDialog({
             />
             <p className="mt-1 text-[10px] text-muted-foreground text-right">{note.length}/500</p>
           </div>
+          {/* A new post only: how others will see it. Not on an edit, which tells the people who showed interest
+              that the post changed, by the member's name. */}
+          {!isEdit && <SeenAsNotice context="post" name={myProfile?.name ?? null} />}
         </div>
         <DialogFooter>
           <Button variant="ghost" onClick={onClose}>

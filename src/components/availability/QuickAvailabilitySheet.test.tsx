@@ -27,7 +27,11 @@ const mocks = vi.hoisted(() => ({
     reason: null as string | null,
     missing: { name: false, sportLevel: false },
   },
-  profile: null as null | { sports: { name: string; level?: unknown }[]; city: string },
+  profile: null as null | {
+    name?: string;
+    sports: { name: string; level?: unknown }[];
+    city: string;
+  },
   user: { id: "me" } as { id: string } | null,
   stored: { status: "idle", sports: null } as unknown,
   retry: vi.fn(),
@@ -54,6 +58,16 @@ vi.mock("@/lib/profile-sport-level", async (importOriginal) => ({
   saveSportLevelToProfile: mocks.save,
 }));
 vi.mock("sonner", () => ({ toast: { error: mocks.toastError, success: vi.fn() } }));
+// What the notice says and saves is tested in SeenAsNotice.test.tsx. Here: where it sits and what it is given.
+vi.mock("@/components/profile/SeenAsNotice", () => ({
+  SeenAsNotice: ({ context, name }: { context: string; name?: string | null }) => (
+    <div
+      data-testid="seen-as"
+      data-context={context}
+      data-name={name === undefined ? "(left out)" : String(name)}
+    />
+  ),
+}));
 
 import { clearSportContext, rememberSportContext } from "@/lib/sport-hubs";
 import { QuickAvailabilitySheet } from "./QuickAvailabilitySheet";
@@ -637,5 +651,36 @@ describe("QuickAvailabilitySheet: before the profile is known", () => {
       expect(mocks.toastError).toHaveBeenCalledWith("Finish your player profile first."),
     );
     expect(mocks.createAvailability).not.toHaveBeenCalled();
+  });
+});
+
+describe("QuickAvailabilitySheet: how others will see the post", () => {
+  const follows = (first: Element, second: Element) =>
+    !!(first.compareDocumentPosition(second) & Node.DOCUMENT_POSITION_FOLLOWING);
+
+  it("says it once, after the questions and before Post, with the name the profile holds", () => {
+    mocks.profile = { ...LEVELED, name: "Dana Lee" };
+    open();
+    const notices = screen.getAllByTestId("seen-as");
+    expect(notices).toHaveLength(1);
+    expect(notices[0].getAttribute("data-context")).toBe("post");
+    expect(notices[0].getAttribute("data-name")).toBe("Dana Lee");
+    expect(follows(screen.getByPlaceholderText("City, e.g. Buford"), notices[0])).toBe(true);
+    expect(follows(notices[0], screen.getByRole("button", { name: "Post availability" }))).toBe(
+      true,
+    );
+  });
+
+  it("gives no name when the profile has none, so the notice says your name and never guesses", () => {
+    mocks.profile = LEVELED;
+    open();
+    expect(screen.getByTestId("seen-as").getAttribute("data-name")).toBe("null");
+  });
+
+  it("is there for a member who is also asked for a sport and level", () => {
+    asNewcomer();
+    open();
+    expect(screen.getByRole("group", { name: "Sport" })).toBeTruthy();
+    expect(screen.getByTestId("seen-as").getAttribute("data-context")).toBe("post");
   });
 });

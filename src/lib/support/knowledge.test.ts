@@ -158,3 +158,28 @@ describe("safety and support", () => {
     );
   });
 });
+
+describe("privacy: what a new member is told about a hidden profile", () => {
+  const t = text("privacy-and-data");
+
+  it("says a new profile starts hidden, what others then see, and who can change it", () => {
+    expect(t).toContain(
+      'A new profile starts hidden: other players see you as "Player" on what you post, and a host sees your name when you ask to join their game.',
+    );
+    expect(t).toContain(
+      "If you are 18 or over, you can choose who sees your profile in Privacy settings.",
+    );
+  });
+
+  it("says the same as the app does where a member posts and asks to join", () => {
+    const notice = readFileSync("src/components/profile/SeenAsNotice.tsx", "utf8");
+    expect(notice).toContain("Others see this post as ${PLAYER}.");
+    expect(notice).toContain("The host will see your name on this request");
+    // The choice is an adult's: the notice offers it to no one else.
+    expect(notice).toContain('status?.cohort === "adult"');
+  });
+
+  it("makes no promise that a hidden name is never seen", () => {
+    expect(t).not.toMatch(/nobody (can|will) see your name|your name is never shown|anonymous/i);
+  });
+});

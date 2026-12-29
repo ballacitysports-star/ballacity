@@ -25,6 +25,7 @@ import {
 } from "@/lib/availability";
 import { formatAvailabilityWindow } from "@/lib/availability-timeslots";
 import { listingFor, type ListingState } from "@/lib/availability-lifecycle";
+import { SeenAsNotice } from "@/components/profile/SeenAsNotice";
 import { AvailabilityIntentBadges } from "./AvailabilityIntentBadges";
 import { GameInvitationsSection } from "./GameInvitationsSection";
 import { shareAvailability } from "./share-availability";
@@ -157,6 +158,10 @@ export function MineView({
         >
           Your posts
         </h2>
+        {/* Only when a post is really listed: how others see the member on it. */}
+        {(mine ?? []).some((m) => listingFor(m).state === "listed") && (
+          <SeenAsNotice context="posts" name={null} className="mb-2" />
+        )}
         {mine === null ? (
           <LoadingRows />
         ) : mine.length === 0 ? (

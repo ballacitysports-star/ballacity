@@ -60,7 +60,12 @@ vi.mock("@/hooks/use-autosave", () => ({
 vi.mock("@/components/SaveStatus", () => ({ SaveStatus: () => null }));
 vi.mock("@/components/ui/loading-state", () => ({ LoadingState: () => null }));
 vi.mock("@/components/onboarding/OnboardingShell", () => ({
-  OnboardingShell: ({ children }: { children: ReactNode }) => <div>{children}</div>,
+  OnboardingShell: ({ children, description }: { children: ReactNode; description?: string }) => (
+    <div>
+      <p data-testid="shell-description">{description}</p>
+      {children}
+    </div>
+  ),
 }));
 vi.mock("@/components/PrimaryCTA", () => ({
   PrimaryCTA: ({ children, onClick }: { children: ReactNode; onClick?: () => void }) => (
@@ -223,6 +228,30 @@ describe("setup: the Sports step and the level", () => {
       press("Continue");
       expect(onStep("Location")).toBe(true);
       expect(screen.queryByRole("alert")).toBeNull();
+      cleanup();
+    }
+  });
+});
+
+/**
+ * A player's profile starts hidden, so "people can find you" was not true of what they were setting up. What is
+ * true: a host sees who is asking to join. A team, gym or trainer is set up to be found, and keeps the sentence.
+ */
+describe("setup: what the basics are for", () => {
+  it("a player is told hosts will know who is asking, not that people can find them", () => {
+    open();
+    expect(screen.getByTestId("shell-description").textContent).toBe(
+      "Add the basics so hosts know who's asking to join. You can change any of it later.",
+    );
+  });
+
+  it("a team, gym or trainer keeps the sentence about being found", () => {
+    for (const type of ["team", "gym", "trainer"]) {
+      env.accountType = type;
+      open();
+      expect(screen.getByTestId("shell-description").textContent).toBe(
+        "Add the basics so people can find and trust you. You can change any of it later.",
+      );
       cleanup();
     }
   });

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { Link } from "@tanstack/react-router";
 import { Check, Loader2, ShieldAlert } from "lucide-react";
 import {
@@ -23,12 +23,15 @@ export function RiskAcknowledgmentDialog({
   gameTitle,
   submitting,
   onConfirm,
+  children,
 }: {
   open: boolean;
   onOpenChange: (v: boolean) => void;
   gameTitle: string;
   submitting?: boolean;
   onConfirm: () => void;
+  /** Shown under the acknowledgment, above the buttons: something the player should know before agreeing. */
+  children?: ReactNode;
 }) {
   const [checked, setChecked] = useState(false);
   useEffect(() => {
@@ -51,6 +54,8 @@ export function RiskAcknowledgmentDialog({
           onCheckedChange={setChecked}
           disabled={submitting}
         />
+
+        {children}
 
         <DialogFooter className="gap-2">
           <Button variant="ghost" onClick={() => onOpenChange(false)} disabled={submitting}>

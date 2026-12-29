@@ -150,6 +150,17 @@ vi.mock("@/lib/messages", async (importOriginal) => ({
   discardMessageAttachment: vi.fn(),
 }));
 
+// What the notice says and saves is tested in SeenAsNotice.test.tsx. Here: when the chat shows it.
+vi.mock("@/components/profile/SeenAsNotice", () => ({
+  SeenAsNotice: ({ context, name }: { context: string; name?: string | null }) => (
+    <div
+      data-testid="seen-as"
+      data-context={context}
+      data-name={name === undefined ? "(left out)" : String(name)}
+    />
+  ),
+}));
+
 import { Route } from "./messages.$conversationId";
 
 const routeOptions = (
@@ -356,6 +367,75 @@ describe("whoever writes first", () => {
     await open();
     expect(screen.queryByText(/message request/i)).toBeNull();
     expect(box().getAttribute("aria-describedby")).toBeNull();
+  });
+});
+
+describe("how the other person will see whoever writes first", () => {
+  it("is said under No messages yet, before the first message, and the notice reads the name itself", async () => {
+    await open();
+    const empty = screen.getByText(/No messages yet/);
+    const notice = screen.getByTestId("seen-as");
+    expect(notice.getAttribute("data-context")).toBe("message");
+    expect(notice.getAttribute("data-name")).toBe("(left out)");
+    expect(empty.compareDocumentPosition(notice) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    // The line about the request keeps its own place, described by the box.
+    expect(screen.getByText("Sam Lee will see this as a message request.")).toBeTruthy();
+    expect(screen.getAllByTestId("seen-as")).toHaveLength(1);
+  });
+
+  it("goes once the first message is in the thread", async () => {
+    await open();
+    type("hey, room for one more?");
+    await pressEnter();
+    expect(env.sendMessage).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId("seen-as")).toBeNull();
+  });
+
+  it("is not said to the person who received the first message", async () => {
+    env.messageReads = [[theirs("m1", "hey, room for one more?")]];
+    env.acceptedBy = [THEM];
+    await open();
+    expect(screen.queryByTestId("seen-as")).toBeNull();
+  });
+
+  it("is not said in an empty chat the other person has already agreed to: nothing arrives as a request", async () => {
+    env.acceptedBy = [THEM];
+    await open();
+    expect(screen.getByText(/No messages yet/)).toBeTruthy();
+    expect(screen.queryByTestId("seen-as")).toBeNull();
+  });
+
+  it("is not said in an empty chat this member already agreed to", async () => {
+    env.acceptedBy = [ME, THEM];
+    await open();
+    expect(screen.getByText(/No messages yet/)).toBeTruthy();
+    expect(screen.queryByTestId("seen-as")).toBeNull();
+  });
+
+  it("is not said while the thread is loading, when it could not be loaded, or to someone who cannot send", async () => {
+    env.messageReads = ["hang"];
+    await open();
+    expect(screen.queryByTestId("seen-as")).toBeNull();
+    cleanup();
+
+    env.messageReads = ["fail"];
+    env.messageReadCount = 0;
+    await open();
+    expect(screen.queryByTestId("seen-as")).toBeNull();
+    cleanup();
+
+    env.messageReads = [[]];
+    env.messageReadCount = 0;
+    env.messagingAllowed = false;
+    await open();
+    expect(screen.queryByTestId("seen-as")).toBeNull();
+  });
+
+  it("is not said to someone who blocked the other person: nothing they send will arrive", async () => {
+    env.blockedByMe = true;
+    await open();
+    expect(screen.getByText(/No messages yet/)).toBeTruthy();
+    expect(screen.queryByTestId("seen-as")).toBeNull();
   });
 });
 

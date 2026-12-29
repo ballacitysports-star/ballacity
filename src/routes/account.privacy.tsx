@@ -32,6 +32,9 @@ import {
 } from "@/lib/avatar-privacy";
 import { DeleteAccountButton } from "@/components/account/DeleteAccountButton";
 import { userErrorMessage } from "@/lib/user-error";
+import { useAuth } from "@/hooks/use-auth";
+import { isManagedUser } from "@/lib/managed-children";
+import { recordVisibilityChoice } from "@/lib/profile-visibility";
 
 export const Route = createFileRoute("/account/privacy")({
   head: () =>
@@ -100,10 +103,19 @@ function PrivacySettingsPage() {
   const avatar = useAvatarVisibility();
   const { category } = useMyAgeCategory();
   const isMinor = isMinorCategory(category);
+  const adult = category === "adult";
+  const { user } = useAuth();
 
   const save = async (patch: Partial<PrivacyPreferences>) => {
+    // What was in force before, read before the save changes what the page shows.
+    const before = prefs?.profile_visibility;
     try {
       await update(patch);
+      // Kept in step with the quick Hide / Show on Me, for the members who have it (confirmed adults): choosing
+      // "Only me" here is remembered as hiding, and any other choice as the member's answer to "who should see me".
+      if (patch.profile_visibility && before && user && adult && !isManagedUser(user)) {
+        recordVisibilityChoice(user.id, before, patch.profile_visibility);
+      }
       toast.success("Privacy settings saved");
     } catch (e) {
       toast.error(userErrorMessage(e, "Couldn't save your privacy settings. Please try again."));
