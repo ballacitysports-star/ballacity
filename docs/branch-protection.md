@@ -17,8 +17,9 @@ Create one ruleset on the default branch (Settings, Rules, Rulesets, New branch 
 - [ ] **Require a pull request before merging.**
 - [ ] **Required reviews:** while there is one account, 0 approvals but "Require conversation resolution" and "Dismiss stale approvals" on (GitHub does not count an author's own approval, so 1 would block every change). The day a second reviewer exists: 1 approval, "Require review from Code Owners", "Require approval of the most recent reviewable push".
 - [ ] **Require status checks to pass:** `Unit tests`, `Lint`, `Typecheck & build`, `Replay migrations and run SQL tests` (source: GitHub Actions). Require branches to be up to date before merging.
-- [ ] **Not required:** `Playwright`. It stays optional until the sandbox is verified, `E2E_SANDBOX_PROJECT_REF` is configured by you, and it has passed repeatedly; and the `e2e-sandbox` Environment has required reviewers.
-- [ ] **Not required yet:** `E2E smoke` (P0-9, the 26-test smoke subset of the same run). Require it after three consecutive green runs; preconditions and costs are in `docs/e2e-smoke.md`.
+- [ ] **Not required yet:** `Playwright`. It runs on a database of its own, needs no secret and no approval, and is stable enough to require once it has passed on 10 `main` runs in a row (a run that a newer merge cancels doesn't count). Your decision of 2026-11-29 also waited for the staging upgrade, which no longer affects this check (`docs/product/open-items.md`).
+- [ ] **Not required yet:** `E2E smoke` (P0-9, the smoke subset of the same run). Require it after three consecutive green runs; preconditions and costs are in `docs/e2e-smoke.md`.
+- [ ] **Never required:** `Playwright (hosted sandbox)`. It runs once a day on `main`, not on pull requests, so a rule that waits for it would block every merge.
 - [ ] Restrict deletions; block force pushes; merge commits only while the stacked privacy branches exist.
 - [ ] **Bypass list: empty.** No standing bypass for anyone, including you and Lovable (see section 2 for the operating procedure).
 - [ ] Settings, General, "Automatically delete head branches": off until the privacy stack is merged.
@@ -50,10 +51,10 @@ Verify (do not skip):
 | `Typecheck & build`                   | Unit & Lint    | GitHub Actions |
 | `Replay migrations and run SQL tests` | Database tests | GitHub Actions |
 
-`Playwright` (workflow E2E) is **not** required. It stops at its target preflight until the owner designates a verified
-Supabase sandbox (`E2E_SANDBOX_PROJECT_REF`), and a skipped or failing run is not a pass. Make it required only after the
-sandbox is verified, the preflight passes, the run is stable across several pull requests, and the `e2e-sandbox`
-Environment has required reviewers (an approval pause would otherwise stall every merge).
+`Playwright` (workflow E2E) is **not** required yet. Every run starts its own database inside the runner, so it needs no
+secret and no approval, waits for no other run, and works for Dependabot and fork pull requests. Make it required after 10
+green `main` runs in a row. `Playwright (hosted sandbox)` (workflow E2E sandbox) must never be required: it runs daily on
+`main` and does not report on pull requests.
 
 ### Gate before requiring them: each check must have reported success on `main`
 
@@ -130,6 +131,6 @@ bot touched the sensitive path groups. Not added here; ask if you want it.
 
 ## 5. Do not
 
-- Require `Playwright` or any check that needs a secret or an approval.
+- Require `Playwright (hosted sandbox)` or any other check that needs a secret or an approval.
 - Set `E2E_SANDBOX_PROJECT_REF` as part of this.
 - Weaken or bypass the rules to get a release step through; fix the failing check.

@@ -91,21 +91,6 @@ vi.mock("@/components/admin/ListingsClaimsPanel", () => ({
 vi.mock("@/components/admin/YouthOversightCard", () => ({ YouthOversightCard: () => null }));
 vi.mock("@/components/admin/ReportedPostEvidence", () => ({ ReportedPostEvidence: () => null }));
 vi.mock("@/components/layout/BackHeader", () => ({ BackHeader: () => null }));
-vi.mock("recharts", () => {
-  const Pass = ({ children }: { children?: ReactNode }) => <div>{children}</div>;
-  return {
-    LineChart: Pass,
-    Line: Pass,
-    XAxis: Pass,
-    YAxis: Pass,
-    CartesianGrid: Pass,
-    Tooltip: Pass,
-    Legend: Pass,
-    ResponsiveContainer: Pass,
-    BarChart: Pass,
-    Bar: Pass,
-  };
-});
 vi.mock("@/integrations/supabase/client", () => {
   // Any table read answers no rows.
   const rows = (): unknown =>

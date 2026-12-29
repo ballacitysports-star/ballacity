@@ -663,3 +663,54 @@ describe("payments panels: what the player is told when the host verifies", () =
     expect(createNotification).not.toHaveBeenCalled();
   });
 });
+
+/**
+ * The player's Payments tab for a verified payment. The server can verify a payment and still not place the player
+ * (game full, ended or closed, a host's block), so "you're locked in" and "See you at the game." are said only when the
+ * game page passes onRoster true (the flow status's answer saw the verified payment and found the player on the
+ * roster). Left out or null, the card claims neither.
+ */
+describe("PlayerPaymentsPanel: a verified payment and the roster place", () => {
+  const verified = {
+    id: "s1",
+    game_id: "g10",
+    player_id: "me",
+    status: "verified",
+    submitted_at: "2026-12-01T00:00:00Z",
+    paid_amount: 12,
+    payment_type: null,
+    notes: null,
+    screenshot_path: null,
+  };
+  async function show(onRoster?: boolean | null) {
+    rt.mySubsAnswer = async () => [verified];
+    const props = onRoster === undefined ? {} : { onRoster };
+    const view = render(<PlayerPaymentsPanel gameId="g10" settings={null} {...props} />);
+    await flush();
+    return view.container.textContent ?? "";
+  }
+
+  it("on the roster: locked in, see you at the game", async () => {
+    const text = await show(true);
+    expect(screen.getByText("Payment confirmed — you're locked in.")).toBeTruthy();
+    expect(screen.getByText("The host confirmed $12. See you at the game.")).toBeTruthy();
+    expect(text).toMatch(/See you at the game/);
+  });
+
+  it("not on the roster: confirmed, not on the roster, never locked in or see you", async () => {
+    const text = await show(false);
+    expect(screen.getByText("Payment confirmed — you're not on the roster.")).toBeTruthy();
+    expect(screen.getByText("The host confirmed $12.")).toBeTruthy();
+    expect(text).not.toMatch(/locked in|see you/i);
+  });
+
+  it.each([undefined, null])(
+    "a place not known (%s): Payment confirmed, claiming neither",
+    async (onRoster) => {
+      const text = await show(onRoster);
+      expect(screen.getByText("Payment confirmed.")).toBeTruthy();
+      expect(screen.getByText("The host confirmed $12.")).toBeTruthy();
+      expect(text).not.toMatch(/locked in|see you|roster/i);
+    },
+  );
+});

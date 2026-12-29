@@ -1,11 +1,13 @@
--- An AI job cut off before it could be closed no longer blocks its member from AI features for good.
+-- An AI job cut off before it could be closed no longer takes up one of its member's places for good.
 --
--- WHY. ai_reserve_quota counts a member's queued and running jobs against their limit of jobs at once. A job is closed
--- by the server that runs it, so when that server is stopped part way, or the closing write fails, the row stays
--- 'running'. Nothing else closes it, and every later request was refused with CONCURRENCY_LIMIT.
+-- WHY. ai_reserve_quota counts a member's queued and running jobs against their limit of jobs at once (three by
+-- default). A job is closed by the server that runs it, so when that server is stopped part way, or the closing write
+-- fails, the row stays 'running'. Nothing else closes it, so it kept its place, and with every place taken each later
+-- request was refused with CONCURRENCY_LIMIT.
 --
 -- WHAT. One change to public.ai_reserve_quota: a job counts as running only while its heartbeat is less than 15 minutes
--- old. The longest job, a reel run, stops after 9 minutes, and the app now moves the heartbeat every minute.
+-- old. The app now moves the heartbeat every minute, so a long job keeps its place: a reel run's AI steps stop after
+-- 9 minutes, but its safety check after them, and other jobs, have no time limit of their own.
 -- The daily and monthly limits are unchanged: a cut-off job's units still count, because its AI calls may have been made.
 -- No row is rewritten, and the signature, owner, search_path and grants stay as they were.
 --

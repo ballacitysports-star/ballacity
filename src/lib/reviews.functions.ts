@@ -121,7 +121,10 @@ export const submitReview = createServerFn({ method: "POST" })
     return { id: row.id as string, held };
   });
 
-/** Best-effort follow-up the client fires after a review posts: trait analysis, then summary. */
+/**
+ * Best-effort follow-up the client fires after a review posts: trait analysis, then summary. Once per review: both use
+ * the reviewed person's AI allowance, so asking again does nothing.
+ */
 export const analyzeSubmittedReview = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
   .inputValidator((input: { reviewId: string }) => {
@@ -144,7 +147,7 @@ export const analyzeSubmittedReview = createServerFn({ method: "POST" })
     if (!isKind(r.reviewee_kind)) return { ok: false };
 
     const subject = await revieweeUser(supabaseAdmin, r.reviewee_kind, r.reviewee_id);
-    await analyzeReview(supabaseAdmin, {
+    const takenUp = await analyzeReview(supabaseAdmin, {
       revieweeUserId: subject,
       reviewId: r.id,
       revieweeKind: r.reviewee_kind,
@@ -152,6 +155,7 @@ export const analyzeSubmittedReview = createServerFn({ method: "POST" })
       title: r.title,
       body: r.body,
     });
+    if (!takenUp) return { ok: false };
     await refreshInsight(supabaseAdmin, {
       revieweeUserId: subject,
       revieweeId: r.reviewee_id,

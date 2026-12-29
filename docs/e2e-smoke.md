@@ -1,8 +1,13 @@
 # E2E smoke check (P0-9)
 
-The full Playwright suite (`Playwright` check) still fails on stale specs that PR #298 rewrites.
-The `E2E smoke` check judges only a small set of tests that already pass on the sandbox. That gives
-us an E2E signal we can trust while the rest of the suite is repaired.
+The `Playwright` check runs the whole suite. The `E2E smoke` check judges only a small set of its
+tests, chosen in November 2026 because they already passed while the rest of the suite was being
+repaired. That gave us an E2E signal we could trust from the start.
+
+Both come from one run on a database of its own, started inside the CI runner (`e2e/local-stack`),
+for every pull request and every push to `main`. The hosted sandbox has a separate daily run
+(`e2e-sandbox.yml`). This check does not look at it, but that run judges the same smoke set in a step
+of its own. Where this file names sandbox runs below, it records what was true before that split.
 
 ## How it works
 
@@ -13,16 +18,18 @@ us an E2E signal we can trust while the rest of the suite is repaired.
 - The gate passes only if every listed test is in the report and passed. A skipped, missing
   (renamed or never reached), failed, flaky or interrupted test fails it.
 - The `E2E smoke` job reads that result and fails closed. It also fails if `Playwright` failed
-  before the report, was cancelled by the shared sandbox queue, or was skipped (fork and Dependabot
-  pull requests).
-- There is no second run, no extra sandbox time and no new secret. The smoke job has no checkout,
-  no environment and no token permissions.
+  before the report or was cancelled (a newer push to the same branch does that).
+- There is no second run and no secret. The smoke job has no checkout, no environment and no token
+  permissions.
 
-Run the smoke set locally against the sandbox:
+Run the smoke set locally, on the same kind of database (`e2e/local-stack/README.md`):
 
 ```sh
+node e2e/local-stack/stack.mjs pull   # downloads the images: once, and after a version change
+node e2e/local-stack/stack.mjs up
+set -a; . e2e/local-stack/.state/env.sh; set +a
 node -e 'const s=require("./e2e/smoke-set.json");console.log([...new Set(s.tests.map(t=>"e2e/"+t.file))].join(" "))' \
-  | xargs bunx playwright test --trace=off
+  | xargs bunx playwright test --trace=off --workers=1
 ```
 
 That runs the whole of each listed file. The gate then judges only the listed tests.
@@ -48,7 +55,8 @@ the sandbox (the invite and join specs wait on the payment-settings guard decisi
 
 ## Changing the set
 
-- Add a test only after it has passed on the sandbox, and preferably in three runs.
+- Add a test only after it has passed in CI, and preferably in three runs. Never add one that
+  needs a local database: the daily sandbox run judges the same set, and there it would skip.
 - Keep the set between 20 and 30 tests. A unit test enforces this.
 - If you rename a smoke test, update its entry in the same pull request. Otherwise the gate reports
   it as "missing from the report" and fails.
@@ -60,12 +68,10 @@ the sandbox (the invite and join specs wait on the payment-settings guard decisi
 The audit's rule: require `E2E smoke` after three consecutive green runs. Before switching it on:
 
 - `E2E smoke` has passed on three consecutive pull request runs.
-- The `e2e-sandbox` Environment has required reviewers, or you accept that every pull request
-  waits for that approval.
-- You accept the queue cost. A newer queued E2E run cancels an older queued one, and a cancelled
-  run fails `E2E smoke`. That pull request then needs its E2E workflow re-run before it can merge.
-- You accept that Dependabot and fork pull requests fail it, because they get no sandbox
-  secrets, and need an admin merge.
+- You accept the wait: it reports when the whole suite is done, about half an hour after a push.
+
+It needs no approval, does not wait for other runs, and works for Dependabot and fork pull requests
+too, because the run uses no secret and no shared database.
 
 Then add `E2E smoke` under required status checks (see `docs/branch-protection.md`). To roll back,
 remove it from the required checks. Nothing in the repository needs to change.
@@ -79,8 +85,7 @@ Moderate and minor findings are only printed.
 - Baseline, 2026-11-09, dev server on the sandbox: 18 public pages scanned. The only serious
   finding was `aria-prohibited-attr` on the skip-link target, on every page. It is fixed in the
   same change. Putting the old target back fails the spec on every page.
-- The 11 tests join `e2e/smoke-set.json` once they have passed on the sandbox in CI, like every
-  other smoke test.
+- The 11 tests join `e2e/smoke-set.json` once they have passed in CI, like every other smoke test.
 - Signed-in pages: `e2e/a11y-signed-in-pages.spec.ts` signs in once as the adult `host` fixture and
   runs the same check on `/feed`, `/discover`, `/teams`, `/players`, `/messages`, `/notifications`,
   `/profile`, `/settings` and `/create`. Its baseline (2026-11-10) found one serious problem on every

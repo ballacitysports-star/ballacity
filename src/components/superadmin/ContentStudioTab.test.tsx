@@ -63,6 +63,7 @@ function overview(over: Record<string, unknown> = {}) {
 const load = vi.fn(async () => overview());
 const approve = vi.fn(async (_: unknown) => ({ approvalId: "a1" }));
 const submit = vi.fn(async (_: unknown) => ({ source: overview().sources[0], duplicate: true }));
+const publish = vi.fn(async (_: unknown): Promise<unknown> => ({ status: "pending" }));
 
 vi.mock("@tanstack/react-start", () => ({ useServerFn: (fn: unknown) => fn }));
 vi.mock("@/lib/content-studio.functions", () => ({
@@ -73,7 +74,7 @@ vi.mock("@/lib/content-studio.functions", () => ({
   disconnectMetaPage: vi.fn(),
   generateStudioDraftWithAi: vi.fn(),
   linkStudioSourceToListing: vi.fn(),
-  publishStudioDraft: vi.fn(),
+  publishStudioDraft: (a: unknown) => publish(a),
   rejectStudioDraft: vi.fn(),
   setStudioDestinationPage: vi.fn(),
   startMetaConnect: vi.fn(),
@@ -84,6 +85,7 @@ vi.mock("@/lib/content-studio.functions", () => ({
 vi.mock("@/lib/listings.functions", () => ({ createUnclaimedListing: vi.fn() }));
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn(), info: vi.fn() } }));
 
+import { toast } from "sonner";
 import { ContentStudioTab } from "./ContentStudioTab";
 
 const KEY = ["content-studio"];
@@ -94,6 +96,7 @@ afterEach(() => {
   // clearAllMocks keeps queued Once values, so a test that stops early would leak them into the next one.
   load.mockReset();
   load.mockImplementation(async () => overview());
+  publish.mockReset();
   onlineManager.setOnline(true);
 });
 
@@ -271,5 +274,106 @@ describe("ContentStudioTab when its read fails or waits", () => {
     expect(screen.getByText("Drafts awaiting approval")).toBeTruthy();
     expect(screen.queryByRole("alert", { hidden: true })).toBeNull();
     expect(document.body.textContent).not.toContain("boom");
+  });
+});
+
+/**
+ * A publish whose server could not read the Page connection (READ_FAILED) is a failed answer like the others: the studio
+ * shows the fixed sentence for its code and sends the next publish with a new key, so it is a new attempt rather than a
+ * replay of the finished one. The attempts list shows that sentence as the attempt's reason, never under "Facebook's
+ * details", which is for Facebook's own text.
+ */
+describe("ContentStudioTab publishing after READ_FAILED", () => {
+  const PAGE = {
+    id: "33333333-3333-4333-8333-333333333333",
+    page_id: "123",
+    page_name: "BallaCity",
+    is_destination: true,
+    status: "active",
+    granted_scopes: [],
+    last_error: null,
+    connected_at: "2026-10-21T10:00:00Z",
+  };
+  const ready = (status: string, over: Record<string, unknown> = {}) => {
+    const base = overview();
+    return overview({
+      settings: { ...base.settings, publishing: true },
+      metaReady: true,
+      pages: [PAGE],
+      drafts: [{ ...base.drafts[0], status, approval_id: "a1" }],
+      ...over,
+    });
+  };
+  const READ_FAILED = {
+    status: "failed",
+    code: "READ_FAILED",
+    message: "Couldn't load the Page connection.",
+  };
+  const keyOf = (call: unknown[]) =>
+    (call[0] as { data: { idempotencyKey: string } }).data.idempotencyKey;
+  async function openApprovedDraft() {
+    fireEvent.mouseDown(await screen.findByRole("tab", { name: /Drafts/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /^Approved \(/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "Open" }));
+    return screen.findByRole("dialog");
+  }
+
+  it("shows the fixed sentence and sends the next publish with a new key", async () => {
+    // The failed attempt leaves the draft failed, which the studio reads again after the answer.
+    let status = "approved";
+    load.mockImplementation(async () => ready(status));
+    publish
+      .mockImplementationOnce(async () => {
+        status = "failed";
+        return READ_FAILED;
+      })
+      .mockResolvedValueOnce({ status: "published", postId: "1_2" });
+    renderTab();
+    const dialog = await openApprovedDraft();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Publish now" }));
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith("Couldn't load the Page connection. (READ_FAILED)"),
+    );
+    const again = await within(dialog).findByRole("button", { name: "Retry publish" });
+    await waitFor(() => expect((again as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(again);
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith("Posted to the Page."));
+    expect(publish).toHaveBeenCalledTimes(2);
+    expect((publish.mock.calls[1][0] as { data: { id: string } }).data.id).toBe(DRAFT_ID);
+    expect(keyOf(publish.mock.calls[1])).not.toBe(keyOf(publish.mock.calls[0]));
+  });
+
+  it("lists a READ_FAILED attempt by its sentence, with no Facebook's details; Facebook's own text stays there", async () => {
+    const attempt = (over: Record<string, unknown>) => ({
+      draft_id: DRAFT_ID,
+      status: "failed",
+      external_post_id: null,
+      destination_page_id: "123",
+      started_at: "2026-10-21T10:00:00Z",
+      finished_at: "2026-10-21T10:00:01Z",
+      ...over,
+    });
+    load.mockImplementation(async () =>
+      ready("failed", {
+        attempts: [
+          attempt({
+            id: "at-1",
+            error_code: "READ_FAILED",
+            error_message: "Couldn't load the Page connection.",
+          }),
+          attempt({ id: "at-2", error_code: "GRAPH_ERROR", error_message: "(#100) Bad parameter" }),
+        ],
+      }),
+    );
+    renderTab();
+    fireEvent.mouseDown(await screen.findByRole("tab", { name: "Published" }));
+    const reason = await screen.findByText("Couldn't load the Page connection. (READ_FAILED)");
+    expect(reason.closest("li")?.querySelector("details")).toBeNull();
+    expect(
+      screen.getAllByText("Couldn't load the Page connection.", { exact: false }),
+    ).toHaveLength(1);
+    expect(screen.getAllByText("Facebook's details")).toHaveLength(1);
+    const graph = screen.getByText("(#100) Bad parameter");
+    expect(graph.closest("details")?.textContent).toContain("Facebook's details");
   });
 });

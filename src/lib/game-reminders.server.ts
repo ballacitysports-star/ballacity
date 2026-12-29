@@ -29,7 +29,8 @@
 import { guardianLinksInForce } from "@/lib/guardian-links-in-force.server";
 import { formatDatedWhen } from "@/lib/format";
 import { gameEndsAt } from "@/lib/game-time";
-import { isAllowedIn, mergeNotifPrefs, type NotifPrefs } from "@/lib/notification-prefs-core";
+import { isAllowedIn, type NotifPrefs } from "@/lib/notification-prefs-core";
+import { readNotifPrefs } from "@/lib/notification-prefs.server";
 import { deliverPush, type PushInput } from "@/lib/push.server";
 
 /** A run stops claiming reminders once it has taken this long; the rest stay due. */
@@ -285,37 +286,6 @@ async function playersWantingPush(admin: ReminderAdmin, userIds: string[]): Prom
   }
 }
 
-/**
- * Each member's notification settings (notification_preferences.prefs), merged exactly as the
- * app merges them; a member with no saved row gets the defaults. One query. Throws when the read
- * fails: no caller pushes on a guess.
- */
-async function readNotifPrefs(
-  admin: ReminderAdmin,
-  userIds: string[],
-): Promise<Map<string, NotifPrefs>> {
-  const { data, error } = await (admin
-    .from("notification_preferences")
-    .select("user_id, prefs")
-    .in("user_id", userIds) as Q<unknown>);
-  if (error) throw new Error(error.message);
-  const stored = new Map(
-    ((data ?? []) as { user_id: string; prefs?: unknown }[]).map((r) => [
-      String(r.user_id),
-      r.prefs,
-    ]),
-  );
-  return new Map(
-    userIds.map((u) => {
-      const p = stored.get(u);
-      return [
-        u,
-        mergeNotifPrefs(p && typeof p === "object" ? (p as Record<string, unknown>) : null),
-      ];
-    }),
-  );
-}
-
 /** Runs `task` over `items`, at most `limit` at a time, and waits for every one to settle. */
 async function settleWithLimit<T>(
   items: readonly T[],
@@ -334,19 +304,45 @@ async function settleWithLimit<T>(
   return results;
 }
 
-/** Game ids in one `.in()` list, which travels in the request's URL. */
-const GAME_IDS_PER_READ = 100;
+/** Game ids in one `.in()` list. It travels in the request's URL, and 50 games rarely have over a page of reminders. */
+const GAME_IDS_PER_READ = 50;
+/** Such lists read at the same time. A Worker waits for six answers at most, and a seventh request would queue. */
+const LISTS_AT_ONCE = 6;
 /** Reads of READ_PAGE rows one list may take before the run gives up on it. */
 const MAX_REMINDER_PAGES = 20;
 
 /**
+ * Reads what belongs to these games, LISTS_AT_ONCE lists of GAME_IDS_PER_READ at a time, so that 300 games take as long
+ * as one: the time spent reading is lost for sending, and for the jobs that run after the reminders. The first round is
+ * always read, and none is started once `stop` says so. `read` counts the games asked for.
+ */
+async function readByGame<T>(
+  ids: string[],
+  query: (list: string[]) => Promise<T[]>,
+  stop: () => boolean = () => false,
+): Promise<{ rows: T[]; read: number }> {
+  const rows: T[] = [];
+  let read = 0;
+  while (read < ids.length && (read === 0 || !stop())) {
+    const round = ids.slice(read, read + LISTS_AT_ONCE * GAME_IDS_PER_READ);
+    const lists: string[][] = [];
+    for (let i = 0; i < round.length; i += GAME_IDS_PER_READ) {
+      lists.push(round.slice(i, i + GAME_IDS_PER_READ));
+    }
+    for (const got of await Promise.all(lists.map((list) => query(list)))) rows.push(...got);
+    read += round.length;
+  }
+  return { rows, read };
+}
+
+/**
  * The reminders whose game starts in the next 8 days, with those games. Every read is paged, because the API returns at
  * most 1000 rows and says nothing about the rest. The first page asks for the total, so a read that fits in one page is
- * one request: when the database is slow, each request more is time the run cannot spend sending.
+ * one request: when the database is slow, each one more is time the run cannot spend sending.
  *
  * The sweep starts from the games, soonest first, and reads only their reminders: rows for past games are never deleted,
- * so reading the reminders first would in time fill the read with them. When `outOfTime` it stops after the games read so
- * far (`unreadGames` counts the rest), which leaves time to send. One player's flush starts from their own rows.
+ * so reading the reminders first would in time fill the read with them. Once `outOfTime` it starts no further round of
+ * games (`unreadGames` counts those left), to leave time for sending. One player's flush starts from their own rows.
  */
 async function readUpcomingReminders(
   admin: ReminderAdmin,
@@ -388,28 +384,18 @@ async function readUpcomingReminders(
     return rows.filter((g) => g.status !== "cancelled");
   };
 
-  const reminders: ReminderRow[] = [];
-  const games: ReminderGame[] = [];
   if (opts.userId) {
-    reminders.push(...(await readReminders("user_id", [opts.userId])));
+    const reminders = await readReminders("user_id", [opts.userId]);
     const ids = [...new Set(reminders.map((r) => r.game_id))];
-    for (let i = 0; i < ids.length; i += GAME_IDS_PER_READ) {
-      games.push(...(await readGames(ids.slice(i, i + GAME_IDS_PER_READ))));
-    }
+    const { rows: games } = await readByGame(ids, readGames);
     return { reminders, games, unreadGames: 0 };
   }
-  games.push(...(await readGames()));
-  let read = 0;
-  while (read < games.length && (read === 0 || !opts.outOfTime())) {
-    const chunk = games.slice(read, read + GAME_IDS_PER_READ);
-    reminders.push(
-      ...(await readReminders(
-        "game_id",
-        chunk.map((g) => String(g.id)),
-      )),
-    );
-    read += chunk.length;
-  }
+  const games = await readGames();
+  const { rows: reminders, read } = await readByGame(
+    games.map((g) => String(g.id)),
+    (ids) => readReminders("game_id", ids),
+    opts.outOfTime,
+  );
   return { reminders, games, unreadGames: games.length - read };
 }
 

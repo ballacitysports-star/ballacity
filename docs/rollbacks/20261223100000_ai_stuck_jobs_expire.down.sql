@@ -1,6 +1,6 @@
 -- ROLLBACK for supabase/migrations/20261223100000_ai_stuck_jobs_expire.sql. NOT a migration.
 -- Puts back public.ai_reserve_quota as 20260915120614 created it. No data is changed or lost. Afterwards an AI job cut
--- off before it was closed again blocks its member from every AI feature until the row is closed by hand.
+-- off before it was closed again keeps one of its member's places until the row is closed by hand.
 -- LEDGER: delete the row for 20261223100000 from supabase_migrations.schema_migrations by hand after running this.
 BEGIN;
 CREATE OR REPLACE FUNCTION public.ai_reserve_quota(_user_id uuid, _feature text, _units integer, _daily_limit integer, _monthly_limit integer, _max_concurrent integer, _input_summary jsonb DEFAULT '{}'::jsonb, _related_reel_id uuid DEFAULT NULL::uuid, _provider text DEFAULT NULL::text, _model text DEFAULT NULL::text, _max_attempts integer DEFAULT 3)

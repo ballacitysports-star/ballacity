@@ -47,14 +47,15 @@ export function getTestAccount(key: TestAccountKey) {
 }
 
 /**
- * The superadmin fixture for the superadmin E2E specs (superadmin-funnel, free-mode-superadmin). Owner decision
- * 2026-11-29 (docs/product/open-items.md): it may exist on the E2E sandbox only, with its password committed here
- * like the others.
+ * The superadmin fixture for the superadmin E2E specs (superadmin-funnel, free-mode-superadmin). Owner decisions
+ * 2026-11-29 and 2026-12-27 (docs/product/open-items.md): it may exist on the E2E sandbox and on the throwaway database
+ * the tests start (e2e/local-stack) only, with its password committed here like the others.
  *
  * It is kept out of TEST_ACCOUNTS on purpose. Every loop over TEST_ACCOUNTS seeds or signs in on every allowed
- * target, a local Supabase included, and this account must never be created anywhere but the sandbox. The two seeds
- * add it only after their own sandbox check: superadminFixtureAllowed in seed-target.ts for seedTestAccounts, and the
- * target guard's verdict in e2e/global-setup.ts. Both grant the role by a user_roles row, as superadminSetRole does.
+ * target, any local Supabase included, and this account must never be created anywhere but on those two. The two seeds
+ * add it only after their own check: superadminFixtureAllowed in seed-target.ts for seedTestAccounts, which allows the
+ * sandbox alone, and e2e/global-setup.ts, which asks for the target guard's verdict and, on a local target, for the
+ * key only that throwaway stack has. Both grant the role by a user_roles row, as superadminSetRole does.
  */
 export const SUPERADMIN_TEST_ACCOUNT = {
   key: "superadmin",

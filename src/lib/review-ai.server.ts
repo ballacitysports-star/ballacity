@@ -124,9 +124,11 @@ export async function moderateReviewText(
 }
 
 /**
- * Trait/sentiment extraction for one review. Runs under the REVIEWEE's AI
- * allowance and consent (it is their profile being analysed); if they have not
- * allowed it, the review simply stays unanalysed and counts normally.
+ * Trait/sentiment extraction for one review, done once. Returns whether this
+ * call took the review up: false when an earlier one did, or when it may not be
+ * analysed. Runs under the REVIEWEE's AI allowance and consent (it is their
+ * profile being analysed); if they have not allowed it, or the analysis fails,
+ * the review simply stays unanalysed and counts normally.
  */
 export async function analyzeReview(
   admin: any,
@@ -138,12 +140,18 @@ export async function analyzeReview(
     title?: string | null;
     body: string;
   },
-): Promise<ReviewAnalysis | null> {
-  if (!input.revieweeUserId) return null;
+): Promise<boolean> {
+  if (!input.revieweeUserId) return false;
   // Nothing about a person who is not a confirmed adult is sent to an AI service.
-  if (!(await mayAnalyseSubject(admin, input))) return null;
+  if (!(await mayAnalyseSubject(admin, input))) return false;
+  // The row is the claim: only the first call for a review can add it, also when two come at the same moment. Where the
+  // analysis then fails or is refused, it stays empty (no traits, no mismatch, no model).
+  const { error: taken } = await admin
+    .from("review_ai_analysis")
+    .insert({ review_id: input.reviewId });
+  if (taken) return false;
   try {
-    return await withAiSession(
+    await withAiSession(
       { admin, userId: input.revieweeUserId, feature: "review_insights" },
       async (session) => {
         const out = await runAiCall(session, (p) =>
@@ -167,12 +175,12 @@ export async function analyzeReview(
           mismatch: a.mismatch,
           model: out.model,
         });
-        return a;
       },
     );
   } catch {
-    return null; // analysis is best-effort; never blocks or fails a review
+    // analysis is best-effort; never blocks or fails a review
   }
+  return true;
 }
 
 // ---------------------------------------------------------------------------

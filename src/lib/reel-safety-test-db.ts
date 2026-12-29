@@ -1,5 +1,5 @@
 /**
- * Test helper for the reel child-safety tests (not a test file itself): a small in-memory stand-in for the
+ * Test helper for the reel and review tests (not a test file itself): a small in-memory stand-in for the
  * service-role client. A query applies its eq/neq/in/lt filters to the rows, a write changes the rows, and `fail`
  * answers a chosen query with an error instead, as supabase-js does (it reports failures in `error`, never throws).
  * A read, or a write followed by .select(), answers only the columns it lists, so code that reads a column it
@@ -20,6 +20,8 @@ export type Query = {
   /** An upsert that leaves a row already there as it is (ON CONFLICT DO NOTHING). */
   ignoreDuplicates?: boolean;
   limit?: number;
+  /** .maybeSingle(): the first row, or null. */
+  single?: boolean;
 };
 type Answer = { data: unknown; error: { message: string; code: string } | null };
 /** One query being built; awaiting it runs it. */
@@ -35,6 +37,7 @@ export type Builder = PromiseLike<Answer> & {
   or(filter: string): Builder;
   order(column: string, opts?: unknown): Builder;
   limit(count: number): Builder;
+  maybeSingle(): Builder;
 };
 export type FakeClient = {
   from(table: string): Builder;
@@ -62,7 +65,11 @@ function matches(row: Row, filters: Filter[]): boolean {
   });
 }
 
-export function fakeDb(seed: Record<string, Row[]> = {}) {
+/**
+ * `keys` names a table's primary key: an insert of a row already there is refused as the database does, and an upsert
+ * without onConflict goes by it. A table not listed refuses no insert, and its key is "id".
+ */
+export function fakeDb(seed: Record<string, Row[]> = {}, keys: Record<string, string[]> = {}) {
   const tables: Record<string, Row[]> = {};
   for (const [name, rows] of Object.entries(seed)) tables[name] = rows.map((r) => ({ ...r }));
   let nextId = 1;
@@ -89,21 +96,22 @@ export function fakeDb(seed: Record<string, Row[]> = {}) {
     const list = q.values === undefined ? [] : Array.isArray(q.values) ? q.values : [q.values];
     if (q.action === "select") {
       const hit = rows.filter((r) => matches(r, q.filters));
-      return {
-        data: hit.slice(0, q.limit ?? hit.length).map((r) => project(r, q.columns)),
-        error: null,
-      };
+      const data = hit.slice(0, q.limit ?? hit.length).map((r) => project(r, q.columns));
+      return { data: q.single ? (data[0] ?? null) : data, error: null };
     }
     if (q.action === "update") {
       const hit = rows.filter((r) => matches(r, q.filters));
       for (const r of hit) Object.assign(r, q.values);
       return { data: q.returning ? hit.map((r) => project(r, q.columns)) : null, error: null };
     }
-    const keys = q.action === "upsert" ? (q.onConflict ?? "id").split(",") : null;
+    const upsert = q.action === "upsert";
+    const key = upsert ? (q.onConflict?.split(",") ?? keys[q.table] ?? ["id"]) : keys[q.table];
     const written: Row[] = [];
     for (const value of list) {
-      const existing = keys ? rows.find((r) => keys.every((k) => r[k] === value[k])) : undefined;
+      const existing = key ? rows.find((r) => key.every((k) => r[k] === value[k])) : undefined;
       if (existing) {
+        if (!upsert)
+          return { data: null, error: { message: `${q.table}: duplicate key`, code: "23505" } };
         if (q.ignoreDuplicates) continue;
         Object.assign(existing, value);
         written.push(existing);
@@ -151,6 +159,10 @@ export function fakeDb(seed: Record<string, Row[]> = {}) {
         order: () => b,
         limit(n: number) {
           q.limit = n;
+          return b;
+        },
+        maybeSingle() {
+          q.single = true;
           return b;
         },
         then(resolve, reject) {

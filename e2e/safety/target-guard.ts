@@ -52,7 +52,7 @@ export class E2eTargetError extends Error {
         "",
         "To run E2E, point BOTH the test process and the dev server at one of:",
         "  1. A local Supabase (`node e2e/local-stack/stack.mjs up`, or `supabase start`):",
-        "     SUPABASE_URL / VITE_SUPABASE_URL=http://127.0.0.1:54321 with that stack's local keys.",
+        "     SUPABASE_URL / VITE_SUPABASE_URL=http://127.0.0.1:<its port> with that stack's local keys.",
         "  2. The designated E2E sandbox project: set SUPABASE_URL, VITE_SUPABASE_URL,",
         "     SUPABASE_PROJECT_ID, VITE_SUPABASE_PROJECT_ID and the matching publishable key",
         "     (and, to seed fixtures, the service-role key) for that project, and serve the",
@@ -127,6 +127,23 @@ export function refFromJwt(token: string): string | null {
     if (m) return normalizeRef(m[1]);
   }
   return null;
+}
+
+/** What e2e/local-stack/stack.mjs names as the issuer of the API keys it mints (LOCAL_KEY_ISSUER in its lib.mjs). */
+export const LOCAL_STACK_KEY_ISSUER = "ballacity-e2e-local";
+
+/**
+ * True when an API key says that e2e/local-stack/stack.mjs minted it for `role`. The signature is not checked here:
+ * the stack signs its keys with a secret it makes up on every start, so only the backend of that start, whose database
+ * is thrown away, accepts one. A loopback URL says less than that. It can also be a developer's own `supabase start`,
+ * whose data stays, or a proxy in front of a hosted project.
+ */
+export function mintedByLocalStack(
+  key: string | undefined,
+  role: "anon" | "service_role",
+): boolean {
+  const p = present(key) ? decodePayload(key) : null;
+  return p !== null && p.iss === LOCAL_STACK_KEY_ISSUER && p.role === role && !("ref" in p);
 }
 
 /** `sb-<ref>-auth-token` -> `<ref>`. */

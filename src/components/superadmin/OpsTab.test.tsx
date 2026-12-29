@@ -6,6 +6,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 const listSettings = vi.fn();
 const listQueues = vi.fn();
 const setSetting = vi.fn();
+const sendTestPush = vi.fn();
 const broadcast = vi.fn();
 
 vi.mock("@tanstack/react-start", () => ({ useServerFn: (fn: unknown) => fn }));
@@ -15,7 +16,7 @@ vi.mock("@/lib/superadmin.functions", () => ({
   superadminBroadcast: (a: unknown) => broadcast(a),
   superadminListQueues: (a: unknown) => listQueues(a),
 }));
-vi.mock("@/lib/push.functions", () => ({ sendTestPushToSelf: vi.fn() }));
+vi.mock("@/lib/push.functions", () => ({ sendTestPushToSelf: (a: unknown) => sendTestPush(a) }));
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 // The cards that read the same settings list have their own tests; here they would only add more alerts.
 vi.mock("./MaintenancePanel", () => ({ MaintenancePanel: () => null }));
@@ -46,9 +47,10 @@ beforeEach(() => {
   listSettings.mockReset();
   listQueues.mockReset();
   setSetting.mockReset();
+  sendTestPush.mockReset();
   broadcast.mockReset();
-  vi.mocked(toast.success).mockClear();
-  vi.mocked(toast.error).mockClear();
+  vi.mocked(toast.success).mockReset();
+  vi.mocked(toast.error).mockReset();
   listSettings.mockResolvedValue(settingsAnswer());
   listQueues.mockResolvedValue(queuesAnswer());
 });
@@ -202,6 +204,84 @@ describe("OpsTab reads", () => {
     expect(screen.getByText("game-1 · pending")).toBeTruthy();
     expect(screen.getAllByText("Empty")).toHaveLength(2);
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+});
+
+describe("Push delivery test (finding F15)", () => {
+  const answer = (over: Record<string, unknown> = {}) => ({
+    ok: true,
+    linked: true,
+    externalId: "me",
+    subscriptions: [],
+    enabledSubscriptions: 1,
+    recipients: 1,
+    sendStatus: 200,
+    error: null,
+    identityError: null,
+    delivery: { status: "sent", at: "2026-12-13T10:00:00Z" },
+    ...over,
+  });
+  /** The badge on the right of a result row. */
+  const value = (label: string) =>
+    screen.getByText(label).parentElement?.lastElementChild?.textContent ?? null;
+  const send = async () => {
+    renderTab();
+    fireEvent.click(await screen.findByRole("button", { name: "Send test push" }));
+    await screen.findByText("Account linked to push provider");
+  };
+
+  it("says Couldn't check, not Not linked, and offers no opt-in prompt when the identity lookup failed", async () => {
+    sendTestPush.mockResolvedValue(
+      answer({ linked: null, identityError: "http_502", enabledSubscriptions: 0 }),
+    );
+    await send();
+    expect(value("Account linked to push provider")).toBe("Couldn't check");
+    expect(value("Subscribed devices")).toBe("Couldn't check");
+    expect(screen.queryByText("Not linked")).toBeNull();
+    expect(screen.queryByText(/Turn on push for this device here/)).toBeNull();
+  });
+
+  it("does not toast 'isn't linked' when the lookup failed and the send did too", async () => {
+    sendTestPush.mockResolvedValue(
+      answer({
+        ok: false,
+        linked: null,
+        identityError: "identity_fetch_failed",
+        error: "fetch_failed",
+      }),
+    );
+    await send();
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith("Push send failed. See the details below."),
+    );
+    expect(toast.error).not.toHaveBeenCalledWith("Your account isn't linked to push yet");
+  });
+
+  it("says not recorded when the delivery log was not written", async () => {
+    sendTestPush.mockResolvedValue(answer({ delivery: null }));
+    await send();
+    expect(value("Delivery log")).toBe("not recorded");
+  });
+
+  it("says Not linked with the opt-in prompt only for a real 'not linked', as before", async () => {
+    sendTestPush.mockResolvedValue(answer({ ok: false, linked: false, enabledSubscriptions: 0 }));
+    await send();
+    expect(value("Account linked to push provider")).toBe("Not linked");
+    expect(screen.getByText(/Turn on push for this device here/)).toBeTruthy();
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith("Your account isn't linked to push yet"),
+    );
+  });
+
+  it("shows Linked and the recorded delivery when everything answered, as before", async () => {
+    sendTestPush.mockResolvedValue(answer());
+    await send();
+    expect(value("Account linked to push provider")).toBe("Linked");
+    expect(value("Subscribed devices")).toBe("1");
+    expect(value("Delivery log")).toBe("sent");
+    await waitFor(() =>
+      expect(toast.success).toHaveBeenCalledWith("Push delivered to 1 device(s)"),
+    );
   });
 });
 

@@ -13,9 +13,12 @@ import {
  * worker secret. The work is in `notification-flush.server`, which claims each
  * row, checks the guardian's settings again, and retries with backoff. The
  * response is a count summary, including how many rows are overdue. A run that could not write a
- * row's status (`unsettled`) answers 500 with its counts and the error "settle_failed". A 500 is
- * also filed in the superadmin error view as "flush-held-notifications: <error>" (P2-7a,
- * src/lib/worker-failure-report.server.ts).
+ * row's status (`unsettled`), could not claim a row (`claimFailed`) or could not read the overdue
+ * count (`overdue: null`) answers 500 with its counts and the error "settle_failed",
+ * "claim_failed" or "overdue_read_failed" (each that applies, in that order, joined by "; "). A
+ * 500 is also filed in the superadmin error view as "flush-held-notifications: <error>" (P2-7a,
+ * src/lib/worker-failure-report.server.ts). The caller, pg_cron through pg_net, does not retry: the
+ * next call is the next 5-minute run, and a row whose claim failed was not sent.
  */
 function json(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -66,9 +69,15 @@ export const Route = createFileRoute("/api/public/notifications/flush")({
               return { ok: true, recipients };
             },
           });
-          // A row left queued after it was handled (a sent one can go again next run): filed, not ok.
-          if (summary.unsettled > 0) {
-            return json({ ok: false, ...summary, error: "settle_failed" }, 500);
+          // Part of the run failed: answered 500 with the counts, so it is filed, not ok. A row left
+          // queued after it was handled (a sent one can go again next run); a row whose claim failed
+          // (not sent, the next run takes it); an overdue count that could not be read (null, not 0).
+          const failures: string[] = [];
+          if (summary.unsettled > 0) failures.push("settle_failed");
+          if (summary.claimFailed > 0) failures.push("claim_failed");
+          if (summary.overdue === null) failures.push("overdue_read_failed");
+          if (failures.length > 0) {
+            return json({ ok: false, ...summary, error: failures.join("; ") }, 500);
           }
           return json({ ok: true, ...summary });
         } catch (e) {

@@ -15,7 +15,8 @@ vi.mock("@/lib/payments", () => ({
 
 const { useEditorSettingsRead } = await import("@/hooks/use-editor-settings-read");
 const { newReadOrder, claimNewestRead } = await import("@/lib/read-order");
-const { READ_RETRY_FIRST_MS } = await import("@/lib/read-retry");
+const { READ_RETRY_FIRST_MS, READ_TRY_FIRST_DEADLINE_MS, READ_TRY_MAX_DEADLINE_MS } =
+  await import("@/lib/read-retry");
 
 const OLD = { id: "s1", game_id: "g1", host_id: "host-1", requires_approval: true } as never;
 const NEW = { id: "s1", game_id: "g1", host_id: "host-1", requires_approval: false } as never;
@@ -70,7 +71,7 @@ describe("useEditorSettingsRead", () => {
     getSettings.mockResolvedValueOnce(OLD);
     const { onLanded, reads } = setup({ gameId: "g1", readKey: KEY });
     await advance(0);
-    expect(getSettings).toHaveBeenCalledWith("g1");
+    expect(getSettings).toHaveBeenCalledWith("g1", expect.any(AbortSignal));
     expect(onLanded).toHaveBeenCalledTimes(1);
     expect(onLanded).toHaveBeenCalledWith(OLD, KEY);
     expect(reads).toEqual({ sent: 1, newestApplied: 1 });
@@ -141,5 +142,18 @@ describe("useEditorSettingsRead", () => {
     await act(async () => forHost.resolve(OLD));
     expect(onLanded).toHaveBeenCalledTimes(1);
     expect(onLanded).toHaveBeenCalledWith(NEW, "g1:co-host-2");
+  });
+
+  it("cancels the request of each try that is let go, and the one still out when the editor stops waiting", async () => {
+    // Each try hands its request its AbortSignal (src/lib/read-retry.ts). While every request is lost, tries start at
+    // 0, 8 and 24 s, and the one at 40 s lets the third go.
+    getSettings.mockImplementation(() => new Promise(() => {}));
+    const { rerender } = setup({ gameId: "g1", readKey: KEY });
+    await advance(READ_TRY_FIRST_DEADLINE_MS + 2 * READ_TRY_MAX_DEADLINE_MS);
+    const cancelled = () =>
+      getSettings.mock.calls.map((c) => (c[1] as AbortSignal | undefined)?.aborted);
+    expect(cancelled()).toEqual([false, false, true, false]);
+    rerender({ gameId: null, readKey: null });
+    expect(cancelled()).toEqual([true, true, true, true]);
   });
 });

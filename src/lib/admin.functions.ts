@@ -171,7 +171,42 @@ export const adminDeleteReview = createServerFn({ method: "POST" })
   .handler(async ({ context, data }) => {
     await assertAdmin(context);
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-    await supabaseAdmin.from("reviews").delete().eq("id", data.id);
+    const { writeAudit } = await import("@/lib/superadmin.server");
+    const { errorInsteadOf } = await import("@/lib/error-report");
+    // Fixed words: the browser never gets the database's text.
+    const notDeleted = "Couldn't delete this review.";
+    const alreadyRemoved = "This review was already removed.";
+    // Read first, so the audit entry says what was removed.
+    const { data: review, error: readErr } = await supabaseAdmin
+      .from("reviews")
+      .select("id, reviewer_id, reviewee_name, rating, title, flagged, created_at")
+      .eq("id", data.id)
+      .maybeSingle();
+    if (readErr) throw errorInsteadOf(readErr, notDeleted);
+    if (!review) throw new Error(alreadyRemoved);
+    const { data: gone, error } = await supabaseAdmin
+      .from("reviews")
+      .delete()
+      .eq("id", data.id)
+      // Return the removed row, so a delete that matched none can be told apart.
+      .select("id");
+    if (error) throw errorInsteadOf(error, notDeleted);
+    // Removed meanwhile: nothing was deleted here, so nothing is audited.
+    if (!gone?.length) throw new Error(alreadyRemoved);
+    await writeAudit(supabaseAdmin, context.userId, {
+      action: "review.delete",
+      targetType: "review",
+      targetId: data.id,
+      before: {
+        reviewerId: review.reviewer_id,
+        revieweeName: review.reviewee_name,
+        rating: review.rating,
+        title: review.title,
+        flagged: review.flagged,
+        createdAt: review.created_at,
+      },
+      metadata: { source: "admin_panel" },
+    });
     return { ok: true };
   });
 

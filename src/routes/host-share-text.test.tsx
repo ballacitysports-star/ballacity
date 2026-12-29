@@ -2,6 +2,7 @@
 import type { ComponentType, ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
 /**
  * The host dashboard's "Share invite link". The text goes to someone else, who may read it on a later day, so it names
@@ -64,6 +65,12 @@ vi.mock("@/components/payments/UnpaidPlayersPanel", () => ({ UnpaidPlayersPanel:
 const { Route } = await import("./host");
 const HostDashboard = (Route as unknown as { options: { component: ComponentType } }).options
   .component;
+const renderPage = () =>
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <HostDashboard />
+    </QueryClientProvider>,
+  );
 
 beforeEach(() => {
   env.tab = "";
@@ -80,7 +87,7 @@ describe("the host dashboard's shared text", () => {
     ["Night Run", "Sat, Dec 19 · 6:00 PM", /Tomorrow · 6:00 PM/],
     ["Open Day", "Sat, Dec 19 (all day)", /Tomorrow · All day/],
   ])("names the date of %s, which is tomorrow", async (title, when, onThePage) => {
-    render(<HostDashboard />);
+    renderPage();
     const row = env.games.findIndex((g) => g.title === title);
     fireEvent.click((await screen.findAllByRole("button", { name: /Share invite link/ }))[row]!);
     expect(screen.getByText(`Shared: Join my game "${title}" on BallaCity — ${when}`)).toBeTruthy();
@@ -90,7 +97,7 @@ describe("the host dashboard's shared text", () => {
 
 it("the host dashboard's calendar says All day, not a clock time, for an all-day game", async () => {
   env.tab = "calendar";
-  render(<HostDashboard />);
+  renderPage();
   // The first day with games is the all-day game's, whatever time zone this runs in.
   fireEvent.click((await screen.findAllByRole("button", { name: /, [1-9]\d* games?$/ }))[0]!);
   expect(screen.getByText("Tomorrow · All day")).toBeTruthy();

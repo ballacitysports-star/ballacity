@@ -11,12 +11,20 @@ import { endDialogExit, holdDialogExitAnimation } from "@/components/ui/hold-dia
  * Checks the route's own wiring, which PublishStepDialog.test.tsx does not reach: an
  * invalid form never opens the step and focuses the first problem (opening More options
  * for one hidden there); the host acknowledgment is never pre-checked and is asked again
- * on every open; nothing is published without it; and publishing records it per game.
+ * on every open; nothing is published without it; publishing records it per game; and at
+ * the limit of upcoming games the host reads why, and no day is published twice. Nor does a second press, or another
+ * try after a lost answer, publish a game twice.
  */
 
 const nav = vi.fn();
-const addHostedGame = vi.fn(async (_: unknown) => ({ id: "game-1" }));
+const addHostedGame = vi.fn(async (_: unknown): Promise<Record<string, unknown>> => ({
+  id: "game-1",
+}));
 const recordSafetyAck = vi.fn(async (_: unknown) => {});
+const rpc = vi.fn(async (_fn: string, _args: unknown): Promise<unknown> => ({
+  data: null,
+  error: null,
+}));
 const saveSettings = vi.fn(async (_input: unknown, _readFrom: unknown): Promise<unknown> => ({
   kind: "written",
   row: {},
@@ -94,6 +102,7 @@ vi.mock("@/lib/geocode.functions", () => ({
 vi.mock("@/lib/hosted-games-store", () => ({
   addHostedGame: (a: unknown) => addHostedGame(a),
   fetchHostedGame: async () => null,
+  readHostedGame: async () => null,
 }));
 vi.mock("@/lib/safety-acks", () => ({ recordSafetyAck: (a: unknown) => recordSafetyAck(a) }));
 vi.mock("@/lib/payments", () => ({
@@ -102,7 +111,9 @@ vi.mock("@/lib/payments", () => ({
 }));
 vi.mock("@/lib/analytics", () => ({ trackEvent: () => {}, trackTaskError: () => {} }));
 vi.mock("@/lib/nav-analytics", () => ({ trackOpenCreate: () => {} }));
-vi.mock("@/integrations/supabase/client", () => ({ supabase: {} }));
+vi.mock("@/integrations/supabase/client", () => ({
+  supabase: { rpc: (fn: string, args: unknown) => rpc(fn, args) },
+}));
 vi.mock("@/lib/host-snapshot", () => ({
   resolveHostSnapshot: async () => ({ name: "Sam Host", username: "sam", avatar: "SH" }),
 }));
@@ -111,6 +122,8 @@ vi.mock("sonner", () => ({
 }));
 
 import { Route } from "@/routes/_tabs.create";
+import { GameUnconfirmedError } from "@/lib/game-publish";
+import { formatShortDate, toDateKey } from "@/lib/game-schedule";
 import { toast } from "sonner";
 
 const Page = (Route as unknown as { options: { component: () => ReactElement } }).options.component;
@@ -131,12 +144,41 @@ const hostAckBox = () => screen.getByRole("checkbox");
 const publishButton = () =>
   screen.getByRole("button", { name: /^(publish game|acknowledge to publish)$/i });
 
-async function openPublishStep() {
+async function openPublishStep(fillInWhen?: () => void) {
   renderCreate();
   await screen.findByRole("button", { name: /^review and publish$/i });
   fireEvent.change(venueBox(), { target: { value: "Rucker Park, 155th St" } });
+  fillInWhen?.();
   submit();
   await waitFor(() => expect(publishStep()).not.toBeNull());
+}
+
+type Sent = { id: string; date: string; title: string; seriesId?: string };
+const sentGames = () => addHostedGame.mock.calls.map(([g]) => g as Sent);
+/** The store's answer when an earlier try of the game it is sent had landed, for free. */
+const landedBefore = (id: string) => async (g: unknown) => ({
+  ...(g as Sent),
+  id,
+  price: 0,
+  alreadyPublished: true,
+});
+
+/** Tick the box if it isn't, press Publish, and wait until the button can be pressed again. */
+async function pressPublish() {
+  if (hostAckBox().getAttribute("aria-checked") !== "true") fireEvent.click(hostAckBox());
+  fireEvent.click(publishButton());
+  await waitFor(() => expect((publishButton() as HTMLButtonElement).disabled).toBe(false));
+}
+
+/** "Multiple days", with the first days of next month picked. */
+function pickDays(count: number) {
+  fireEvent.click(screen.getByRole("button", { name: "Multiple days" }));
+  fireEvent.click(screen.getByRole("button", { name: "Next month" }));
+  const now = new Date();
+  for (let day = 1; day <= count; day++) {
+    const key = toDateKey(new Date(now.getFullYear(), now.getMonth() + 1, day));
+    fireEvent.click(screen.getByRole("button", { name: formatShortDate(key) }));
+  }
 }
 
 beforeEach(() => {
@@ -270,5 +312,232 @@ describe("Host a game: the Publish step", () => {
         "Your game was saved, but its approval and fee settings weren't. Check them on the game page.",
       ),
     );
+  });
+});
+
+describe("Host a game: at the limit of upcoming games", () => {
+  /** The refusal as PostgREST answers it (migration 20261227120000): its code is in HINT. */
+  const LIMIT = {
+    code: "22023",
+    hint: "HOST_GAME_LIMIT",
+    message:
+      "You can have up to 50 upcoming games at a time. Cancel one, or wait until one has been played.",
+  };
+  const publishedDays = () => addHostedGame.mock.calls.map(([g]) => (g as { date: string }).date);
+
+  it("part-way through several days: says how many were published and why, then sends only the other days", async () => {
+    await openPublishStep(() => pickDays(4));
+    expect(screen.getByTestId("publish-summary").textContent).toContain("4 days");
+    addHostedGame
+      .mockResolvedValueOnce({ id: "game-1" })
+      .mockResolvedValueOnce({ id: "game-2" })
+      .mockRejectedValueOnce(LIMIT);
+    fireEvent.click(hostAckBox());
+    fireEvent.click(publishButton());
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith(
+        `Only 2 of 4 games were published. ${LIMIT.message} Check your hosted games before trying again.`,
+      ),
+    );
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(nav).toHaveBeenCalledWith({ to: "/games/$gameId", params: { gameId: "game-1" } });
+    const [first, second, refused] = publishedDays();
+
+    // Pressed again before the game page opens, now with room: the two published days are not sent again.
+    await waitFor(() => expect((publishButton() as HTMLButtonElement).disabled).toBe(false));
+    expect(screen.getByTestId("publish-summary").textContent).toContain("2 days");
+    fireEvent.click(publishButton());
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith("Created 2 games"));
+    const again = publishedDays().slice(3);
+    expect(again).toHaveLength(2);
+    expect(again[0]).toBe(refused);
+    expect(again).not.toContain(first);
+    expect(again).not.toContain(second);
+  });
+
+  it("the first game refused: says why, and nothing opens", async () => {
+    await openPublishStep();
+    addHostedGame.mockRejectedValueOnce(LIMIT);
+    fireEvent.click(hostAckBox());
+    fireEvent.click(publishButton());
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith(`Couldn't publish your game. ${LIMIT.message}`),
+    );
+    expect(nav).not.toHaveBeenCalled();
+    expect(recordSafetyAck).not.toHaveBeenCalled();
+    expect(publishStep()).not.toBeNull();
+  });
+
+  it("published, but no room for its next dates: says why it doesn't repeat", async () => {
+    await openPublishStep(() => fireEvent.click(screen.getByRole("radio", { name: "Every week" })));
+    rpc.mockResolvedValueOnce({ data: null, error: LIMIT });
+    fireEvent.click(hostAckBox());
+    fireEvent.click(publishButton());
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith(
+        `Game published, but it couldn't be set to repeat. ${LIMIT.message}`,
+      ),
+    );
+    expect(rpc).toHaveBeenCalledWith("game_series_start", {
+      _game: "game-1",
+      _freq: "weekly",
+      _until: null,
+    });
+    expect(toast.success).toHaveBeenCalledWith("Game published");
+  });
+});
+
+describe("Host a game: one game per publish", () => {
+  const GAME_PAGE = expect.objectContaining({
+    to: "/games/$gameId",
+    params: { gameId: "game-1" },
+  });
+
+  it("two presses in one tick publish one game", async () => {
+    await openPublishStep();
+    fireEvent.click(hostAckBox());
+    // The handler as drawn, called twice: React redraws between two real clicks, so those can't share a tick here.
+    const button = publishButton() as unknown as Record<string, { onClick: () => void }>;
+    const { onClick } = button[Object.keys(button).find((k) => k.startsWith("__reactProps"))!]!;
+    act(() => {
+      onClick();
+      onClick();
+    });
+    await waitFor(() => expect(nav).toHaveBeenCalledWith(GAME_PAGE));
+    // Time for a second publish, were there one, to send its game.
+    await act(() => new Promise((resolve) => setTimeout(resolve, 100)));
+    expect(addHostedGame).toHaveBeenCalledTimes(1);
+  });
+
+  it("stays busy until the game page has opened; after that, a press only opens the game", async () => {
+    let opened = () => {};
+    nav.mockReturnValueOnce(new Promise<void>((resolve) => (opened = resolve)));
+    await openPublishStep();
+    fireEvent.click(hostAckBox());
+    fireEvent.click(publishButton());
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith("Game published"));
+    await act(async () => {});
+    const busy = screen.getByRole("button", { name: "Publishing…" }) as HTMLButtonElement;
+    expect(busy.disabled).toBe(true);
+
+    await act(async () => opened());
+    expect((publishButton() as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(publishButton());
+    await waitFor(() => expect(nav).toHaveBeenCalledTimes(2));
+    expect(nav).toHaveBeenLastCalledWith(GAME_PAGE);
+    expect(addHostedGame).toHaveBeenCalledTimes(1);
+    expect(toast.success).toHaveBeenCalledTimes(1);
+  });
+
+  it("a game page that fails to open is not a failed publish", async () => {
+    nav.mockRejectedValueOnce(new Error("Failed to fetch"));
+    await openPublishStep();
+    await pressPublish();
+    expect(toast.success).toHaveBeenCalledWith("Game published");
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it("an unknown outcome: says so, stays here, and the next try sends the same id", async () => {
+    addHostedGame.mockRejectedValueOnce(new GameUnconfirmedError());
+    await openPublishStep();
+    await pressPublish();
+    expect(toast.error).toHaveBeenCalledWith(
+      "We couldn't confirm that your game was published. Check your connection and try again. It won't be published twice.",
+    );
+    expect(nav).not.toHaveBeenCalled();
+
+    addHostedGame.mockImplementationOnce(landedBefore("game-1"));
+    await pressPublish();
+    const [first, second] = sentGames();
+    expect(first!.id).toMatch(/^host-/);
+    expect(second!.id).toBe(first!.id);
+    // Nothing was changed in between, so it reads as any other publish.
+    expect(toast.success).toHaveBeenCalledWith("Game published");
+    expect(toast.warning).not.toHaveBeenCalled();
+    expect(nav).toHaveBeenCalledWith(GAME_PAGE);
+  });
+
+  it("details changed since the first try, which had landed: says to check the game", async () => {
+    addHostedGame.mockRejectedValueOnce(new GameUnconfirmedError());
+    await openPublishStep();
+    await pressPublish();
+    fireEvent.click(screen.getByRole("button", { name: /^back to edit$/i }));
+    await waitFor(() => expect(publishStep()).toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: /more options/i }));
+    fireEvent.click(screen.getByRole("switch", { name: "Paid game" }));
+    submit();
+    await waitFor(() => expect(publishStep()).not.toBeNull());
+
+    addHostedGame.mockImplementationOnce(landedBefore("game-1"));
+    await pressPublish();
+    const [first, second] = sentGames();
+    expect(second!.id).toBe(first!.id);
+    expect(toast.warning).toHaveBeenCalledWith(
+      "This game was already published on an earlier try, so changes you made since may be missing. Please check its details.",
+    );
+    expect(toast.success).not.toHaveBeenCalled();
+    // The fee settings follow the price the game was published with.
+    expect(saveSettings.mock.calls[0]![0]).toMatchObject({ game_id: "game-1", entry_fee: 0 });
+  });
+
+  it("an id that is someone else's game: an error, and a new id next time", async () => {
+    addHostedGame.mockRejectedValueOnce({
+      code: "23505",
+      message: 'duplicate key value violates unique constraint "hosted_games_pkey"',
+    });
+    await openPublishStep();
+    await pressPublish();
+    expect(toast.error).toHaveBeenCalledWith(
+      expect.stringMatching(/^Couldn't publish your game\./),
+    );
+    await pressPublish();
+    const [first, second] = sentGames();
+    expect(second!.id).not.toBe(first!.id);
+    expect(toast.success).toHaveBeenCalledWith("Game published");
+  });
+
+  it("three days, the second unknown: the next tries send only what is missing, as one series", async () => {
+    await openPublishStep(() => pickDays(3));
+    addHostedGame
+      .mockResolvedValueOnce({ id: "game-1" })
+      .mockRejectedValueOnce(new GameUnconfirmedError());
+    // The first game's settings fail too: it is published all the same.
+    saveSettings.mockRejectedValueOnce(new Error("Failed to fetch"));
+    await pressPublish();
+    expect(toast.error).toHaveBeenLastCalledWith(
+      "1 of 3 games were published, but we couldn't confirm the next one. Check your connection and try again. No game will be published twice.",
+    );
+    expect(nav).not.toHaveBeenCalled();
+
+    // The second day had landed; now the third is unknown.
+    addHostedGame
+      .mockImplementationOnce(landedBefore("game-2"))
+      .mockRejectedValueOnce(new GameUnconfirmedError());
+    await pressPublish();
+    // One day left.
+    addHostedGame.mockResolvedValueOnce({ id: "game-3" });
+    await pressPublish();
+
+    const [day1, day2, day2Again, day3, day3Again, ...more] = sentGames();
+    expect(more).toEqual([]);
+    expect(new Set([day1!.date, day2!.date, day3!.date]).size).toBe(3);
+    expect(day2Again).toMatchObject({ id: day2!.id, date: day2!.date });
+    expect(day3Again).toMatchObject({ id: day3!.id, date: day3!.date });
+    expect(day1!.seriesId).toBeTruthy();
+    expect(new Set(sentGames().map((g) => g.seriesId)).size).toBe(1);
+    // The series opens on its first date.
+    expect(nav).toHaveBeenCalledTimes(1);
+    expect(nav).toHaveBeenCalledWith(GAME_PAGE);
+  });
+
+  it("the same game on purpose, from a new form, is a second game", async () => {
+    await openPublishStep();
+    await pressPublish();
+    cleanup();
+    await openPublishStep();
+    await pressPublish();
+    const [first, second] = sentGames();
+    expect(second).toMatchObject({ date: first!.date, title: first!.title });
+    expect(second!.id).not.toBe(first!.id);
   });
 });

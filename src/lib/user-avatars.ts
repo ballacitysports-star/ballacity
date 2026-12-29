@@ -63,6 +63,8 @@ type StoredShape = { viewer: string | null; entries: Record<string, StoredEntry>
 
 let hydrated = false;
 let viewerId: string | null = null;
+/** Goes up when a known viewer leaves, so an answer asked for them is not kept for the next one. */
+let viewersGone = 0;
 let viewerChecked = false;
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -161,6 +163,7 @@ if (typeof window !== "undefined") {
     if (event !== "SIGNED_IN" && event !== "SIGNED_OUT" && event !== "USER_UPDATED") return;
     const next = session?.user?.id ?? null;
     if (next === viewerId) return;
+    if (viewerId) viewersGone += 1;
     viewerId = next;
     cache.clear();
     fetchedAt.clear();
@@ -204,6 +207,7 @@ async function flush() {
   // Anything left over goes out in the next round-trip, high tier first again.
   if (highQueue.size || lowQueue.size) schedule(highQueue.size ? 0 : 120);
 
+  const asked = viewersGone;
   const { data, error } = await supabase.rpc(
     "visible_avatars" as never,
     {
@@ -212,6 +216,12 @@ async function flush() {
   );
 
   ids.forEach((id) => inflight.delete(id));
+
+  if (asked !== viewersGone) {
+    // What is on screen asks again, as whoever is here now.
+    notify();
+    return;
+  }
 
   if (error) {
     // Keep any previously-good value; mark the miss so the UI can offer a retry.
@@ -422,7 +432,11 @@ export function useUserAvatar(userId?: string | null): AvatarLookup {
 
   useEffect(() => {
     if (!userId) return;
-    const sync = () => bump((n) => n + 1);
+    const sync = () => {
+      // Emptied while on screen: the viewer changed, or their photo setting did.
+      if (!cache.has(userId) && !failed.has(userId)) request(userId);
+      bump((n) => n + 1);
+    };
     listeners.add(sync);
     request(userId);
     sync();

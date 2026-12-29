@@ -7,16 +7,16 @@ import { superadminFixtureExpected } from "./helpers/superadmin-fixture";
  * E2E: WP 5.2 Funnel card (docs/product/phase-5-validation-plan.md).
  *
  * The superadmin test signs in as the superadmin fixture (SUPERADMIN_TEST_ACCOUNT), which e2e/global-setup.ts seeds
- * and grants the role on the E2E sandbox only. It runs whenever the backend is the sandbox and is skipped elsewhere (a
- * local stack has no such account). The card shows the weekly table, or "Not available yet" on a database without
- * migration 20261127100000. The member test needs only the seeded player.
+ * and grants the role on the E2E sandbox and on the throwaway database of e2e/local-stack only. It runs on those two and
+ * is skipped elsewhere (another local Supabase has no such account). The card shows the weekly table, or "Not available
+ * yet" on a database without migration 20261127100000. The member test needs only the seeded player.
  */
 
 test.describe("superadmin funnel card", () => {
   test("a superadmin sees the Funnel card on the Overview tab", async ({ page }) => {
     test.skip(
       !superadminFixtureExpected(process.env),
-      "The superadmin fixture exists on the E2E sandbox only.",
+      "The superadmin fixture exists on the E2E sandbox and the throwaway test database only.",
     );
     await signInAs(page, "superadmin");
     await page.goto("/superadmin", { waitUntil: "domcontentloaded" });

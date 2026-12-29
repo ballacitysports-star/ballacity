@@ -55,10 +55,15 @@ const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
  * - date is YYYY-MM-DD and within [today, +6 months]
  * - windows are HH:MM, end > start, no overlap on the same date
  * - venue (if set) must be in the verified venues list
+ *
+ * `saved` is the list as last saved. Its dates were checked on the day they were saved and are not checked against
+ * today again: one date going by would otherwise refuse every later save of the page. A saved date that has passed is
+ * skipped altogether, since it has no effect any more and the calendar can't open it to change it.
  */
 export function validateOverrides(
   overrides: DayOverride[],
   verifiedVenues?: Set<string> | string[],
+  saved: DayOverride[] = [],
 ): { index: number; message: string } | null {
   const today = new Date();
   today.setHours(0, 0, 0, 0);
@@ -69,12 +74,17 @@ export function validateOverrides(
       ? verifiedVenues
       : new Set((verifiedVenues ?? []).map((v) => v.trim().toLowerCase()));
 
+  const savedDates = new Set(saved.map((o) => o.date));
   const seenDates = new Set<string>();
   for (let i = 0; i < overrides.length; i++) {
     const o = overrides[i];
     if (!DATE_RE.test(o.date)) return { index: i, message: "Invalid date." };
-    if (o.date < todayKey) return { index: i, message: "Date is in the past." };
-    if (o.date > horizon) return { index: i, message: "Only up to 6 months out." };
+    const alreadySaved = savedDates.has(o.date);
+    if (o.date < todayKey) {
+      if (alreadySaved) continue;
+      return { index: i, message: "Date is in the past." };
+    }
+    if (o.date > horizon && !alreadySaved) return { index: i, message: "Only up to 6 months out." };
     if (seenDates.has(o.date)) return { index: i, message: "Duplicate date override." };
     seenDates.add(o.date);
     if (isNaN(fromDateKey(o.date).getTime())) return { index: i, message: "Invalid date." };
@@ -116,14 +126,19 @@ import type { AvailabilityRule } from "./availability-resolve";
  * Validate a list of recurring availability rules.
  * - Each rule must have at least one weekday
  * - Times must be HH:MM, end > start
- * - anchorDate is YYYY-MM-DD; until (if set) must not exceed today+6 months
+ * - anchorDate is YYYY-MM-DD, within [today, +6 months]; until (if set) must not exceed today+6 months
  * - Venue (if set) must be in verified venues
  * - monthly-nth rules must include at least one weekOfMonth
  * - weekly interval must be 1..12
+ *
+ * `saved` is the list as last saved. A start or end date the same rule was saved with is not checked against today
+ * again: a running schedule started in the past, and refusing it would refuse every later save of the page. A start
+ * date changed to another past date, or a new rule that starts in the past, is still refused.
  */
 export function validateRules(
   rules: AvailabilityRule[],
   verifiedVenues?: Set<string> | string[],
+  saved: AvailabilityRule[] = [],
 ): { index: number; message: string } | null {
   const today = new Date();
   today.setHours(0, 0, 0, 0);
@@ -134,9 +149,11 @@ export function validateRules(
       ? verifiedVenues
       : new Set((verifiedVenues ?? []).map((v) => v.trim().toLowerCase()));
 
+  const savedById = new Map(saved.map((r) => [r.id, r]));
   for (let i = 0; i < rules.length; i++) {
     const r = rules[i];
     if (!r.id) return { index: i, message: "Missing rule id." };
+    const savedRule = savedById.get(r.id);
     if (!Array.isArray(r.weekdays) || r.weekdays.length === 0) {
       return { index: i, message: "Pick at least one weekday." };
     }
@@ -149,17 +166,19 @@ export function validateRules(
     if (!DATE_RE.test(r.anchorDate)) {
       return { index: i, message: "Invalid start date." };
     }
-    if (r.anchorDate < todayKey) {
-      return { index: i, message: "Start date is in the past." };
-    }
-    if (r.anchorDate > horizon) {
-      return { index: i, message: "Start date is beyond the 6-month horizon." };
+    if (savedRule?.anchorDate !== r.anchorDate) {
+      if (r.anchorDate < todayKey) {
+        return { index: i, message: "Start date is in the past." };
+      }
+      if (r.anchorDate > horizon) {
+        return { index: i, message: "Start date is beyond the 6-month horizon." };
+      }
     }
     if (r.until) {
       if (!DATE_RE.test(r.until)) return { index: i, message: "Invalid end date." };
       if (r.until < r.anchorDate)
         return { index: i, message: "End date is before the start date." };
-      if (r.until > horizon)
+      if (r.until > horizon && savedRule?.until !== r.until)
         return { index: i, message: "End date is beyond the 6-month horizon." };
     }
     if (r.freq === "weekly" && r.interval !== undefined) {

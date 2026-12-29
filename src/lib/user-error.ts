@@ -202,6 +202,9 @@ export const USER_ERROR_MESSAGES = {
     "That did not finish cleanly. Wait two minutes, then open the link again. If it still does not work, ask the person who started it to cancel and start again.",
   HOST_AS_SELF_ADULTS_ONLY:
     "Only adults can host a game without a team profile. Host it under your team instead.",
+  // Hint-coded (20261227120000), in the database's own words like GAME_TEAM_NOT_MANAGED.
+  HOST_GAME_LIMIT:
+    "You can have up to 50 upcoming games at a time. Cancel one, or wait until one has been played.",
   ID_TAKEN: "A listing with that handle already exists.",
   IMMUTABLE_FIELDS: "This claim can't be changed that way.",
   INQUIRY_PENDING_LIMIT: "You already have open inquiries with this venue. Wait for a reply first.",
@@ -521,6 +524,8 @@ export const FEATURE_ERROR_MESSAGES = {
     "You can only answer for yourself or a child you're the verified parent or guardian of.",
   // cancel_event_registration (20261107180000), the tryout sign-up screens: NOT_ALLOWED, bare.
   signupNotAllowed: "You can only change your own or your linked children's sign-ups.",
+  // ensureOrgForEditing (org-store.ts): the page's last save has no answer yet.
+  pageStillSaving: "Your last change is still being saved. Please try again in a moment.",
   // reviewJoinRequest (payments.ts): a host's decline that reached a request already approved, e.g. the player accepted
   // the host's invitation meanwhile (WP 5.5).
   declineAlreadyApproved:

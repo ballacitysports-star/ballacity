@@ -1,4 +1,5 @@
 import { test, expect } from "@playwright/test";
+import type { QueryClient } from "@tanstack/react-query";
 import { TEST_ACCOUNTS } from "../src/lib/test-fixtures";
 import { HAS_BACKEND, account, signInAs } from "./helpers/fixture-auth";
 
@@ -93,6 +94,52 @@ test("signing out clears the session and protected routes redirect back to /auth
   // And a tab page no longer shows the member's feed: the session is gone.
   await page.goto("/feed", { waitUntil: "domcontentloaded" });
   await expect(page.getByText("Sample preview.")).toBeVisible({ timeout: 20_000 });
+});
+
+test("a sign-out on a page that shows no games drops the saved games too", async ({ page }) => {
+  await signInAs(page, "player");
+  await page.goto("/settings", { waitUntil: "domcontentloaded" });
+  await expect(page.getByRole("button", { name: /^Sign out$/ })).toBeVisible({ timeout: 20_000 });
+
+  // The browser keeps a copy of the games this member could read, private ones too. The Sign out button clears it
+  // itself (resetPerUserClientState). Other sign-outs do not, such as the one after deleting the account, so the
+  // hosted-games store has to follow them on every page (followSignedInUser in src/routes/__root.tsx).
+  const KEY = "openrun.hostedGames.v1";
+  await page.evaluate(async (key) => {
+    const game = { id: "e2e-private-game", hostUserId: "someone", title: "Private", joined: 1 };
+    window.localStorage.setItem(key, JSON.stringify([game]));
+    const mod = await import("/src/integrations/supabase/client.ts");
+    await mod.supabase.auth.signOut({ scope: "local" });
+  }, KEY);
+  await expect
+    .poll(() => page.evaluate((key) => window.localStorage.getItem(key) ?? "", KEY), {
+      timeout: 10_000,
+    })
+    .not.toContain("e2e-private-game");
+});
+
+test("a sign-out on an open page drops the answers the tab had loaded too", async ({ page }) => {
+  await signInAs(page, "player");
+  await page.goto("/settings", { waitUntil: "domcontentloaded" });
+  await expect(page.getByRole("button", { name: /^Sign out$/ })).toBeVisible({ timeout: 20_000 });
+
+  // The Sign out button ends with a full page load, which empties the tab's memory. Other sign-outs keep the page open,
+  // such as the one after deleting the account or one in another tab, so the root route drops the page's query cache on
+  // the auth event itself (followLoadedData in src/routes/__root.tsx). Read back in the same call: no page load can
+  // have emptied it in between.
+  const kept = await page.evaluate(async () => {
+    const w = window as unknown as {
+      __TSR_ROUTER__: { options: { context: { queryClient: QueryClient } } };
+    };
+    const { queryClient } = w.__TSR_ROUTER__.options.context;
+    const key = ["e2e-loaded-for-the-player"];
+    queryClient.setQueryData(key, "loaded");
+    const loaded = queryClient.getQueryData(key);
+    const mod = await import("/src/integrations/supabase/client.ts");
+    await mod.supabase.auth.signOut({ scope: "local" });
+    return { loaded, after: queryClient.getQueryData(key) ?? null };
+  });
+  expect(kept).toEqual({ loaded: "loaded", after: null });
 });
 
 test("two fixture accounts hold independent sessions side by side", async ({ browser }) => {

@@ -5,7 +5,7 @@ import { JOIN_RESUBMIT_MAX_ATTEMPTS, type JoinRequest } from "@/lib/payments";
 import { formatCooldownLabel } from "@/components/game-detail/GameDetailBits";
 import { useResubmitCooldownMs } from "@/hooks/use-resubmit-cooldown";
 import { type Game } from "@/lib/sample-data";
-import { type PlayerFlowStatus } from "@/lib/game-flow-status";
+import { verifiedBannerCopy, type PlayerFlowStatus } from "@/lib/game-flow-status";
 
 export type GameApprovalBannerProps = {
   capReached: boolean;
@@ -15,6 +15,11 @@ export type GameApprovalBannerProps = {
   isPaid: boolean;
   isPaymentVerified: boolean;
   myFlowStatus: PlayerFlowStatus;
+  /**
+   * Whether the answer behind myFlowStatus found the viewer on the roster (useMyFlowStatus's `onRoster`). A verified
+   * payment reads "You're in" only when this is true; left out or null, the banner claims neither. Wording only.
+   */
+  onRoster?: boolean | null;
   myHoldLabel: string | null;
   myReq: JoinRequest | null;
   myWait: JoinWait | null;
@@ -32,6 +37,7 @@ export function GameApprovalBanner({
   isPaid,
   isPaymentVerified,
   myFlowStatus,
+  onRoster = null,
   myHoldLabel,
   myReq,
   myWait,
@@ -125,11 +131,9 @@ export function GameApprovalBanner({
                   "The host couldn't verify your last payment. Send new proof to lock your spot.",
                 tone: "bad",
               },
-              payment_verified: {
-                title: "You're in! Payment confirmed",
-                body: "You're all set. See you at the game!",
-                tone: "ok",
-              },
+              // The server can verify a payment and still not place the player (game full, ended or closed, a
+              // host's block): "You're in" only when the roster read found them.
+              payment_verified: { ...verifiedBannerCopy(onRoster), tone: "ok" },
               confirmed: {
                 title: "You're in! Payment confirmed",
                 body: "You're all set. See you at the game!",

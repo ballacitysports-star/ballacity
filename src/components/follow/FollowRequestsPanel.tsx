@@ -2,6 +2,7 @@ import { Link } from "@tanstack/react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { UserAvatar } from "@/components/UserAvatar";
+import { ListError } from "@/components/ui/error-state";
 import { LoadingState } from "@/components/ui/loading-state";
 import {
   listFollowRequests,
@@ -11,6 +12,7 @@ import {
   type FollowRequest,
   type FollowUser,
 } from "@/lib/follows";
+import { FAILS_OFFLINE } from "@/lib/query-offline";
 import { userErrorMessage } from "@/lib/user-error";
 
 type Person = Pick<
@@ -45,11 +47,13 @@ export function FollowRequestsPanel({
 
   const requests = useQuery({
     queryKey: ["follow-requests", targetUserId],
+    ...FAILS_OFFLINE,
     queryFn: () => listFollowRequests(targetUserId),
   });
   const followers = useQuery({
     queryKey: ["follow-list", targetUserId, "followers", "manage"],
     enabled: showFollowers,
+    ...FAILS_OFFLINE,
     queryFn: () => listFollows(targetUserId, "followers", null, 100, targetUserId),
   });
 
@@ -76,6 +80,7 @@ export function FollowRequestsPanel({
   });
 
   const waiting = requests.data ?? [];
+  const followerList = followers.data?.users ?? [];
   const busy = respond.isPending || remove.isPending;
 
   return (
@@ -84,14 +89,22 @@ export function FollowRequestsPanel({
         <h2 id={`follow-requests-${targetUserId}`} className="px-1 text-sm font-semibold">
           Follow requests{waiting.length > 0 ? ` (${waiting.length})` : ""}
         </h2>
+        <ListError
+          failed={requests.isError}
+          hasRows={waiting.length > 0}
+          title="Couldn't load follow requests."
+          onRetry={() => void requests.refetch()}
+          retryBusy={requests.isFetching}
+          className="mt-2"
+        />
         {requests.isLoading ? (
           <LoadingState label="Loading requests…" />
-        ) : requests.isError ? (
-          <p className="px-1 py-3 text-sm text-muted-foreground">Couldn&apos;t load requests.</p>
         ) : waiting.length === 0 ? (
-          <p className="px-1 py-3 text-sm text-muted-foreground">
-            No one is waiting to follow {who}.
-          </p>
+          !requests.isError && (
+            <p className="px-1 py-3 text-sm text-muted-foreground">
+              No one is waiting to follow {who}.
+            </p>
+          )
         ) : (
           <ul className="mt-1 divide-y divide-border">
             {waiting.map((r: FollowRequest) => (
@@ -123,15 +136,23 @@ export function FollowRequestsPanel({
           <h2 id={`followers-${targetUserId}`} className="px-1 text-sm font-semibold">
             Followers
           </h2>
+          <ListError
+            failed={followers.isError}
+            hasRows={followerList.length > 0}
+            title="Couldn't load followers."
+            onRetry={() => void followers.refetch()}
+            retryBusy={followers.isFetching}
+            className="mt-2"
+          />
           {followers.isLoading ? (
             <LoadingState label="Loading followers…" />
-          ) : followers.isError ? (
-            <p className="px-1 py-3 text-sm text-muted-foreground">Couldn&apos;t load followers.</p>
-          ) : (followers.data?.users ?? []).length === 0 ? (
-            <p className="px-1 py-3 text-sm text-muted-foreground">No followers yet.</p>
+          ) : followerList.length === 0 ? (
+            !followers.isError && (
+              <p className="px-1 py-3 text-sm text-muted-foreground">No followers yet.</p>
+            )
           ) : (
             <ul className="mt-1 divide-y divide-border">
-              {(followers.data?.users ?? []).map((f) => (
+              {followerList.map((f) => (
                 <PersonRow key={f.id} person={f}>
                   <button
                     type="button"

@@ -20,6 +20,7 @@
 
 import type { PendingApprovalKind } from "./guardian-approval-kinds";
 import { guardianLinksInForce } from "./guardian-links-in-force.server";
+import { membersWantingPush } from "./notification-prefs.server";
 
 export type { PendingApprovalKind };
 
@@ -280,11 +281,12 @@ export const DEDUPE_WINDOW_MS = 60 * 60 * 1000;
 
 /**
  * Sends the plan: a notification row where the app owns it (a join request or a
- * held accept; the database already writes one for a team invite), then a push. Where it writes
+ * held accept; the database already writes one for a team invite), then a push, unless the guardian
+ * switched push off for this kind of notice (Safety & security). Where it writes
  * the row, a guardian who already got this exact message (same words, same link) in the last hour (a
  * double tap, a retry) is skipped; for a held accept, only since the request's current attempt
  * began (plan.dedupeSince), so a notice about an attempt a decline ended does not count. Returns how
- * many guardians were told.
+ * many guardians were told, by push or only in the app.
  */
 export async function sendGuardianApprovalPush(
   admin: Admin,
@@ -296,6 +298,12 @@ export async function sendGuardianApprovalPush(
 ): Promise<number> {
   const now = deps.now ?? Date.now;
   const attempt = plan.dedupeSince ? Date.parse(plan.dedupeSince) : Number.NaN;
+  // Asked now, waited for only at the push: the in-app rows don't depend on it. It never rejects.
+  const wantPush = membersWantingPush(
+    admin,
+    plan.messages.map((m) => m.userId),
+    GUARDIAN_APPROVAL_TYPE,
+  );
   let told = 0;
   for (const m of plan.messages) {
     if (plan.writeNotification) {
@@ -324,7 +332,7 @@ export async function sendGuardianApprovalPush(
       });
     }
     try {
-      await deps.push(m);
+      if ((await wantPush).has(m.userId)) await deps.push(m);
     } catch {
       /* a push is best effort; the notification row is the record */
     }

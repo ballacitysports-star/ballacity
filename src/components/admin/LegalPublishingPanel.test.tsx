@@ -9,6 +9,9 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { QueryClient, QueryClientProvider, onlineManager } from "@tanstack/react-query";
 
 const listDocs = vi.fn();
+const deleteDraft = vi.fn();
+const publishDoc = vi.fn();
+const unpublishDoc = vi.fn();
 
 vi.mock("@tanstack/react-start", () => ({ useServerFn: (fn: unknown) => fn }));
 vi.mock("@tanstack/react-router", () => ({
@@ -17,13 +20,17 @@ vi.mock("@tanstack/react-router", () => ({
 vi.mock("@/lib/legal-documents.functions", () => ({
   adminListLegalDocuments: (a: unknown) => listDocs(a),
   adminCreateLegalDraft: vi.fn(),
-  adminDeleteLegalDraft: vi.fn(),
+  adminDeleteLegalDraft: (a: unknown) => deleteDraft(a),
   adminLegalReacceptancePending: vi.fn(),
-  adminPublishLegalDocument: vi.fn(),
-  adminUnpublishLegalDocument: vi.fn(),
+  adminPublishLegalDocument: (a: unknown) => publishDoc(a),
+  adminUnpublishLegalDocument: (a: unknown) => unpublishDoc(a),
+  LEGAL_VERSION_GONE: "This version no longer exists.",
+  LEGAL_DRAFT_GONE: "This draft was already published or deleted.",
+  LEGAL_NOT_LIVE: "This version is no longer live.",
 }));
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 
+import { toast } from "sonner";
 import { LegalPublishingPanel } from "./LegalPublishingPanel";
 
 const FALLBACK =
@@ -59,6 +66,11 @@ function renderPanel() {
 
 beforeEach(() => {
   listDocs.mockReset();
+  deleteDraft.mockReset();
+  publishDoc.mockReset();
+  unpublishDoc.mockReset();
+  vi.mocked(toast.success).mockReset();
+  vi.mocked(toast.error).mockReset();
 });
 afterEach(() => {
   cleanup();
@@ -139,5 +151,161 @@ describe("LegalPublishingPanel", () => {
     expect(screen.getByRole("button", { name: "New version from this" })).toBeTruthy();
     expect(screen.queryByText(FALLBACK)).toBeNull();
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+});
+
+describe("LegalPublishingPanel draft delete", () => {
+  const draftTerms = () => ({
+    ...liveTerms(),
+    id: "d2",
+    version: "2026-12-01",
+    published: false,
+    published_at: null,
+  });
+  const clickDelete = async () => {
+    listDocs.mockResolvedValue([liveTerms(), draftTerms()]);
+    renderPanel();
+    fireEvent.click(await screen.findByRole("button", { name: "Delete" }));
+  };
+
+  it("says a draft another admin published or deleted first was, never 'Draft deleted' (finding F6)", async () => {
+    deleteDraft.mockRejectedValueOnce(new Error("This draft was already published or deleted."));
+    await clickDelete();
+    await vi.waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith("This draft was already published or deleted."),
+    );
+    expect(deleteDraft).toHaveBeenCalledWith({ data: { id: "d2" } });
+    expect(toast.success).not.toHaveBeenCalled();
+  });
+
+  it("shows any other failure in plain words, never the database's text", async () => {
+    deleteDraft.mockRejectedValueOnce(new Error("canceling statement due to statement timeout"));
+    await clickDelete();
+    await vi.waitFor(() => expect(toast.error).toHaveBeenCalledWith("Couldn't delete this draft."));
+    expect(toast.success).not.toHaveBeenCalled();
+  });
+
+  it("says Draft deleted when the delete worked, as before", async () => {
+    deleteDraft.mockResolvedValueOnce({ ok: true });
+    await clickDelete();
+    await vi.waitFor(() => expect(toast.success).toHaveBeenCalledWith("Draft deleted"));
+    expect(toast.error).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(listDocs).toHaveBeenCalledTimes(2));
+  });
+});
+
+describe("LegalPublishingPanel reads the list again after a refusal", () => {
+  const draftTerms = () => ({
+    ...liveTerms(),
+    id: "d2",
+    version: "2026-12-01",
+    published: false,
+    published_at: null,
+  });
+  const liveGuidelines = () => ({
+    ...liveTerms(),
+    id: "g1",
+    document_type: "community_guidelines",
+    title: "Community Guidelines",
+  });
+
+  it("drops a draft that was already published or deleted, after the delete is refused", async () => {
+    listDocs
+      .mockResolvedValueOnce([liveTerms(), draftTerms()])
+      .mockResolvedValueOnce([liveTerms()]);
+    deleteDraft.mockRejectedValueOnce(new Error("This draft was already published or deleted."));
+    renderPanel();
+    expect(await screen.findByText("Drafts")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+    await vi.waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith("This draft was already published or deleted."),
+    );
+    await vi.waitFor(() => expect(listDocs).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(screen.queryByText("Drafts")).toBeNull());
+    expect(screen.queryByRole("button", { name: "Delete" })).toBeNull();
+    expect(screen.getByText("Current version")).toBeTruthy();
+  });
+
+  it("drops a version that no longer exists, after the publish is refused", async () => {
+    listDocs
+      .mockResolvedValueOnce([liveTerms(), draftTerms()])
+      .mockResolvedValueOnce([liveTerms()]);
+    publishDoc.mockRejectedValueOnce(new Error("This version no longer exists."));
+    renderPanel();
+    fireEvent.click(await screen.findByRole("button", { name: "Publish" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Publish version" }));
+    await vi.waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith("This version no longer exists."),
+    );
+    expect(publishDoc).toHaveBeenCalledWith({ data: { id: "d2" } });
+    await vi.waitFor(() => expect(listDocs).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(screen.queryByText("Drafts")).toBeNull());
+    // The dialog closes too, instead of staying open on a version that is gone.
+    await vi.waitFor(() => expect(screen.queryByText("Publish this version?")).toBeNull());
+    expect(screen.queryByRole("button", { name: "Publish version" })).toBeNull();
+    expect(toast.success).not.toHaveBeenCalled();
+  });
+
+  it("closes the dialog when the publish is refused for a draft already published or deleted", async () => {
+    listDocs
+      .mockResolvedValueOnce([liveTerms(), draftTerms()])
+      .mockResolvedValueOnce([liveTerms()]);
+    publishDoc.mockRejectedValueOnce(new Error("This draft was already published or deleted."));
+    renderPanel();
+    fireEvent.click(await screen.findByRole("button", { name: "Publish" }));
+    expect(await screen.findByText("Publish this version?")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Publish version" }));
+    await vi.waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith("This draft was already published or deleted."),
+    );
+    await vi.waitFor(() => expect(screen.queryByText("Publish this version?")).toBeNull());
+    expect(screen.queryByRole("button", { name: "Publish version" })).toBeNull();
+    await vi.waitFor(() => expect(listDocs).toHaveBeenCalledTimes(2));
+    expect(toast.success).not.toHaveBeenCalled();
+  });
+
+  it("keeps the dialog open, to try again, when the publish fails for any other reason", async () => {
+    listDocs.mockResolvedValue([liveTerms(), draftTerms()]);
+    publishDoc.mockRejectedValueOnce(new Error("canceling statement due to statement timeout"));
+    renderPanel();
+    fireEvent.click(await screen.findByRole("button", { name: "Publish" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Publish version" }));
+    await vi.waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith("Couldn't publish this legal document."),
+    );
+    await vi.waitFor(() => expect(listDocs).toHaveBeenCalledTimes(2));
+    expect(screen.getByText("Publish this version?")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Publish version" })).toBeTruthy();
+    expect(toast.success).not.toHaveBeenCalled();
+  });
+
+  it("shows what is live now, after the unpublish is refused for a version that no longer exists", async () => {
+    listDocs.mockResolvedValueOnce([liveGuidelines()]).mockResolvedValueOnce([]);
+    unpublishDoc.mockRejectedValueOnce(new Error("This version no longer exists."));
+    renderPanel();
+    fireEvent.click(await screen.findByRole("button", { name: "Community Guidelines" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Unpublish" }));
+    await vi.waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith("This version no longer exists."),
+    );
+    await vi.waitFor(() => expect(listDocs).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText(FALLBACK)).toBeTruthy();
+    expect(screen.queryByText("Current version")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Unpublish" })).toBeNull();
+    expect(toast.success).not.toHaveBeenCalled();
+  });
+
+  it("says a version another admin unpublished first is no longer live, then shows what is live now", async () => {
+    listDocs.mockResolvedValueOnce([liveGuidelines()]).mockResolvedValueOnce([]);
+    unpublishDoc.mockRejectedValueOnce(new Error("This version is no longer live."));
+    renderPanel();
+    fireEvent.click(await screen.findByRole("button", { name: "Community Guidelines" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Unpublish" }));
+    await vi.waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith("This version is no longer live."),
+    );
+    await vi.waitFor(() => expect(listDocs).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText(FALLBACK)).toBeTruthy();
+    expect(toast.success).not.toHaveBeenCalled();
   });
 });

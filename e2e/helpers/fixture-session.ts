@@ -64,12 +64,20 @@ export async function openAs(
   const context = await browser.newContext();
   const page = await context.newPage();
   await answerSessionChecksFor(page, user.session.user);
+  await storeSession(page, user.session);
+  return { context, page };
+}
+
+/**
+ * Load the app once and put `session` where supabase-js reads it, so the page's next load is signed in as that
+ * account. Answers nothing: openAs answers the session checks first, a spec that keeps the real ones calls this alone.
+ */
+export async function storeSession(page: Page, session: Session): Promise<void> {
   await page.goto("/", { waitUntil: "domcontentloaded" });
   await page.evaluate(
     ([k, v]) => window.localStorage.setItem(k!, v!),
-    [storageKey(), JSON.stringify(user.session)],
+    [storageKey(), JSON.stringify(session)],
   );
-  return { context, page };
 }
 
 /** Throw with the database's message when a seeding call fails. */

@@ -20,12 +20,24 @@ type Row = QueuedRow & {
 };
 
 type Refuse = (patch: Record<string, unknown>, matched: Row[]) => boolean | "throw";
+/**
+ * Picks a read, by the columns it selects, to answer { error } (true) or reject ("throw"), or to answer no error and no
+ * rows with the given count ({ count }): what postgrest-js gives for a 404 with an empty body (null) or a Content-Range
+ * total it cannot read (NaN).
+ */
+type RefuseRead = (columns: string) => boolean | "throw" | { count: number | null };
 
 /**
  * Select/eq/lte/order/limit, update().eq()...select(), insert. Updates apply when awaited; one `refuse` picks answers
- * { error } (or rejects, for "throw") and changes nothing. `writes` lists every update tried, the claims included.
+ * { error } (or rejects, for "throw") and changes nothing, unless `refuse` applies the patch itself (a claim the database
+ * took whose answer was lost). `writes` lists every update tried, the claims included. A read with
+ * { count: "exact", head: true } answers the count of every matching row and no rows; `refuseRead` changes a read's answer.
  */
-function fakeAdmin(rows: Row[], refuse: Refuse = () => false) {
+function fakeAdmin(
+  rows: Row[],
+  refuse: Refuse = () => false,
+  refuseRead: RefuseRead = () => false,
+) {
   const log: any[] = [];
   const writes: Record<string, unknown>[] = [];
   const admin = {
@@ -40,16 +52,25 @@ function fakeAdmin(rows: Row[], refuse: Refuse = () => false) {
       // would: two overlapping updates cannot both match the same old value.
       const filters: ((r: any) => boolean)[] = [];
       let patch: Record<string, unknown> | null = null;
+      let columns = "*";
+      let head = false;
       let max = Infinity;
       const q: any = {
-        select: () => q,
+        select: (c?: string, o?: { count?: string; head?: boolean }) => {
+          if (!patch) {
+            columns = c ?? "*";
+            head = o?.count === "exact" && o?.head === true;
+          }
+          return q;
+        },
         update: (p: Record<string, unknown>) => ((patch = p), q),
         eq: (k: string, v: unknown) => (filters.push((r) => r[k] === v), q),
         lte: (k: string, v: string) => (filters.push((r) => String(r[k]) <= v), q),
         order: () => q,
         limit: (n: number) => ((max = n), q),
         then: (resolve: (v: unknown) => unknown, reject: (e: unknown) => unknown) => {
-          const matched = rows.filter((r) => filters.every((f) => f(r))).slice(0, max);
+          const all = rows.filter((r) => filters.every((f) => f(r)));
+          const matched = all.slice(0, max);
           if (patch) {
             writes.push(patch);
             const refused = refuse(patch, matched);
@@ -60,6 +81,15 @@ function fakeAdmin(rows: Row[], refuse: Refuse = () => false) {
             for (const r of matched) Object.assign(r, patch);
             return resolve({ data: matched.map((r) => ({ id: r.id })), error: null });
           }
+          const refusedRead = refuseRead(columns);
+          if (refusedRead === "throw") return reject(new Error("fetch failed"));
+          if (typeof refusedRead === "object") {
+            return resolve({ data: null, count: refusedRead.count, error: null });
+          }
+          if (refusedRead) {
+            return resolve({ data: null, count: null, error: { message: "read failed" } });
+          }
+          if (head) return resolve({ data: null, count: all.length, error: null });
           return resolve({ data: matched.map((r) => ({ ...r })), error: null });
         },
       };
@@ -81,8 +111,13 @@ const row = (over: Partial<Row> = {}): Row => ({
   ...over,
 });
 
-function deps(rows: Row[], over: Partial<FlushDeps> = {}, refuse?: Refuse) {
-  const admin = fakeAdmin(rows, refuse);
+function deps(
+  rows: Row[],
+  over: Partial<FlushDeps> = {},
+  refuse?: Refuse,
+  refuseRead?: RefuseRead,
+) {
+  const admin = fakeAdmin(rows, refuse, refuseRead);
   const send = vi.fn(async () => ({ ok: true as const, recipients: 1 }));
   const gateFor = vi.fn(async (): Promise<Gate> => ({ action: "send" }));
   return {
@@ -302,5 +337,138 @@ describe("flushQueue", () => {
     });
     const s = await flushQueue(d.deps);
     expect(s.overdue).toBe(1);
+  });
+
+  const isClaimOf = (id: string) => (p: Record<string, unknown>, m: Row[]) =>
+    Object.keys(p).join() === "attempts" && m.some((r) => r.id === id);
+
+  it("a claim that answers with an error (here not applied) is claimFailed, not skipped: not sent, nothing else written, taken again next run", async () => {
+    const rows = [row(), row({ id: "n2", user_id: "kid2" })];
+    const d = deps(rows, {}, isClaimOf("n1"));
+    const s = await flushQueue(d.deps);
+
+    expect(d.send.mock.calls.map(([r]: any[]) => r.id)).toEqual(["n2"]);
+    expect(s).toMatchObject({ processed: 2, sent: 1, skipped: 0, claimFailed: 1, unsettled: 0 });
+    expect(s.overdue).toBe(0);
+    // Left exactly as it was (queued, due, attempts 0): the claim was the only write tried for it, and nothing was logged.
+    expect(rows[0]).toEqual(row());
+    expect(d.admin.writes).toEqual([
+      { attempts: 1 },
+      { attempts: 1 },
+      expect.objectContaining({ status: "sent" }),
+    ]);
+    expect(d.admin.log.map((l) => l.user_id)).toEqual(["kid2"]);
+
+    const next = deps(rows);
+    const s2 = await flushQueue(next.deps);
+    expect(next.send.mock.calls.map(([r]: any[]) => r.id)).toEqual(["n1"]);
+    expect(rows[0]).toMatchObject({ status: "sent", attempts: 1 });
+    expect(s2).toMatchObject({ processed: 1, sent: 1, skipped: 0, claimFailed: 0 });
+  });
+
+  it("a claim that throws is claimFailed: not sent, and the rows after it are still handled", async () => {
+    const rows = [row(), row({ id: "n2", user_id: "kid2" })];
+    const d = deps(rows, {}, (p, m) => (isClaimOf("n1")(p, m) ? "throw" : false));
+    const s = await flushQueue(d.deps);
+
+    expect(d.send.mock.calls.map(([r]: any[]) => r.id)).toEqual(["n2"]);
+    expect(s).toMatchObject({ processed: 2, sent: 1, skipped: 0, claimFailed: 1, unsettled: 0 });
+    expect(rows.map((r) => [r.status, r.attempts])).toEqual([
+      ["queued", 0],
+      ["sent", 1],
+    ]);
+    expect(d.admin.log.map((l) => l.user_id)).toEqual(["kid2"]);
+  });
+
+  // supabase-js returns a network failure (a reset after the database applied the update) as an error answer, and a
+  // 502 or 504 can come after it was applied too; a throw is the other way an answer can be lost.
+  it.each([
+    ["answers with an error, as supabase-js returns a network failure", true],
+    ["throws", "throw"],
+  ] as const)(
+    "a claim applied whose answer was lost (it %s): not sent, not given back, taken again next run",
+    async (_how, answer) => {
+      const rows = [row()];
+      const d = deps(rows, {}, (p, m) => {
+        if (!isClaimOf("n1")(p, m)) return false;
+        for (const r of m) Object.assign(r, p); // the database took it; the answer never arrived
+        return answer;
+      });
+      const s = await flushQueue(d.deps);
+
+      expect(d.send).not.toHaveBeenCalled();
+      expect(s).toMatchObject({ processed: 1, sent: 0, skipped: 0, claimFailed: 1 });
+      expect(rows[0]).toMatchObject({ status: "queued", attempts: 1 });
+      expect(d.admin.writes).toEqual([{ attempts: 1 }]);
+
+      const next = deps(rows);
+      await flushQueue(next.deps);
+      expect(next.send).toHaveBeenCalledTimes(1);
+      expect(rows[0]).toMatchObject({ status: "sent", attempts: 2 });
+    },
+  );
+
+  const lateAndWaiting = (n: number) => {
+    const rows = Array.from({ length: n }, (_, i) =>
+      row({ id: `late${i}`, user_id: `kid${i}`, deliver_after: ago(3 * 3600_000) }),
+    );
+    return {
+      rows,
+      over: {
+        gateFor: async (): Promise<Gate> => ({ action: "queue", deliverAfter: ago(2 * 3600_000) }),
+      },
+    };
+  };
+
+  it("an overdue count that answers with an error is null, not 0, and the run's work stands", async () => {
+    const { rows, over } = lateAndWaiting(1);
+    const d = deps(rows, over, undefined, (columns) => columns === "id");
+    const s = await flushQueue(d.deps);
+    expect(s.overdue).toBeNull();
+    expect(s).toMatchObject({ processed: 1, rescheduled: 1, unsettled: 0 });
+  });
+
+  it("an overdue count that throws is null, not 0", async () => {
+    const { rows, over } = lateAndWaiting(1);
+    const d = deps(rows, over, undefined, (columns) => (columns === "id" ? "throw" : false));
+    const s = await flushQueue(d.deps);
+    expect(s.overdue).toBeNull();
+    expect(s).toMatchObject({ processed: 1, rescheduled: 1, unsettled: 0 });
+  });
+
+  it.each([
+    ["no count (a 404 with an empty body)", null],
+    ["a count that is not a number (NaN, from an unreadable Content-Range)", Number.NaN],
+    ["a count below 0", -1],
+  ])(
+    "an overdue count that answers no error and %s is null, never 0 or the bad count",
+    async (_how, count) => {
+      const { rows, over } = lateAndWaiting(1);
+      const d = deps(rows, over, undefined, (columns) => (columns === "id" ? { count } : false));
+      const s = await flushQueue(d.deps);
+      expect(s.overdue).toBeNull();
+      expect(s).toMatchObject({ processed: 1, rescheduled: 1, unsettled: 0 });
+    },
+  );
+
+  it("counts only rows still queued: a sent or cancelled row past due is not overdue", async () => {
+    const { rows, over } = lateAndWaiting(1);
+    rows.push(
+      row({ id: "sent1", user_id: "kidS", status: "sent", deliver_after: ago(3 * 3600_000) }),
+      row({
+        id: "cancelled1",
+        user_id: "kidC",
+        status: "cancelled",
+        deliver_after: ago(3 * 3600_000),
+      }),
+    );
+    const s = await flushQueue(deps(rows, over).deps);
+    expect(s).toMatchObject({ processed: 1, rescheduled: 1, overdue: 1 });
+  });
+
+  it("counts every overdue row, past 1000", async () => {
+    const { rows, over } = lateAndWaiting(1001);
+    const s = await flushQueue(deps(rows, over).deps);
+    expect(s).toMatchObject({ processed: 50, rescheduled: 50, overdue: 1001 });
   });
 });

@@ -44,6 +44,8 @@ function makeAdmin(script: {
   guardianAiAnalysis?: boolean;
   cohort?: string;
   reserve?: { allowed: boolean; reason?: string; job_id?: string };
+  /** The error ai_reserve_quota answers with instead. */
+  reserveError?: { message: string; code: string };
 }) {
   const calls: string[] = [];
   const inserted: Record<string, any[]> = {};
@@ -56,6 +58,7 @@ function makeAdmin(script: {
       if (name === "ai_analysis_allowed") return { data: script.consented !== false };
       if (name === "age_cohort_of") return { data: script.cohort ?? "adult" };
       if (name === "ai_reserve_quota") {
+        if (script.reserveError) return { data: null, error: script.reserveError };
         return { data: script.reserve ?? { allowed: true, job_id: "job-1" } };
       }
       return { data: null };
@@ -248,6 +251,15 @@ describe("cohort default-deny", () => {
 });
 
 describe("quota and concurrency denials", () => {
+  it("a failed reservation is a failure to report, not a denial", async () => {
+    const down = { message: "permission denied for function ai_reserve_quota", code: "42501" };
+    const admin = makeAdmin({ reserveError: down });
+    const err = await assertAiAllowed({ admin, userId: "u1" }, "reel_pipeline").catch((e) => e);
+    expect(err).toEqual(new Error(AI_ERROR_MESSAGES.PROVIDER_ERROR));
+    expect(failureBehind(err)).toBe(down);
+    expect(admin.inserted["ai_usage_events"]).toBeUndefined();
+  });
+
   it("returns QUOTA_EXCEEDED", async () => {
     const admin = makeAdmin({ reserve: { allowed: false, reason: "QUOTA_EXCEEDED" } });
     expect(await codeOf(assertAiAllowed({ admin, userId: "u1" }, "reel_pipeline"))).toBe(

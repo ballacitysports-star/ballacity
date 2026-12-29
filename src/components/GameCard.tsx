@@ -59,7 +59,9 @@ export function GameCard({ game, index = 0 }: { game: Game; index?: number }) {
   const hostTeam = useGameHost(game);
   const liveStatus = useLiveStatus(game);
   const gate = useJoinGate(game, { spotsLeft });
-  const { status: flowStatus } = useMyFlowStatus(user && isGameId(game.id) ? game.id : undefined);
+  const { status: flowStatus, onRoster: flowOnRoster } = useMyFlowStatus(
+    user && isGameId(game.id) ? game.id : undefined,
+  );
   const goToHost = (e: React.MouseEvent) => {
     if (!hostUserId) return;
     e.preventDefault();
@@ -149,7 +151,7 @@ export function GameCard({ game, index = 0 }: { game: Game; index?: number }) {
               </span>
             )}
             {flowStatus !== "none" ? (
-              <PlayerFlowPill status={flowStatus} short />
+              <PlayerFlowPill status={flowStatus} onRoster={flowOnRoster} short />
             ) : joinedByMe ? (
               <span className="inline-flex items-center gap-1 rounded-full bg-lime px-2 py-0.5 text-[11px] font-bold text-primary-foreground">
                 Joined

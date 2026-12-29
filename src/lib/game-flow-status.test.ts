@@ -1,5 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { computePlayerFlowStatus, flowChangeConcernsGame, isGameId } from "./game-flow-status";
+import {
+  computePlayerFlowStatus,
+  FLOW_META,
+  flowChangeConcernsGame,
+  flowMeta,
+  isGameId,
+  verifiedBannerCopy,
+  verifiedStatusLine,
+  type PlayerFlowStatus,
+} from "./game-flow-status";
 
 describe("isGameId", () => {
   it("accepts the ids games are actually stored with", () => {
@@ -144,5 +153,125 @@ describe("flowChangeConcernsGame", () => {
         known,
       ),
     ).toBe(true);
+  });
+});
+
+// The server can verify a payment and still not place the player (game full, ended or closed, a host's block, a failed
+// placement), and a host can remove a paid player without settling the payment. The status stays payment_verified
+// either way; only the words say whether the player is on the roster.
+describe("a verified payment and the roster place", () => {
+  const paidQueue = { entry_fee: 10, requires_approval: true } as never;
+  const paidOpen = { entry_fee: 10, requires_approval: false } as never;
+  const freeOpen = { entry_fee: 0, requires_approval: false } as never;
+  const approved = { status: "approved" } as never;
+  const verified = [{ status: "verified" }] as never;
+  const statuses = Object.keys(FLOW_META) as PlayerFlowStatus[];
+
+  it("keeps the status payment_verified whether or not the player is on the roster", () => {
+    for (const settings of [paidQueue, paidOpen]) {
+      for (const isJoined of [true, false]) {
+        expect(
+          computePlayerFlowStatus({
+            joinRequest: settings === paidQueue ? approved : null,
+            submissions: verified,
+            settings,
+            isJoined,
+          }),
+        ).toBe("payment_verified");
+      }
+    }
+  });
+
+  it("leaves a free open game the player joined as confirmed", () => {
+    expect(
+      computePlayerFlowStatus({
+        joinRequest: null,
+        submissions: [],
+        settings: freeOpen,
+        isJoined: true,
+      }),
+    ).toBe("confirmed");
+  });
+
+  it("flowMeta keeps every other status's FLOW_META entry, whatever the place", () => {
+    for (const status of statuses) {
+      if (status === "payment_verified") continue;
+      for (const onRoster of [true, false, null, undefined]) {
+        expect(flowMeta(status, onRoster)).toBe(FLOW_META[status]);
+      }
+    }
+  });
+
+  it("flowMeta says You're In! for a verified payment only when the player is on the roster", () => {
+    expect(flowMeta("payment_verified", true)).toBe(FLOW_META.payment_verified);
+    expect(FLOW_META.payment_verified.label).toBe("You're In!");
+    for (const onRoster of [false, null, undefined]) {
+      const meta = flowMeta("payment_verified", onRoster);
+      expect(`${meta.label} ${meta.description}`).not.toMatch(/you're in|spot is confirmed/i);
+      expect(meta.short).toBe("Paid");
+      expect(meta.tone).toBe(FLOW_META.payment_verified.tone);
+    }
+    expect(flowMeta("payment_verified", false)).toEqual({
+      label: "Paid · Not on the roster",
+      short: "Paid",
+      tone: "success",
+      description: "Payment verified. You're not on the roster.",
+    });
+    // Not known: it claims neither a place nor its absence.
+    for (const onRoster of [null, undefined]) {
+      const meta = flowMeta("payment_verified", onRoster);
+      expect(meta).toEqual({
+        label: "Paid",
+        short: "Paid",
+        tone: "success",
+        description: "Payment verified.",
+      });
+      expect(`${meta.label} ${meta.description}`).not.toMatch(/roster/i);
+    }
+  });
+
+  it("the not-placed words say where the player stands, not that a place is still coming", () => {
+    // Often none comes: the game ended, was cancelled or closed, or the host removed the player.
+    const meta = flowMeta("payment_verified", false);
+    const banner = verifiedBannerCopy(false);
+    for (const text of [
+      meta.label,
+      meta.description,
+      verifiedStatusLine(false),
+      banner.title,
+      banner.body,
+    ]) {
+      expect(text).toMatch(/not on the roster|don't have a spot on the roster/i);
+      expect(text).not.toMatch(/\byet\b/i);
+    }
+  });
+
+  it("verifiedStatusLine says You're in only for a player on the roster", () => {
+    expect(verifiedStatusLine(true)).toBe("You're in! Payment confirmed");
+    expect(verifiedStatusLine(false)).toBe("Payment confirmed · Not on the roster");
+    expect(verifiedStatusLine(false)).toMatch(/^Payment confirmed/);
+    for (const onRoster of [null, undefined]) {
+      expect(verifiedStatusLine(onRoster)).toBe("Payment confirmed");
+      expect(verifiedStatusLine(onRoster)).not.toMatch(/you're in|all set|see you|roster/i);
+    }
+  });
+
+  it("verifiedBannerCopy says You're in and See you at the game only for a player on the roster", () => {
+    expect(verifiedBannerCopy(true)).toEqual({
+      title: "You're in! Payment confirmed",
+      body: "You're all set. See you at the game!",
+    });
+    const notPlaced = verifiedBannerCopy(false);
+    expect(notPlaced.title).toMatch(/^Payment confirmed/);
+    expect(notPlaced).toEqual({
+      title: "Payment confirmed · Not on the roster",
+      body: "You don't have a spot on the roster.",
+    });
+    expect(`${notPlaced.title} ${notPlaced.body}`).not.toMatch(/you're in|all set|see you/i);
+    for (const onRoster of [null, undefined]) {
+      const copy = verifiedBannerCopy(onRoster);
+      expect(copy.title).toBe("Payment confirmed");
+      expect(`${copy.title} ${copy.body}`).not.toMatch(/you're in|all set|see you|roster/i);
+    }
   });
 });

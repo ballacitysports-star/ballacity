@@ -62,3 +62,26 @@ export function trackIdentity(
   if (!isIdentityChange(previous, event, session)) return { changed: false, seen: previous };
   return { changed: true, seen: identityAfter(event, session) };
 }
+
+/**
+ * The same step for the data an open page has loaded, and what to do with it:
+ *
+ * - "drop": the person it was loaded for is gone. Every sign-out, and any event that names another
+ *   account than the one last seen: a guardian switching into a child's account signs nobody out
+ *   in between.
+ * - "reload": what is shown stays until the new answers are in (a sign-in after a signed-out
+ *   visit, or a change to the same member's record).
+ * - "keep": the same person as before.
+ */
+export function trackLoadedData(
+  previous: SeenIdentity,
+  event: AuthChangeEvent,
+  session: Session | null,
+): { loaded: "drop" | "reload" | "keep"; seen: SeenIdentity } {
+  const named = session?.user?.id;
+  if (event === "SIGNED_OUT" || (previous && named && named !== previous)) {
+    return { loaded: "drop", seen: identityAfter(event, session) };
+  }
+  const step = trackIdentity(previous, event, session);
+  return { loaded: step.changed ? "reload" : "keep", seen: step.seen };
+}

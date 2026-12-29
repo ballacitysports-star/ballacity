@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { readFileSync } from "node:fs";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, renderHook, waitFor } from "@testing-library/react";
 
 /**
@@ -22,6 +23,8 @@ const h = vi.hoisted(() => ({
   onChange: null as null | ((payload: unknown) => void),
   onStatus: null as null | ((status: string) => void),
   onAuth: null as null | ((event: string, session: unknown) => void),
+  /** How many auth listeners the store has registered. */
+  authListeners: 0,
   /** The session in storage, which auth-js's getSession answers: each event here is this tab's, stored before it. */
   session: null as unknown,
 }));
@@ -37,7 +40,8 @@ vi.mock("@/integrations/supabase/client", () => {
     select: () => query,
     is: () => query,
     eq: () => query,
-    order: () => pending(h.listReads),
+    order: () => query,
+    limit: () => pending(h.listReads),
     maybeSingle: () => pending(h.byIdReads),
     delete: () => ({ eq: () => pending(h.deletes) }),
   };
@@ -58,6 +62,7 @@ vi.mock("@/integrations/supabase/client", () => {
       removeChannel: () => undefined,
       auth: {
         onAuthStateChange: (cb: (event: string, session: unknown) => void) => {
+          h.authListeners += 1;
           h.onAuth = (event, session) => {
             h.session = event === "SIGNED_OUT" ? null : session;
             cb(event, session);
@@ -164,6 +169,11 @@ async function channelJoins() {
   await waitFor(() => expect(h.listReads).toHaveLength(sent + 1));
   return sent;
 }
+
+afterEach(() => {
+  // No retry or deadline set up by a store loaded here outlives its test: the store's teardown as the page goes away.
+  window.dispatchEvent(new Event("pagehide"));
+});
 
 beforeEach(() => {
   h.listReads = [];
@@ -525,7 +535,7 @@ describe("hosted games store: a change of identity", () => {
     expect(hook.result.current.status).toBe("ready");
   });
 
-  it("keeps the games hosted on this device that no account holds yet", async () => {
+  it("keeps the games only this device holds, which no account does", async () => {
     localStorage.setItem(KEY, JSON.stringify([{ id: "local-1", title: "Mine", joined: 0 }]));
     const { ids } = await mount();
     act(() => h.onAuth!("INITIAL_SESSION", { user: { id: "user-a" } }));
@@ -562,6 +572,25 @@ describe("hosted games store: a change of identity", () => {
     act(() => h.onAuth!("INITIAL_SESSION", { user: { id: "user-a" } }));
     act(() => h.onAuth!("SIGNED_OUT", null));
     expect(savedIds()).toEqual(["local-1"]);
+  });
+
+  it("the root route loads the store on every page, so a sign-out reaches it on any of them", () => {
+    // By name, and called: a bare import could be left out of the build (package.json's sideEffects is false).
+    const root = readFileSync("src/routes/__root.tsx", "utf8");
+    expect(root).toMatch(/^import \{ followSignedInUser \} from "@\/lib\/hosted-games-store";$/m);
+    const mounted = root.slice(root.indexOf("function RootComponent()"));
+    expect(mounted.slice(0, mounted.indexOf("onAuthStateChange"))).toMatch(
+      /^ {4}followSignedInUser\(\);$/m,
+    );
+  });
+
+  it("follows the signed-in user once, however often it is asked to", async () => {
+    vi.resetModules();
+    h.authListeners = 0;
+    const store = await import("./hosted-games-store");
+    store.followSignedInUser();
+    store.followSignedInUser();
+    expect(h.authListeners).toBe(1);
   });
 
   it("loads for the new identity at once, also within the pause after a failed load", async () => {

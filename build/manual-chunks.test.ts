@@ -11,27 +11,22 @@ describe("manualChunks", () => {
     expect(manualChunks(nm("@tanstack/react-router"))).toBeUndefined();
   });
 
-  it("keeps the charts library in its own chunk", () => {
-    for (const pkg of ["recharts", "d3-scale", "d3-shape", "victory-vendor"]) {
-      expect(manualChunks(nm(pkg))).toBe("vendor-charts");
+  it("leaves the small helpers the app shell uses to Rollup", () => {
+    // clsx sits behind cn(), so every page uses it. Left to Rollup it travels with cn() in the
+    // entry; in a chunk of its own it was one more file, and more bytes, before first paint.
+    for (const pkg of ["clsx", "tailwind-merge", "class-variance-authority"]) {
+      expect(manualChunks(nm(pkg))).toBeUndefined();
     }
+    // Only the Stripe checkout needs this one, so no other page should download it.
+    expect(manualChunks(nm("prop-types"))).toBeUndefined();
   });
 
-  it("never puts helpers the whole app uses inside the charts chunk", () => {
-    // clsx sits behind cn(); recharts depends on it too. If it lands in
-    // vendor-charts, every page downloads recharts + lodash before first paint.
-    for (const pkg of ["clsx", "tiny-invariant", "tiny-warning", "react-is", "prop-types"]) {
-      expect(manualChunks(nm(pkg))).toBe("vendor-shared");
-    }
-    expect(manualChunks(nm("@babel/runtime", "helpers/esm/extends.js"))).toBe("vendor-shared");
+  it("does not mistake look-alike package names for the libraries it splits out", () => {
+    expect(manualChunks(nm("zod-to-json-schema"))).toBeUndefined();
+    expect(manualChunks(nm("date-fns-tz"))).toBeUndefined();
   });
 
-  it("does not mistake look-alike package names for shared helpers", () => {
-    expect(manualChunks(nm("clsx-extras"))).toBeUndefined();
-    expect(manualChunks(nm("react-is-mounted"))).toBeUndefined();
-  });
-
-  it("splits the other heavy libraries as before", () => {
+  it("splits the heavy libraries out of the entry", () => {
     expect(manualChunks(nm("zod"))).toBe("vendor-zod");
     expect(manualChunks(nm("@supabase/storage-js"))).toBe("vendor-supabase-extras");
     expect(manualChunks(nm("@radix-ui/react-dialog"))).toBe("vendor-ui");
@@ -39,8 +34,8 @@ describe("manualChunks", () => {
   });
 
   it("handles Windows-style paths", () => {
-    expect(manualChunks("C:\\repo\\node_modules\\clsx\\dist\\clsx.mjs")).toBe("vendor-shared");
-    expect(manualChunks("C:\\repo\\node_modules\\recharts\\es6\\index.js")).toBe("vendor-charts");
+    expect(manualChunks("C:\\repo\\node_modules\\zod\\index.js")).toBe("vendor-zod");
+    expect(manualChunks("C:\\repo\\node_modules\\vaul\\dist\\index.mjs")).toBe("vendor-ui");
   });
 
   it("leaves framer-motion to Rollup, so the app shell does not download the animation engine", () => {

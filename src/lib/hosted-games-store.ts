@@ -2,6 +2,14 @@ import { repeatOf } from "@/lib/game-series-api";
 import { useSyncExternalStore } from "react";
 import type { Game, Sport } from "@/lib/sample-data";
 import { normalizeCutoff } from "@/lib/cancel-window";
+import {
+  gameIdTaken,
+  GameUnconfirmedError,
+  NEW_GAME_LOOKUP_DEADLINE_MS,
+  NEW_GAME_WRITE_DEADLINE_MS,
+  newHostedGameId,
+  within,
+} from "@/lib/game-publish";
 import { imageFor, ME, resolveSportAsset, toStoredCover } from "@/lib/sample-data";
 import type { RealtimeChannel } from "@supabase/supabase-js";
 import { supabase } from "@/integrations/supabase/client";
@@ -11,6 +19,10 @@ import type { TablesInsert, TablesUpdate } from "@/integrations/supabase/types";
 
 const STORAGE_KEY = "openrun.hostedGames.v1";
 const listeners = new Set<() => void>();
+// The subscribers that show the list (useHostedGames, through subscribeList), also in `listeners`. Only these count as
+// a screen using the store for the retry after a failed load: its timer (scheduleRetry) and the `online` event send it
+// only while one is subscribed.
+const listSubscribers = new Set<() => void>();
 let cache: Game[] = [];
 let loaded = false;
 let dbHydrated = false;
@@ -59,14 +71,96 @@ let heldSessionRead: Promise<void> | null = null;
 /** Where the first load from the database stands, so a screen can say so. */
 export type HostedGamesLoad = "loading" | "ready" | "error";
 let loadStatus: HostedGamesLoad = "loading";
-// After a failure the next attempt waits: every read of the store would otherwise
-// start another fetch, and reporting the failure re-reads the store.
-const RETRY_BACKOFF_MS = 15_000;
-let retryNotBefore = 0;
 function setLoadStatus(next: HostedGamesLoad) {
   if (loadStatus === next) return;
   loadStatus = next;
   listeners.forEach((l) => l());
+}
+/**
+ * How long a page of the identity's load (ensureDbHydrated) may go unanswered before the store reports it failed, so the feed
+ * shows Try again instead of waiting with no way out. The read is not cancelled: a late answer is used like any other
+ * (fetchAll's order rules) and the store reports ready.
+ */
+export const HOSTED_GAMES_READ_DEADLINE_MS = 10_000;
+/**
+ * After the identity's load fails, the store sets up a retry, which sends the next load by itself in the cases below.
+ * One at a time: a retry is set up only once the newest load has failed (not at its deadline, while it may still
+ * answer), and while one is set up a read of the store sends nothing. Only a screen that shows the list
+ * (useHostedGames, whose read of the store sends the load: subscribeList) counts as a screen using the store here. A
+ * page that only reads live counts (useHostedGameJoined) or the status (useHostedGamesStatus) never keeps the full
+ * reads going.
+ *
+ * A failure while the browser says it is online always arms the retry's timer, also with no screen showing the list.
+ * The timer waits the pause: HOSTED_GAMES_RETRY_FIRST_MS the first time, then twice as long each time it is armed
+ * again, up to HOSTED_GAMES_RETRY_MAX_MS. A screen that opens before the timer's time sends nothing. At that time,
+ * while online, the retry goes if a screen shows the list.
+ *
+ * A failure while the browser says it is offline arms no timer, and the pause stays as it was: the retry waits for the
+ * browser's `online` event, whatever screens there are. So does a retry whose time comes while the browser is offline.
+ * A screen that opens while the retry waits for `online` sends nothing, and the `online` event sends the retry if a
+ * screen shows the list. An `online` event sends nothing while the retry waits on its timer, a load is out, or no
+ * retry is set up.
+ *
+ * With no screen showing the list, the retry's time while online, or the `online` event it waits for, sends nothing
+ * and leaves no retry set up. Nothing then holds the next load back: the next screen to show the list sends it at once
+ * when it reads the store, also if the browser has gone offline since, unless Try again, a change of identity or the
+ * auth handler's reload comes first.
+ *
+ * The pauses go on from where they were through all of this: only success, Try again (retryHostedGames), a change of
+ * identity (startNewIdentity) and the page going away (pagehide, unless the browser keeps the page in its back/forward
+ * cache) start them over. Those four also drop a retry set up.
+ */
+export const HOSTED_GAMES_RETRY_FIRST_MS = 2_000;
+export const HOSTED_GAMES_RETRY_MAX_MS = 60_000;
+let readDeadline: ReturnType<typeof setTimeout> | undefined;
+let retryTimer: ReturnType<typeof setTimeout> | undefined;
+let retryPause = HOSTED_GAMES_RETRY_FIRST_MS;
+let retryWhenOnline = false;
+function browserOffline(): boolean {
+  return typeof navigator !== "undefined" && navigator.onLine === false;
+}
+/** A retry is set up: on its pause, or waiting for the browser to be back online. */
+function retryPending(): boolean {
+  return retryTimer !== undefined || retryWhenOnline;
+}
+function clearRetry() {
+  clearTimeout(retryTimer);
+  retryTimer = undefined;
+  retryWhenOnline = false;
+  retryPause = HOSTED_GAMES_RETRY_FIRST_MS;
+}
+function clearReadDeadline() {
+  clearTimeout(readDeadline);
+  readDeadline = undefined;
+}
+/**
+ * After the identity's load failed: online, arm the timer for the pause, whatever screens there are; offline, wait for
+ * the browser to be back online (HOSTED_GAMES_RETRY_FIRST_MS).
+ */
+function scheduleRetry() {
+  if (dbHydrated || dbHydratePromise || retryPending()) return;
+  if (browserOffline()) {
+    retryWhenOnline = true;
+    return;
+  }
+  const armedFor = identity;
+  const wait = retryPause;
+  retryPause = Math.min(retryPause * 2, HOSTED_GAMES_RETRY_MAX_MS);
+  retryTimer = setTimeout(() => {
+    retryTimer = undefined;
+    if (armedFor !== identity) return;
+    // Offline: the retry waits for the browser's `online` event, also with no screen showing the list, so a screen
+    // that opens while still offline sends nothing (as after a failure while offline: scheduleRetry).
+    if (browserOffline()) {
+      retryWhenOnline = true;
+      return;
+    }
+    // Online, and no screen shows the list (subscribeList): nothing goes now, and none is set up. The next screen to
+    // show it sends the load at once (getSnapshot), also if the browser has gone offline by then, unless Try again, a
+    // change of identity or the auth handler's reload comes first. The pause stays as it has grown.
+    if (listSubscribers.size === 0) return;
+    ensureDbHydrated();
+  }, wait);
 }
 let realtimeAttached = false;
 // Catch-up loads after the hosted_games channel (re)joins: one at a time, with one more run if another join
@@ -138,6 +232,20 @@ function emit() {
 function subscribe(cb: () => void) {
   listeners.add(cb);
   return () => listeners.delete(cb);
+}
+
+/**
+ * Subscribe a screen that shows the list (useHostedGames only): it is told of every change like any subscriber, and
+ * while it is subscribed it counts as a screen using the store for the retry after a failed load
+ * (HOSTED_GAMES_RETRY_FIRST_MS).
+ */
+function subscribeList(cb: () => void) {
+  listeners.add(cb);
+  listSubscribers.add(cb);
+  return () => {
+    listeners.delete(cb);
+    listSubscribers.delete(cb);
+  };
 }
 
 function getSnapshot() {
@@ -223,7 +331,7 @@ function rowToGame(r: DbRow): Game {
     title: r.title,
     host: {
       name: snap.name ?? "Host",
-      username: snap.username ?? "@host",
+      username: snap.username ?? "",
       avatar: snap.avatar ?? "H",
       rating: snap.rating ?? 5,
     },
@@ -367,29 +475,51 @@ function fullReadCanList(r: DbRow): boolean {
 }
 
 /**
+ * Rows per page of a full read. The server cuts an answer at its own row limit (1,000 unless the project lowers it) and
+ * does not say so, so a page with fewer rows than this is the last one. Never ask for more than that limit.
+ */
+const GAMES_PAGE_ROWS = 1000;
+
+/**
  * Read every game and replace the cache with the answer (keepLaterChanges). False when the read was sent as an identity
  * the store has since left: nothing was applied, and its answer says nothing about the current identity's load.
+ *
+ * The read goes page by page in id order, each page from the last id of the one before, so a game added, moved to
+ * another date or deleted meanwhile never shifts another one out of the read. It is still one read: it counts as sent
+ * when its first page is, it applies once, when complete, and a page that fails fails all of it. `onNextPage` runs as
+ * each page after the first is sent.
  */
-async function fetchAll(): Promise<boolean> {
+async function fetchAll(onNextPage?: () => void): Promise<boolean> {
   const since = changeCount;
   const sentUnder = identity;
   const sentAt = ++readsSent;
-  const { data, error } = await supabase
-    .from("hosted_games")
-    .select("*")
-    // Moderator-hidden games must never surface in the feed or on the map. fullReadCanList states this filter for a
-    // row read by id: change the two together.
-    .is("hidden_at", null)
-    .order("date", { ascending: true });
-  if (error) throw error;
-  if (sentUnder !== identity) return false;
-  if (sentAt < newestFullReadApplied) return true;
+  const rows: DbRow[] = [];
+  for (;;) {
+    let page = supabase
+      .from("hosted_games")
+      .select("*")
+      // Moderator-hidden games must never surface in the feed or on the map. fullReadCanList states this filter for a
+      // row read by id: change the two together.
+      .is("hidden_at", null);
+    const last: DbRow | undefined = rows[rows.length - 1];
+    if (last) page = page.gt("id", last.id);
+    const { data, error } = await page.order("id", { ascending: true }).limit(GAMES_PAGE_ROWS);
+    if (error) throw error;
+    if (sentUnder !== identity) return false;
+    if (sentAt < newestFullReadApplied) return true;
+    const got = (data as DbRow[] | null) ?? [];
+    rows.push(...got);
+    if (got.length < GAMES_PAGE_ROWS) break;
+    onNextPage?.();
+  }
   newestFullReadApplied = sentAt;
-  const games = keepLaterChanges((data as DbRow[] | null)?.map(rowToGame) ?? [], since, sentAt);
-  // Preserve any unclaimed local-only games (no hostUserId, not in DB) as pending.
+  // The list goes by date. The rows came in id order and the sort is stable, so games at the same time stay in id order.
+  rows.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+  const games = keepLaterChanges(rows.map(rowToGame), since, sentAt);
+  // Keep the games only this device holds (no hostUserId, not in the database): this copy is the only one.
   const dbIds = new Set(games.map((g) => g.id));
-  const pending = cache.filter((g) => !dbIds.has(g.id) && !g.hostUserId);
-  cache = [...games, ...pending];
+  const deviceOnly = cache.filter((g) => !dbIds.has(g.id) && !g.hostUserId);
+  cache = [...games, ...deviceOnly];
   emit();
   return true;
 }
@@ -397,7 +527,9 @@ async function fetchAll(): Promise<boolean> {
 function ensureDbHydrated() {
   if (dbHydrated || typeof window === "undefined") return;
   if (dbHydratePromise) return;
-  if (Date.now() < retryNotBefore) return;
+  // After a failure the next load waits for its retry (scheduleRetry): every read of the store would otherwise send
+  // one, and reporting the failure re-reads the store.
+  if (retryPending()) return;
   // While the store reads which session this tab holds, the full read waits for it and then goes as that session
   // (startNewIdentity's `heldSession`).
   if (heldSessionRead) return;
@@ -405,11 +537,25 @@ function ensureDbHydrated() {
   // answer, if it comes, is used like any other; its failure says nothing about the newer load, so only the newest one
   // reports one, and not once an earlier one has loaded the store. A load sent as an identity the store has since left
   // applies nothing (fetchAll), so it does not count as loaded either: startNewIdentity has sent the new identity's.
-  const attempt: Promise<void> = fetchAll()
+  const startDeadline = () => {
+    clearReadDeadline();
+    readDeadline = setTimeout(() => {
+      readDeadline = undefined;
+      if (dbHydratePromise !== attempt || dbHydrated) return;
+      // Not answered in time: say so (Try again), and keep waiting for it. No retry goes beside it.
+      setLoadStatus("error");
+    }, HOSTED_GAMES_READ_DEADLINE_MS);
+  };
+  // Each page has the whole deadline to itself. A load that is no longer the newest leaves the newer one's alone.
+  const attempt: Promise<void> = fetchAll(() => {
+    if (dbHydratePromise === attempt) startDeadline();
+  })
     .then((current) => {
       if (!current) return;
       dbHydrated = true;
       dbLoadedOnce = true;
+      clearReadDeadline();
+      clearRetry();
       setLoadStatus("ready");
       if (resyncAfterFirstLoad) {
         resyncAfterFirstLoad = false;
@@ -419,25 +565,28 @@ function ensureDbHydrated() {
     .catch(() => {
       if (dbHydratePromise !== attempt) return;
       dbHydratePromise = null;
+      clearReadDeadline();
       if (dbHydrated) return;
-      // Keep the local cache, say the load failed, and try again after a pause.
-      retryNotBefore = Date.now() + RETRY_BACKOFF_MS;
+      // Keep the local cache, set up the next try (before saying so: that re-reads the store), and say it failed.
+      scheduleRetry();
       setLoadStatus("error");
     });
   dbHydratePromise = attempt;
+  startDeadline();
 }
 
 /**
  * Try the first load again now (a Retry button). Called while a load is still out, it sends another: the first answer
  * to come is used, and the newer read's answer replaces it if it comes after (fetchAll drops an older answer that comes
- * after a newer one). The pay page's roster count reads the game by id instead (readHostedGame), and calls this only
- * while the store reports its load failed. That can still be beside a load out: after a failure the next read of the
- * store sends its own re-load once the pause (RETRY_BACKOFF_MS) has passed, and the status stays 'error' while that is
- * out, so a Retry then sends a second full read beside it.
+ * after a newer one). It drops the retry the store set up after a failure (scheduleRetry), and the pauses start over.
+ * The pay page's roster count reads the game by id instead (readHostedGame), and calls this only while the store
+ * reports its load failed. That can still be beside a load out: a load past its deadline
+ * (HOSTED_GAMES_READ_DEADLINE_MS) reports 'error' and is still waited for, and the status stays 'error' while the
+ * store's own retry is out, so a Retry then sends a second full read beside it.
  */
 export function retryHostedGames() {
   if (dbHydrated) return;
-  retryNotBefore = 0;
+  clearRetry();
   dbHydratePromise = null;
   setLoadStatus("loading");
   ensureDbHydrated();
@@ -611,14 +760,16 @@ function joinAsCurrentSession() {
  * previous identity, so none of them applies: a full read is dropped (fetchAll), a read by id answers no game and
  * caches nothing (readHostedGame), and a failed delete puts nothing back (deleteHostedGame). With `forgetGames` (the
  * previous identity was signed in) the games it read are dropped from the cache, the feed and this browser's saved copy
- * at once, and none counts as read by id any more (useHostedGameJoined); only games hosted on this device that no
- * account holds yet stay, as a full read keeps them. Nothing else can then write that identity's games back into the
+ * at once, and none counts as read by id any more (useHostedGameJoined); only the games no account holds stay, which
+ * this device alone has, as a full read keeps them. Nothing else can then write that identity's games back into the
  * saved copy, also from another tab that a reset in this one cleared it for, nor leave them there if the new read
- * fails. The store reports loading until the new identity's full read answers (sent at once, or with `heldSession` once
- * that read has answered). From signed out nothing is dropped: those reads only ever showed the games anyone may list.
- * The send numbers of rows read by id stay: every read sent from now on is newer than all of them. The realtime channel
- * is dropped and a fresh one joined as the new session (rejoinChannel): a change that arrives on the old one, also one
- * the server sent before the change, is ignored, from signed out too.
+ * fails. With `forgetGames` the store reports loading until the new identity's full read answers, fails or passes its
+ * deadline (HOSTED_GAMES_READ_DEADLINE_MS). That full read goes at once, or with `heldSession` once the read of the
+ * session this tab holds has answered, and the wait for that held read has no deadline of its own. From signed out the
+ * status is left as it was, and nothing is dropped: those reads only ever showed the games anyone may list. The send
+ * numbers of rows read by id stay: every read sent from now on is newer than all of them. The realtime channel is
+ * dropped and a fresh one joined as the new session (rejoinChannel): a change that arrives on the old one, also one the
+ * server sent before the change, is ignored, from signed out too.
  *
  * With `heldSession` (an auth event named a user this tab may not hold: the auth handler below), the new identity's
  * full read and the fresh channel's token read wait until that read of the session this tab holds has answered or
@@ -643,8 +794,9 @@ function startNewIdentity(forgetGames: boolean, heldSession?: Promise<unknown>):
       ensureDbHydrated();
     });
   }
-  // The previous identity's failed load says nothing about this one's: its pause does not hold this load back.
-  retryNotBefore = 0;
+  // The previous identity's failed load says nothing about this one's: its retry and its deadline go.
+  clearRetry();
+  clearReadDeadline();
   dbHydrated = false;
   dbHydratePromise = null;
   // Nor does its catch-up still out: the new channel's catch-up goes when it joins, not once that one answers (resync).
@@ -675,10 +827,22 @@ async function readHeldUser(): Promise<string | null> {
 // it (trackIdentity), and that change forgets the games read meanwhile.
 const HELD_SESSION_UNKNOWN = "held-session-unknown";
 
-// Re-hydrate when auth state changes so newly signed-in users pull DB rows.
-// A SIGNED_IN for the user already loaded (re-emitted whenever any tab opens
-// or becomes visible) changes nothing, so it does not reload.
-if (typeof window !== "undefined") {
+let followingSignedInUser = false;
+
+/**
+ * Follow who is signed in, once per page load. A change re-hydrates, so newly signed-in users pull DB rows, and drops
+ * the games the previous person could read (startNewIdentity), private ones included, from this browser's saved copy
+ * too (STORAGE_KEY). A SIGNED_IN for the user already loaded (re-emitted whenever any tab opens or becomes visible)
+ * changes nothing, so it does not reload.
+ *
+ * This file calls it when it loads. The root route calls it as well, so that every page loads this file and a sign-out
+ * on a page that shows no games still empties the saved copy: not every sign-out goes through resetPerUserClientState.
+ * A plain `import` of this file there would not do. package.json declares that no file here has side effects, so a
+ * build may leave out an import that nothing is used from.
+ */
+export function followSignedInUser(): void {
+  if (followingSignedInUser || typeof window === "undefined") return;
+  followingSignedInUser = true;
   let seenIdentity: SeenIdentity = undefined;
   supabase.auth.onAuthStateChange((event, session) => {
     const before = seenIdentity;
@@ -714,8 +878,8 @@ if (typeof window !== "undefined") {
     if (!step.changed) return;
     // Signed in (or not known) to signed out: an event naming another user took the path above. Not the first event
     // this listener sees (nothing seen yet): supabase-js holds every request until it has restored its session, so the
-    // reads sent before that event went out as whoever it names. A USER_UPDATED for the same user reloads, but the
-    // identity is the same.
+    // reads sent before that event went out as whoever it names. A USER_UPDATED for the same user reloads (once any
+    // retry set up has gone: ensureDbHydrated), but the identity is the same.
     if (before !== undefined && step.seen !== before) {
       startNewIdentity(before !== null);
       return;
@@ -725,11 +889,35 @@ if (typeof window !== "undefined") {
     ensureDbHydrated();
   });
   onPerUserReset(() => startNewIdentity(true));
+  // Back online: the retry that waited for the browser to be online goes now if a screen shows the list
+  // (subscribeList), and the pauses go on from where they were. Nothing goes while the retry waits on its pause, a load
+  // is out, or none is set up. With no screen showing the list, it only stops waiting and leaves no retry set up, as
+  // the retry's time does with none (scheduleRetry's timer).
+  window.addEventListener("online", () => {
+    if (!retryWhenOnline) return;
+    retryWhenOnline = false;
+    if (listSubscribers.size === 0) return;
+    ensureDbHydrated();
+  });
+  // The page going away: the store's teardown drops the retry and the deadline (on a real unload its timers end with
+  // the page anyway). Not on beforeunload, which also fires when the page stays (a mailto: link, a cancelled
+  // navigation). A page the browser keeps in its back/forward cache (persisted) keeps both: its timers go on when it
+  // is shown again.
+  window.addEventListener("pagehide", (event) => {
+    if (event.persisted === true) return;
+    clearRetry();
+    clearReadDeadline();
+  });
 }
+followSignedInUser();
 
 // ---------- Public API ----------
 
 export type HostedGameInput = {
+  /** Set by a caller that may send this game again: every try of one game uses the same id. */
+  id?: string;
+  /** An earlier try under this id may be in the table: a refusal of this one doesn't say that it isn't. */
+  sentBefore?: boolean;
   sport: Sport;
   title: string;
   date: string; // ISO
@@ -770,9 +958,29 @@ export type HostedGameInput = {
   gameRules?: string | null;
 };
 
-export async function addHostedGame(input: HostedGameInput): Promise<Game> {
+/**
+ * The database or the API answered and refused the insert, so this try wrote nothing: a 4xx other than a timeout, or a
+ * SQLSTATE or PostgREST code other than a connection lost mid-request. The same rule as a payment claim's
+ * (claimNotWritten in payments.ts, which this file does not import: the main bundle holds this one).
+ */
+function insertRefused(error: { code?: string | null }, status: number | undefined): boolean {
+  if (status === 0) return false;
+  if (status && status >= 400 && status < 500 && status !== 408) return true;
+  return /^(?!08|57P0[12]|PGRST001)(?:[0-9A-Z]{5}|PGRST\w+)$/.test(error.code ?? "");
+}
+
+/**
+ * Publish a game. When the insert's answer is lost or late, or says this id is already in the table (an earlier try
+ * landed), or refuses a try that isn't the first (`sentBefore`: some rules are checked before the id), the row is read
+ * back: this host's game is a success, marked `alreadyPublished` because it may hold an earlier try's details. Throws a
+ * GameUnconfirmedError when the outcome is not known, and otherwise the refusal. A copy in this browser's list proves
+ * nothing: it may be the card of an earlier try that never landed.
+ */
+export async function addHostedGame(
+  input: HostedGameInput,
+): Promise<Game & { alreadyPublished?: boolean }> {
   loadLocal();
-  const id = `host-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  const id = input.id ?? newHostedGameId();
   const host = input.host
     ? {
         name: input.host.name,
@@ -821,18 +1029,51 @@ export async function addHostedGame(input: HostedGameInput): Promise<Game> {
     gameRules: input.gameRules ?? null,
   };
 
-  // Optimistic local insert.
-  cache = [game, ...cache];
-  emit();
+  // Optimistic local insert. A second try may find its row here already (a realtime change, a late read): that one stays.
+  if (!cache.some((g) => g.id === id)) {
+    cache = [game, ...cache];
+    emit();
+  }
 
   // Persist to DB when signed in.
   if (input.hostUserId) {
+    const row = gameToInsertRow(game);
     try {
-      const { error } = await supabase.from("hosted_games").insert(gameToInsertRow(game));
-      if (error) throw error;
+      const lost = { error: {}, status: 0 };
+      const cancel = new AbortController();
+      const answer = await within(
+        supabase
+          .from("hosted_games")
+          .insert(row)
+          .abortSignal(cancel.signal)
+          .then(
+            (answered) => answered,
+            () => lost,
+          ),
+        NEW_GAME_WRITE_DEADLINE_MS,
+      );
+      // Given up, so it must not land later from here, as it could once a stalled token refresh answers.
+      if (!answer) cancel.abort();
+      const { error, status } = answer ?? lost;
+      if (error) {
+        const taken = gameIdTaken(error);
+        const refused = taken || insertRefused(error, status);
+        if (refused && !taken && !input.sentBefore) throw error;
+        // The row, null when the database shows no such game, undefined when that can't be told in time.
+        const there = await within(
+          readHostedGame(id).catch(() => undefined),
+          NEW_GAME_LOOKUP_DEADLINE_MS,
+        );
+        if (there && there.hostUserId === input.hostUserId) {
+          return { ...there, alreadyPublished: true };
+        }
+        // Refused, and no game of this host has this id (someone else's may).
+        if (refused && there !== undefined) throw error;
+        throw new GameUnconfirmedError();
+      }
     } catch (err) {
-      // Roll back local insert on failure so UI reflects reality.
-      cache = cache.filter((g) => g.id !== id);
+      // Roll back the local insert on failure so UI reflects reality: only this try's own copy, never the row itself.
+      cache = cache.filter((g) => g !== game);
       emit();
       throw err;
     }
@@ -1162,31 +1403,11 @@ export async function deleteHostedGame(id: string): Promise<void> {
   }
 }
 
-/** List locally-hosted games that have no hostUserId yet. */
-export function listUnclaimedHostedGames(): Game[] {
-  loadLocal();
-  return cache.filter((g) => !g.hostUserId);
-}
-
-/** Stamp a single locally-hosted game with the given user id, and push to DB. */
-export function claimHostedGame(gameId: string, userId: string): void {
-  loadLocal();
-  if (!userId) return;
-  const target = cache.find((g) => g.id === gameId);
-  if (!target || target.hostUserId) return;
-  const updated: Game = { ...target, hostUserId: userId };
-  cache = cache.map((g) => (g.id === gameId ? updated : g));
-  emit();
-
-  // Upsert into DB so it survives storage wipes.
-  supabase
-    .from("hosted_games")
-    .upsert(gameToInsertRow(updated), { onConflict: "id" })
-    .then(() => {
-      /* noop */
-    });
-}
-
+/**
+ * Where the store's load stands. Reading it never starts a load, and a page that only reads it (or live counts:
+ * useHostedGameJoined) does not keep the retries after a failed load going: only a screen that shows the list does
+ * (useHostedGames).
+ */
 export function useHostedGamesStatus(): HostedGamesLoad {
   return useSyncExternalStore(
     subscribe,
@@ -1205,7 +1426,9 @@ export function useHostedGamesStatus(): HostedGamesLoad {
  * hold, so callers keep the count on the game object they already have.
  *
  * Reading it never starts a load or a channel; pages that list games already
- * keep this store live.
+ * keep this store live. Nor does a page that only reads it keep the retries
+ * after a failed load going: only a screen that shows the list does
+ * (useHostedGames, HOSTED_GAMES_RETRY_FIRST_MS).
  */
 export function useHostedGameJoined(gameId: string | undefined): number | undefined {
   const joined = useSyncExternalStore(
@@ -1220,7 +1443,11 @@ export function useHostedGameJoined(gameId: string | undefined): number | undefi
   return joined < 0 ? undefined : joined;
 }
 
+/**
+ * The games the store holds. Reading them sends the load and opens the channel (getSnapshot), and a screen that shows
+ * them is the only kind that keeps the retries after a failed load going (subscribeList).
+ */
 export function useHostedGames(): Game[] {
-  const snap = useSyncExternalStore(subscribe, getSnapshot, () => EMPTY);
+  const snap = useSyncExternalStore(subscribeList, getSnapshot, () => EMPTY);
   return snap === EMPTY ? [] : (JSON.parse(snap) as Game[]);
 }

@@ -34,7 +34,7 @@ import {
   type AiTier,
   type TierLimits,
 } from "./config";
-import { AiError, toAiError } from "./errors";
+import { AI_ERROR_MESSAGES, AiError, toAiError } from "./errors";
 import { createLovableGatewayProvider } from "./gateway.server";
 import type { AiProvider, AiTokenUsage } from "./provider";
 import { loadAiConfig } from "./settings.server";
@@ -283,7 +283,7 @@ export async function assertAiAllowed(
     _max_attempts: 3,
   });
 
-  if (error) throw toAiError(error);
+  if (error) throw errorInsteadOf(error, AI_ERROR_MESSAGES.PROVIDER_ERROR);
 
   const result = (data ?? {}) as {
     allowed?: boolean;

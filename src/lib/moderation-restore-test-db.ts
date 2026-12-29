@@ -41,6 +41,8 @@ export const h = (() => {
     beforeWrite: null as null | ((table: string) => void),
     failWrite: null as null | ((table: string) => boolean),
     failRead: null as null | ((table: string) => boolean),
+    /** An insert into the table fails: it writes nothing and answers an error. */
+    failInsert: null as null | ((table: string) => boolean),
     /** Runs just before a read: one that throws makes the read throw (a lost connection); failRead answers an error. */
     beforeRead: null as null | ((table: string) => void),
     /** PostgREST's max-rows: a read sends at most this many rows (its exact count still says how many matched). */
@@ -144,6 +146,7 @@ export const supabaseAdmin = {
     const run = async (single: boolean) => {
       const rows = (h.db[table] ??= []);
       if (op === "insert") {
+        if (h.failInsert?.(table)) return { data: null, error: { message: "insert failed" } };
         rows.push({ ...set });
         return { data: null, error: null };
       }
@@ -367,6 +370,7 @@ export function resetDb() {
   h.beforeWrite = null;
   h.failWrite = null;
   h.failRead = null;
+  h.failInsert = null;
   h.beforeRead = null;
   h.maxRows = null;
   h.auditFails = false;

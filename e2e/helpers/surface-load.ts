@@ -267,7 +267,7 @@ export async function feedFacts(page: Page, gameId: string): Promise<SurfaceFact
       },
       savedGames: saved.length,
       savedHoldsGame: saved.some((g) => g && g.id === id),
-      sportChosen: window.localStorage.getItem("openrun:sport-choice.feed") === "1",
+      sportChosen: prefs.sportsPicked === true,
       gameLinks: document.querySelectorAll('a[href^="/games/"]').length,
       linksToGame: document.querySelectorAll(`a[href="/games/${id}"]`).length,
     };

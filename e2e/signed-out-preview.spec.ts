@@ -17,6 +17,9 @@ import { test, expect } from "@playwright/test";
 
 const TABS = ["feed", "players", "teams", "trainers", "reels", "create", "profile"] as const;
 
+/** Any call to Supabase, told by its path: most runs use a database on this machine, not a hosted address. */
+const SUPABASE_CALL = /\/(?:auth|rest|storage|realtime|functions|graphql)\/v1\//;
+
 const MAINTENANCE_FLAG_READ = /\/rest\/v1\/app_settings\?(?:.*&)?key=eq\.maintenance(?:&|$)/;
 
 for (const tab of TABS) {
@@ -24,7 +27,7 @@ for (const tab of TABS) {
     const supabaseRequests: string[] = [];
     page.on("request", (r) => {
       const url = r.url();
-      if (!/\.supabase\.co\//.test(url)) return;
+      if (!SUPABASE_CALL.test(url)) return;
       if (MAINTENANCE_FLAG_READ.test(url) && r.method() === "GET") return;
       supabaseRequests.push(url);
     });
@@ -57,7 +60,7 @@ test("notifications stays behind sign-in", async ({ page }) => {
   const supabaseRequests: string[] = [];
   page.on("request", (r) => {
     const url = r.url();
-    if (!/\.supabase\.co\//.test(url)) return;
+    if (!SUPABASE_CALL.test(url)) return;
     if (MAINTENANCE_FLAG_READ.test(url) && r.method() === "GET") return;
     supabaseRequests.push(url);
   });

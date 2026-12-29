@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import {
   Dialog,
   DialogContent,
@@ -25,6 +26,7 @@ export function PublishStepDialog({
   onAcceptedChange,
   publishing,
   onPublish,
+  notice,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -33,6 +35,8 @@ export function PublishStepDialog({
   onAcceptedChange: (v: boolean) => void;
   publishing: boolean;
   onPublish: () => void;
+  /** Said right above the buttons. */
+  notice?: ReactNode;
 }) {
   return (
     <Dialog
@@ -71,6 +75,7 @@ export function PublishStepDialog({
           disabled={publishing}
         />
 
+        {notice}
         <DialogFooter className="gap-2">
           <button
             type="button"

@@ -1,5 +1,5 @@
 import { Check, Clock, CreditCard, Hourglass, ShieldCheck, X } from "lucide-react";
-import { FLOW_META, type FlowTone, type PlayerFlowStatus } from "@/lib/game-flow-status";
+import { flowMeta, type FlowTone, type PlayerFlowStatus } from "@/lib/game-flow-status";
 
 const TONE_CLASS: Record<FlowTone, string> = {
   muted: "border-border bg-surface text-muted-foreground",
@@ -23,17 +23,23 @@ const ICONS: Record<PlayerFlowStatus, React.ReactNode> = {
 
 export function PlayerFlowPill({
   status,
+  onRoster,
   size = "sm",
   short = false,
   className = "",
 }: {
   status: PlayerFlowStatus;
+  /**
+   * Whether the answer that gave `status` found the viewer on the roster (useMyFlowStatus's `onRoster`). A verified
+   * payment reads "You're In!" only when this is true; left out or null, the pill claims neither.
+   */
+  onRoster?: boolean | null;
   size?: "xs" | "sm";
   short?: boolean;
   className?: string;
 }) {
   if (status === "none") return null;
-  const meta = FLOW_META[status];
+  const meta = flowMeta(status, onRoster);
   const sizeClass = size === "xs" ? "text-[10px] px-1.5 py-0.5 gap-1" : "text-xs px-2 py-0.5 gap-1";
   return (
     <span

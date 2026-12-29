@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from "react";
 import type { Session, User } from "@supabase/supabase-js";
 import { supabase } from "@/integrations/supabase/client";
+import { resetPerUserClientState } from "@/lib/per-user-state";
 
 type AuthState = {
   session: Session | null;
@@ -206,12 +207,7 @@ export async function signOut() {
   }
   // Signed media URLs and cached per-account lists must not carry over to the
   // next person on a shared device.
-  try {
-    const { resetPerUserClientState } = await import("@/lib/per-user-state");
-    await resetPerUserClientState();
-  } catch {
-    /* ignore */
-  }
+  await resetPerUserClientState();
   // A guardian acting as a managed child has their own session parked on this
   // device. Take it first so nothing restores it mid-sign-out, then revoke it
   // after the current one: "Sign out" ends both.

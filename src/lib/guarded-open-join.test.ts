@@ -344,10 +344,28 @@ describe("the child's request card", () => {
     expect(playerRequestLine({ status: "pending", idempotency_key: "k" })).toBe(
       "Waiting for host approval",
     );
-    expect(playerRequestLine({ status: "approved" })).toBe("Approved — you're on the roster.");
     expect(playerRequestLine({ status: "rejected", reviewer_notes: null })).toBe(
       "Declined by host.",
     );
+  });
+
+  it("an approved request says the host approved it, never that the player is on the roster", () => {
+    // The host's approval places no one: on a paid game only a verified payment does, and the server can verify one
+    // and still not place the player (game full, ended or closed). The request does not say which game it is.
+    const approvedRequests = [
+      { status: "approved" as const },
+      { status: "approved" as const, idempotency_key: "k" },
+      { status: "approved" as const, idempotency_key: key },
+      { status: "approved" as const, idempotency_key: key, guardian_approved_at: "2026-11-11" },
+      { status: "approved" as const, reviewer_notes: "Invited by the host" },
+    ];
+    for (const r of approvedRequests) {
+      for (const opts of [undefined, { removedByHost: false }, { removedByHost: true }]) {
+        const line = playerRequestLine(r, opts);
+        expect(line).toBe("Approved by the host.");
+        expect(line).not.toMatch(/roster|you're in|all set|spot/i);
+      }
+    }
   });
 
   it("a request to the parent drops out of the list once the child is on the roster", () => {

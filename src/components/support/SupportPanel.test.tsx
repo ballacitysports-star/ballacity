@@ -272,4 +272,16 @@ describe("conversation lifecycle", () => {
     expect(screen.queryByText("my private question")).toBeNull();
     expect(screen.queryByText("Hosts approve most requests first.")).toBeNull();
   });
+
+  it("leaves out an answer that arrives once another member is signed in", async () => {
+    let resolve!: (v: unknown) => void;
+    askSupportAssistant.mockReturnValue(new Promise((r) => (resolve = r)));
+    render(<SupportPanel signedIn />);
+    type("How do I join a game?");
+    send();
+    await screen.findByText("Thinking…");
+    act(() => setSupportOwner("u2"));
+    await act(async () => resolve(reply()));
+    expect(getSupportState()).toMatchObject({ ownerId: "u2", messages: [] });
+  });
 });

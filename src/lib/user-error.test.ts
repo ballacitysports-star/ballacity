@@ -354,6 +354,12 @@ const HINT_RAISES: readonly { message: string; code: string; hint: string }[] = 
     hint: "SERIES_BAD_UNTIL",
   },
   { message: "Only the host can stop this series.", code: "42501", hint: "SERIES_NOT_HOST" },
+  {
+    message:
+      "You can have up to 50 upcoming games at a time. Cancel one, or wait until one has been played.",
+    code: "22023",
+    hint: "HOST_GAME_LIMIT",
+  },
 ];
 
 /** Codes deliberately left to the caller's fallback: an app bug or a cron failure with nothing better to say. */
@@ -470,6 +476,24 @@ describe("the catalog", () => {
       expect(raised.has(code), code).toBe(true);
       expect(isUserErrorCode(code), code).toBe(false);
     }
+  });
+
+  it("names the number of upcoming games the database allows a host", () => {
+    const dir = "supabase/migrations";
+    const sql = readdirSync(dir)
+      .filter((f) => f.endsWith(".sql"))
+      .sort()
+      .map((f) => readFileSync(join(dir, f), "utf8"))
+      .join("\n");
+    // The newest definition of each: a later migration that changes the number has to change the sentence too.
+    const limit = [
+      ...sql.matchAll(
+        /FUNCTION private_sec\.host_upcoming_games_limit\(\)[^$]*\$\$\s*SELECT (\d+)/g,
+      ),
+    ].at(-1)?.[1];
+    const template = [...sql.matchAll(/RAISE EXCEPTION '(You can have up to % upcoming [^']*)'/g)];
+    expect(limit).toBeDefined();
+    expect(template.at(-1)?.[1]?.replace("%", limit!)).toBe(USER_ERROR_MESSAGES.HOST_GAME_LIMIT);
   });
 
   it("has a sentence for every code the database raises at a member", () => {

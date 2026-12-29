@@ -385,10 +385,11 @@ export function useSwitchProfile() {
           active: prev.profiles.find((p) => p.id === profile.id) ?? profile,
         });
       }
-      return { prev };
+      return { prev, key };
     },
     onError: (_e, _profile, ctx) => {
-      if (ctx?.prev) qc.setQueryData(key, ctx.prev);
+      // Back to the list it came from, unless that one was dropped with the member it belongs to.
+      if (ctx?.prev && qc.getQueryData(ctx.key)) qc.setQueryData(ctx.key, ctx.prev);
     },
     onSuccess: async () => {
       // `refetchType: "all"` also refreshes queries that are currently

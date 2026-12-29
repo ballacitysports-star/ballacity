@@ -19,8 +19,11 @@ vi.mock("@tanstack/react-router", () => ({
       {children}
     </a>
   ),
-  useLocation: () => ({ href: "/feed?sport=soccer" }),
+  useLocation: () => ({ href: "/feed?sport=soccer", pathname: "/feed", state: entry.state }),
 }));
+
+/** What the history entry says of the address: a link's, or written by the feed itself. */
+const entry: { state: { ownSports?: true } } = { state: {} };
 
 const auth = { user: null as { id: string } | null, loading: false };
 vi.mock("@/hooks/use-auth", () => ({ useAuth: () => auth }));
@@ -33,6 +36,7 @@ import { PreviewGate } from "./PreviewGate";
 beforeEach(() => {
   auth.user = null;
   auth.loading = false;
+  entry.state = {};
   storedSession.mockReturnValue(null);
 });
 afterEach(() => {
@@ -89,12 +93,19 @@ describe("PreviewGate", () => {
     expect(screen.getByTestId("signed-out-preview")).toBeTruthy();
   });
 
+  const signUpSearch = () => {
+    const create = screen.getAllByText("Create account")[0]!.closest("a")!;
+    return JSON.parse(create.getAttribute("data-search")!);
+  };
+
   it("sends the visitor back to the same page after sign-up", () => {
     renderGate();
-    const create = screen.getAllByText("Create account")[0]!.closest("a")!;
-    expect(JSON.parse(create.getAttribute("data-search")!)).toEqual({
-      next: "/feed?sport=soccer",
-      mode: "signup",
-    });
+    expect(signUpSearch()).toEqual({ next: "/feed?sport=soccer", mode: "signup" });
+  });
+
+  it("does not hand the filters of the member who was here to the next one", () => {
+    entry.state = { ownSports: true };
+    renderGate();
+    expect(signUpSearch()).toEqual({ next: "/feed", mode: "signup" });
   });
 });

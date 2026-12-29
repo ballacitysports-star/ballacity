@@ -77,8 +77,12 @@ vi.mock("sonner", () => ({ toast: { error: vi.fn(), success: vi.fn() } }));
 
 const { Route } = await import("@/routes/payments");
 const { toast } = await import("sonner");
-const { READ_RETRY_FIRST_MS, READ_RETRY_MAX_MS, READ_TRY_MAX_DEADLINE_MS } =
-  await import("@/lib/read-retry");
+const {
+  READ_RETRY_FIRST_MS,
+  READ_RETRY_MAX_MS,
+  READ_TRY_FIRST_DEADLINE_MS,
+  READ_TRY_MAX_DEADLINE_MS,
+} = await import("@/lib/read-retry");
 const PaymentsHub = (Route as unknown as { options: { component: () => ReactNode } }).options
   .component;
 
@@ -200,6 +204,19 @@ describe("payments: the Methods tab read", () => {
     unmount();
     await advance(READ_RETRY_MAX_MS * 4);
     expect(env.listMethods).toHaveBeenCalledTimes(calls);
+  });
+
+  it("cancels the request of each try that is let go, and the one still out when the tab is closed", async () => {
+    // Each try hands its request its AbortSignal (src/lib/read-retry.ts). While every request is lost, tries start at
+    // 0, 8 and 24 s, and the one at 40 s lets the third go.
+    env.listMethods.mockImplementation(() => new Promise(() => {}));
+    const { unmount } = render(<PaymentsHub />);
+    await advance(READ_TRY_FIRST_DEADLINE_MS + 2 * READ_TRY_MAX_DEADLINE_MS);
+    const cancelled = () =>
+      env.listMethods.mock.calls.map((c) => (c[0] as AbortSignal | undefined)?.aborted);
+    expect(cancelled()).toEqual([false, false, true, false]);
+    unmount();
+    expect(cancelled()).toEqual([true, true, true, true]);
   });
 });
 

@@ -18,6 +18,7 @@ const h = vi.hoisted(() => ({
   state: { session: null, user: null, loading: true } as AuthState,
   getSession: vi.fn(),
   switchBackToGuardian: vi.fn(),
+  dropRestoredGuardianSession: vi.fn(),
   parked: true,
 }));
 
@@ -26,6 +27,7 @@ vi.mock("@/integrations/supabase/client", () => ({
   supabase: { auth: { getSession: h.getSession } },
 }));
 vi.mock("@/lib/managed-session", () => ({
+  dropRestoredGuardianSession: h.dropRestoredGuardianSession,
   isIdentitySwitchInProgress: () => false,
   readParkedGuardianSession: () => (h.parked ? { childUserId: "child" } : null),
   switchBackToGuardian: h.switchBackToGuardian,
@@ -100,5 +102,23 @@ describe("useManagedSessionWatcher, child session gone", () => {
     await settle();
     expect(h.getSession).not.toHaveBeenCalled();
     expect(h.switchBackToGuardian).not.toHaveBeenCalled();
+  });
+});
+
+describe("useManagedSessionWatcher, the guardian is back", () => {
+  beforeEach(() => {
+    h.state = { session: null, user: null, loading: true };
+    h.dropRestoredGuardianSession.mockReset();
+    h.getSession.mockReset().mockResolvedValue(stored);
+  });
+  afterEach(cleanup);
+
+  it("drops the copy the switch left once it knows who is signed in", () => {
+    const { rerender } = renderHook(() => useManagedSessionWatcher());
+    expect(h.dropRestoredGuardianSession).not.toHaveBeenCalled();
+
+    h.state = { session: {}, user: { id: "guardian" }, loading: false };
+    rerender();
+    expect(h.dropRestoredGuardianSession.mock.calls).toEqual([["guardian"]]);
   });
 });

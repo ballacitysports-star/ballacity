@@ -11,6 +11,9 @@ import {
   adminLegalReacceptancePending,
   adminPublishLegalDocument,
   adminUnpublishLegalDocument,
+  LEGAL_DRAFT_GONE,
+  LEGAL_NOT_LIVE,
+  LEGAL_VERSION_GONE,
   type AdminLegalDocument,
 } from "@/lib/legal-documents.functions";
 import { MANAGED_LEGAL_LIST, type ManagedLegalType } from "@/lib/legal-catalog";
@@ -32,10 +35,19 @@ import {
 } from "@/components/ui/dialog";
 import { LegalReviewBanner } from "@/components/legal/LegalDocumentBody";
 import { ErrorState } from "@/components/ui/error-state";
-import { errorCode, userErrorMessage } from "@/lib/user-error";
+import { errorCode, errorText, userErrorMessage } from "@/lib/user-error";
+
+/** legal-documents.functions.ts's own refusals: shown as they are. */
+const LEGAL_OWN_MESSAGES: ReadonlySet<string> = new Set([
+  LEGAL_VERSION_GONE,
+  LEGAL_DRAFT_GONE,
+  LEGAL_NOT_LIVE,
+]);
 
 /** Staff screen: the readable sentence, with the error code (when there is one) for support. */
 function staffErrorMessage(e: unknown, fallback: string): string {
+  const text = errorText(e);
+  if (text && LEGAL_OWN_MESSAGES.has(text)) return text;
   const code = errorCode(e);
   return `${userErrorMessage(e, fallback)}${code ? ` (${code})` : ""}`;
 }
@@ -127,29 +139,39 @@ export function LegalPublishingPanel({ embedded = false }: { embedded?: boolean 
       toast.success("Published");
       setConfirmDoc(null);
       setAffected(null);
-      invalidate();
     },
-    onError: (e: unknown) =>
-      toast.error(staffErrorMessage(e, "Couldn't publish this legal document.")),
+    onError: (e: unknown) => {
+      toast.error(staffErrorMessage(e, "Couldn't publish this legal document."));
+      // The version is gone or no longer a draft: close the dialog rather than leave it on that version.
+      const text = errorText(e);
+      if (text && LEGAL_OWN_MESSAGES.has(text)) {
+        setConfirmDoc(null);
+        setAffected(null);
+      }
+    },
+    // Reload after a refusal too, so the list shows the versions that are really there.
+    onSettled: invalidate,
   });
 
   const unpublishMutation = useMutation({
     mutationFn: (id: string) => unpublish({ data: { id, reason: "Unpublished from admin" } }),
     onSuccess: () => {
       toast.success("Unpublished — users now see no live version of this document");
-      invalidate();
     },
     onError: (e: unknown) =>
       toast.error(staffErrorMessage(e, "Couldn't unpublish this legal document.")),
+    // Reload after a refusal too, so the list shows the versions that are really there.
+    onSettled: invalidate,
   });
 
   const deleteMutation = useMutation({
     mutationFn: (id: string) => remove({ data: { id } }),
     onSuccess: () => {
       toast.success("Draft deleted");
-      invalidate();
     },
     onError: (e: unknown) => toast.error(staffErrorMessage(e, "Couldn't delete this draft.")),
+    // Reload after a refusal too, so a draft published or deleted elsewhere leaves the list.
+    onSettled: invalidate,
   });
 
   const openConfirm = async (doc: AdminLegalDocument) => {

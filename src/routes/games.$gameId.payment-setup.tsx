@@ -198,7 +198,7 @@ function SetupForm({ game }: { game: Game }) {
     setLoaded(false);
     setLoadRetrying(false);
     return readUntilAnswered(
-      () => getMyGamePaymentSettings(game.id),
+      (signal) => getMyGamePaymentSettings(game.id, signal),
       (s) => {
         setReadFrom(s);
         // No settings row: the form starts on the defaults, approval on.
@@ -244,7 +244,7 @@ function SetupForm({ game }: { game: Game }) {
     setPaypalRead("loading");
     const stops = [
       readUntilAnswered(
-        () => listMyPaymentMethods(),
+        (signal) => listMyPaymentMethods(signal),
         (m) => {
           setMethods(m.filter((x) => x.is_enabled));
           setMethodsRead("read");
@@ -252,7 +252,7 @@ function SetupForm({ game }: { game: Game }) {
         () => setMethodsRead("retrying"),
       ),
       readUntilAnswered(
-        () => getMyPayPalAccount(),
+        (signal) => getMyPayPalAccount(signal),
         (pp) => {
           setPaypal(pp);
           setPaypalMerchantId(pp?.merchant_id ?? "");

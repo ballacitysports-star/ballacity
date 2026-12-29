@@ -321,6 +321,136 @@ describe("the other worker routes (P2-7a)", () => {
     expect(h.reporterCalls).toEqual([]);
   });
 
+  it("notification flush: a row whose claim failed answers 500 with the counts and is filed as claim_failed; one another call won is not", async () => {
+    const counts = { processed: 2, sent: 1, skipped: 0, overdue: 0, unsettled: 0 };
+    h.flushQueue.mockResolvedValue({ ...counts, claimFailed: 1 });
+    expect(await call(FlushRoute, FLUSH)).toEqual({
+      status: 500,
+      body: { ok: false, ...counts, claimFailed: 1, error: "claim_failed" },
+    });
+    expect(h.rows.map((r) => [r.message, r.route])).toEqual([
+      ["flush-held-notifications: claim_failed", FLUSH],
+    ]);
+
+    h.rows.length = 0;
+    h.reporterCalls.length = 0;
+    h.flushQueue.mockResolvedValue({ ...counts, skipped: 1, claimFailed: 0 });
+    expect(await call(FlushRoute, FLUSH)).toEqual({
+      status: 200,
+      body: { ok: true, ...counts, skipped: 1, claimFailed: 0 },
+    });
+    expect(h.reporterCalls).toEqual([]);
+  });
+
+  it("notification flush: an overdue count that could not be read answers 500 with null and is filed as overdue_read_failed; a count that was read is ok", async () => {
+    const counts = { processed: 1, sent: 1, skipped: 0, claimFailed: 0, unsettled: 0 };
+    h.flushQueue.mockResolvedValue({ ...counts, overdue: null });
+    expect(await call(FlushRoute, FLUSH)).toEqual({
+      status: 500,
+      body: { ok: false, ...counts, overdue: null, error: "overdue_read_failed" },
+    });
+    expect(h.rows.map((r) => [r.message, r.route])).toEqual([
+      ["flush-held-notifications: overdue_read_failed", FLUSH],
+    ]);
+
+    h.rows.length = 0;
+    h.reporterCalls.length = 0;
+    h.flushQueue.mockResolvedValue({ ...counts, overdue: 3 });
+    expect(await call(FlushRoute, FLUSH)).toEqual({
+      status: 200,
+      body: { ok: true, ...counts, overdue: 3 },
+    });
+    expect(h.reporterCalls).toEqual([]);
+  });
+
+  /**
+   * The real flushQueue behind the route, on a queue with nothing due, whose overdue count (a HEAD read) answers no
+   * error and the given count: null for a 404 with an empty body, NaN for a Content-Range total postgrest-js cannot read.
+   */
+  async function flushWithOverdueCount(count: number | null) {
+    const actual = await vi.importActual<typeof import("@/lib/notification-flush.server")>(
+      "@/lib/notification-flush.server",
+    );
+    const admin = {
+      from: () => {
+        let head = false;
+        const q: Record<string, unknown> = {
+          select: (_columns: string, o?: { head?: boolean }) => ((head = o?.head === true), q),
+          eq: () => q,
+          lte: () => q,
+          order: () => q,
+          limit: () => q,
+          then: (resolve: (v: unknown) => unknown) =>
+            resolve(head ? { data: null, count, error: null } : { data: [], error: null }),
+        };
+        return q;
+      },
+    };
+    h.flushQueue.mockImplementation((deps: Parameters<typeof actual.flushQueue>[0]) =>
+      actual.flushQueue({ ...deps, admin }),
+    );
+    return call(FlushRoute, FLUSH);
+  }
+  const nothingDue = {
+    processed: 0,
+    sent: 0,
+    rescheduled: 0,
+    cancelled: 0,
+    retrying: 0,
+    failed: 0,
+    skipped: 0,
+    claimFailed: 0,
+    unsettled: 0,
+  };
+
+  it.each([
+    ["no count (a 404 with an empty body)", null],
+    ["a NaN count (an unreadable Content-Range)", Number.NaN],
+  ])(
+    "notification flush, through the real flushQueue: an overdue read with no error and %s is null, answers 500 and is filed",
+    async (_how, count) => {
+      expect(await flushWithOverdueCount(count)).toEqual({
+        status: 500,
+        body: { ok: false, ...nothingDue, overdue: null, error: "overdue_read_failed" },
+      });
+      expect(h.rows.map((r) => [r.message, r.route])).toEqual([
+        ["flush-held-notifications: overdue_read_failed", FLUSH],
+      ]);
+    },
+  );
+
+  it("notification flush, through the real flushQueue: an overdue count that was read answers 200, 0 included", async () => {
+    expect(await flushWithOverdueCount(0)).toEqual({
+      status: 200,
+      body: { ok: true, ...nothingDue, overdue: 0 },
+    });
+    expect(await flushWithOverdueCount(4)).toEqual({
+      status: 200,
+      body: { ok: true, ...nothingDue, overdue: 4 },
+    });
+    expect(h.reporterCalls).toEqual([]);
+  });
+
+  it("notification flush: a run with several failures names each, in one fixed order", async () => {
+    const counts = {
+      processed: 3,
+      sent: 1,
+      skipped: 0,
+      claimFailed: 1,
+      overdue: null,
+      unsettled: 1,
+    };
+    h.flushQueue.mockResolvedValue(counts);
+    const error = "settle_failed; claim_failed; overdue_read_failed";
+    expect(await call(FlushRoute, FLUSH)).toEqual({
+      status: 500,
+      body: { ok: false, ...counts, error },
+    });
+    expect(h.rows.map((r) => [r.message, r.route])).toEqual([
+      [`flush-held-notifications: ${error}`, FLUSH],
+    ]);
+  });
+
   it("release holds: a failed sweep keeps its 500 and is reported once", async () => {
     h.rpc.mockResolvedValue({
       data: null,

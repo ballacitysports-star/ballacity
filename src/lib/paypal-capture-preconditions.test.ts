@@ -1240,31 +1240,91 @@ describe("starting a PayPal checkout when a read of the price fails (a failed re
   });
 });
 
-describe("a read of the price that fails at capture is handled as before (nothing retries a held order)", () => {
-  it.each(["game_payee_id", "hosted_games", "game_payment_settings", "host_paypal_accounts"])(
-    "%s cannot be read before any capture: the order is failed, nothing is captured",
+describe("a read of the price that fails at capture is not a price that changed", () => {
+  const PRICE_READS = [
+    "game_payee_id",
+    "hosted_games",
+    "game_payment_settings",
+    "host_paypal_accounts",
+  ];
+
+  it.each(PRICE_READS)(
+    "%s cannot be read before any capture: the player is told the check failed, and the order is kept",
     async (read) => {
+      // A listed price that differs from the payee's fee: a settings read taken for "no fee set" would show here.
       h.price = 25;
       h.quoteFails = [read];
-      await expect(capture()).rejects.toThrow(PAYPAL_MISMATCH_MESSAGE);
+      const error = await capture().catch((e: unknown) => e);
+      expect((error as Error).message).toBe(PAYMENT_CHECK_FAILED_MESSAGE);
+      expect(paymentPolicyMessageOf(error)).toBe(PAYMENT_CHECK_FAILED_MESSAGE);
+      // The error reporter files the database's failure; the player only gets the words.
+      expect(failureBehind(error)).toMatchObject({ code: "57014" });
       expect(h.paypal.captured).toBe(0);
       expect(h.paypal.refunded).toEqual([]);
-      expect(order().status).toBe("failed");
+      expect(h.submissions).toEqual([]);
+      expect(order()).toMatchObject({ status: "created", capture_id: null });
     },
   );
 
-  it("a capture an earlier attempt made, with the game unreadable: refunded as a mismatch, nothing recorded", async () => {
-    h.getOrder = async () => details("COMPLETED", "CAPTURE-LATE");
+  it("the kept order is captured by the next attempt, once the price can be read", async () => {
     h.quoteFails = ["hosted_games"];
-    await expect(capture()).rejects.toThrow(PAYMENT_REFUNDED_MESSAGE);
-    expect(h.paypal.refunded).toEqual(["CAPTURE-LATE"]);
-    expect(h.submissions).toEqual([]);
-    expect(h.reports.some((m) => /PAYPAL_CAPTURED_UNRECORDED_CAPTURE_MISMATCH/.test(m))).toBe(true);
+    await expect(capture()).rejects.toThrow(PAYMENT_CHECK_FAILED_MESSAGE);
+    h.quoteFails = [];
+    await expect(capture()).resolves.toMatchObject({ ok: true, already: false });
+    expect(h.paypal.captured).toBe(1);
+    expect(h.submissions).toHaveLength(1);
+    expect(order()).toMatchObject({ status: "captured", capture_id: "CAPTURE-1" });
   });
+
+  it.each(PRICE_READS)(
+    "a capture an earlier attempt made, with %s unreadable: held with its id and reported, not refunded or recorded",
+    async (read) => {
+      h.price = 25;
+      h.getOrder = async () => details("COMPLETED", "CAPTURE-LATE");
+      h.quoteFails = [read];
+      await expect(capture()).rejects.toThrow(PAYMENT_HELD_FOR_SUPPORT_MESSAGE);
+      expect(h.paypal.captured).toBe(0);
+      expect(h.paypal.refunded).toEqual([]);
+      expect(h.submissions).toEqual([]);
+      expect(h.rostered).toEqual([]);
+      expect(order()).toMatchObject({ status: "capturing", capture_id: "CAPTURE-LATE" });
+      expect(h.reports.some((m) => /PAYPAL_LATE_CAPTURE_PRICE_UNCHECKED/.test(m))).toBe(true);
+      // While it is held, no other order of the player's for the game can take money.
+      seedOrder({}, "ORDER-2");
+      h.quoteFails = [];
+      h.getOrder = null;
+      await expect(capture("ORDER-2")).rejects.toThrow(CAPTURE_IN_PROGRESS_MESSAGE);
+      expect(h.paypal.captured).toBe(0);
+    },
+  );
+
+  it("a capture that settled nothing is still said to be declined, price or no price", async () => {
+    h.getOrder = async () => ({
+      ...details("COMPLETED", "CAPTURE-LATE"),
+      captureStatus: "DECLINED",
+    });
+    h.quoteFails = ["hosted_games"];
+    await expect(capture()).rejects.toThrow(CAPTURE_DECLINED_MESSAGE);
+    expect(order()).toMatchObject({ status: "failed", capture_id: "CAPTURE-LATE" });
+  });
+
+  it.each([
+    ["the game", "hosted_games"],
+    ["its payee", "game_payee_id"],
+    ["the payee's PayPal account", "host_paypal_accounts"],
+  ])(
+    "control: a real answer that %s is gone still fails the order, nothing taken",
+    async (_l, read) => {
+      h.quoteNoRow = [read];
+      await expect(capture()).rejects.toThrow(PAYPAL_MISMATCH_MESSAGE);
+      expect(h.paypal.captured).toBe(0);
+      expect(order().status).toBe("failed");
+    },
+  );
 });
 
 describe("the roster place after a PayPal capture", () => {
-  it("a check that failed before placing is not known (null), never 'the host will confirm your spot' (false)", async () => {
+  it("a check that failed before placing is not known (null), never 'not on the roster' (false)", async () => {
     h.rosterResult = { added: false, reason: "check_failed" };
     await expect(capture()).resolves.toEqual({ ok: true, already: false, rostered: null });
     // The payment itself is recorded and kept: nothing is refunded over the place.

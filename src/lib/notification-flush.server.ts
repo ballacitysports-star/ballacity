@@ -15,8 +15,14 @@
  *   * Failures retry with a growing delay, up to MAX_ATTEMPTS, then stop.
  *   * Every status write is checked. One that fails (a sent row's after one
  *     retry) is counted as unsettled, and the route answers 500 so it is filed.
+ *   * A claim that fails (answers with an error or throws) is counted as
+ *     claimFailed, not as skipped: the row is not sent, nothing else is written
+ *     to it, and the next run takes it again. The run goes on with the rest of
+ *     the batch, each row sent only after its own claim succeeds. The route
+ *     answers 500.
  *   * The result reports how many rows are overdue, so a monitor can alert when
- *     the scheduler has stopped.
+ *     the scheduler has stopped. A count that cannot be read is null, never 0,
+ *     and the route answers 500.
  */
 
 export const BATCH = 50;
@@ -61,10 +67,24 @@ export type FlushSummary = {
   cancelled: number;
   retrying: number;
   failed: number;
-  /** Rows another call claimed first. */
+  /** Rows another call claimed first (the claim went through and matched nothing, or answered no rows and no error). */
   skipped: number;
-  /** Rows still queued more than an hour past their delivery time. */
-  overdue: number;
+  /**
+   * Rows whose claim answered with an error or threw. Not sent and nothing else written: they stay queued and due, and
+   * the next run takes them again. Any failed claim, an error answer or a throw, may already have been applied with its
+   * answer lost: supabase-js returns a network failure as an error answer, and a 502 or 504 can come after the database
+   * applied the update. Such a row has one more attempt, is still queued and due, and the next run takes it again. The
+   * attempt is not given back: that write could undo another call's winning claim and let a third call send the row
+   * twice. A failed claim does not end the run: the rest of the batch is handled, each row only after its own claim
+   * succeeds.
+   */
+  claimFailed: number;
+  /**
+   * Rows still queued more than an hour past their delivery time, or null when the count could not be read (an error
+   * answer, a throw, or an answer whose count is missing or not a whole number), so a failed read never looks like
+   * "none overdue".
+   */
+  overdue: number | null;
   /**
    * Rows whose status write failed (a sent row's after one retry), also counted under what was done with them. They
    * stay queued and a later run takes them again, so a sent one can be sent twice.
@@ -88,7 +108,8 @@ export async function flushQueue(deps: FlushDeps): Promise<FlushSummary> {
     retrying: 0,
     failed: 0,
     skipped: 0,
-    overdue: 0,
+    claimFailed: 0,
+    overdue: null,
     unsettled: 0,
   };
 
@@ -121,14 +142,26 @@ export async function flushQueue(deps: FlushDeps): Promise<FlushSummary> {
     const before = row.attempts ?? 0;
 
     // Claim: only one caller can move attempts from `before` to `before + 1`
-    // while the row is still queued.
-    const { data: claimed } = await admin
-      .from("scheduled_notifications")
-      .update({ attempts: before + 1 })
-      .eq("id", row.id)
-      .eq("status", "queued")
-      .eq("attempts", before)
-      .select("id");
+    // while the row is still queued. Only a claim that went through and matched
+    // the row is a win; a failed one is never taken as a win or as a loss.
+    let claimed: unknown[] | null = null;
+    try {
+      const { data, error: claimError } = await admin
+        .from("scheduled_notifications")
+        .update({ attempts: before + 1 })
+        .eq("id", row.id)
+        .eq("status", "queued")
+        .eq("attempts", before)
+        .select("id");
+      if (claimError) {
+        summary.claimFailed += 1;
+        continue;
+      }
+      claimed = data;
+    } catch {
+      summary.claimFailed += 1;
+      continue;
+    }
     if (!claimed || claimed.length === 0) {
       summary.skipped += 1;
       continue;
@@ -224,17 +257,20 @@ export async function flushQueue(deps: FlushDeps): Promise<FlushSummary> {
   }
 
   // Monitoring signal: queued rows well past due mean the scheduler is behind.
+  // A count only (no rows come back, nothing caps it), on the (status,
+  // deliver_after) index. A read that fails leaves it null, never 0, and so does
+  // a count that is not a whole number of rows (none, or NaN from an unreadable
+  // Content-Range).
   try {
     const cutoff = new Date(now.getTime() - OVERDUE_AFTER_MS).toISOString();
-    const { data: late } = await admin
+    const { count, error: overdueError } = await admin
       .from("scheduled_notifications")
-      .select("id")
+      .select("id", { count: "exact", head: true })
       .eq("status", "queued")
-      .lte("deliver_after", cutoff)
-      .limit(1000);
-    summary.overdue = (late ?? []).length;
+      .lte("deliver_after", cutoff);
+    if (!overdueError && Number.isInteger(count) && count >= 0) summary.overdue = count;
   } catch {
-    /* monitoring only */
+    /* monitoring only: overdue stays null */
   }
   return summary;
 }

@@ -25,6 +25,14 @@ describe("canonical payment states", () => {
     }
   });
 
+  it("keeps the roster out of the confirmed payment's hint: a confirmed payment may come with no place", () => {
+    // The pay page's payment timeline shows it when the host left no note; the roster place is the flow status's.
+    expect(PAYMENT_STATE_META.confirmed.playerHint).toBe("The host confirmed your payment.");
+    expect(PAYMENT_STATE_META.confirmed.playerHint).not.toMatch(
+      /all set|you're in|roster|see you/i,
+    );
+  });
+
   it("maps a free game to confirmed", () => {
     expect(paymentStateFor({ feeRequired: false })).toBe("confirmed");
   });

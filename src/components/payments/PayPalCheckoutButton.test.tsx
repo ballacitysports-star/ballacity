@@ -288,9 +288,10 @@ describe("PayPalCheckoutButton", () => {
     await renderButton();
     h.captureOrder.mockResolvedValue({ ok: true, already: false, rostered: false });
     await h.buttons!.onApprove({ orderID: "ORDER-1" });
-    expect(h.toastSuccess).toHaveBeenCalledWith(
-      "Payment confirmed. The host will confirm your spot on the roster.",
-    );
+    // The place was not given (game full, ended, closed or cancelled, or a host's block): no promise that the host
+    // will confirm it, which is not true in any of those cases.
+    expect(h.toastSuccess).toHaveBeenCalledWith("Payment confirmed, but you're not on the roster.");
+    expect(JSON.stringify(h.toastSuccess.mock.calls)).not.toMatch(/host will confirm|you're in/i);
   });
 
   it("says the player is in only when the server says so, not when it could not tell (re-review)", async () => {

@@ -34,5 +34,7 @@ export function PreviewGate({ tab, children }: { tab: PreviewTab; children: Reac
 
   if (user) return <>{children}</>;
   if (loading || waitingForSession) return <LoadingState label="Loading…" className="py-24" />;
-  return <SignedOutPreview tab={tab} next={location.href} />;
+  // An address with the screen's own sports has that member's filters in it, and someone else may sign in now.
+  const next = location.state.ownSports ? location.pathname : location.href;
+  return <SignedOutPreview tab={tab} next={next} />;
 }

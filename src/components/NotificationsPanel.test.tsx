@@ -468,3 +468,135 @@ describe("NotificationsPanel notification preferences", () => {
     expect(toasts.error).not.toHaveBeenCalled();
   });
 });
+
+describe("NotificationsPanel when the list can't be loaded", () => {
+  const LOAD_FAILED = "Couldn't load your alerts.";
+  const PARTLY_FAILED = "Couldn't load all your alerts.";
+  const EMPTY = "You're all caught up";
+  const row = (id: string, title: string) => ({
+    id,
+    read_at: null,
+    created_at: "2026-11-19T10:00:00Z",
+    type: "system",
+    title,
+  });
+  /** Every load of the list, in the order sent; each test answers or fails them itself. */
+  let loads: { answer: (rows: unknown[]) => void; fail: () => void }[] = [];
+  let restore = () => {};
+
+  beforeEach(async () => {
+    loads = [];
+    const spy = vi.spyOn(await import("@/lib/notifications"), "listMyNotifications");
+    spy.mockImplementation(
+      () =>
+        new Promise((resolve, reject) =>
+          loads.push({
+            answer: (rows) => resolve(rows as never),
+            fail: () => reject(new Error("Failed to fetch xyz")),
+          }),
+        ),
+    );
+    restore = () => spy.mockRestore();
+  });
+  afterEach(() => restore());
+
+  const answer = (i: number, rows: unknown[]) => act(async () => loads[i]!.answer(rows));
+  const fail = (i: number) => act(async () => loads[i]!.fail());
+  const markAll = () => screen.getByRole("button", { name: /Mark all read/ }) as HTMLButtonElement;
+  const tryAgain = () => fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+  const comeBackOnline = () => act(async () => void window.dispatchEvent(new Event("online")));
+
+  it("says so with Try again, never that there is nothing, and Try again loads the list", async () => {
+    n.serverUnread = 3;
+    await renderPanel();
+    // Not shown yet, so not to be marked as read either.
+    expect(markAll().disabled).toBe(true);
+    await fail(0);
+    expect(screen.getByRole("alert").textContent).toContain(LOAD_FAILED);
+    expect(document.body.textContent).not.toContain("xyz");
+    expect(screen.queryByText(EMPTY)).toBeNull();
+    expect(markAll().disabled).toBe(true);
+    fireEvent.click(markAll());
+    expect(n.markAll).not.toHaveBeenCalled();
+
+    tryAgain();
+    expect(loads).toHaveLength(2);
+    await answer(1, [row("a", "New join request")]);
+    expect(screen.getByText("New join request")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(markAll().disabled).toBe(false);
+  });
+
+  it("offers Try again again when the second load fails too", async () => {
+    await renderPanel();
+    await fail(0);
+    tryAgain();
+    const button = screen.getByRole("button", { name: "Try again" }) as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+    await fail(1);
+    expect(button.disabled).toBe(false);
+    expect(screen.getByRole("alert").textContent).toContain(LOAD_FAILED);
+  });
+
+  it("says there is nothing only after an empty answer", async () => {
+    await renderPanel();
+    expect(screen.queryByText(EMPTY)).toBeNull();
+    await answer(0, []);
+    expect(screen.getByText(EMPTY)).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("keeps the list when a later load fails, and does not mark all as read until one answers", async () => {
+    n.serverUnread = 2;
+    await renderPanel();
+    await answer(0, [row("a", "New join request")]);
+    await comeBackOnline();
+    await fail(1);
+    expect(screen.getByText("New join request")).toBeTruthy();
+    expect(screen.getByRole("alert").textContent).toContain(PARTLY_FAILED);
+    expect(markAll().disabled).toBe(true);
+    tryAgain();
+    await answer(2, [row("b", "Game moved"), row("a", "New join request")]);
+    expect(screen.getByText("Game moved")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(markAll().disabled).toBe(false);
+  });
+
+  it("a late failure or answer of an earlier load changes nothing after a newer answer", async () => {
+    await renderPanel();
+    await comeBackOnline();
+    await comeBackOnline();
+    await answer(2, [row("new", "Newest")]);
+    await fail(0);
+    await answer(1, [row("old", "Older")]);
+    expect(screen.getByText("Newest")).toBeTruthy();
+    expect(screen.queryByText("Older")).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("an earlier load's answer shows, but does not hide that the newest failed", async () => {
+    await renderPanel();
+    await comeBackOnline();
+    await fail(1);
+    await answer(0, [row("old", "Older")]);
+    expect(screen.getByText("Older")).toBeTruthy();
+    expect(screen.getByRole("alert").textContent).toContain(PARTLY_FAILED);
+  });
+
+  it("another account sees neither the last one's list nor its error", async () => {
+    const view = render(<NotificationsPanel />);
+    await answer(0, [row("a", "For the first account")]);
+    auth.user = { id: "other", app_metadata: {} };
+    view.rerender(<NotificationsPanel />);
+    expect(screen.queryByText("For the first account")).toBeNull();
+    expect(screen.queryByText(EMPTY)).toBeNull();
+    await fail(1);
+    expect(screen.getByRole("alert").textContent).toContain(LOAD_FAILED);
+
+    auth.user = { id: "third", app_metadata: {} };
+    view.rerender(<NotificationsPanel />);
+    expect(screen.queryByRole("alert")).toBeNull();
+    await answer(2, []);
+    expect(screen.getByText(EMPTY)).toBeTruthy();
+  });
+});

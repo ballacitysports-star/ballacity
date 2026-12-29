@@ -12,6 +12,8 @@ const state = vi.hoisted(() => ({
   user: null as { id: string } | null,
   listTeams: vi.fn(async (_opts?: unknown) => [] as unknown[]),
   opened: [] as Array<{ name: string; options: unknown }>,
+  /** What the realtime client was told, in order: the token to use, and joins. */
+  told: [] as string[],
   status: undefined as undefined | ((status: string) => void),
 }));
 
@@ -25,6 +27,7 @@ vi.mock("@/integrations/supabase/client", () => {
   const channel = {
     on: () => channel,
     subscribe: (cb?: (status: string) => void) => {
+      state.told.push("join");
       state.status = cb;
       return channel;
     },
@@ -38,6 +41,7 @@ vi.mock("@/integrations/supabase/client", () => {
         }),
         onAuthStateChange: () => ({ data: { subscription: { unsubscribe() {} } } }),
       },
+      realtime: { setAuth: async (token: string) => void state.told.push(token) },
       channel: (name: string, options?: unknown) => {
         state.opened.push({ name, options });
         return channel;
@@ -56,6 +60,7 @@ beforeEach(() => {
   state.listTeams.mockReset();
   state.listTeams.mockResolvedValue([]);
   state.opened = [];
+  state.told = [];
   state.status = undefined;
   vi.resetModules();
 });
@@ -66,6 +71,19 @@ describe("org-store public:teams channel", () => {
     expect(state.opened).toStrictEqual([
       { name: "public:teams", options: { config: { postgres_changes_options: { wait: true } } } },
     ]);
+  });
+
+  it("joins once someone is signed in, with that session's token, and only once", async () => {
+    const { hydrateOrgs } = await import("./org-store");
+    await hydrateOrgs();
+    expect(state.told).toEqual([]);
+
+    state.user = { id: "u-1" };
+    await hydrateOrgs();
+    state.status?.("SUBSCRIBED");
+    await settle();
+    expect(state.listTeams).toHaveBeenCalledTimes(2);
+    expect(state.told).toEqual(["token-1", "join"]);
   });
 
   it("loads the team list again on every SUBSCRIBED, the first included", async () => {

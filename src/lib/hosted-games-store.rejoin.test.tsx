@@ -120,7 +120,8 @@ vi.mock("@/integrations/supabase/client", () => {
     select: () => query,
     is: () => query,
     eq: () => query,
-    order: () => pending(h.listReads),
+    order: () => query,
+    limit: () => pending(h.listReads),
     maybeSingle: () => pending(h.byIdReads),
   };
   // As realtime-js: the channel already in the list for a topic comes back, and a joined one takes no more bindings.
@@ -331,6 +332,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  // No retry or deadline set up by a store loaded here outlives its test: the store's teardown as the page goes away.
+  window.dispatchEvent(new Event("pagehide"));
   vi.useRealTimers();
 });
 
