@@ -5,6 +5,7 @@ import { computeAthleteProgress, type AthleteProgress } from "@/lib/athlete-xp";
 import { errorInsteadOf } from "@/lib/error-report";
 import { teamAvatarDisplay } from "@/lib/team-avatar";
 import { keepsMinorPrivacyFloor } from "@/lib/minor-privacy-floor";
+import { readByIds } from "@/lib/read-by-ids";
 
 export type PassportTeam = {
   id: string;
@@ -185,17 +186,23 @@ export const getPlayerPassport = createServerFn({ method: "GET" })
     let upcomingRuns: PassportRun[] = [];
     const gameIds = (joinRes.data ?? []).map((r) => r.game_id).filter(Boolean);
     if (gameIds.length > 0) {
-      const { data: games } = await supabaseAdmin
-        .from("hosted_games")
-        .select("id, title, sport, date, location, org_id")
-        .in("id", gameIds)
-        .eq("is_private", false)
-        .is("hidden_at", null)
-        .is("cancelled_at", null)
-        .gte("date", new Date().toISOString())
-        .order("date", { ascending: true })
-        .limit(5);
-      upcomingRuns = (games ?? []).map((g) => ({
+      // The soonest five of each part hold the soonest five of all.
+      const games = await readByIds<Omit<PassportRun, "orgId"> & { org_id: string | null }>(
+        gameIds,
+        (part) =>
+          supabaseAdmin
+            .from("hosted_games")
+            .select("id, title, sport, date, location, org_id")
+            .in("id", part)
+            .eq("is_private", false)
+            .is("hidden_at", null)
+            .is("cancelled_at", null)
+            .gte("date", new Date().toISOString())
+            .order("date", { ascending: true })
+            .limit(5),
+      );
+      games.sort((a, b) => +new Date(a.date) - +new Date(b.date));
+      upcomingRuns = games.slice(0, 5).map((g) => ({
         id: g.id,
         title: g.title,
         sport: g.sport,
@@ -208,16 +215,11 @@ export const getPlayerPassport = createServerFn({ method: "GET" })
     let progress: AthleteProgress | null = null;
     if (showGames) {
       const marked = (joinRes.data ?? []).filter((r) => r.attended != null);
-      const [datesRes, hostedRes, lateRes] = await Promise.all([
-        marked.length
-          ? supabaseAdmin
-              .from("hosted_games")
-              .select("id, date")
-              .in(
-                "id",
-                marked.map((r) => r.game_id),
-              )
-          : Promise.resolve({ data: [] as { id: string; date: string }[] }),
+      const [dates, hostedRes, lateRes] = await Promise.all([
+        readByIds<{ id: string; date: string }>(
+          marked.map((r) => r.game_id),
+          (part) => supabaseAdmin.from("hosted_games").select("id, date").in("id", part),
+        ),
         supabaseAdmin
           .from("hosted_games")
           .select("id", { count: "exact", head: true })
@@ -230,7 +232,7 @@ export const getPlayerPassport = createServerFn({ method: "GET" })
           .eq("user_id", userId)
           .eq("cancelled_by", userId),
       ]);
-      const dateOf = new Map((datesRes.data ?? []).map((g) => [g.id, +new Date(g.date)]));
+      const dateOf = new Map(dates.map((g) => [g.id, +new Date(g.date)]));
       const history = [...marked]
         .sort((a, b) => (dateOf.get(b.game_id) ?? 0) - (dateOf.get(a.game_id) ?? 0))
         .map((r) => r.attended === true);

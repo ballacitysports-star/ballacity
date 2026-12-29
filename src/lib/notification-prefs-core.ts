@@ -105,13 +105,17 @@ export function categoryFor(type: string): NotifCategory {
   )
     return "safety";
   if (type === "nearby_game" || type === "new_nearby_game") return "nearbyGames";
+  // A player joining, leaving or being removed (participant_) and the waitlist are changes to a game too.
   if (
     type === "join_request" ||
+    type === "join_resubmitted" ||
     type === "join_approved" ||
     type === "join_declined" ||
     type === "availability_updated" ||
     type === "trainer_availability" ||
     type === "team_announcement" ||
+    type.startsWith("participant_") ||
+    type.startsWith("waitlist_") ||
     type.startsWith("game_")
   )
     return "gameUpdates";

@@ -1,5 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
+import { readByIds } from "@/lib/read-by-ids";
 import {
   isDateSlot,
   parseTimeSlots,
@@ -46,11 +47,10 @@ const parseDurationMinutes = (raw: string | null | undefined): number => {
 const hhmm = (d: Date) =>
   `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 
+type GameRow = { id: string; title: string | null; date: string; duration: string | null };
+
 /** Turn a game start timestamp + duration string into a local-day busy block. */
-export function gameToBusyBlock(
-  game: { id: string; title: string | null; date: string; duration: string | null },
-  kind: BusyBlock["kind"],
-): BusyBlock | null {
+export function gameToBusyBlock(game: GameRow, kind: BusyBlock["kind"]): BusyBlock | null {
   const start = new Date(game.date);
   if (Number.isNaN(start.getTime())) return null;
   const mins = parseDurationMinutes(game.duration);
@@ -97,12 +97,14 @@ export async function listMyBusyBlocks(
 
   const joinedIds = (parts ?? []).map((p) => p.game_id);
   if (joinedIds.length > 0) {
-    const { data: joinedGames } = await supabase
-      .from("hosted_games")
-      .select("id, title, date, duration, host_id")
-      .in("id", joinedIds)
-      .gte("date", fromIso);
-    for (const g of joinedGames ?? []) {
+    const joinedGames = await readByIds<GameRow & { host_id: string }>(joinedIds, (part) =>
+      supabase
+        .from("hosted_games")
+        .select("id, title, date, duration, host_id")
+        .in("id", part)
+        .gte("date", fromIso),
+    );
+    for (const g of joinedGames) {
       const b = gameToBusyBlock(g, g.host_id === uid ? "hosting" : "joined");
       if (b) out.push(b);
     }

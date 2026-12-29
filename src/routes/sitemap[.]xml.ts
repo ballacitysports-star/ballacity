@@ -3,7 +3,7 @@ import type {} from "@tanstack/react-start";
 import { SITE_URL } from "@/lib/seo";
 import { SPORT_GUIDE_SLUGS } from "@/lib/sports-guide";
 import { SPORT_HUB_SLUGS } from "@/lib/sport-hubs";
-import { facilitySitemapEntries } from "@/lib/org-seo";
+import { facilitySitemapEntries, type SitemapFacilityRow } from "@/lib/org-seo";
 
 interface SitemapEntry {
   path: string;
@@ -84,14 +84,15 @@ export const Route = createFileRoute("/sitemap.xml")({
         // excluded explicitly because this reads with the service role.
         let facilityEntries: SitemapEntry[] = [];
         try {
-          const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-          const { data } = await supabaseAdmin
-            .from("trainer_orgs")
-            .select("id, updated_at")
-            .is("hidden_at", null)
-            .order("updated_at", { ascending: false })
-            .limit(5000);
-          facilityEntries = facilitySitemapEntries(data ?? []);
+          const [{ supabaseAdmin }, { allRows }] = await Promise.all([
+            import("@/integrations/supabase/client.server"),
+            import("@/lib/city-sitemap.server"),
+          ]);
+          facilityEntries = facilitySitemapEntries(
+            await allRows<SitemapFacilityRow>(() =>
+              supabaseAdmin.from("trainer_orgs").select("id, updated_at").is("hidden_at", null),
+            ),
+          );
         } catch {
           // A read failure must not break the sitemap; omitting gyms is safe.
         }

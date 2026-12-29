@@ -19,7 +19,7 @@ import {
   serializeSportList,
   toggleSport,
 } from "@/lib/sport-filter";
-import { markSportChoice, useProfileSportDefault } from "@/lib/default-sports";
+import { listState, markSportChoice, useProfileSportDefault } from "@/lib/default-sports";
 import { ViewDensityToggle, type ViewMode, type Density } from "@/components/ViewDensityToggle";
 import { TeamsMapView } from "@/components/TeamsMapView";
 import { FilterBar } from "@/components/FilterBar";
@@ -85,8 +85,12 @@ function TeamsPage() {
   type TeamsSearch = typeof search;
   const navigate = useNavigate({ from: "/teams" });
   const updateSearch = (patch: Partial<TeamsSearch>) =>
-    navigate({ search: (prev: TeamsSearch) => ({ ...prev, ...patch }), replace: true });
-  const { hydrated } = usePersistedSearch("openrun:teams-search", search, "/teams", {
+    navigate({
+      search: (prev: TeamsSearch) => ({ ...prev, ...patch }),
+      state: listState(patch),
+      replace: true,
+    });
+  const { hydrated, openedByLink } = usePersistedSearch("openrun:teams-search", search, "/teams", {
     q: "",
     kind: "team",
     sport: "",
@@ -134,9 +138,9 @@ function TeamsPage() {
     markSportChoice("teams");
     updateSearch({ sport: serializeSportList(toggleSport(sports, v)) });
   };
-  // Default to the viewer's profile sports until they pick for themselves.
+  // Default to the viewer's profile sports until they pick for themselves. A link's sports stay for the visit.
   useProfileSportDefault("teams", {
-    ready: hydrated,
+    ready: hydrated && !openedByLink,
     current: sports,
     apply: (next) => updateSearch({ sport: serializeSportList(next) }),
   });
