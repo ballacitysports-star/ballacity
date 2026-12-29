@@ -1,9 +1,9 @@
 // @vitest-environment jsdom
+import { readFileSync } from "node:fs";
 import { act } from "react";
 import { beforeEach, describe, expect, it } from "vitest";
 import { cleanup, renderHook } from "@testing-library/react";
 import {
-  clearRememberedVisibility,
   clearStayHidden,
   isProfileHidden,
   nowVisibleMessage,
@@ -20,7 +20,7 @@ import {
 
 /** The key Hide wrote before Show was changed. Its values must never decide what Show sets. */
 const OLD_KEY = (id: string) => `ballacity.visibility-before-hide.${id}`;
-const KEY = (id: string) => `ballacity.shown-to-before-hide.${id}`;
+const KEY = (id: string) => `ballacity.picked-shown-to.${id}`;
 const STAY_KEY = (id: string) => `ballacity.stay-hidden.${id}`;
 
 beforeEach(() => {
@@ -48,7 +48,7 @@ describe("visibilityAfterShow", () => {
     expect(visibilityAfterShow("members")).toBe("members");
   });
 
-  it("restores Everyone only for a member who had chosen it before hiding", () => {
+  it("goes back to Everyone only for a member whose own pick of Everyone was written down", () => {
     expect(visibilityAfterShow("public")).toBe("public");
   });
 
@@ -74,13 +74,24 @@ describe("nowVisibleMessage", () => {
     );
   });
 
-  it("for Everyone, says an account is not needed, and that upcoming games stay with signed-in members", () => {
+  // The player card of a profile shown to everyone needs no account (/player-card) and lists the member's upcoming
+  // games that are public themselves. So the sentence must not say those stay with signed-in members.
+  it("for Everyone, says an account is not needed, for the upcoming public games as well", () => {
     expect(nowVisibleMessage("public", true)).toBe(
-      "Anyone can now see your name and profile, even without an account. Signed-in members also see your upcoming games.",
+      "Anyone can now see your name and profile, even without an account, including your upcoming public games.",
     );
     expect(nowVisibleMessage("public", false)).toBe(
       "Anyone can now see your name and profile, even without an account.",
     );
+    expect(nowVisibleMessage("public", true)).not.toMatch(/signed-in members/i);
+  });
+
+  it("the card that needs no account really lists upcoming games of a profile shown to everyone", () => {
+    const card = readFileSync("src/lib/player-card.functions.ts", "utf8");
+    // Only a profile shown to everyone has a card, its games only while games are shared, and only public games.
+    expect(card).toContain("const showGames = flags.show_games_played !== false;");
+    expect(card).toMatch(/isPublicGame/);
+    expect(readFileSync("src/lib/root-gate.ts", "utf8")).toContain('"/player-card"');
   });
 });
 
@@ -122,10 +133,10 @@ describe("remembered visibility", () => {
     expect(readRememberedVisibility("u1")).toBe(null);
   });
 
-  it("clears", () => {
+  it("a later pick replaces an earlier one", () => {
     rememberVisibility("u1", "public");
-    clearRememberedVisibility("u1");
-    expect(readRememberedVisibility("u1")).toBe(null);
+    rememberVisibility("u1", "members");
+    expect(readRememberedVisibility("u1")).toBe("members");
   });
 
   it("never reads the key the old Show wrote: a public stored there was not the member's choice", () => {
@@ -134,12 +145,10 @@ describe("remembered visibility", () => {
     expect(visibilityAfterShow(readRememberedVisibility("u1"))).toBe("members");
   });
 
-  it("writes under its own key, and clearing removes the old key too", () => {
+  it("writes under its own key, and takes the old key away", () => {
     window.localStorage.setItem(OLD_KEY("u1"), "public");
-    rememberVisibility("u1", "public");
-    expect(window.localStorage.getItem(KEY("u1"))).toBe("public");
-    clearRememberedVisibility("u1");
-    expect(window.localStorage.getItem(KEY("u1"))).toBe(null);
+    rememberVisibility("u1", "members");
+    expect(window.localStorage.getItem(KEY("u1"))).toBe("members");
     expect(window.localStorage.getItem(OLD_KEY("u1"))).toBe(null);
   });
 });
@@ -189,48 +198,55 @@ describe("stay hidden", () => {
 });
 
 describe("recordVisibilityChoice", () => {
-  it("hiding remembers what was in force and counts as choosing to stay hidden", () => {
-    recordVisibilityChoice("u1", "public", "private");
-    expect(readRememberedVisibility("u1")).toBe("public");
-    expect(readStayHidden("u1")).toBe(true);
-    // What Show would now set and say.
-    expect(showProfileLabel(visibilityAfterShow(readRememberedVisibility("u1")))).toBe(
-      "Show to everyone",
-    );
-  });
+  const showLabel = (id: string) =>
+    showProfileLabel(visibilityAfterShow(readRememberedVisibility(id)));
 
-  it("hiding from signed-in members remembers that", () => {
-    recordVisibilityChoice("u1", "members", "private");
-    expect(readRememberedVisibility("u1")).toBe("members");
-    expect(readStayHidden("u1")).toBe(true);
-  });
-
-  it("saving Only me over Only me keeps what was remembered, and still counts as staying hidden", () => {
-    rememberVisibility("u1", "public");
-    recordVisibilityChoice("u1", "private", "private");
-    expect(readRememberedVisibility("u1")).toBe("public");
-    expect(readStayHidden("u1")).toBe(true);
-  });
-
-  it("showing clears both memories, and the old key", () => {
-    window.localStorage.setItem(OLD_KEY("u1"), "public");
-    recordVisibilityChoice("u1", "public", "private");
-    recordVisibilityChoice("u1", "private", "members");
+  // The old Show made profiles public unasked, and an account with no saved setting counts as public. A member who
+  // was visible to everyone for either reason never chose it, so hiding must not write "everyone" down for them.
+  it("hiding writes nothing down about who the profile was shown to: being on Everyone is not choosing it", () => {
+    recordVisibilityChoice("u1", "private");
     expect(readRememberedVisibility("u1")).toBe(null);
+    expect(readStayHidden("u1")).toBe(true);
+    expect(showLabel("u1")).toBe("Show to signed-in members");
+  });
+
+  it("a pick of Everyone is written down, kept through a Hide, and is what Show then offers", () => {
+    recordVisibilityChoice("u1", "public");
+    expect(readRememberedVisibility("u1")).toBe("public");
+    recordVisibilityChoice("u1", "private");
+    expect(readRememberedVisibility("u1")).toBe("public");
+    expect(readStayHidden("u1")).toBe(true);
+    expect(showLabel("u1")).toBe("Show to everyone");
+    // Shown to everyone again, by that button: still their pick.
+    recordVisibilityChoice("u1", "public");
+    recordVisibilityChoice("u1", "private");
+    expect(showLabel("u1")).toBe("Show to everyone");
+  });
+
+  it("a later pick of signed-in members replaces Everyone: Show goes back to the latest pick", () => {
+    recordVisibilityChoice("u1", "public");
+    recordVisibilityChoice("u1", "private");
+    recordVisibilityChoice("u1", "members");
+    expect(readRememberedVisibility("u1")).toBe("members");
+    recordVisibilityChoice("u1", "private");
+    expect(showLabel("u1")).toBe("Show to signed-in members");
+  });
+
+  it("a pick of who to be shown to ends Stay hidden, and takes the old key away", () => {
+    window.localStorage.setItem(OLD_KEY("u1"), "public");
+    recordVisibilityChoice("u1", "private");
+    expect(readStayHidden("u1")).toBe(true);
+    // Hiding alone leaves the old key where it is; it is never read.
+    expect(readRememberedVisibility("u1")).toBe(null);
+    recordVisibilityChoice("u1", "members");
     expect(readStayHidden("u1")).toBe(false);
     expect(window.localStorage.getItem(OLD_KEY("u1"))).toBe(null);
   });
 
-  it("moving between two shown settings clears them too", () => {
-    recordVisibilityChoice("u1", "public", "private");
-    recordVisibilityChoice("u1", "members", "public");
-    expect(readRememberedVisibility("u1")).toBe(null);
-    expect(readStayHidden("u1")).toBe(false);
-  });
-
   it("touches only that account", () => {
-    recordVisibilityChoice("u2", "public", "private");
-    recordVisibilityChoice("u1", "private", "members");
+    recordVisibilityChoice("u2", "public");
+    recordVisibilityChoice("u2", "private");
+    recordVisibilityChoice("u1", "members");
     expect(readRememberedVisibility("u2")).toBe("public");
     expect(readStayHidden("u2")).toBe(true);
   });

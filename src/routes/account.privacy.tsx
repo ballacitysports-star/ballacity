@@ -107,14 +107,13 @@ function PrivacySettingsPage() {
   const { user } = useAuth();
 
   const save = async (patch: Partial<PrivacyPreferences>) => {
-    // What was in force before, read before the save changes what the page shows.
-    const before = prefs?.profile_visibility;
     try {
       await update(patch);
       // Kept in step with the quick Hide / Show on Me, for the members who have it (confirmed adults): choosing
-      // "Only me" here is remembered as hiding, and any other choice as the member's answer to "who should see me".
-      if (patch.profile_visibility && before && user && adult && !isManagedUser(user)) {
-        recordVisibilityChoice(user.id, before, patch.profile_visibility);
+      // "Only me" here is remembered as hiding, and any other choice as the member's own pick of who should see
+      // them, which is what Show on Me goes back to. Every visibility saved here is one the member tapped.
+      if (patch.profile_visibility && user && adult && !isManagedUser(user)) {
+        recordVisibilityChoice(user.id, patch.profile_visibility);
       }
       toast.success("Privacy settings saved");
     } catch (e) {

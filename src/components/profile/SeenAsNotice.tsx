@@ -3,7 +3,7 @@ import { Link } from "@tanstack/react-router";
 import { useAuth } from "@/hooks/use-auth";
 import { useMyChildStatus } from "@/lib/child-safety";
 import { isManagedUser } from "@/lib/managed-children";
-import { useMyPrivacy } from "@/lib/privacy";
+import { useMyPrivacy, type ProfileVisibility } from "@/lib/privacy";
 import {
   isProfileHidden,
   nowVisibleMessage,
@@ -45,6 +45,24 @@ function useChoiceAccount(): string | null {
   const { user } = useAuth();
   const { status } = useMyChildStatus();
   return user && !isManagedUser(user) && status?.cohort === "adult" ? user.id : null;
+}
+
+/**
+ * The member's visibility as it is stored, beside their privacy settings.
+ *
+ * A save shows in the settings at once, before it is stored (useMyPrivacy), and may yet fail, or wait for a
+ * connection for as long as there is none. What these notices say about who sees the member follows what is stored:
+ * while a save is on its way, `visibility` stays what it was, so no notice says a name is shown while it is not.
+ * `holding` is for the notice that started the save, to cover the moment between the save ending and its own answer
+ * to it. Null: not read yet, or first seen while a save was on its way.
+ */
+function useStoredVisibility(holding = false) {
+  const privacy = useMyPrivacy();
+  const current = privacy.prefs?.profile_visibility ?? null;
+  const unsettled = privacy.saving || holding;
+  const [stored, setStored] = useState<ProfileVisibility | null>(unsettled ? null : current);
+  if (!unsettled && stored !== current) setStored(current);
+  return { ...privacy, visibility: unsettled ? stored : current };
 }
 
 export function SeenAsNotice({
@@ -117,7 +135,9 @@ function SeenAs({
   className: string;
   attention: number;
 }) {
-  const { prefs, saving, update } = useMyPrivacy();
+  // This notice's own "Show" is on its way.
+  const [showing, setShowing] = useState(false);
+  const { prefs, saving, update, visibility } = useStoredVisibility(showing);
   const stay = useStayHidden(userId);
   // What this notice did in this visit: showed the profile, or was told to leave it hidden.
   const [shown, setShown] = useState<ShownVisibility | null>(null);
@@ -125,7 +145,8 @@ function SeenAs({
   // "Change" was tapped: the choice is open again.
   const [reconsidering, setReconsidering] = useState(false);
   const [failed, setFailed] = useState(false);
-  // After a tap the button that was tapped is gone: the keyboard and a screen reader go to what replaced it.
+  // After a tap that takes the tapped button away, the keyboard and a screen reader go to what replaced it. While a
+  // Show is being saved, and after one that failed, the buttons stay where they are, so the keyboard does too.
   const rootRef = useRef<HTMLDivElement>(null);
   const [moveFocus, setMoveFocus] = useState(0);
   useEffect(() => {
@@ -143,7 +164,7 @@ function SeenAs({
 
   // No answer yet, or a failed read: nothing. The notice is advice; the Me row and the Privacy page say when the
   // setting could not be loaded, with their own "Try again".
-  if (!prefs) return null;
+  if (!prefs || !visibility) return null;
 
   const gamesShown = prefs.show_games_played;
   const displayName = name?.trim() || null;
@@ -154,7 +175,7 @@ function SeenAs({
 
   // Said only while the stored setting agrees: after the save the settings are read again, and what the database
   // stored is what counts.
-  if (shown && prefs.profile_visibility === shown) {
+  if (shown && visibility === shown) {
     return (
       <div
         ref={rootRef}
@@ -172,7 +193,7 @@ function SeenAs({
     );
   }
 
-  if (!isProfileHidden(prefs.profile_visibility)) {
+  if (!isProfileHidden(visibility)) {
     // Not hidden: one quiet line where the member is about to be seen, and nothing on what is already up.
     if (!displayName || (context !== "post" && context !== "message")) return null;
     return (
@@ -212,18 +233,28 @@ function SeenAs({
     );
   }
 
+  // A save is on its way, this notice's or another's: neither button acts. They are not switched off the way a
+  // `disabled` button is, which would drop the keyboard from the one just pressed.
+  const busy = saving || showing;
   const show = async () => {
+    if (busy) return;
     setFailed(false);
+    setShowing(true);
     try {
       await update({ profile_visibility: "members" });
-      recordVisibilityChoice(userId, "private", "members");
+      recordVisibilityChoice(userId, "members");
       setShown("members");
       setMoveFocus((n) => n + 1);
     } catch {
+      // The buttons never left, so the keyboard is still on the one pressed, ready for another try; the message
+      // below is an alert and is read out by itself.
       setFailed(true);
+    } finally {
+      setShowing(false);
     }
   };
   const stayHidden = () => {
+    if (busy) return;
     rememberStayHidden(userId);
     setStayedHere(true);
     setReconsidering(false);
@@ -255,16 +286,16 @@ function SeenAs({
         <button
           type="button"
           onClick={() => void show()}
-          disabled={saving}
-          className="min-h-11 w-full rounded-full bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground disabled:opacity-60"
+          aria-disabled={busy || undefined}
+          className="min-h-11 w-full rounded-full bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground aria-disabled:opacity-60"
         >
-          Show my name to signed-in members
+          {showing ? "Saving…" : "Show my name to signed-in members"}
         </button>
         <button
           type="button"
           onClick={stayHidden}
-          disabled={saving}
-          className="min-h-11 w-full rounded-full border border-border bg-background px-4 py-2 text-sm font-semibold disabled:opacity-60"
+          aria-disabled={busy || undefined}
+          className="min-h-11 w-full rounded-full border border-border bg-background px-4 py-2 text-sm font-semibold aria-disabled:opacity-60"
         >
           Stay hidden
         </button>
@@ -305,9 +336,9 @@ function Pointer({
   onChoose: () => void;
   className: string;
 }) {
-  const { prefs } = useMyPrivacy();
+  const { visibility } = useStoredVisibility();
   const stay = useStayHidden(userId);
-  if (!prefs || !isProfileHidden(prefs.profile_visibility) || stay) return null;
+  if (!visibility || !isProfileHidden(visibility) || stay) return null;
   return (
     <div
       className={`flex items-center justify-between gap-3 text-xs text-muted-foreground ${className}`}
@@ -338,8 +369,8 @@ export function HostSeesNameNotice({ className = "" }: { className?: string }) {
 }
 
 function HostSeesName({ className }: { className: string }) {
-  const { prefs } = useMyPrivacy();
-  if (!prefs || !isProfileHidden(prefs.profile_visibility)) return null;
+  const { visibility } = useStoredVisibility();
+  if (!visibility || !isProfileHidden(visibility)) return null;
   return (
     <p role="note" className={`text-xs text-muted-foreground ${className}`}>
       Your profile is hidden. The host will see your name on this request, even if you stay hidden.

@@ -16,9 +16,10 @@ export function isProfileHidden(visibility: ProfileVisibility): boolean {
 export type ShownVisibility = Exclude<ProfileVisibility, "private">;
 
 /**
- * What Show sets. Signed-in members, unless the member had chosen Everyone themselves before hiding (remembered on
- * this browser by Hide and by the Privacy page). Show used to make a profile public when nothing was remembered,
- * which nobody had asked for: every new account starts hidden, so for most people nothing ever is.
+ * What Show sets. Signed-in members, unless the member picked Everyone themselves: a pick they made in this browser,
+ * written down when they made it (`recordVisibilityChoice`). That the profile was visible to everyone when it was
+ * hidden is not enough. Show used to make profiles public unasked, and an account with no saved setting counts as
+ * public too; neither is a choice, and neither is given "Show to everyone".
  */
 export function visibilityAfterShow(remembered: string | null | undefined): ShownVisibility {
   return remembered === "public" ? "public" : "members";
@@ -31,13 +32,14 @@ export function showProfileLabel(target: ShownVisibility): string {
 
 /**
  * Said after a profile is shown: exactly who can see it now. Upcoming games are part of it only while the member
- * shares their games, and only ever for signed-in members: a visitor without an account never sees them.
+ * shares their games. A profile shown to everyone has a player card that needs no account (/player-card), and that
+ * card lists the member's upcoming games that are public themselves, so a visitor without an account sees those too.
  */
 export function nowVisibleMessage(target: ShownVisibility, gamesShown: boolean): string {
   if (target === "public") {
-    return `Anyone can now see your name and profile, even without an account.${
-      gamesShown ? " Signed-in members also see your upcoming games." : ""
-    }`;
+    return `Anyone can now see your name and profile, even without an account${
+      gamesShown ? ", including your upcoming public games" : ""
+    }.`;
   }
   return `Signed-in members can now see your name and profile${
     gamesShown ? ", including your upcoming games" : ""
@@ -60,14 +62,18 @@ export function whatShowingOpens(name: string | null | undefined, gamesShown: bo
  * "public" stored there does not say the member chose Everyone.
  */
 const oldKey = (userId: string) => `ballacity.visibility-before-hide.${userId}`;
-const rememberedKey = (userId: string) => `ballacity.shown-to-before-hide.${userId}`;
+const pickedKey = (userId: string) => `ballacity.picked-shown-to.${userId}`;
 const stayHiddenKey = (userId: string) => `ballacity.stay-hidden.${userId}`;
 
-/** Remember the setting in force before hiding, so Show can put it back. Best effort. */
+/**
+ * Write down who the member has just picked to be shown to, so Show can go back to it after a Hide. "Only me" is not
+ * such a pick and changes nothing here. Best effort.
+ */
 export function rememberVisibility(userId: string, visibility: ProfileVisibility): void {
   if (visibility === "private") return;
   try {
-    window.localStorage.setItem(rememberedKey(userId), visibility);
+    window.localStorage.setItem(pickedKey(userId), visibility);
+    window.localStorage.removeItem(oldKey(userId));
   } catch {
     /* storage unavailable: Show falls back to signed-in members */
   }
@@ -75,18 +81,9 @@ export function rememberVisibility(userId: string, visibility: ProfileVisibility
 
 export function readRememberedVisibility(userId: string): string | null {
   try {
-    return window.localStorage.getItem(rememberedKey(userId));
+    return window.localStorage.getItem(pickedKey(userId));
   } catch {
     return null;
-  }
-}
-
-export function clearRememberedVisibility(userId: string): void {
-  try {
-    window.localStorage.removeItem(rememberedKey(userId));
-    window.localStorage.removeItem(oldKey(userId));
-  } catch {
-    /* storage unavailable */
   }
 }
 
@@ -143,19 +140,18 @@ export function useStayHidden(userId: string | null | undefined): boolean {
 }
 
 /**
- * Keeps the two memories in step with a visibility the member has just saved themselves (the Me row or the Privacy
- * page). Hiding remembers what was in force before it, and counts as choosing to stay hidden; showing clears both.
+ * Keeps the two memories in step with a visibility the member has just saved themselves: on the Me row, in a "how
+ * others see you" notice, or on the Privacy page. Call it only for a save the member made by their own tap.
+ *
+ * A pick of Everyone or of signed-in members is written down as who they chose to be shown to, and ends "stay
+ * hidden". Hiding counts as choosing to stay hidden and leaves the earlier pick as it is: that pick is what Show goes
+ * back to. What was in force when the profile was hidden is never written down, because it need not have been chosen.
  */
-export function recordVisibilityChoice(
-  userId: string,
-  before: ProfileVisibility,
-  after: ProfileVisibility,
-): void {
-  if (after === "private") {
-    rememberVisibility(userId, before);
+export function recordVisibilityChoice(userId: string, chosen: ProfileVisibility): void {
+  if (chosen === "private") {
     rememberStayHidden(userId);
-  } else {
-    clearRememberedVisibility(userId);
-    clearStayHidden(userId);
+    return;
   }
+  rememberVisibility(userId, chosen);
+  clearStayHidden(userId);
 }

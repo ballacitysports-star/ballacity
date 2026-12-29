@@ -164,7 +164,7 @@ export const SUPPORT_TOPICS: SupportTopic[] = [
     summary: "You choose what others can see, and you can delete your account yourself.",
     points: [
       "Your profile visibility, avatar visibility and contact details are controlled in Privacy settings.",
-      'A new profile starts hidden: other players see you as "Player" on what you post, and a host sees your name when you ask to join their game. If you are 18 or over, you can choose who sees your profile in Privacy settings.',
+      'A new profile starts hidden: other players see you as "Player" when you post that you\'re free, and a host sees your name when you ask to join their game. Games you host and reels you post can show your name. If you are 18 or over, you can choose who sees your profile in Privacy settings.',
       "Your birthday is never shown publicly. Only an age group is used to run age-appropriate features.",
       "Other players see approximate location only, and minors are always kept at reduced precision.",
       "You can turn off AI processing of your uploads in Privacy settings.",

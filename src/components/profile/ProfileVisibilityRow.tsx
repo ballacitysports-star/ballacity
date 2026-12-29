@@ -26,10 +26,10 @@ const TAP_ROOM = "py-3.5";
  * "Profile visibility" setting as Account → Privacy, which the database
  * enforces, so a hidden profile is hidden for real and not just in the UI.
  *
- * The button says what it does. Show sets "signed-in members", and "everyone" only for a member who had chosen
- * Everyone before hiding; it used to make every profile public, under a label that only said "Show profile". After
- * the tap, the member is told exactly who can see the profile now. A hidden profile also says what hiding means for
- * what the member posts.
+ * The button says what it does. Show sets "signed-in members", and "everyone" only for a member who picked Everyone
+ * themselves, in this browser; it used to make every profile public, under a label that only said "Show profile".
+ * After the tap, the member is told exactly who can see the profile now. A hidden profile also says what hiding
+ * means for the member's availability posts.
  *
  * Adults only: a younger member's visibility is governed by their guardian's
  * controls, so no one-tap show is offered to them, nor to an account a guardian manages.
@@ -72,10 +72,10 @@ export function ProfileVisibilityRow() {
     const after = hidden ? showTo : "private";
     try {
       await update({ profile_visibility: after });
-      recordVisibilityChoice(user.id, before, after);
+      recordVisibilityChoice(user.id, after);
       toast.success(
         after === "private"
-          ? "Your profile is hidden. Your posts show you as \u201cPlayer\u201d."
+          ? "Your profile is hidden. Your availability posts show you as \u201cPlayer\u201d."
           : nowVisibleMessage(after, gamesShown),
       );
     } catch {
@@ -99,8 +99,8 @@ export function ProfileVisibilityRow() {
           <p className="text-xs text-muted-foreground">
             {hidden ? (
               <>
-                Only you can open it, and your posts show you as “Player”. Hosts of games you join
-                still see your name.{" "}
+                Only you can open it, and your availability posts show you as “Player”. Hosts of
+                games you join still see your name.{" "}
                 <Link
                   to="/account/privacy"
                   className={`font-semibold text-foreground underline underline-offset-2 ${TAP_ROOM}`}

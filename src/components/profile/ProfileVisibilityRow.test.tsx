@@ -8,7 +8,8 @@
  * after it could not confirm shows the same error rather than the value sent.
  *
  * The button says what it does: "Show to signed-in members", and "Show to everyone" only for a
- * member who had chosen Everyone before hiding. After the tap the member is told who can see the
+ * member whose own pick of Everyone was written down in this browser. That the profile was on
+ * Everyone when it was hidden does not count. After the tap the member is told who can see the
  * profile now.
  * Rendered with the real hook (src/lib/privacy.ts) over a faked table.
  */
@@ -77,11 +78,12 @@ import { ProfileVisibilityRow } from "./ProfileVisibilityRow";
 
 const SHOW_TO_MEMBERS = "Show to signed-in members";
 const SHOW_TO_EVERYONE = "Show to everyone";
-const NOW_HIDDEN = "Your profile is hidden. Your posts show you as \u201cPlayer\u201d.";
+const NOW_HIDDEN =
+  "Your profile is hidden. Your availability posts show you as \u201cPlayer\u201d.";
 const MEMBERS_SEE_IT =
   "Signed-in members can now see your name and profile, including your upcoming games.";
 /** Where Hide remembers the setting it replaced, and the key it used before Show was changed. */
-const REMEMBERED = "ballacity.shown-to-before-hide.u1";
+const REMEMBERED = "ballacity.picked-shown-to.u1";
 const OLD_REMEMBERED = "ballacity.visibility-before-hide.u1";
 const STAY_HIDDEN = "ballacity.stay-hidden.u1";
 
@@ -180,18 +182,20 @@ describe("ProfileVisibilityRow", () => {
     expect(db.upserts).toEqual([{ user_id: "u1", profile_visibility: "members" }]);
   });
 
-  it("offers Show to everyone only to a member who had chosen Everyone before hiding, and restores that", async () => {
+  it("offers Show to everyone only to a member whose own pick of Everyone was written down, and goes back to it", async () => {
     window.localStorage.setItem(REMEMBERED, "public");
+    window.localStorage.setItem(STAY_HIDDEN, "1");
     renderRow();
     fireEvent.click(await screen.findByRole("button", { name: SHOW_TO_EVERYONE }));
+    // The card that needs no account lists upcoming public games, so the sentence says so.
     await waitFor(() =>
       expect(toast.success).toHaveBeenCalledWith(
-        "Anyone can now see your name and profile, even without an account. Signed-in members also see your upcoming games.",
+        "Anyone can now see your name and profile, even without an account, including your upcoming public games.",
       ),
     );
     expect(db.upserts).toEqual([{ user_id: "u1", profile_visibility: "public" }]);
-    // Shown: nothing is left to restore, and the member is no longer counted as staying hidden.
-    expect(window.localStorage.getItem(REMEMBERED)).toBeNull();
+    // Shown: still their pick, for the next Hide, and the member is no longer counted as staying hidden.
+    expect(window.localStorage.getItem(REMEMBERED)).toBe("public");
     expect(window.localStorage.getItem(STAY_HIDDEN)).toBeNull();
   });
 
@@ -203,6 +207,8 @@ describe("ProfileVisibilityRow", () => {
     expect(screen.queryByRole("button", { name: SHOW_TO_EVERYONE })).toBeNull();
     expect(db.upserts).toEqual([{ user_id: "u1", profile_visibility: "members" }]);
     expect(window.localStorage.getItem(OLD_REMEMBERED)).toBeNull();
+    // The tap was a pick of signed-in members: that is what is written down.
+    expect(window.localStorage.getItem(REMEMBERED)).toBe("members");
   });
 
   it("leaves upcoming games out of what it says when the member does not share their games", async () => {
@@ -216,14 +222,18 @@ describe("ProfileVisibilityRow", () => {
     );
   });
 
-  it("a hidden profile says what hiding means for posts and for hosts, with a way to Privacy", async () => {
+  // Only availability posts read "Player". A reel the member posts and a game they host carry their name, so the
+  // row and the toast must not say "your posts".
+  it("a hidden profile says what hiding means for availability posts and for hosts, with a way to Privacy", async () => {
     renderRow();
     await screen.findByRole("button", { name: SHOW_TO_MEMBERS });
     expect(
       screen.getByText(
-        /Only you can open it, and your posts show you as \u201cPlayer\u201d\. Hosts of games you join still see your name\./,
+        /Only you can open it, and your availability posts show you as \u201cPlayer\u201d\. Hosts of games you join still see your name\./,
       ),
     ).toBeTruthy();
+    expect(screen.queryByText(/and your posts show you/)).toBeNull();
+    expect(NOW_HIDDEN).not.toMatch(/Your posts show/);
     const link = screen.getByRole("link", { name: "Change who can see it" });
     expect(link.getAttribute("href")).toBe("/account/privacy");
     // A link inside small text is one 16 px line high. Measured on a 320 px phone it was 33 px over two lines: the
@@ -257,7 +267,7 @@ describe("ProfileVisibilityRow", () => {
     expect(await screen.findByRole("button", { name: SHOW_TO_MEMBERS })).toBeTruthy();
   });
 
-  it("Hide saves Only me as profile visibility only and remembers the setting it replaced; Show puts it back", async () => {
+  it("Hide saves Only me as profile visibility only and counts as staying hidden; Show then shows to signed-in members", async () => {
     db.read = { data: { ...STORED, profile_visibility: "members" }, error: null };
     renderRow();
     expect(await screen.findByText("Visible to signed-in members")).toBeTruthy();
@@ -265,19 +275,38 @@ describe("ProfileVisibilityRow", () => {
     fireEvent.click(screen.getByRole("button", { name: "Hide profile" }));
     await waitFor(() => expect(toast.success).toHaveBeenCalledWith(NOW_HIDDEN));
     expect(db.upserts).toEqual([{ user_id: "u1", profile_visibility: "private" }]);
-    // Hiding is a choice to stay hidden: the notices on posts do not ask about it again.
-    expect(window.localStorage.getItem(REMEMBERED)).toBe("members");
+    // Hiding is a choice to stay hidden: the notices on posts do not ask about it again. It writes nothing down
+    // about who the profile was shown to.
+    expect(window.localStorage.getItem(REMEMBERED)).toBeNull();
     expect(window.localStorage.getItem(STAY_HIDDEN)).toBe("1");
     // The row reads again after the save.
     await waitFor(() => expect(db.reads).toBe(2));
     fireEvent.click(await screen.findByRole("button", { name: SHOW_TO_MEMBERS }));
     await waitFor(() => expect(toast.success).toHaveBeenCalledWith(MEMBERS_SEE_IT));
     expect(db.upserts[1]).toEqual({ user_id: "u1", profile_visibility: "members" });
-    expect(window.localStorage.getItem(REMEMBERED)).toBeNull();
+    expect(window.localStorage.getItem(REMEMBERED)).toBe("members");
     expect(window.localStorage.getItem(STAY_HIDDEN)).toBeNull();
   });
 
-  it("Hide from Everyone remembers it, and the button then says Show to everyone and does that", async () => {
+  // A profile can be visible to everyone without the member ever choosing it: the old Show made profiles public
+  // unasked, and an account with no saved setting counts as public. Hiding such a profile must not lead to a button
+  // that puts it back on the open web in one tap.
+  it("a profile that was visible to everyone without a pick of Everyone is offered signed-in members after Hide", async () => {
+    db.read = { data: { ...STORED, profile_visibility: "public" }, error: null };
+    renderRow();
+    const hide = await screen.findByRole("button", { name: "Hide profile" });
+    db.read = { data: { ...STORED, profile_visibility: "private" }, error: null };
+    fireEvent.click(hide);
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith(NOW_HIDDEN));
+    expect(window.localStorage.getItem(REMEMBERED)).toBeNull();
+    fireEvent.click(await screen.findByRole("button", { name: SHOW_TO_MEMBERS }));
+    expect(screen.queryByRole("button", { name: SHOW_TO_EVERYONE })).toBeNull();
+    await waitFor(() => expect(db.upserts).toHaveLength(2));
+    expect(db.upserts[1]).toEqual({ user_id: "u1", profile_visibility: "members" });
+  });
+
+  it("a member who picked Everyone themselves keeps Show to everyone through a Hide", async () => {
+    window.localStorage.setItem(REMEMBERED, "public");
     db.read = { data: { ...STORED, profile_visibility: "public" }, error: null };
     renderRow();
     const hide = await screen.findByRole("button", { name: "Hide profile" });

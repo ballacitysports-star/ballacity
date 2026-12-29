@@ -164,7 +164,7 @@ describe("privacy: what a new member is told about a hidden profile", () => {
 
   it("says a new profile starts hidden, what others then see, and who can change it", () => {
     expect(t).toContain(
-      'A new profile starts hidden: other players see you as "Player" on what you post, and a host sees your name when you ask to join their game.',
+      'A new profile starts hidden: other players see you as "Player" when you post that you\'re free, and a host sees your name when you ask to join their game.',
     );
     expect(t).toContain(
       "If you are 18 or over, you can choose who sees your profile in Privacy settings.",
@@ -181,5 +181,14 @@ describe("privacy: what a new member is told about a hidden profile", () => {
 
   it("makes no promise that a hidden name is never seen", () => {
     expect(t).not.toMatch(/nobody (can|will) see your name|your name is never shown|anonymous/i);
+  });
+
+  // Only a post that says you're free reads "Player". A reel is posted too (its button says "Post"), and it carries
+  // the member's name, as does a game they host: "on what you post" promised more than the app does.
+  it("limits Player to posts that say you're free, and says where the name still shows", () => {
+    expect(t).not.toMatch(/on what you post|your posts show/i);
+    expect(t).toContain("Games you host and reels you post can show your name.");
+    const reels = readFileSync("src/lib/highlight-feed.functions.ts", "utf8");
+    expect(reels).toMatch(/display_name/);
   });
 });

@@ -382,35 +382,59 @@ describe("/account/privacy: rows that do not need the privacy read", () => {
 });
 
 /**
- * The quick Hide / Show on Me and the "how others see you" notices keep two notes on this browser: what the profile
- * was shown to before it was hidden, and that the member chose to stay hidden. A choice made here, on the page that
- * owns the setting, keeps them in step, for the members who have that quick control: confirmed adults.
+ * The quick Hide / Show on Me and the "how others see you" notices keep two notes on this browser: who the member
+ * picked to be shown to, and that they chose to stay hidden. A choice made here, on the page that owns the setting,
+ * keeps them in step, for the members who have that quick control: confirmed adults.
+ *
+ * The first note is only ever a pick the member made themselves. This page is where Everyone can be picked, so it is
+ * the one way to "Show to everyone" on Me: that a profile was visible to everyone when it was hidden does not count
+ * (the old Show made profiles public unasked, and an account with no saved setting counts as public).
  */
 describe("/account/privacy: a visibility chosen here is remembered like one chosen on Me", () => {
-  const REMEMBERED = "ballacity.shown-to-before-hide.u1";
+  const REMEMBERED = "ballacity.picked-shown-to.u1";
   const STAY_HIDDEN = "ballacity.stay-hidden.u1";
   const choose = async (option: string) => {
     const radios = await screen.findByRole("radiogroup", { name: "Profile visibility" });
     fireEvent.click(within(radios).getByText(option));
   };
 
-  it("Only me, from Everyone: remembered as hiding from Everyone, and as choosing to stay hidden", async () => {
+  it("Only me, from a profile that was on Everyone: counts as choosing to stay hidden, and Everyone is not written down", async () => {
     db.read = { data: { ...STORED, profile_visibility: "public" }, error: null };
     renderPage(PrivacyPage);
     await choose("Only me");
     await waitFor(() => expect(toast.success).toHaveBeenCalledWith("Privacy settings saved"));
     expect(db.upserts).toEqual([{ user_id: "u1", profile_visibility: "private" }]);
+    expect(window.localStorage.getItem(REMEMBERED)).toBeNull();
+    expect(window.localStorage.getItem(STAY_HIDDEN)).toBe("1");
+  });
+
+  it("Everyone picked here is written down, and ends Stay hidden: it is what Show on Me goes back to", async () => {
+    window.localStorage.setItem(STAY_HIDDEN, "1");
+    renderPage(PrivacyPage);
+    await choose("Everyone");
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith("Privacy settings saved"));
+    expect(db.upserts).toEqual([{ user_id: "u1", profile_visibility: "public" }]);
+    expect(window.localStorage.getItem(REMEMBERED)).toBe("public");
+    expect(window.localStorage.getItem(STAY_HIDDEN)).toBeNull();
+  });
+
+  it("Only me after a pick of Everyone keeps that pick for Show", async () => {
+    window.localStorage.setItem(REMEMBERED, "public");
+    db.read = { data: { ...STORED, profile_visibility: "public" }, error: null };
+    renderPage(PrivacyPage);
+    await choose("Only me");
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith("Privacy settings saved"));
     expect(window.localStorage.getItem(REMEMBERED)).toBe("public");
     expect(window.localStorage.getItem(STAY_HIDDEN)).toBe("1");
   });
 
-  it("a shown setting chosen by a hidden member clears both notes", async () => {
+  it("Signed-in members picked by a hidden member replaces an earlier pick of Everyone, and ends Stay hidden", async () => {
     window.localStorage.setItem(REMEMBERED, "public");
     window.localStorage.setItem(STAY_HIDDEN, "1");
     renderPage(PrivacyPage);
     await choose("Signed-in members");
     await waitFor(() => expect(toast.success).toHaveBeenCalledWith("Privacy settings saved"));
-    expect(window.localStorage.getItem(REMEMBERED)).toBeNull();
+    expect(window.localStorage.getItem(REMEMBERED)).toBe("members");
     expect(window.localStorage.getItem(STAY_HIDDEN)).toBeNull();
   });
 
@@ -422,6 +446,15 @@ describe("/account/privacy: a visibility chosen here is remembered like one chos
     await waitFor(() => expect(toast.success).toHaveBeenCalledWith("Privacy settings saved"));
     expect(window.localStorage.getItem(REMEMBERED)).toBe("public");
     expect(window.localStorage.getItem(STAY_HIDDEN)).toBe("1");
+  });
+
+  it("a pick of Everyone that could not be saved is not written down", async () => {
+    db.upsertError = RAW;
+    renderPage(PrivacyPage);
+    await choose("Everyone");
+    await waitFor(() => expect(toast.error).toHaveBeenCalled());
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(window.localStorage.getItem(REMEMBERED)).toBeNull();
   });
 
   it("a save that fails records nothing", async () => {
@@ -449,5 +482,12 @@ describe("/account/privacy: a visibility chosen here is remembered like one chos
     expect(db.upserts).toEqual([{ user_id: "u1", profile_visibility: "private" }]);
     expect(window.localStorage.getItem(REMEMBERED)).toBeNull();
     expect(window.localStorage.getItem(STAY_HIDDEN)).toBeNull();
+    // Nor a pick of who to be shown to: the database decides what a younger member may choose, and this browser
+    // keeps no note that a later quick Show could go back to.
+    db.read = { data: { ...STORED, profile_visibility: "private" }, error: null };
+    await choose("Signed-in members");
+    await waitFor(() => expect(db.upserts).toHaveLength(2));
+    await waitFor(() => expect(toast.success).toHaveBeenCalledTimes(2));
+    expect(window.localStorage.getItem(REMEMBERED)).toBeNull();
   });
 });

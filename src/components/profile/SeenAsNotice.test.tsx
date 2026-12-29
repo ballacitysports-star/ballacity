@@ -8,13 +8,15 @@
  *     account whose age group is not known yet;
  *   - nothing is shown, and nothing can be saved, before the stored setting has been read;
  *   - Show saves profile visibility only, as "signed-in members", and then says who can see the profile now;
+ *   - nothing says a name is shown before that is stored: while the save is out (or waiting for a connection) the
+ *     choice stays where it is, and after a failed save the keyboard is still on the button that was pressed;
  *   - "Stay hidden" saves nothing to the database, and is remembered per account so the question is not repeated.
  * Rendered with the real privacy hook (src/lib/privacy.ts) over a faked table.
  */
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, onlineManager } from "@tanstack/react-query";
 
 type Answer = { data: unknown; error: unknown };
 const db = vi.hoisted(() => ({
@@ -26,6 +28,8 @@ const db = vi.hoisted(() => ({
   hold: null as Promise<void> | null,
   upserts: [] as Record<string, unknown>[],
   upsertError: null as unknown,
+  /** While set, a save does not answer: the write is on its way. */
+  upsertHold: null as Promise<void> | null,
 }));
 
 vi.mock("@tanstack/react-router", () => ({
@@ -57,6 +61,7 @@ vi.mock("@/integrations/supabase/client", () => ({
         },
         upsert: async (row: Record<string, unknown>) => {
           db.upserts.push(row);
+          if (db.upsertHold) await db.upsertHold;
           return { error: db.upsertError };
         },
       };
@@ -78,7 +83,7 @@ const TO_MEMBERS = { ...HIDDEN, profile_visibility: "members" };
 const SHOW = "Show my name to signed-in members";
 const STAY = "Stay hidden";
 const STAY_KEY = (id: string) => `ballacity.stay-hidden.${id}`;
-const REMEMBERED_KEY = (id: string) => `ballacity.shown-to-before-hide.${id}`;
+const REMEMBERED_KEY = (id: string) => `ballacity.picked-shown-to.${id}`;
 const POST_LINE = "Others see this post as \u201cPlayer\u201d.";
 const POSTS_LINE = "Others see your posts as \u201cPlayer\u201d.";
 const CHAT_LINE = "This chat shows you as \u201cPlayer\u201d, but message alerts show your name.";
@@ -112,9 +117,22 @@ beforeEach(() => {
   db.hold = null;
   db.upserts = [];
   db.upsertError = null;
+  db.upsertHold = null;
   window.localStorage.clear();
 });
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  onlineManager.setOnline(true);
+});
+
+/** A save that stays out until `release` is called. */
+function holdSaves() {
+  let release = () => {};
+  db.upsertHold = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return () => release();
+}
 
 describe("SeenAsNotice: who is offered the choice", () => {
   it("nothing for a visitor who is not signed in, and no setting is read", async () => {
@@ -296,13 +314,172 @@ describe("SeenAsNotice: a hidden member about to post", () => {
     db.upsertError = null;
     db.read = { data: TO_MEMBERS, error: null };
     await waitFor(() =>
-      expect((screen.getByRole("button", { name: SHOW }) as HTMLButtonElement).disabled).toBe(
-        false,
-      ),
+      expect(screen.getByRole("button", { name: SHOW }).getAttribute("aria-disabled")).toBeNull(),
     );
     fireEvent.click(screen.getByRole("button", { name: SHOW }));
     expect(await screen.findByText(MEMBERS_SEE_IT)).toBeTruthy();
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  // The settings hook shows a change at once, before it is stored. The notice must not: until the save has
+  // answered, others still read "Player", so the choice stays and nothing says the name is shown.
+  describe("while Show is being saved", () => {
+    it("keeps the choice where it is, says it is saving, and says nothing about the name being shown", async () => {
+      const release = holdSaves();
+      renderNotice("post", "Dana");
+      const show = await screen.findByRole("button", { name: SHOW });
+      show.focus();
+      db.read = { data: TO_MEMBERS, error: null };
+      fireEvent.click(show);
+      await waitFor(() => expect(db.upserts).toHaveLength(1));
+      await settle();
+      // The box, with its own words, is still there.
+      expect(screen.getByRole("group").textContent).toContain(POST_LINE);
+      expect(screen.queryByText("Others see this post as \u201cDana\u201d.")).toBeNull();
+      expect(screen.queryByText(MEMBERS_SEE_IT)).toBeNull();
+      // The pressed button is the same node, still holds the keyboard, and says what is happening.
+      expect(show.isConnected).toBe(true);
+      expect(show.textContent).toBe("Saving\u2026");
+      expect(document.activeElement).toBe(show);
+      expect(show.getAttribute("aria-disabled")).toBe("true");
+      expect((show as HTMLButtonElement).disabled).toBe(false);
+      expect(screen.getByRole("button", { name: STAY }).getAttribute("aria-disabled")).toBe("true");
+      release();
+      expect(await screen.findByText(MEMBERS_SEE_IT)).toBeTruthy();
+      expect(screen.queryByRole("group")).toBeNull();
+    });
+
+    it("a second press while it is saving sends nothing more, and Stay hidden does nothing", async () => {
+      const release = holdSaves();
+      renderNotice("post", "Dana");
+      const show = await screen.findByRole("button", { name: SHOW });
+      db.read = { data: TO_MEMBERS, error: null };
+      fireEvent.click(show);
+      await waitFor(() => expect(db.upserts).toHaveLength(1));
+      fireEvent.click(show);
+      fireEvent.click(screen.getByRole("button", { name: STAY }));
+      await settle();
+      expect(db.upserts).toHaveLength(1);
+      expect(window.localStorage.getItem(STAY_KEY("u1"))).toBeNull();
+      expect(screen.getByRole("group")).toBeTruthy();
+      release();
+      expect(await screen.findByText(MEMBERS_SEE_IT)).toBeTruthy();
+    });
+
+    it.each(["message", "posted", "posts"] as const)(
+      "the same where the notice is in a chat or on posts that are up (%s): it neither vanishes nor names the member",
+      async (context) => {
+        const release = holdSaves();
+        renderNotice(context, "Dana");
+        // On what is already up the choice opens from Change.
+        if (context !== "message") {
+          fireEvent.click(await screen.findByRole("button", { name: "Change" }));
+        }
+        const show = await screen.findByRole("button", { name: SHOW });
+        db.read = { data: TO_MEMBERS, error: null };
+        fireEvent.click(show);
+        await waitFor(() => expect(db.upserts).toHaveLength(1));
+        await settle();
+        expect(screen.getByRole("group")).toBeTruthy();
+        expect(screen.queryByText("This chat shows you as \u201cDana\u201d.")).toBeNull();
+        release();
+        expect(await screen.findByText(MEMBERS_SEE_IT)).toBeTruthy();
+      },
+    );
+
+    it("a save that then fails leaves the box, shows the error, and the keyboard is still on the button", async () => {
+      const release = holdSaves();
+      db.upsertError = { message: "permission denied", code: "42501" };
+      renderNotice("post", "Dana");
+      const show = await screen.findByRole("button", { name: SHOW });
+      show.focus();
+      fireEvent.click(show);
+      await waitFor(() => expect(db.upserts).toHaveLength(1));
+      await settle();
+      expect(screen.getByRole("group").textContent).toContain(POST_LINE);
+      release();
+      const alert = await screen.findByRole("alert");
+      expect(alert.textContent).toBe("Couldn't change your profile visibility. Try again.");
+      // The same button, never taken away: a keyboard or screen-reader user is where they were.
+      expect(show.isConnected).toBe(true);
+      expect(document.activeElement).toBe(show);
+      expect(screen.getByRole("group").contains(document.activeElement)).toBe(true);
+      await waitFor(() => expect(show.textContent).toBe(SHOW));
+      await waitFor(() => expect(show.getAttribute("aria-disabled")).toBeNull());
+      expect(screen.queryByText("Others see this post as \u201cDana\u201d.")).toBeNull();
+    });
+
+    // No connection: the save waits, for as long as there is none. Nothing is stored, so nothing may say otherwise.
+    it("with no connection the save waits, and the notice goes on saying Player until it is stored", async () => {
+      renderNotice("post", "Dana");
+      const show = await screen.findByRole("button", { name: SHOW });
+      onlineManager.setOnline(false);
+      db.read = { data: TO_MEMBERS, error: null };
+      fireEvent.click(show);
+      await settle();
+      await settle();
+      expect(db.upserts).toEqual([]);
+      expect(screen.getByRole("group").textContent).toContain(POST_LINE);
+      expect(show.textContent).toBe("Saving\u2026");
+      expect(screen.queryByText("Others see this post as \u201cDana\u201d.")).toBeNull();
+      expect(screen.queryByText(MEMBERS_SEE_IT)).toBeNull();
+      expect(window.localStorage.getItem(REMEMBERED_KEY("u1"))).toBeNull();
+      onlineManager.setOnline(true);
+      expect(await screen.findByText(MEMBERS_SEE_IT)).toBeTruthy();
+      expect(db.upserts).toEqual([{ user_id: "u1", profile_visibility: "members" }]);
+      expect(window.localStorage.getItem(REMEMBERED_KEY("u1"))).toBe("members");
+    });
+
+    it("the line beside the posting button and the host line follow what is stored, not what was sent", async () => {
+      const release = holdSaves();
+      renderWith(
+        <>
+          <SeenAsNotice context="post" name="Dana" />
+          <SeenAsPointer onChoose={() => {}} />
+          <HostSeesNameNotice />
+        </>,
+      );
+      const show = await screen.findByRole("button", { name: SHOW });
+      const hostLine = /The host will see your name on this request/;
+      expect(screen.getByText(hostLine)).toBeTruthy();
+      db.read = { data: TO_MEMBERS, error: null };
+      fireEvent.click(show);
+      await waitFor(() => expect(db.upserts).toHaveLength(1));
+      await settle();
+      // Still hidden as far as anyone else can tell: both lines stay.
+      expect(screen.getAllByRole("button", { name: "Change" })).toHaveLength(1);
+      expect(screen.getByText(hostLine)).toBeTruthy();
+      release();
+      expect(await screen.findByText(MEMBERS_SEE_IT)).toBeTruthy();
+      await waitFor(() => expect(screen.queryByText(hostLine)).toBeNull());
+      expect(screen.queryByRole("button", { name: "Change" })).toBeNull();
+    });
+
+    it("a notice that first appears while a save is out says nothing until the save has answered", async () => {
+      const release = holdSaves();
+      db.upsertError = { message: "permission denied", code: "42501" };
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const hostLine = /The host will see your name on this request/;
+      const view = render(
+        <QueryClientProvider client={qc}>
+          <SeenAsNotice context="post" name="Dana" />
+        </QueryClientProvider>,
+      );
+      fireEvent.click(await screen.findByRole("button", { name: SHOW }));
+      await waitFor(() => expect(db.upserts).toHaveLength(1));
+      view.rerender(
+        <QueryClientProvider client={qc}>
+          <SeenAsNotice context="post" name="Dana" />
+          <HostSeesNameNotice />
+        </QueryClientProvider>,
+      );
+      await settle();
+      // What was sent is "signed-in members"; what is stored is not known to this new line yet.
+      expect(screen.queryByText(hostLine)).toBeNull();
+      release();
+      // Refused: the profile is still hidden, and now the line says so.
+      expect(await screen.findByText(hostLine)).toBeTruthy();
+    });
   });
 
   it("Stay hidden saves nothing to the database, is remembered, and leaves one line with Change", async () => {
@@ -344,9 +521,10 @@ describe("SeenAsNotice: a hidden member about to post", () => {
     expect(await screen.findByRole("button", { name: SHOW })).toBeTruthy();
   });
 
-  // Show is the member's new answer to "who should see me". What this browser remembered of an older answer is
-  // dropped: "Stay hidden", and an "Everyone" from before an earlier hide, which the Me row would offer to restore.
-  it("Show after an earlier Stay hidden forgets that answer, and an Everyone remembered from before", async () => {
+  // Show is the member's new answer to "who should see me": signed-in members. "Stay hidden" is forgotten, and the
+  // answer is written down as their pick, in place of an Everyone picked earlier, so the Me row's button goes back
+  // to signed-in members after a later Hide.
+  it("Show after an earlier Stay hidden forgets that answer, and is written down as the member's pick", async () => {
     window.localStorage.setItem(STAY_KEY("u1"), "1");
     window.localStorage.setItem(REMEMBERED_KEY("u1"), "public");
     renderNotice("post", "Dana");
@@ -356,7 +534,16 @@ describe("SeenAsNotice: a hidden member about to post", () => {
     expect(await screen.findByText(MEMBERS_SEE_IT)).toBeTruthy();
     expect(db.upserts).toEqual([{ user_id: "u1", profile_visibility: "members" }]);
     expect(window.localStorage.getItem(STAY_KEY("u1"))).toBeNull();
-    expect(window.localStorage.getItem(REMEMBERED_KEY("u1"))).toBeNull();
+    expect(window.localStorage.getItem(REMEMBERED_KEY("u1"))).toBe("members");
+  });
+
+  it("Show with nothing written down before writes signed-in members down", async () => {
+    renderNotice("post", "Dana");
+    const show = await screen.findByRole("button", { name: SHOW });
+    db.read = { data: TO_MEMBERS, error: null };
+    fireEvent.click(show);
+    expect(await screen.findByText(MEMBERS_SEE_IT)).toBeTruthy();
+    expect(window.localStorage.getItem(REMEMBERED_KEY("u1"))).toBe("members");
   });
 
   it("a Show that failed forgets nothing", async () => {

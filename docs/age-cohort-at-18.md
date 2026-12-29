@@ -98,9 +98,11 @@ The notice says so, and it is listed in section 7 as an owner decision.
 
 One-tap saves release the hold as well. The quick Hide / Show on Me, and "Show my name to signed-in members" offered to a
 hidden adult who posts availability or opens a chat (`ProfileVisibilityRow`, `SeenAsNotice`), save `profile_visibility` from
-the person's own session, which is a save by the person themself. The choice names what showing opens before the tap (the
-age, teams and upcoming games on the profile); it does not look for an open hold. A separate confirmation for a person who
-has one would be a further owner decision.
+the person's own session, which is a save by the person themself. Only the `SeenAsNotice` choice names what showing opens
+before the tap (the age, teams and upcoming games on the profile). The row on Me does not: before the tap it says only that
+the profile is hidden and what that means for availability posts and for hosts, and after the tap it names the profile and
+upcoming games, never the age or teams. Neither looks for an open hold. Naming these on Me as well, or a separate
+confirmation for a person who has an open hold, would be a further owner decision.
 
 Why not smaller: a missing privacy row, the reels, the posts, what others said on the person's content, their age and their
 roster row would all widen the day the cohort moves, which is exactly what the owner ruled out. Why not bigger: only the
