@@ -22,7 +22,8 @@ vi.mock("@/integrations/supabase/client", () => {
   const query = {
     select: () => query,
     is: () => query,
-    order: () =>
+    order: () => query,
+    limit: () =>
       new Promise<Answer>((resolve) => {
         h.listReads.push({ resolve });
       }),
@@ -256,5 +257,21 @@ describe("hosted games store: readHostedGame", () => {
       await expect(read).rejects.toMatchObject({ message: "offline" });
     });
     expect(hook.result.current.g1).toBeUndefined();
+  });
+
+  it("gives a host without a username none, never a made-up one", async () => {
+    const { store } = await storeWithFullReadOut();
+    let read!: Promise<unknown>;
+    act(() => {
+      read = store.readHostedGame("g1");
+    });
+    await act(async () => {
+      h.byIdReads[0]!.resolve({
+        data: { ...row("g1", 4), host_snapshot: { name: "Sam Host" } },
+        error: null,
+      });
+      await read;
+    });
+    expect(store.getHostedGame("g1")?.host).toMatchObject({ name: "Sam Host", username: "" });
   });
 });

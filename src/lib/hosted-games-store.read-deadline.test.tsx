@@ -43,7 +43,8 @@ vi.mock("@/integrations/supabase/client", () => {
   const query = {
     select: () => query,
     is: () => query,
-    order: () =>
+    order: () => query,
+    limit: () =>
       new Promise<Answer>((resolve) => {
         h.listReads.push({ resolve });
       }),

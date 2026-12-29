@@ -6,6 +6,7 @@ import { listMyConversations } from "@/lib/messages";
 import { ALL_DAY_LOOKBACK_MS, gameEndsAt } from "@/lib/game-time";
 import { withoutGuardianOnly } from "@/lib/payments";
 import { buildNeedsAction, type NeedsActionItem, type TodayGame } from "@/lib/needs-action";
+import { readByIds } from "@/lib/read-by-ids";
 
 const STALE_MS = 60_000;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -25,24 +26,28 @@ type GameRow = {
  * started at midnight and may last for days, so it counts until it is over.
  */
 async function liveGames(ids: string[], from: number, to?: number): Promise<GameRow[]> {
-  if (ids.length === 0) return [];
   const now = Date.now();
-  let read = supabase
-    .from("hosted_games")
-    .select("id, title, date, duration, ends_at, all_day, timezone")
-    .in("id", ids)
-    .gte("date", new Date(now - ALL_DAY_LOOKBACK_MS).toISOString())
-    .or(`date.gte.${new Date(from).toISOString()},all_day.is.true`);
-  if (to) read = read.lte("date", new Date(to).toISOString());
-  const { data } = await read
-    .is("cancelled_at", null)
-    .is("completed_at", null)
-    .order("date", { ascending: true });
-  return ((data ?? []) as GameRow[]).filter(
-    (g) =>
-      Date.parse(g.date) >= from ||
-      gameEndsAt({ ...g, endsAt: g.ends_at, allDay: g.all_day }) > now,
-  );
+  // `ids` holds every game the member ever joined.
+  const games = await readByIds<GameRow>(ids, (part) => {
+    let read = supabase
+      .from("hosted_games")
+      .select("id, title, date, duration, ends_at, all_day, timezone")
+      .in("id", part)
+      .gte("date", new Date(now - ALL_DAY_LOOKBACK_MS).toISOString())
+      .or(`date.gte.${new Date(from).toISOString()},all_day.is.true`);
+    if (to) read = read.lte("date", new Date(to).toISOString());
+    return read
+      .is("cancelled_at", null)
+      .is("completed_at", null)
+      .order("date", { ascending: true });
+  });
+  return games
+    .filter(
+      (g) =>
+        Date.parse(g.date) >= from ||
+        gameEndsAt({ ...g, endsAt: g.ends_at, allDay: g.all_day }) > now,
+    )
+    .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
 }
 
 /**

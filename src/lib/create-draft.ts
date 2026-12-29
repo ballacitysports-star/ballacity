@@ -54,6 +54,15 @@ export function clearCreateDraft(storage: DraftStorage, userId: string): void {
   }
 }
 
+/** clearCreateDraft on this browser's storage, where even reading `localStorage` can throw. */
+export function forgetCreateDraft(userId: string): void {
+  try {
+    clearCreateDraft(window.localStorage, userId);
+  } catch {
+    /* storage unavailable */
+  }
+}
+
 export function loadCreateDraft(
   storage: DraftStorage,
   userId: string,

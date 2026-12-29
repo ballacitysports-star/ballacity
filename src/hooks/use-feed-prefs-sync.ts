@@ -86,7 +86,7 @@ function mergeSavedViews(saved: FeedView[], baselines: FeedView[][], now: FeedVi
  * Whether the first read leaves the sports list set on this device rather than the row's. A list goes with whether it was
  * picked (`sportsPicked`). Where only one of the two was, that one stays: the other list follows the profile, or was saved
  * by a feed that did not know of the pick. A list set here while the read was out still replaces the row's pick, as it is
- * what the person just asked for (a `?sport=` link). Where both or neither were picked, the list changed on this device
+ * what this device was just asked for. Where both or neither were picked, the list changed on this device
  * stays, as for any other field, and so does one picked while the read was out, also when that is the list the copy had
  * ("All sports" on a new device).
  */
@@ -222,7 +222,7 @@ async function saveWhileClientHolds(userId: string, prefsJson: string): Promise<
  * later local change back with a short debounce.
  *
  * The account's first read on this page is tried until it answers (src/lib/read-retry.ts), whatever happens to the
- * local copy meanwhile: a `?sport=` link, a tapped chip, a saved view, a token refresh. Until it answers nothing is
+ * local copy meanwhile: a `?sort=` link, a tapped chip, a saved view, a token refresh. Until it answers nothing is
  * saved for that account, so a failed or slow read never writes this device's copy over the saved row, and the
  * profile's sports are not applied either (`useFeedSportDefault`, which this hook's answer tells when to start): the
  * row says whether the person picked their own. What the answer does depends on whose copy the local one was when the
@@ -239,7 +239,7 @@ async function saveWhileClientHolds(userId: string, prefsJson: string): Promise<
  *   only a change made while the read was out counts, as before. The result is saved when it differs from the row.
  *   With nothing changed here, this is the saved row exactly, so a field another device changed since is taken from
  *   the row. A field changed here keeps the value it was given here; the change is not replayed on top of the saved
- *   value. A write during the read that gives a field a value it did not have when the read was sent (a `?sport=`
+ *   value. A write during the read that gives a field a value it did not have when the read was sent (a `?dist=`
  *   link, a sort) ends the same as if it had come just after the answer, even when that value is the one the row last
  *   held; a chip tapped during the read keeps the list it made from the local copy, without the saved row's sports.
  * - a copy last synced for another account on this device (a shared device), or whose owner cannot be read. Nothing
@@ -282,7 +282,8 @@ async function saveWhileClientHolds(userId: string, prefsJson: string): Promise<
  * - Each tab keeps its own copy and synced value; the last tab to write stores its own pair.
  * - A write during the read that sets a field to the value it already had, which is also the value the row last held
  *   as far as this device knows, is no change: that field takes the row's value, which differs when another device
- *   changed it since. A `?sport=` link for the sports the copy already has is such a write.
+ *   changed it since. A `?sort=` link for the order the copy already has is such a write. (A link's sports are never
+ *   written to the copy: `useShownFeedPrefs`.)
  * - After a rollback to an older build and back, what that build changed or saved in the copy counts as changed here
  *   (`getFeedPrefsOwner`); with a build from before the owner field, that can be another account's values.
  * - A change made while no account is signed in, on a copy last synced for an account, counts as changed here for that

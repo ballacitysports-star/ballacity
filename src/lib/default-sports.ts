@@ -1,23 +1,29 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
+import { useRouter, type AnyRouter } from "@tanstack/react-router";
 import type { Sport } from "@/lib/sample-data";
 import {
   getFeedPrefsSnapshot,
+  normalizeFeedPrefs,
   setFeedPrefs,
   useFeedPrefs,
   useMyProfileState,
+  type FeedPrefs,
 } from "@/lib/user-prefs-store";
 
 /**
  * The viewer's favorite sports, straight from their profile.
  *
  * `loaded` mirrors the profile row load so callers never seed a filter or
- * form from the auth-derived fallback (which has no sports at all).
+ * form from the auth-derived fallback (which has no sports at all). When the
+ * row could not be read, `failed` is true instead and the sports are the last
+ * ones this device knew: fine to start a screen from, never to save.
  */
-export function useDefaultSports(): { sports: string[]; loaded: boolean } {
-  const { profile, loaded } = useMyProfileState();
+export function useDefaultSports(): { sports: string[]; loaded: boolean; failed: boolean } {
+  const { profile, loaded, failed } = useMyProfileState();
   return {
     sports: (profile?.sports ?? []).map((s) => s.name as string).filter(Boolean),
     loaded,
+    failed,
   };
 }
 
@@ -62,6 +68,26 @@ export function takeFeedSportMark(): boolean {
 
 const sameSports = (a: string[], b: string[]) =>
   a.length === b.length && a.every((v, i) => v === b[i]);
+
+declare module "@tanstack/react-router" {
+  interface HistoryState {
+    /** See OWN_SPORTS. */
+    ownSports?: true;
+  }
+}
+
+/**
+ * A screen puts its own sports in its address too, so a reload or Back finds them there. It marks the history entry
+ * with this then, which a reload and Back keep. Sports in an entry without the mark are a link's.
+ */
+export const OWN_SPORTS = { ownSports: true } as const;
+
+/** The history state for a list's change of its own address: other sports are its own, any other change keeps the mark. */
+export const listState = (patch: object) => ("sport" in patch ? OWN_SPORTS : true);
+
+/** Whether these sports, read from the address on screen, are what a link asked for ("Find tennis games", a shared list). */
+export const areLinkSports = (router: AnyRouter, inAddress: string | string[]) =>
+  inAddress.length > 0 && !router.state.location.state.ownSports;
 
 /**
  * Keep a screen's sport filter defaulted to the viewer's profile sports until
@@ -120,4 +146,35 @@ export function useFeedSportDefault(answered: boolean) {
     apply: (sports) =>
       setFeedPrefs({ ...getFeedPrefsSnapshot(), preferredSports: sports as Sport[] }),
   });
+}
+
+/** The feed's settings as this visit shows them, for its own controls. */
+export type ShownFeedPrefs = {
+  prefs: FeedPrefs;
+  /** The sports in `prefs` are a link's: the saved settings still have the person's own. */
+  fromLink: boolean;
+  /** Changes the saved settings. Sports among them are the person's pick, and take the place of a link's. */
+  change: (next: Partial<FeedPrefs>) => void;
+};
+
+/**
+ * The feed's settings, with the sports a link asked for (`areLinkSports`) in place of the saved ones. Those stay for
+ * this visit, whatever loads after them, and are never saved: the next visit has the person's own sports again, and so
+ * has the feed opened again without sports in its address (a tap on Home).
+ */
+export function useShownFeedPrefs(inAddress: string[]): ShownFeedPrefs {
+  const router = useRouter();
+  const saved = useFeedPrefs();
+  const [linkSports, setLinkSports] = useState(() =>
+    areLinkSports(router, inAddress) ? inAddress : null,
+  );
+  if (linkSports && !sameSports(inAddress, linkSports)) setLinkSports(null);
+  return {
+    prefs: linkSports ? { ...saved, preferredSports: linkSports as Sport[] } : saved,
+    fromLink: linkSports !== null,
+    change: (next) => {
+      if (next.preferredSports) setLinkSports(null);
+      setFeedPrefs({ ...normalizeFeedPrefs(getFeedPrefsSnapshot()), ...next });
+    },
+  };
 }

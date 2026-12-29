@@ -767,7 +767,8 @@ function ReelsPage() {
   const [autoLink, setAutoLink] = useState(true);
   // Sport context for style defaults: the game's sport when uploading from a
   // game, otherwise the athlete's first profile sport.
-  const { sports: profileSports, loaded: profileLoaded } = useDefaultSports();
+  const { sports: profileSports, loaded, failed } = useDefaultSports();
+  const profileLoaded = loaded || failed;
   const [gameSport, setGameSport] = useState<string | null>(null);
   useEffect(() => {
     if (isParentMode) navigate({ to: "/highlights", replace: true });

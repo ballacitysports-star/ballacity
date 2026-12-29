@@ -1,5 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
+import { readByIds } from "@/lib/read-by-ids";
 import { APP_TIME_ZONE } from "@/lib/all-day";
 import { addDaysToKey, allDayLastKey, dateKeyInZone } from "@/lib/datetime";
 import { ALL_DAY_LOOKBACK_MS, storedEndsAt } from "@/lib/game-time";
@@ -51,11 +52,10 @@ const parseDurationMinutes = (raw: string | null | undefined): number => {
 const hhmm = (d: Date) =>
   `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 
+type GameRow = { id: string; title: string | null; date: string; duration: string | null };
+
 /** Turn a game start timestamp + duration string into a local-day busy block. */
-export function gameToBusyBlock(
-  game: { id: string; title: string | null; date: string; duration: string | null },
-  kind: BusyBlock["kind"],
-): BusyBlock | null {
+export function gameToBusyBlock(game: GameRow, kind: BusyBlock["kind"]): BusyBlock | null {
   const start = new Date(game.date);
   if (Number.isNaN(start.getTime())) return null;
   const mins = parseDurationMinutes(game.duration);
@@ -72,13 +72,13 @@ export function gameToBusyBlock(
   };
 }
 
-type GameRow = Parameters<typeof gameToBusyBlock>[0] & {
+type AllDayGameRow = GameRow & {
   all_day: boolean | null;
   ends_at: string | null;
 };
 
 /** An all-day game takes each of its days whole, on the dates the app shows it; any other game its hours. */
-export function gameToBusyBlocks(game: GameRow, kind: BusyBlock["kind"]): BusyBlock[] {
+export function gameToBusyBlocks(game: AllDayGameRow, kind: BusyBlock["kind"]): BusyBlock[] {
   const block = gameToBusyBlock(game, kind);
   if (!block) return [];
   if (!game.all_day) return [block];
@@ -135,13 +135,15 @@ export async function listMyBusyBlocks(
 
   const joinedIds = (parts ?? []).map((p) => p.game_id);
   if (joinedIds.length > 0) {
-    const { data: joinedGames } = await supabase
-      .from("hosted_games")
-      .select("id, title, date, duration, all_day, ends_at, host_id")
-      .in("id", joinedIds)
-      .gte("date", allDayFromIso)
-      .or(recent);
-    for (const g of joinedGames ?? []) {
+    const joinedGames = await readByIds<AllDayGameRow & { host_id: string }>(joinedIds, (part) =>
+      supabase
+        .from("hosted_games")
+        .select("id, title, date, duration, all_day, ends_at, host_id")
+        .in("id", part)
+        .gte("date", allDayFromIso)
+        .or(recent),
+    );
+    for (const g of joinedGames) {
       out.push(...gameToBusyBlocks(g, g.host_id === uid ? "hosting" : "joined"));
     }
   }

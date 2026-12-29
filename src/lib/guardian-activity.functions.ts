@@ -3,6 +3,7 @@ import { z } from "zod";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import { normalizeCutoff } from "@/lib/cancel-window";
 import { gameEndsAt } from "@/lib/game-time";
+import { readByIds } from "@/lib/read-by-ids";
 
 export type ChildTeam = {
   teamId: string;
@@ -223,29 +224,23 @@ export const listChildrenActivity = createServerFn({ method: "GET" })
       teamIds.length
         ? supabaseAdmin.from("teams").select("id,name").in("id", teamIds)
         : Promise.resolve({ data: [] as { id: string; name: string }[] }),
-      gameIds.length
-        ? supabaseAdmin.from("hosted_games").select("*").in("id", gameIds)
-        : Promise.resolve({ data: [] as never[] }),
+      readByIds<{
+        id: string;
+        title: string;
+        sport: string;
+        date: string;
+        duration: string;
+        ends_at: string | null;
+        all_day: boolean | null;
+        timezone: string | null;
+        status: string | null;
+        location: string | null;
+        cancelled_at: string | null;
+        cancel_cutoff_min?: number | null;
+      }>(gameIds, (part) => supabaseAdmin.from("hosted_games").select("*").in("id", part)),
     ]);
     const teamName = new Map((teams.data ?? []).map((t) => [t.id, t.name]));
-    const gameById = new Map(
-      (
-        (games.data ?? []) as {
-          id: string;
-          title: string;
-          sport: string;
-          date: string;
-          duration: string;
-          ends_at: string | null;
-          all_day: boolean | null;
-          timezone: string | null;
-          status: string | null;
-          location: string | null;
-          cancelled_at: string | null;
-          cancel_cutoff_min?: number | null;
-        }[]
-      ).map((g) => [g.id, g]),
-    );
+    const gameById = new Map(games.map((g) => [g.id, g]));
     const now = Date.now();
     // Not started yet; an all-day game until its last day is over or its host completed it.
     const isAhead = (g: ChildGame) => {

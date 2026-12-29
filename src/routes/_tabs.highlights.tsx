@@ -18,7 +18,7 @@ import { FollowButton } from "@/components/FollowButton";
 import { PostEngagement } from "@/components/PostEngagement";
 import { FlagReelButton } from "@/components/FlagReelButton";
 import { LoadingState } from "@/components/ui/loading-state";
-import { ErrorState } from "@/components/ui/error-state";
+import { ErrorLine, ErrorState } from "@/components/ui/error-state";
 import {
   listHighlightFeed,
   listHighlightFeedSports,
@@ -68,7 +68,13 @@ function HighlightFeedPage() {
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [done, setDone] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  // The first page failed and nothing has answered since: not an empty feed.
+  const [error, setError] = useState(false);
+  // The next page failed: the cursor and the reels stay, and only Try again (or coming back online) asks again.
+  const [moreFailed, setMoreFailed] = useState(false);
+  // The scroll list on screen. A first page (another sport, Try again) starts a new one, and an answer or a failure
+  // for an earlier one is dropped.
+  const feed = useRef({ answered: false });
   const sentinel = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -86,34 +92,48 @@ function HighlightFeedPage() {
   // First page (and every filter change) resets the scroll list.
   const loadFirstPage = useCallback(
     (opts?: { silent?: boolean }) => {
-      if (!opts?.silent) setLoading(true);
-      setError(null);
+      if (!opts?.silent) {
+        feed.current = { answered: false };
+        setItems([]);
+        setCursor(null);
+        setDone(false);
+        setError(false);
+        setMoreFailed(false);
+        setLoadingMore(false);
+        setLoading(true);
+      }
+      const mine = feed.current;
       return listHighlightFeed({ data: { sport, cursor: null } })
         .then((res) => {
+          if (feed.current !== mine) return;
+          // The live refresh can be the first to answer, after a failed first page or ahead of a slow one.
+          const first = !mine.answered;
+          mine.answered = true;
           setItems((prev) => {
-            if (!opts?.silent) return res.items;
+            if (first) return res.items;
             // Merge: keep already-loaded older pages, refresh/prepend the newest.
             const fresh = new Map(res.items.map((r) => [r.id, r]));
             const rest = prev.filter((r) => !fresh.has(r.id));
             return [...res.items, ...rest];
           });
-          if (!opts?.silent) {
+          if (first) {
             setCursor(res.nextCursor);
             setDone(!res.nextCursor);
+            setError(false);
+            setLoading(false);
           }
         })
-        .catch((e: unknown) => {
-          if (!opts?.silent) setError(e instanceof Error ? e.message : "Couldn't load the feed");
-        })
-        .finally(() => {
-          if (!opts?.silent) setLoading(false);
+        .catch(() => {
+          // A failed live refresh leaves the screen as it is.
+          if (opts?.silent || feed.current !== mine || mine.answered) return;
+          setError(true);
+          setLoading(false);
         });
     },
     [sport],
   );
 
   useEffect(() => {
-    setDone(false);
     void loadFirstPage();
   }, [loadFirstPage]);
 
@@ -127,9 +147,12 @@ function HighlightFeedPage() {
 
   const loadMore = useCallback(async () => {
     if (!cursor || loadingMore || done) return;
+    const mine = feed.current;
     setLoadingMore(true);
+    setMoreFailed(false);
     try {
       const res = await listHighlightFeed({ data: { sport, cursor } });
+      if (feed.current !== mine) return;
       setItems((prev) => {
         const seen = new Set(prev.map((r) => r.id));
         return [...prev, ...res.items.filter((r) => !seen.has(r.id))];
@@ -137,15 +160,16 @@ function HighlightFeedPage() {
       setCursor(res.nextCursor);
       if (!res.nextCursor) setDone(true);
     } catch {
-      setDone(true);
+      if (feed.current === mine) setMoreFailed(true);
     } finally {
-      setLoadingMore(false);
+      if (feed.current === mine) setLoadingMore(false);
     }
   }, [cursor, done, loadingMore, sport]);
 
   useEffect(() => {
     const node = sentinel.current;
-    if (!node) return;
+    // Observing reports at once while the end of the list is on screen: after a failure that would ask without end.
+    if (!node || moreFailed) return;
     const io = new IntersectionObserver(
       (entries) => {
         if (entries.some((e) => e.isIntersecting)) void loadMore();
@@ -154,7 +178,14 @@ function HighlightFeedPage() {
     );
     io.observe(node);
     return () => io.disconnect();
-  }, [loadMore]);
+  }, [loadMore, moreFailed]);
+
+  useEffect(() => {
+    if (!error && !moreFailed) return;
+    const retry = () => void (error ? loadFirstPage() : loadMore());
+    window.addEventListener("online", retry);
+    return () => window.removeEventListener("online", retry);
+  }, [error, moreFailed, loadFirstPage, loadMore]);
 
   const visible = sortItems(items, sort);
   // Nothing public yet and nobody signed in: show labelled samples, filtered the same way.
@@ -246,9 +277,9 @@ function HighlightFeedPage() {
         ) : error ? (
           <div className="px-4 py-10">
             <ErrorState
-              title="Highlights didn’t load"
-              description="Something went wrong while loading highlights. Check your connection and try again."
-              onRetry={() => window.location.reload()}
+              title="Couldn't load highlights."
+              description="It's usually temporary — try again in a moment."
+              onRetry={() => void loadFirstPage()}
             />
           </div>
         ) : showingSamples ? (
@@ -300,6 +331,11 @@ function HighlightFeedPage() {
           <div className="grid place-items-center py-6 text-muted-foreground">
             <Loader2 className="h-4 w-4 animate-spin" />
           </div>
+        )}
+        {moreFailed && (
+          <ErrorLine className="mx-4 my-4" onRetry={() => void loadMore()}>
+            Couldn't load more highlights.
+          </ErrorLine>
         )}
         {done && items.length > 0 && (
           <p className="py-6 text-center text-xs text-muted-foreground">

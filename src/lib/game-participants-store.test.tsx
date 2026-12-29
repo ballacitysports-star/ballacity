@@ -58,6 +58,9 @@ vi.mock("@/integrations/supabase/client", () => {
           order() {
             return builder;
           },
+          limit() {
+            return builder;
+          },
           eq() {
             return builder;
           },
