@@ -138,6 +138,9 @@ function AuthPage() {
   const [notice, setNotice] = useState<string | null>(null);
   const emailRef = useRef<HTMLInputElement | null>(null);
   const passwordRef = useRef<HTMLInputElement | null>(null);
+  const headingRef = useRef<HTMLHeadingElement | null>(null);
+  // Raised each time the visitor switches between Sign in and Create account.
+  const [switched, setSwitched] = useState(0);
   // Never pre-checked: the user must tick each document themselves.
   const [consent, setConsent] = useState(emptyConsentValue);
   const consentOk = allAccepted(consent);
@@ -483,8 +486,18 @@ function AuthPage() {
     setErrors({ type: null, dob: null, email: null, password: null, consent: null, form: null });
     setUnconfirmed(false);
     setNotice(null);
-    if (nextMode === "signup") setSignupStep("type");
+    // Sign-up starts over at the role step, except for a guardian from a consent link, who is never asked for a
+    // role (see isGuardianEntry). From that link this switch is the only way to a new account.
+    if (nextMode === "signup") setSignupStep(isGuardianEntry ? "form" : "type");
+    setSwitched((n) => n + 1);
   };
+
+  // The switch replaces what is on the page, and on the role step the pressed button with it. The keyboard and a
+  // screen reader go to the heading, which names the form they are on now; a phone shows that form from its top.
+  // Not on first load: nothing is taken from where the visitor is.
+  useEffect(() => {
+    if (switched) headingRef.current?.focus();
+  }, [switched]);
 
   // Move focus to the error summary so it is announced immediately.
   useEffect(() => {
@@ -701,7 +714,11 @@ function AuthPage() {
             <ArrowLeft className="h-4 w-4" />
           </Link>
         )}
-        <h1 className="bar-title">
+        <h1
+          ref={headingRef}
+          tabIndex={-1}
+          className="bar-title rounded outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
           {confirmEmail ? "Confirm your email" : mode === "signin" ? "Sign in" : "Create account"}
         </h1>
       </header>

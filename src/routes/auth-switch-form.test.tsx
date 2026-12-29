@@ -86,7 +86,8 @@ const AuthPage = options.component;
 const TO_CREATE = "New to BallaCity? Create an account";
 const TO_SIGN_IN = "Already have an account? Sign in";
 
-const heading = () => screen.getByRole("heading", { level: 1 }).textContent;
+const h1 = () => screen.getByRole("heading", { level: 1 });
+const heading = () => h1().textContent;
 const theSwitch = (name: string) => screen.getByRole("button", { name });
 /** Every button on the page whose words offer the other form. */
 const switches = () =>
@@ -201,12 +202,131 @@ describe("/auth: the switch between Sign in and Create account", () => {
     expect(screen.queryAllByRole("alert")).toEqual([]);
   });
 
+  // The switch replaces the page's content, and on the role step the pressed button with it. Without a place to
+  // go, the keyboard fell back to the document and a screen reader said nothing.
+  describe("where the keyboard goes", () => {
+    it("is left alone on first load, whichever form opens", () => {
+      render(<AuthPage />);
+      expect(document.activeElement).toBe(document.body);
+      cleanup();
+      h.search = { next: AVAILABILITY_POST_RETURN, mode: "signup" };
+      render(<AuthPage />);
+      expect(document.activeElement).toBe(document.body);
+    });
+
+    it("from Sign in to the role step: the heading, which now reads Create account", () => {
+      render(<AuthPage />);
+      const pressed = theSwitch(TO_CREATE);
+      pressed.focus();
+      fireEvent.click(pressed);
+      expect(pressed.isConnected).toBe(false);
+      expect(document.activeElement).toBe(h1());
+      expect(heading()).toBe("Create account");
+      expect(h1().getAttribute("tabindex")).toBe("-1");
+    });
+
+    it("from the role step back to Sign in: the heading again, each time", () => {
+      h.search = { next: AVAILABILITY_POST_RETURN, mode: "signup" };
+      render(<AuthPage />);
+      const pressed = theSwitch(TO_SIGN_IN);
+      pressed.focus();
+      fireEvent.click(pressed);
+      expect(pressed.isConnected).toBe(false);
+      expect(document.activeElement).toBe(h1());
+      expect(heading()).toBe("Sign in");
+      // And once more the other way: the same place every time.
+      const again = theSwitch(TO_CREATE);
+      again.focus();
+      fireEvent.click(again);
+      expect(document.activeElement).toBe(h1());
+      expect(heading()).toBe("Create account");
+    });
+
+    it("from the sign-up form to Sign in, where the pressed button stays: the heading as well", () => {
+      render(<AuthPage />);
+      fireEvent.click(theSwitch(TO_CREATE));
+      fireEvent.click(screen.getByRole("button", { name: "Pick player" }));
+      fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+      const pressed = theSwitch(TO_SIGN_IN);
+      pressed.focus();
+      fireEvent.click(pressed);
+      expect(document.activeElement).toBe(h1());
+      expect(heading()).toBe("Sign in");
+    });
+
+    it("the heading shows where the keyboard is, and takes no place in the tab order", () => {
+      render(<AuthPage />);
+      const classes = h1().className.split(/\s+/);
+      expect(classes).toContain("focus-visible:ring-2");
+      expect(classes).toContain("outline-none");
+      expect(h1().tabIndex).toBe(-1);
+    });
+  });
+
   it("Forgot password stays a quiet link under the Sign in form only", () => {
     render(<AuthPage />);
     const forgot = screen.getByRole("button", { name: "Forgot password?" });
     expect(forgot.className.split(/\s+/)).toContain("underline");
     fireEvent.click(theSwitch(TO_CREATE));
     expect(screen.queryByRole("button", { name: "Forgot password?" })).toBeNull();
+  });
+});
+
+/**
+ * A guardian who opens the consent link from their child's email is never asked "where do you want to start":
+ * the account is for supervising the child. The consent page links to /auth with the way on and no mode, so it
+ * opens Sign in, and this switch is a new guardian's only way to an account.
+ */
+describe("/auth from a guardian's consent link: the switch never asks for a role", () => {
+  const CONSENT = "/parent/consent/tok_123";
+  const FOR_SUPERVISING = /This account is for supervising your child/;
+
+  it("Create an account opens the form itself, with the note for guardians, not the role step", () => {
+    h.search = { next: CONSENT };
+    render(<AuthPage />);
+    expect(heading()).toBe("Sign in");
+    fireEvent.click(theSwitch(TO_CREATE));
+    expect(heading()).toBe("Create account");
+    expect(screen.queryByRole("button", { name: "Pick player" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Continue" })).toBeNull();
+    expect(screen.getByText(FOR_SUPERVISING)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Create account" })).toBeTruthy();
+    // No way back to the role step either.
+    expect(screen.queryByRole("button", { name: "Back to role" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Change" })).toBeNull();
+    expectOutlinedButton(theSwitch(TO_SIGN_IN));
+  });
+
+  it("back and forth stays on the forms", () => {
+    h.search = { next: CONSENT };
+    render(<AuthPage />);
+    fireEvent.click(theSwitch(TO_CREATE));
+    fireEvent.click(theSwitch(TO_SIGN_IN));
+    expect(heading()).toBe("Sign in");
+    expect(screen.queryByText(FOR_SUPERVISING)).toBeNull();
+    fireEvent.click(theSwitch(TO_CREATE));
+    expect(screen.queryByRole("button", { name: "Pick player" })).toBeNull();
+    expect(screen.getByText(FOR_SUPERVISING)).toBeTruthy();
+    expect(document.activeElement).toBe(h1());
+  });
+
+  it.each(["/parent", "/safety/report", "/onboarding/child"])(
+    "the same for every way on that skips the role question (%s)",
+    (next) => {
+      h.search = { next };
+      render(<AuthPage />);
+      fireEvent.click(theSwitch(TO_CREATE));
+      expect(screen.queryByRole("button", { name: "Pick player" })).toBeNull();
+      expect(screen.getByText(FOR_SUPERVISING)).toBeTruthy();
+    },
+  );
+
+  it("any other way on still starts sign-up at the role step", () => {
+    h.search = { next: "/games/g1" };
+    render(<AuthPage />);
+    fireEvent.click(theSwitch(TO_CREATE));
+    expect(screen.getByRole("button", { name: "Pick player" })).toBeTruthy();
+    expect(screen.queryByText(FOR_SUPERVISING)).toBeNull();
   });
 });
 

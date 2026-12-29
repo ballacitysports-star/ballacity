@@ -121,7 +121,7 @@ export function ProfileSportsFields({
               <div className="mt-3">
                 <div className="mb-1.5 flex items-baseline gap-2">
                   <span className="micro-label text-muted-foreground">Positions</span>
-                  <span className="text-[10px] text-muted-foreground/70">Optional</span>
+                  <span className="text-[10px] text-muted-foreground">Optional</span>
                 </div>
                 <div className="flex flex-wrap gap-1.5">
                   {POSITIONS_BY_SPORT[s.name].map((pos) => {

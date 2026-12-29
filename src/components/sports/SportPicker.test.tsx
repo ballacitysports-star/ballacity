@@ -2,6 +2,8 @@
 import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { readFileSync } from "node:fs";
+import { POSTING_STEP } from "@/components/profile/PostingStepTarget";
 import { SPORTS, type Sport } from "@/lib/sample-data";
 import { SportPicker } from "./SportPicker";
 
@@ -26,6 +28,67 @@ const state = () => JSON.parse(screen.getByTestId("state").textContent ?? "[]") 
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+});
+
+/**
+ * "Complete my profile" on the posting notice opens Edit profile at #profile-sports. That id, and the line saying
+ * why the member is here, exist only because this picker wraps itself in the landing target: without it the link
+ * drops them at the top of a long form again.
+ */
+describe("SportPicker: the field Complete my profile lands on", () => {
+  const scrollIntoView = Element.prototype.scrollIntoView;
+  afterEach(() => {
+    Element.prototype.scrollIntoView = scrollIntoView;
+    window.history.replaceState(null, "", "/");
+  });
+  const arriveAt = (hash: string) => {
+    Element.prototype.scrollIntoView = () => {};
+    window.history.replaceState(null, "", `/profile/edit${hash}`);
+  };
+  /** The landing target, and the line in it that says why the member is here (the harness has a status of its own). */
+  const landing = () => {
+    const target = document.getElementById(POSTING_STEP.sports);
+    expect(target).not.toBeNull();
+    return { target: target!, note: within(target!).queryByRole("status") };
+  };
+
+  it("carries the id the notice links to, around the question itself", () => {
+    arriveAt("");
+    render(<Harness />);
+    expect(POSTING_STEP.sports).toBe("profile-sports");
+    const { target, note } = landing();
+    expect(
+      within(target).getByRole("group", { name: "What sports do you play or follow?" }),
+    ).toBeTruthy();
+    // Opened from anywhere else, nothing is said.
+    expect(note).toBeNull();
+  });
+
+  it("arriving at #profile-sports says why, above the sports", () => {
+    arriveAt("#profile-sports");
+    render(<Harness />);
+    const { target, note } = landing();
+    expect(target.id).toBe("profile-sports");
+    expect(note?.textContent).toBe("Pick a sport and your level to post.");
+    const question = within(target).getByRole("group", {
+      name: "What sports do you play or follow?",
+    });
+    expect(note!.compareDocumentPosition(question) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it("arriving for the name says nothing here", () => {
+    arriveAt("#profile-name");
+    render(<Harness />);
+    expect(landing().note).toBeNull();
+  });
+
+  it("the posting notice links to these two ids and no other", () => {
+    const notice = readFileSync(
+      "src/components/availability/AvailabilityRequiredNotice.tsx",
+      "utf8",
+    );
+    expect(notice).toContain("hash={missing?.name ? POSTING_STEP.name : POSTING_STEP.sports}");
+  });
 });
 
 describe("SportPicker", () => {

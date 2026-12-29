@@ -84,17 +84,22 @@ const FAQS = [
 ];
 
 /**
- * Where the landing page's posting buttons go. Only a visitor without an account uses this page (a member is sent
- * on to the app), so the buttons open "Create account" directly and keep the posting page as the way on, as a shared
- * game link does. They used to open the posting page itself, which sent the visitor to "Sign in", where the way to a
- * new account was one line of small grey text.
+ * Where the landing page's posting buttons go. Only a signed-out visitor sees this page (a signed-in member is sent
+ * on to the app), and most have no account yet. So the buttons open "Create account" directly and keep the posting
+ * page as the way on, as a shared game link does; a returning member is one tap from "Sign in" there, and has
+ * "Sign in" in this page's header. The buttons used to open the posting page itself, which sent the visitor to
+ * "Sign in", where the way to a new account was one line of small grey text.
  */
 const CREATE_ACCOUNT_TO_POST = { next: AVAILABILITY_POST_RETURN, mode: "signup" as const };
 
 /**
- * Passing through the posting page recorded it as the last page visited: where a member is taken when they come
- * back to "/" signed in, for instance from the link in the email that confirms a new account. The buttons no longer
- * pass through it, so they record it themselves.
+ * Passing through the posting page recorded it as the last page visited. That record is where a member with no
+ * setup left to do is taken when they arrive signed in with no page asked for: on "/", or from a sign-in without a
+ * way on (a later visit, a Google or Apple return to the site root). The buttons no longer pass through the posting
+ * page, so they record it themselves.
+ *
+ * It is not what returns a new account to posting. An account created from these buttons goes to its setup first,
+ * the link in its confirmation email included, and the way on is not carried through that email.
  */
 const rememberPostingPage = () => rememberLastVisited(AVAILABILITY_POST_RETURN);
 

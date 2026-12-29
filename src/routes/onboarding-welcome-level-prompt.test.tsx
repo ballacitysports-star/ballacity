@@ -180,6 +180,39 @@ describe("setup: the Sports step and the level", () => {
     expect(onStep("Location")).toBe(true);
   });
 
+  // "Skip for now" is part of the step it leaves, so pressing it took the pressed button away and the keyboard fell
+  // back to the page. It now goes to the name of the step that replaced it.
+  it("Skip for now leaves the keyboard on the name of the next step, not on the page", () => {
+    env.profile = { ...env.profile, sports: [{ name: "Basketball" }] };
+    open();
+    press("Continue");
+    press("Continue");
+    const skip = screen.getByRole("button", { name: "Skip for now" });
+    skip.focus();
+    expect(document.activeElement).toBe(skip);
+    fireEvent.click(skip);
+    expect(skip.isConnected).toBe(false);
+    const now = document.activeElement as HTMLElement;
+    expect(now).not.toBe(document.body);
+    expect(now.textContent).toBe("Location");
+    expect(now.tabIndex).toBe(-1);
+    expect(now.className.split(/\s+/)).toContain("focus-visible:ring-2");
+  });
+
+  it("Continue takes the keyboard nowhere: it stays on Continue, which is still there", () => {
+    env.profile = { ...env.profile, sports: [{ name: "Basketball" }] };
+    open();
+    const next = screen.getByRole("button", { name: "Continue" });
+    next.focus();
+    fireEvent.click(next);
+    expect(onStep("Sports")).toBe(true);
+    expect(document.activeElement).toBe(next);
+    fireEvent.click(next);
+    fireEvent.click(next);
+    expect(onStep("Location")).toBe(true);
+    expect(document.activeElement).toBe(next);
+  });
+
   it("picking a level answers the prompt: it goes away, and Continue moves on", () => {
     env.profile = { ...env.profile, sports: [{ name: "Basketball" }] };
     open();

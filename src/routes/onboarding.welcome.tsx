@@ -215,6 +215,13 @@ function OnboardingWizard({ type }: { type: AccountType }) {
   const [step, setStep] = useState(0);
   // Continue stops once on Sports to say what a level is for: not yet, showing, or done with.
   const [levelPrompt, setLevelPrompt] = useState<"unasked" | "open" | "closed">("unasked");
+  // "Skip for now" goes away with the step it sits on, unlike Continue, which stays. The keyboard and a screen
+  // reader go to the name of the step that replaced it, at the top of that step.
+  const stepLabelRef = useRef<HTMLSpanElement>(null);
+  const [skipped, setSkipped] = useState(0);
+  useEffect(() => {
+    if (skipped) stepLabelRef.current?.focus();
+  }, [skipped]);
   const [saving, setSaving] = useState(false);
   const [prefilled, setPrefilled] = useState(false);
   const [birthdayError, setBirthdayError] = useState<string | null>(null);
@@ -607,7 +614,13 @@ function OnboardingWizard({ type }: { type: AccountType }) {
     >
       <div>
         <div className="flex items-center justify-between gap-3">
-          <span className="text-xs font-semibold text-muted-foreground">{stepLabels[step]}</span>
+          <span
+            ref={stepLabelRef}
+            tabIndex={-1}
+            className="rounded text-xs font-semibold text-muted-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            {stepLabels[step]}
+          </span>
           <SaveStatus {...autosave} variant="pill" />
         </div>
 
@@ -661,6 +674,7 @@ function OnboardingWizard({ type }: { type: AccountType }) {
                       onSkip={() => {
                         setLevelPrompt("closed");
                         setStep((s) => s + 1);
+                        setSkipped((n) => n + 1);
                       }}
                     />
                   ) : undefined

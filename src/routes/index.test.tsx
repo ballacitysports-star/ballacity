@@ -71,6 +71,8 @@ vi.mock("@/components/landing/FeaturedFacilityTrainer", () => ({
 }));
 
 import { Route } from "@/routes/index";
+import { AVAILABILITY_POST_RETURN } from "@/lib/profile-return";
+import { sanitizeNextPath } from "@/lib/safe-next-path";
 import { SITE_DESCRIPTION, SITE_TITLE } from "@/lib/seo";
 import { SPORT_GUIDES } from "@/lib/sports-guide";
 
@@ -130,10 +132,22 @@ describe("landing page: basketball-first, availability-first pickup", () => {
     expect(hrefs.filter((href) => href === CREATE_ACCOUNT_TO_POST)).toHaveLength(4);
   });
 
-  it("the way on is the page that opens the I'm available sheet, kept as the sign-in page reads it", () => {
-    const search = new URLSearchParams(CREATE_ACCOUNT_TO_POST.split("?")[1]);
-    expect(search.get("next")).toBe("/availability?compose=quick");
-    expect(search.get("mode")).toBe("signup");
+  // The first link of a chain of three, each checked against the real code where it lives. Here: what the rendered
+  // buttons hand to the sign-in page, read as the router reads an address, is "Create account" with the posting
+  // page as the way on, and the sign-in page's filter for a way on lets that page through unchanged. That
+  // /auth keeps both is in auth-switch-form.test.tsx; that the posting page's own search then opens the sheet is
+  // in availability-route.test.tsx ("the way on from the landing page").
+  it("what each posting button hands to the sign-in page is Create account, with the posting page as the way on", async () => {
+    const { defaultParseSearch } =
+      await vi.importActual<typeof import("@tanstack/react-router")>("@tanstack/react-router");
+    render(<Landing />);
+    for (const name of POSTING_LINKS) {
+      const url = new URL(hrefOf(name)!, "https://ballacity.test");
+      expect(url.pathname).toBe("/auth");
+      const handed = defaultParseSearch(url.search) as Record<string, unknown>;
+      expect(handed).toEqual({ next: AVAILABILITY_POST_RETURN, mode: "signup" });
+      expect(sanitizeNextPath(handed.next)).toBe(AVAILABILITY_POST_RETURN);
+    }
   });
 
   it("each of them records the posting page as last visited, as passing through it used to", () => {

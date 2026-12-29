@@ -69,7 +69,12 @@ describe("ProfileSportsFields", () => {
   it("positions are marked optional, and each chip says whether it is picked", () => {
     render(<Harness initial={[{ name: "Basketball" }]} hideAdd />);
     expect(screen.getByText("Positions")).toBeTruthy();
-    expect(screen.getByText("Optional")).toBeTruthy();
+    // The one word that says positions may be skipped has to be readable: at 70% of the muted colour, 10 px text
+    // on the card came to about 3.8:1, under the 4.5:1 minimum. The plain muted colour is about 6.7:1.
+    const optional = screen.getByText("Optional");
+    expect(optional.className.split(/\s+/)).toContain("text-muted-foreground");
+    expect(optional.className).not.toMatch(/text-muted-foreground\/\d/);
+    expect(optional.className).not.toMatch(/opacity-/);
     const guard = screen.getByRole("button", { name: "Point Guard" });
     expect(guard.getAttribute("aria-pressed")).toBe("false");
     fireEvent.click(guard);
