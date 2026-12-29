@@ -365,8 +365,9 @@ function ThreadPage() {
     // Whether who agreed has been read at all. Until then the thread is not known, whatever arrives live.
     let agreedRead = false;
     // One reading of the thread: its messages, who has agreed to it and, until known, who it is with. Null when
-    // this thread has been left meanwhile.
-    const readThread = async (): Promise<Message[] | null> => {
+    // this thread has been left meanwhile. `onShown` runs as the messages go on screen, before the other two reads
+    // have answered.
+    const readThread = async (onShown: () => void): Promise<Message[] | null> => {
       const showMessages = async () => {
         const m = await readMessages();
         if (cancelled) return null;
@@ -375,6 +376,7 @@ function ThreadPage() {
         // once. Not held back for the other two reads: an edit or unsend that
         // arrives meanwhile would be overwritten by the older copy.
         setMsgs((prev) => upsertMessages(prev, m));
+        onShown();
         void loadQuoted([...quotedIds]);
         return m;
       };
@@ -426,13 +428,16 @@ function ThreadPage() {
       missed = false;
       clearTimeout(retryTimer);
       try {
-        const m = await readThread();
+        const m = await readThread(() => {
+          // The mark follows the messages, not the two other reads of the thread: one of those that is slow would
+          // hold it back with every message on screen, or let it cover a message that came in the meantime.
+          // An older catch-up may answer after a newer one that failed: no reason
+          // to mark the thread read.
+          caughtUp = Math.max(caughtUp, no);
+          markRead();
+        });
         if (!m) return;
         retryPause = READ_RETRY_FIRST_MS;
-        // An older catch-up may answer after a newer one that failed: no reason
-        // to mark the thread read.
-        caughtUp = Math.max(caughtUp, no);
-        markRead();
         // The channel keeps reactions fresh too, so a gap missed them as well.
         if (m.length) await loadReactions(m.map((x) => x.id));
       } catch (e: unknown) {

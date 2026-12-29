@@ -84,6 +84,8 @@ function setLoadStatus(next: HostedGamesLoad) {
  * (fetchAll's order rules) and the store reports ready.
  */
 export const HOSTED_GAMES_READ_DEADLINE_MS = 10_000;
+// One more as each page after the first of the identity's load is sent (ensureDbHydrated): useHostedGamesPagesSent.
+let pagesSent = 0;
 /**
  * After the identity's load fails, the store sets up a retry, which sends the next load by itself in the cases below.
  * One at a time: a retry is set up only once the newest load has failed (not at its deadline, while it may still
@@ -550,7 +552,11 @@ function ensureDbHydrated() {
   };
   // Each page has the whole deadline to itself. A load that is no longer the newest leaves the newer one's alone.
   const attempt: Promise<void> = fetchAll(() => {
-    if (dbHydratePromise === attempt) startDeadline();
+    if (dbHydratePromise !== attempt) return;
+    startDeadline();
+    // A screen with a wait of its own for the games starts it over as well (useHostedGamesPagesSent).
+    pagesSent += 1;
+    listeners.forEach((l) => l());
   })
     .then((current) => {
       if (!current) return;
@@ -1433,6 +1439,20 @@ export function useHostedGamesStatus(): HostedGamesLoad {
     subscribe,
     () => loadStatus,
     () => "loading",
+  );
+}
+
+/**
+ * How many pages of the store's load have been sent after a first one, counted for as long as the tab lives. Each
+ * page has the load's whole time limit to itself (HOSTED_GAMES_READ_DEADLINE_MS), so a screen that limits its own
+ * wait for the games starts that wait over as each page goes (useWaitedTooLong's `again`): a long list that arrives
+ * in time, page by page, is then never called late. Reading it never starts a load.
+ */
+export function useHostedGamesPagesSent(): number {
+  return useSyncExternalStore(
+    subscribe,
+    () => pagesSent,
+    () => 0,
   );
 }
 

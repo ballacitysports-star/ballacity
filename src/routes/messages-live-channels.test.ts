@@ -4,7 +4,8 @@ import { describe, expect, it } from "vitest";
 /**
  * The Inbox list and a conversation thread must hold SUBSCRIBED until the server streams the changes, and read again
  * on every SUBSCRIBED, the first included: the load on mount may have been answered before the changes were live.
- * These read the route source, as pay-live-channels.test.ts does: the channel code cannot be driven from a render.
+ * These read the route source, as pay-live-channels.test.ts does. The thread's channel is also driven from a render,
+ * in messages-thread-consent.test.tsx and messages-thread-pages.test.tsx.
  */
 const inbox = readFileSync("src/routes/messages.index.tsx", "utf8");
 const thread = readFileSync("src/routes/messages.$conversationId.tsx", "utf8");
@@ -48,10 +49,11 @@ describe("conversation thread realtime channel", () => {
   it("merges caught-up messages by id, so none shows twice, and re-reads reactions newest-wins", () => {
     // The load on mount, the catch-up and "Try again" share one reading of the thread, which merges by id.
     expect(thread).toMatch(
-      /const readThread = async \(\): Promise<Message\[\] \| null> => \{[\s\S]*?if \(cancelled\) return null;[\s\S]*?setMsgs\(\(prev\) => upsertMessages\(prev, m\)\);/,
+      /const readThread = async \(onShown: \(\) => void\): Promise<Message\[\] \| null> => \{[\s\S]*?if \(cancelled\) return null;[\s\S]*?setMsgs\(\(prev\) => upsertMessages\(prev, m\)\);\s*onShown\(\);/,
     );
+    // The mark follows the messages as they go on screen (messages-thread-pages.test.tsx has the behaviour).
     expect(thread).toMatch(
-      /const catchUp = async \(aloud = false\) => \{[^}]*?try \{\s*const m = await readThread\(\);[\s\S]*?await loadReactions\(/,
+      /const catchUp = async \(aloud = false\) => \{[^}]*?try \{\s*const m = await readThread\(\(\) => \{[\s\S]*?caughtUp = Math\.max\(caughtUp, no\);\s*markRead\(\);\s*\}\);[\s\S]*?await loadReactions\(/,
     );
     // Per message: a read of earlier messages' reactions says nothing about the others.
     expect(thread).toContain(

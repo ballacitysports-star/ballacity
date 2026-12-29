@@ -13,6 +13,7 @@ import { retryRosterLoad, useRosterLoadState } from "@/lib/games-store";
 import {
   HOSTED_GAMES_READ_DEADLINE_MS,
   retryHostedGames,
+  useHostedGamesPagesSent,
   useHostedGamesStatus,
 } from "@/lib/hosted-games-store";
 import { useWaitedTooLong } from "@/hooks/use-waited-too-long";
@@ -131,7 +132,8 @@ function Entry({
  * hidden games they are linked to); the roster and the games themselves are read here. Until all of them have
  * answered an empty list says nothing, and a failed read of any of them says so with a way to try again, never
  * "nothing coming up". Most of those reads have no time limit of their own, so after the wait the games get
- * (HOSTED_GAMES_READ_DEADLINE_MS) a read still out counts as failed: placeholders never stay up for good.
+ * (HOSTED_GAMES_READ_DEADLINE_MS) a read still out counts as failed: placeholders never stay up for good. The games
+ * get that wait for each page of them, so the wait here starts over as each page is sent.
  */
 export function MyUpcomingGames({
   entries,
@@ -155,9 +157,15 @@ export function MyUpcomingGames({
   const roster = useRosterLoadState();
   const games = useHostedGamesStatus();
   const stillOut = loading || roster === "loading" || games === "loading";
-  // Each Try again starts the wait over.
+  // Each Try again starts the wait over, and so does each further page of the games: a long list that is arriving
+  // in time has not failed.
   const [tries, setTries] = useState(0);
-  const overdue = useWaitedTooLong(stillOut, HOSTED_GAMES_READ_DEADLINE_MS, tries);
+  const gamePages = useHostedGamesPagesSent();
+  const overdue = useWaitedTooLong(
+    stillOut,
+    HOSTED_GAMES_READ_DEADLINE_MS,
+    `${tries}:${gamePages}`,
+  );
   const failed = pageReadFailed || roster === "error" || games === "error" || overdue;
   const waiting = stillOut && !overdue;
 
@@ -194,7 +202,9 @@ export function MyUpcomingGames({
             type="button"
             onClick={() => {
               retryRosterLoad();
-              retryHostedGames();
+              // Not while the games are still arriving: that read is inside its limit, and asking again would
+              // start it over from its first page beside the one on its way.
+              if (games !== "loading") retryHostedGames();
               onRetry?.();
               setTries((n) => n + 1);
             }}

@@ -528,6 +528,23 @@ describe("catching up", () => {
     expect(db.marked).toBe(marked + 1);
   });
 
+  it("marks the thread read as its messages go on screen, without waiting for who has agreed to it", async () => {
+    db.messages = thread(20);
+    await open();
+    await live();
+    const marked = db.marked;
+    // After a drop: three more were sent. Their read answers at once; the read of who has agreed never does.
+    db.messages = thread(23);
+    db.header = new Promise(() => {});
+    await live();
+    expect(shown()).toEqual(range(1, 23));
+    expect(db.marked).toBe(marked + 1);
+    // And the next message is marked as it arrives: nothing is missing.
+    event("INSERT", msg(24));
+    await settle();
+    expect(db.marked).toBe(marked + 2);
+  });
+
   it("marks nothing read for a second message that arrives while the read after a failure is out", async () => {
     db.messages = thread(20);
     await open();
@@ -662,6 +679,8 @@ describe("catching up", () => {
     }
     expect(shown()).toEqual(range(1, 20));
     expect(db.marked).toBe(marked);
+    // None of these says so: the member asked for none of them. Only the load as the chat opens and Try again do.
+    expect(toast.error).not.toHaveBeenCalled();
     // The next one fails in a hidden tab: nothing more is sent until the member is back.
     const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
     await pass(READ_RETRY_MAX_MS);

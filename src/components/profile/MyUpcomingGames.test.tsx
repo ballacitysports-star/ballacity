@@ -11,6 +11,8 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 const env = vi.hoisted(() => ({
   roster: "ready" as "loading" | "ready" | "error",
   games: "ready" as "loading" | "ready" | "error",
+  /** Pages of the games sent after the first, as the store counts them. */
+  gamePages: 0,
   retryRoster: vi.fn(),
   retryGames: vi.fn(),
 }));
@@ -24,6 +26,7 @@ vi.mock("@/lib/games-store", () => ({
 }));
 vi.mock("@/lib/hosted-games-store", () => ({
   useHostedGamesStatus: () => env.games,
+  useHostedGamesPagesSent: () => env.gamePages,
   retryHostedGames: env.retryGames,
   HOSTED_GAMES_READ_DEADLINE_MS: 10_000,
 }));
@@ -184,6 +187,7 @@ const entryFor = (container: HTMLElement, state: string) =>
 beforeEach(() => {
   env.roster = "ready";
   env.games = "ready";
+  env.gamePages = 0;
 });
 afterEach(() => {
   cleanup();
@@ -480,6 +484,43 @@ describe("MyUpcomingGames", () => {
       expect(screen.queryByText("Couldn't load all of your games.")).toBeNull();
       wait(1);
       expect(screen.getByRole("status").textContent).toContain("Couldn't load all of your games.");
+    });
+
+    it("gives each page of a long list of games the whole wait: one that arrives in time has not failed", () => {
+      // More than 1,000 games come page by page, each page with the games' whole limit to itself
+      // (hosted-games-store.pages.test.tsx). The store counts the pages it sends after the first.
+      env.games = "loading";
+      const view = show([]);
+      const nextPage = () => {
+        env.gamePages += 1;
+        view.rerender(
+          <MyUpcomingGames entries={[]} loading={false} removedGameIds={new Set<string>()} />,
+        );
+      };
+      wait(LIMIT - 1);
+      nextPage();
+      wait(LIMIT - 1);
+      nextPage();
+      wait(LIMIT - 1);
+      // Almost three limits in all, and no page was late.
+      expect(screen.queryByText("Couldn't load all of your games.")).toBeNull();
+      expect(screen.getAllByTestId("skeleton").length).toBeGreaterThan(0);
+      // A page that does not come within its limit is late.
+      wait(1);
+      expect(screen.getByRole("status").textContent).toContain("Couldn't load all of your games.");
+      expect(screen.queryByTestId("skeleton")).toBeNull();
+    });
+
+    it("does not ask for the games again while they are still arriving", () => {
+      // Another read failed meanwhile. The games are inside their limit: asking again would start them over from
+      // the first page, beside the read on its way.
+      env.games = "loading";
+      const onRetry = vi.fn();
+      show([], { failed: true, onRetry });
+      fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+      expect(env.retryGames).not.toHaveBeenCalled();
+      expect(env.retryRoster).toHaveBeenCalledTimes(1);
+      expect(onRetry).toHaveBeenCalledTimes(1);
     });
 
     it("says nothing of the kind when the read answers in time", () => {

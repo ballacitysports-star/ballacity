@@ -486,8 +486,11 @@ describe("Home's games list (src/routes/_tabs.feed.tsx)", () => {
   });
 
   it("stops waiting for the member's own games after the time the games themselves get", () => {
+    // The games get that time for each page of them (hosted-games-store.pages.test.tsx), so the wait starts over
+    // as each page is sent, as it does on Try again: use-waited-too-long.test.tsx has the restart.
+    expect(feed).toContain("const gamePages = useHostedGamesPagesSent();");
     expect(feed).toMatch(
-      /const mineOverdue = useWaitedTooLong\(\s*mineState === "loading",\s*HOSTED_GAMES_READ_DEADLINE_MS,\s*mineTries,\s*\);/,
+      /const mineOverdue = useWaitedTooLong\(\s*mineState === "loading",\s*HOSTED_GAMES_READ_DEADLINE_MS,\s*`\$\{mineTries\}:\$\{gamePages\}`,\s*\);/,
     );
   });
 

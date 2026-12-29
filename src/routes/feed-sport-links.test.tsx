@@ -80,6 +80,7 @@ vi.mock("@/lib/hosted-games-store", () => ({
   fetchMyHiddenGames: async () => [],
   retryHostedGames: () => {},
   useHostedGames: () => [],
+  useHostedGamesPagesSent: () => 0,
   useHostedGamesStatus: () => "ready",
 }));
 vi.mock("@/lib/games-store", () => ({

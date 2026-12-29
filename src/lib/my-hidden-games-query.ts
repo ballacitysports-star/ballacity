@@ -3,7 +3,7 @@ import { fetchMyHiddenGames } from "@/lib/hosted-games-store";
 
 /**
  * The read of the hidden games linked to a member, for React Query. Home's "I joined" and "I host" lists and Me's
- * Upcoming list use the same key, so they share one answer.
+ * Upcoming, Hosting and Archive lists use the same key, so they share one answer.
  */
 export function myHiddenGamesQuery(userId: string | undefined) {
   return {
@@ -12,8 +12,10 @@ export function myHiddenGamesQuery(userId: string | undefined) {
     staleTime: 15_000,
     // One more try for a dropped request, about a second after the first. Each try has its own time limit
     // (fetchMyHiddenGames), so a read that stalls ends as a failed one within some twenty seconds, where the
-    // default four tries would take most of a minute. The pages do not wait that long to say so: each ends its
-    // placeholders itself after HOSTED_GAMES_READ_DEADLINE_MS, with Try again (resendMyHiddenGames).
+    // default four tries would take most of a minute. Home's lists and Me's Upcoming list do not wait that long
+    // to say so: each ends its placeholders itself after HOSTED_GAMES_READ_DEADLINE_MS, with Try again
+    // (resendMyHiddenGames). Me's Hosting and Archive lists wait for the read itself to fail, and only when they
+    // have no game to show.
     retry: 1,
   };
 }

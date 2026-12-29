@@ -28,6 +28,7 @@ import {
   HOSTED_GAMES_READ_DEADLINE_MS,
   retryHostedGames,
   useHostedGames,
+  useHostedGamesPagesSent,
   useHostedGamesStatus,
 } from "@/lib/hosted-games-store";
 import { myHiddenGamesQuery, resendMyHiddenGames } from "@/lib/my-hidden-games-query";
@@ -524,12 +525,14 @@ function Feed() {
   }, [mineFilter, viewer, tab, mineGames, loadStatus, rosterLoad, hiddenLoad, hiddenAnswer]);
   // The member's places are read with no time limit of their own, and a first read of the hidden games tries
   // twice. After the wait the games themselves get, placeholders give way to the words for a failed read, with
-  // Try again.
+  // Try again. The games get that wait for each page of them, so this one starts over as each page is sent: a
+  // long list that is arriving in time has not failed.
   const [mineTries, setMineTries] = useState(0);
+  const gamePages = useHostedGamesPagesSent();
   const mineOverdue = useWaitedTooLong(
     mineState === "loading",
     HOSTED_GAMES_READ_DEADLINE_MS,
-    mineTries,
+    `${mineTries}:${gamePages}`,
   );
   const emptyKind = feedEmptyKind({
     loading: loadStatus === "loading",

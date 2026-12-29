@@ -113,7 +113,7 @@ export function hiddenGamesRead(query: {
  * and, once the wait ran out (`overdue`), each one this list rests on that is still out. The member's places are
  * read with no time limit of their own, and a first read of the hidden games tries twice, each try with a limit as
  * long as the wait: either can still be out when the wait ends, and is sent again then. The games have their own
- * limit: past it they read as failed.
+ * limit, for each page of them: past it they read as failed, and until then they are not asked for again.
  */
 export function mineReadsToRetry(input: {
   filter: FeedMineFilter;
