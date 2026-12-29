@@ -2,6 +2,14 @@ import { repeatOf } from "@/lib/game-series-api";
 import { useSyncExternalStore } from "react";
 import type { Game, Sport } from "@/lib/sample-data";
 import { normalizeCutoff } from "@/lib/cancel-window";
+import {
+  gameIdTaken,
+  GameUnconfirmedError,
+  NEW_GAME_LOOKUP_DEADLINE_MS,
+  NEW_GAME_WRITE_DEADLINE_MS,
+  newHostedGameId,
+  within,
+} from "@/lib/game-publish";
 import { imageFor, ME, resolveSportAsset, toStoredCover } from "@/lib/sample-data";
 import type { RealtimeChannel } from "@supabase/supabase-js";
 import { supabase } from "@/integrations/supabase/client";
@@ -906,6 +914,10 @@ followSignedInUser();
 // ---------- Public API ----------
 
 export type HostedGameInput = {
+  /** Set by a caller that may send this game again: every try of one game uses the same id. */
+  id?: string;
+  /** An earlier try under this id may be in the table: a refusal of this one doesn't say that it isn't. */
+  sentBefore?: boolean;
   sport: Sport;
   title: string;
   date: string; // ISO
@@ -946,9 +958,29 @@ export type HostedGameInput = {
   gameRules?: string | null;
 };
 
-export async function addHostedGame(input: HostedGameInput): Promise<Game> {
+/**
+ * The database or the API answered and refused the insert, so this try wrote nothing: a 4xx other than a timeout, or a
+ * SQLSTATE or PostgREST code other than a connection lost mid-request. The same rule as a payment claim's
+ * (claimNotWritten in payments.ts, which this file does not import: the main bundle holds this one).
+ */
+function insertRefused(error: { code?: string | null }, status: number | undefined): boolean {
+  if (status === 0) return false;
+  if (status && status >= 400 && status < 500 && status !== 408) return true;
+  return /^(?!08|57P0[12]|PGRST001)(?:[0-9A-Z]{5}|PGRST\w+)$/.test(error.code ?? "");
+}
+
+/**
+ * Publish a game. When the insert's answer is lost or late, or says this id is already in the table (an earlier try
+ * landed), or refuses a try that isn't the first (`sentBefore`: some rules are checked before the id), the row is read
+ * back: this host's game is a success, marked `alreadyPublished` because it may hold an earlier try's details. Throws a
+ * GameUnconfirmedError when the outcome is not known, and otherwise the refusal. A copy in this browser's list proves
+ * nothing: it may be the card of an earlier try that never landed.
+ */
+export async function addHostedGame(
+  input: HostedGameInput,
+): Promise<Game & { alreadyPublished?: boolean }> {
   loadLocal();
-  const id = `host-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  const id = input.id ?? newHostedGameId();
   const host = input.host
     ? {
         name: input.host.name,
@@ -997,18 +1029,51 @@ export async function addHostedGame(input: HostedGameInput): Promise<Game> {
     gameRules: input.gameRules ?? null,
   };
 
-  // Optimistic local insert.
-  cache = [game, ...cache];
-  emit();
+  // Optimistic local insert. A second try may find its row here already (a realtime change, a late read): that one stays.
+  if (!cache.some((g) => g.id === id)) {
+    cache = [game, ...cache];
+    emit();
+  }
 
   // Persist to DB when signed in.
   if (input.hostUserId) {
+    const row = gameToInsertRow(game);
     try {
-      const { error } = await supabase.from("hosted_games").insert(gameToInsertRow(game));
-      if (error) throw error;
+      const lost = { error: {}, status: 0 };
+      const cancel = new AbortController();
+      const answer = await within(
+        supabase
+          .from("hosted_games")
+          .insert(row)
+          .abortSignal(cancel.signal)
+          .then(
+            (answered) => answered,
+            () => lost,
+          ),
+        NEW_GAME_WRITE_DEADLINE_MS,
+      );
+      // Given up, so it must not land later from here, as it could once a stalled token refresh answers.
+      if (!answer) cancel.abort();
+      const { error, status } = answer ?? lost;
+      if (error) {
+        const taken = gameIdTaken(error);
+        const refused = taken || insertRefused(error, status);
+        if (refused && !taken && !input.sentBefore) throw error;
+        // The row, null when the database shows no such game, undefined when that can't be told in time.
+        const there = await within(
+          readHostedGame(id).catch(() => undefined),
+          NEW_GAME_LOOKUP_DEADLINE_MS,
+        );
+        if (there && there.hostUserId === input.hostUserId) {
+          return { ...there, alreadyPublished: true };
+        }
+        // Refused, and no game of this host has this id (someone else's may).
+        if (refused && there !== undefined) throw error;
+        throw new GameUnconfirmedError();
+      }
     } catch (err) {
-      // Roll back local insert on failure so UI reflects reality.
-      cache = cache.filter((g) => g.id !== id);
+      // Roll back the local insert on failure so UI reflects reality: only this try's own copy, never the row itself.
+      cache = cache.filter((g) => g !== game);
       emit();
       throw err;
     }
