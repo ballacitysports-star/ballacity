@@ -14,7 +14,10 @@
  * Notifications the database writes itself (game invitations, reminders, safety notices) do not go through here.
  */
 
-/** Types the app's screens send to another member. Keep in step with the createNotification call sites. */
+/**
+ * Types the app's screens send to another member. Keep in step with the createNotification call sites, and give each one a
+ * category in categoryFor (notification-prefs-core.ts): under "general", push is off unless the member turned it on.
+ */
 export const CLIENT_NOTIFICATION_TYPES: ReadonlySet<string> = new Set([
   "availability_updated",
   "game_broadcast",

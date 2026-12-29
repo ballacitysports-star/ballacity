@@ -91,14 +91,14 @@ describe("usePersistedSearch", () => {
     expect(JSON.parse(localStorage.getItem(KEY)!).s.sport).toBe("Basketball");
   });
 
-  it("lets an explicit link win over the saved filter", async () => {
+  it("lets an explicit link win over the saved filter, without replacing it", async () => {
     localStorage.setItem(KEY, JSON.stringify({ v: 2, s: SAVED }));
     const { router, open } = mountAt("/players?sport=Soccer");
     await settle();
     await open(true);
     await settle();
     expect(urlSport(router)).toBe("Soccer");
-    expect(JSON.parse(localStorage.getItem(KEY)!).s.sport).toBe("Soccer");
+    expect(JSON.parse(localStorage.getItem(KEY)!).s.sport).toBe("Basketball");
   });
 
   it("keeps the restore through a router reload and a remount while it lands", async () => {

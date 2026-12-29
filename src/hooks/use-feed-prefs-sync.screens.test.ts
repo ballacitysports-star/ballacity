@@ -30,12 +30,10 @@ function sources(dir: string): string[] {
 
 /** The store, which defines the setters, and the sync, which sets the copy as an account's when its read answers. */
 const STORE_AND_SYNC = ["src/lib/user-prefs-store.ts", "src/hooks/use-feed-prefs-sync.ts"];
-/** The feed, which runs the sync, the sheet it renders, and its default sports, applied after the sync's answer. */
-const FEED = [
-  "src/routes/_tabs.feed.tsx",
-  "src/components/feed/FeedPreferencesSheet.tsx",
-  "src/lib/default-sports.ts",
-];
+/** The feed, which runs the sync, and the sheet it renders. They change the copy only through `useShownFeedPrefs`. */
+const FEED = ["src/routes/_tabs.feed.tsx", "src/components/feed/FeedPreferencesSheet.tsx"];
+/** `useShownFeedPrefs`, and the feed's default sports, applied after the sync's answer. */
+const FEED_WRITES = "src/lib/default-sports.ts";
 /** The screens that write the copy without the sync. */
 const OUTSIDE_FEED = ["src/routes/onboarding.welcome.tsx", "src/routes/profile.edit.tsx"];
 
@@ -71,7 +69,11 @@ function storeFunction(name: string): string[] {
 
 describe("the screens that write the feed preferences copy", () => {
   it("are the feed and the screens listed as outside it", () => {
-    expect([...writers].sort()).toEqual([...FEED, ...OUTSIDE_FEED].sort());
+    expect([...writers].sort()).toEqual([FEED_WRITES, ...OUTSIDE_FEED].sort());
+    const feedWriters = files.filter(
+      (file) => file !== FEED_WRITES && /\buseShownFeedPrefs\(/.test(read(file)),
+    );
+    expect(feedWriters).toEqual([FEED[0]]);
   });
 
   it("run the sync on the feed, and the sheet is rendered only by the feed", () => {
@@ -84,7 +86,7 @@ describe("the screens that write the feed preferences copy", () => {
 
   it("apply the profile's sports only on the feed, and only once the sync's read has answered", () => {
     const users = files.filter(
-      (file) => file !== "src/lib/default-sports.ts" && /\buseFeedSportDefault\(/.test(read(file)),
+      (file) => file !== FEED_WRITES && /\buseFeedSportDefault\(/.test(read(file)),
     );
     expect(users).toEqual(["src/routes/_tabs.feed.tsx"]);
     const feed = read("src/routes/_tabs.feed.tsx");
@@ -94,10 +96,10 @@ describe("the screens that write the feed preferences copy", () => {
   });
 
   it("say the sports were picked in every write of the feed and its sheet that sets them", () => {
-    for (const file of FEED.slice(0, 2)) {
+    for (const file of FEED) {
       const src = read(file);
       // Each object literal passed to a setter that names the sports list.
-      const writes = [...src.matchAll(/\b(?:setFeedPrefs|patch)\(\{([^;]*?)\}\);/g)]
+      const writes = [...src.matchAll(/\b(?:changePrefs|change|patch)\(\{([^;]*?)\}\);/g)]
         .map((m) => m[1])
         .filter((body) => /\bpreferredSports:/.test(body));
       expect(writes.length, file).toBeGreaterThan(0);
