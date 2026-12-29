@@ -22,7 +22,8 @@ import {
 export function useMyJoinRequests(userId: string | undefined) {
   const [myRequests, setMyRequests] = useState<JoinRequest[]>([]);
   const [hostRequests, setHostRequests] = useState<JoinRequest[]>([]);
-  // For the Requests tab, which shows both lists: still to come until it has each of them (see `tabHas`).
+  // For the Requests tab, which shows both lists and filters them: still to come until it has each of them (see
+  // `tabHas`). What it says of one list by itself rests on that list's own two flags, below.
   const [requestsLoading, setRequestsLoading] = useState(true);
   // The member's own requests are still to come. The Upcoming list rests on these only, and has them once the
   // newest read that was asked for, or any read sent after it (one behind the scenes included), has answered: it
@@ -30,6 +31,10 @@ export function useMyJoinRequests(userId: string | undefined) {
   const [myRequestsLoading, setMyRequestsLoading] = useState(true);
   // The member's own requests could not be read: the Upcoming list must not then say nothing is coming up.
   const [myRequestsFailed, setMyRequestsFailed] = useState(false);
+  // The same two for the requests to their games: the Requests tab says of each list by itself that it is still to
+  // come or could not be read.
+  const [hostRequestsLoading, setHostRequestsLoading] = useState(true);
+  const [hostRequestsFailed, setHostRequestsFailed] = useState(false);
   const requestReads = useRef({
     sent: 0,
     forUser: "",
@@ -57,20 +62,23 @@ export function useMyJoinRequests(userId: string | undefined) {
       setMyRequests((prev) => (prev.length ? [] : prev));
       setHostRequests((prev) => (prev.length ? [] : prev));
       setMyRequestsFailed(false);
+      setHostRequestsFailed(false);
     }
     if (!forUser) return;
     const readNo = ++reads.sent;
     if (!opts.silent) {
       setRequestsLoading(true);
       setMyRequestsLoading(true);
+      setHostRequestsLoading(true);
       reads.awaited = readNo;
       reads.tabHas = { mine: false, hosted: false };
       // Reading again: placeholders until it answers, not the line about the read that failed before.
       setMyRequestsFailed(false);
+      setHostRequestsFailed(false);
     }
     // The Requests tab has a list once the read the waits started with has answered for it, or a read sent after
-    // that one has brought its rows. A later read that failed leaves the tab waiting for the one still out: with
-    // nothing in, it would say there are no requests. Both lists in, the tab waits no longer.
+    // that one has brought its rows. A later read that failed leaves the tab waiting for the one still out. Both
+    // lists in, the tab waits no longer.
     const answeredForTab = (list: "mine" | "hosted", rows: JoinRequest[] | null) => {
       if (!rows && readNo !== reads.awaited) return;
       reads.tabHas[list] = true;
@@ -95,12 +103,14 @@ export function useMyJoinRequests(userId: string | undefined) {
     const readHosted = async () => {
       const rows = await listHostJoinRequests().catch(() => null);
       if (reads.forUser !== forUser) return;
-      if (rows && readNo > reads.staleUpTo.hosted && claimNewestRead(reads.hosted, readNo)) {
+      if (!rows) noteFailedRead(reads.hosted, readNo);
+      else if (readNo > reads.staleUpTo.hosted && claimNewestRead(reads.hosted, readNo))
         setHostRequests(rows);
-      }
       // As for the member's own: an older read's rows are taken, and the tab goes on waiting for the newer one.
       if (readNo < reads.awaited) return;
       answeredForTab("hosted", rows);
+      setHostRequestsFailed(failedReadOutstanding(reads.hosted));
+      setHostRequestsLoading(false);
     };
     await Promise.all([readMine(), readHosted()]);
   };
@@ -130,6 +140,8 @@ export function useMyJoinRequests(userId: string | undefined) {
     requestsLoading,
     myRequestsLoading,
     myRequestsFailed,
+    hostRequestsLoading,
+    hostRequestsFailed,
     refresh,
     claimWrite,
   };

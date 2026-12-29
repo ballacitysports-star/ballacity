@@ -14,7 +14,7 @@ describe("Me's Upcoming list wiring", () => {
     // The reads, their order, what counts as still out and what happens when another member signs in are the
     // hook's, and are tested there (src/hooks/use-my-join-requests.test.tsx).
     expect(profile).toMatch(
-      /const \{\s*myRequests,\s*setMyRequests,\s*hostRequests,\s*setHostRequests,\s*requestsLoading,\s*myRequestsLoading,\s*myRequestsFailed,\s*refresh: refreshRequests,\s*claimWrite: claimRequestsWrite,\s*\} = useMyJoinRequests\(profileUser\?\.id\);/,
+      /const \{\s*myRequests,\s*setMyRequests,\s*hostRequests,\s*setHostRequests,\s*requestsLoading,\s*myRequestsLoading,\s*myRequestsFailed,\s*hostRequestsLoading,\s*hostRequestsFailed,\s*refresh: refreshRequests,\s*claimWrite: claimRequestsWrite,\s*\} = useMyJoinRequests\(profileUser\?\.id\);/,
     );
     // The page reads them nowhere else.
     expect(profile).not.toContain("listMyJoinRequests(");
@@ -22,11 +22,11 @@ describe("Me's Upcoming list wiring", () => {
   });
 
   it("never hides request rows the page holds behind a read that is still out", () => {
-    // The Requests tab: placeholders only while its lists are still to come and the filter in use has nothing to
-    // show. "Try again" on the Upcoming list reads the requests again; a read of it that stalls must not take away
+    // The Requests tab: placeholders only while what the filter in use rests on is still to come and it has nothing
+    // to show. "Try again" on the Upcoming list reads the requests again; a read of it that stalls must not take away
     // rows the tab was showing, nor the filters.
     expect(profile).toMatch(
-      /const requestsWaiting =\s*requestsLoading && pendingWithGame\.length \+ reviewedWithGame\.length === 0;/,
+      /const requestsWaiting =\s*shownRequestsLoad === "loading" && pendingWithGame\.length \+ reviewedWithGame\.length === 0;/,
     );
     expect(profile).toContain(
       "const requestFiltersShown = !requestsLoading || allRequests.length > 0;",

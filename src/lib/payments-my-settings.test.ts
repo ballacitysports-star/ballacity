@@ -188,7 +188,7 @@ describe("the payment lists never answer empty for a failure", () => {
     // Me's Upcoming list is built on it: read as "no requests", a requested game would drop out of the list.
     [
       "listMyJoinRequests",
-      () => listMyJoinRequests("pending"),
+      () => listMyJoinRequests(),
       "Couldn't load your requests. Please try again.",
     ],
   ] as const;

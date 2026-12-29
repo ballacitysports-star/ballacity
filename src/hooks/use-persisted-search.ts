@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { useNavigate } from "@tanstack/react-router";
+import { useNavigate, useRouter } from "@tanstack/react-router";
+import { areLinkSports, OWN_SPORTS } from "@/lib/default-sports";
 
 /**
  * Persist a route's validated search params to localStorage so the screen
@@ -11,9 +12,12 @@ import { useNavigate } from "@tanstack/react-router";
  * - On mount (before paint): if the URL carries no explicit key from the
  *   snapshot, replace the URL with the stored snapshot.
  * - On change: writes a FULL snapshot of every key back to `storageKey`.
+ * - While a link's sports are in the URL, nothing is written: the filters stay as the person
+ *   left them before the link, until they pick sports themselves.
  *
  * Returns `hydrated`, which callers can use to hold off data fetching
- * until the restored state is actually in the URL.
+ * until the restored state is actually in the URL, and `openedByLink`:
+ * this visit began with a link's sports.
  */
 
 const SNAPSHOT_VERSION = 2;
@@ -56,15 +60,17 @@ function isAtDefaults(search: Record<string, unknown>, defaults: Record<string, 
   return true;
 }
 
-export function usePersistedSearch<T extends Record<string, unknown>>(
+export function usePersistedSearch<T extends Record<string, unknown> & { sport?: string }>(
   storageKey: string,
   search: T,
   navigatePath: string,
   defaults: Partial<T>,
 ) {
+  const router = useRouter();
   const navigate = useNavigate({ from: navigatePath as never });
   const startedRef = useRef(false);
   const [hydrated, setHydrated] = useState(false);
+  const [openedByLink] = useState(() => areLinkSports(router, search.sport ?? ""));
 
   useIsomorphicLayoutEffect(() => {
     if (startedRef.current) return;
@@ -99,6 +105,7 @@ export function usePersistedSearch<T extends Record<string, unknown>>(
       }
       const result = navigate({
         search: (prev: Record<string, unknown>) => ({ ...prev, ...patch }),
+        state: OWN_SPORTS,
         replace: true,
       } as never) as unknown as Promise<void> | void;
       if (result && typeof (result as Promise<void>).then === "function") {
@@ -117,6 +124,7 @@ export function usePersistedSearch<T extends Record<string, unknown>>(
   useEffect(() => {
     if (!hydrated) return;
     if (typeof window === "undefined") return;
+    if (areLinkSports(router, search.sport ?? "")) return;
     try {
       const snapshot: Snapshot = {};
       for (const [k, v] of Object.entries(search)) {
@@ -129,7 +137,7 @@ export function usePersistedSearch<T extends Record<string, unknown>>(
     }
     // `defaults` is intentionally not a dependency: a full snapshot is
     // stored regardless of which values match a default.
-  }, [storageKey, search, hydrated]);
+  }, [storageKey, search, hydrated, router]);
 
-  return { hydrated };
+  return { hydrated, openedByLink };
 }

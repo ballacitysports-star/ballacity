@@ -408,9 +408,10 @@ describe("Home's games list (src/routes/_tabs.feed.tsx)", () => {
     const find = feed.slice(feed.indexOf("onFindGames={() => {"));
     // The whole handler: up to the end of the element it is a prop of.
     const handler = find.slice(0, find.indexOf("/>"));
-    expect(handler).toContain('setFeedPrefs({ ...getFeedPrefsSnapshot(), mineFilter: "all" });');
+    // Through changePrefs (useShownFeedPrefs), so a link's sports stay for the visit and are not saved with it.
+    expect(handler).toContain('changePrefs({ mineFilter: "all" });');
     // Its only write to the saved filters.
-    expect(handler.match(/setFeedPrefs\(/g)).toHaveLength(1);
+    expect(handler.match(/changePrefs\(/g)).toHaveLength(1);
   });
 
   it("counts the filters for the badge with countActiveFilters, and the position filter the page holds", () => {
@@ -504,7 +505,7 @@ describe("Home's games list (src/routes/_tabs.feed.tsx)", () => {
   it("uses one reset for the bar, the sheet, the empty list and the map", () => {
     // The bar's reset is the prop just above its chips.
     expect(feed).toMatch(/onReset=\{showAllGames\}\s*chips=\{/);
-    expect(feed).toContain("<FeedPreferencesBody onClearAll={showAllGames} />");
+    expect(feed).toContain("<FeedPreferencesBody shown={shownPrefs} onClearAll={showAllGames} />");
     expect(feed).toContain(
       '<FiltersOnRow count={activeFilterCount} onReset={showAllGames} className="mb-2" />',
     );
@@ -518,7 +519,7 @@ describe("Home's games list (src/routes/_tabs.feed.tsx)", () => {
 
   it("gives the sheet's own button the page's reset, and clears the saved filters alone without one", () => {
     // Left to itself the button uses clearFilters, which keeps the saved views (src/lib/feed-views.test.ts).
-    expect(sheet).toContain("onClick={onClearAll ?? (() => setFeedPrefs(clearFilters(prefs)))}");
+    expect(sheet).toContain("onClick={onClearAll ?? (() => patch(clearFilters(prefs)))}");
     expect(sheet).not.toContain("DEFAULT_PREFS");
   });
 
@@ -560,10 +561,10 @@ describe("Home's games list (src/routes/_tabs.feed.tsx)", () => {
     const body = reset.slice(0, reset.indexOf("};"));
     // clearFilters keeps the saved views and the layout, and makes "all sports" the member's own choice, so their
     // profile's sports do not come back (src/lib/feed-views.test.ts). The position filter is the page's own.
-    expect(body).toContain("setFeedPrefs(clearFilters(prefs));");
+    expect(body).toContain("changePrefs(clearFilters(prefs));");
     expect(body).toContain("setPositionFilter(null);");
     expect(body).not.toContain("DEFAULT_PREFS");
     // No other reset in the file wipes the whole preferences (which holds the saved views).
-    expect(feed).not.toMatch(/setFeedPrefs\(DEFAULT_PREFS\)/);
+    expect(feed).not.toMatch(/(setFeedPrefs|changePrefs)\(DEFAULT_PREFS\)/);
   });
 });

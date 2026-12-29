@@ -5,6 +5,7 @@ vi.mock("@/integrations/supabase/client", () => ({ supabase: {} }));
 
 import * as app from "./notification-prefs";
 import * as core from "./notification-prefs-core";
+import { CLIENT_NOTIFICATION_TYPES } from "./notification-guard";
 
 describe("notification prefs rules, shared by the app and the server", () => {
   it("the app's prefs module re-exports the core, so the server reads prefs with the same code", () => {
@@ -44,6 +45,15 @@ describe("notification prefs rules, shared by the app and the server", () => {
     expect(pushAllowed({ approvals: { push: false }, messages: { push: false } })).toBe(true);
     expect(pushAllowed({ gameReminders: { push: false } })).toBe(false);
   });
+
+  it.each([...CLIENT_NOTIFICATION_TYPES])(
+    "%s, which the app's screens send, has a category whose push is on by default",
+    (type) => {
+      const category = core.categoryFor(type);
+      expect(category).not.toBe("general");
+      expect(core.DEFAULT_NOTIF_PREFS[category].push).toBe(true);
+    },
+  );
 
   it("the 'Still available?' reminder for a weekly availability post follows the game reminders switch", () => {
     expect(core.categoryFor("availability_reconfirm")).toBe("gameReminders");

@@ -37,6 +37,8 @@ const db = {
     number
   >,
   inserted: [] as { table: string; row: unknown }[],
+  /** Saved notification settings: rows of notification_preferences. */
+  prefs: [] as { user_id: string; prefs: unknown }[],
 };
 
 const chain = (result: () => Result) => {
@@ -65,6 +67,7 @@ vi.mock("@/integrations/supabase/client.server", () => ({
       const c = chain(() => {
         if (table === "hosted_games")
           return { data: db.hostId ? { host_id: db.hostId } : null, error: null };
+        if (table === "notification_preferences") return { data: db.prefs, error: null };
         return { data: null, error: null, count: db.linked[table] ?? 0 };
       });
       c.insert = async (row: unknown) => {
@@ -105,6 +108,7 @@ beforeEach(() => {
   db.hostId = "host-1";
   db.linked = { game_participants: 0, join_requests: 0, payment_submissions: 0 };
   db.inserted = [];
+  db.prefs = [];
   pushed.length = 0;
 });
 
@@ -159,6 +163,8 @@ describe("can_notify is asked with the service role", () => {
   });
 
   it("a notification to oneself is not limited by the guard", async () => {
+    // Push for reels is off until the member turns it on.
+    db.prefs = [{ user_id: TARGET, prefs: { social: { push: true } } }];
     await createNotificationForUser({
       data: { user_id: TARGET, type: "reel_ready", title: "Your reel is ready" },
       context: ctx(TARGET),

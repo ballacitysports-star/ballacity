@@ -5,9 +5,8 @@ import { FilterSection } from "@/components/FilterSheet";
 import { SortSection } from "@/components/filters/SortSection";
 import { SPORTS, type Sport } from "@/lib/sample-data";
 import { DistanceSlider } from "@/components/DistanceSlider";
+import type { ShownFeedPrefs } from "@/lib/default-sports";
 import {
-  useFeedPrefs,
-  setFeedPrefs,
   useMyProfile,
   useDistanceUnit,
   type DistanceUnitPref,
@@ -58,14 +57,24 @@ function Segmented<T extends string>({
  * Saved views ("My views"): a snapshot of the narrowing + ordering filters the
  * user can jump back to. Rendered both inside the sheet and above the feed.
  */
-export function FeedViewsRow({ compact = false }: { compact?: boolean }) {
-  const prefs = useFeedPrefs();
+export function FeedViewsRow({
+  shown: { prefs, fromLink, change },
+  compact = false,
+}: {
+  shown: ShownFeedPrefs;
+  compact?: boolean;
+}) {
   const unit = useDistanceUnit();
   const [naming, setNaming] = useState(false);
   const [name, setName] = useState("");
   const edited = viewIsEdited(prefs);
 
   if (compact && prefs.savedViews.length === 0) return null;
+
+  // A saved view holds what is shown. With a link's sports in it, those are the person's pick from then on.
+  const shownSports = fromLink
+    ? { preferredSports: prefs.preferredSports, sportsPicked: true as const }
+    : {};
 
   const saveCurrent = () => {
     const trimmed = name.trim() || suggestViewName(filterSnapshot(prefs), unit);
@@ -75,8 +84,8 @@ export function FeedViewsRow({ compact = false }: { compact?: boolean }) {
       filters: filterSnapshot(prefs),
       createdAt: new Date().toISOString(),
     };
-    setFeedPrefs({
-      ...prefs,
+    change({
+      ...shownSports,
       savedViews: [...prefs.savedViews, view].slice(-12),
       activeViewId: view.id,
     });
@@ -85,8 +94,8 @@ export function FeedViewsRow({ compact = false }: { compact?: boolean }) {
   };
 
   const updateActive = () => {
-    setFeedPrefs({
-      ...prefs,
+    change({
+      ...shownSports,
       savedViews: prefs.savedViews.map((v) =>
         v.id === prefs.activeViewId ? { ...v, filters: filterSnapshot(prefs) } : v,
       ),
@@ -94,8 +103,7 @@ export function FeedViewsRow({ compact = false }: { compact?: boolean }) {
   };
 
   const remove = (id: string) => {
-    setFeedPrefs({
-      ...prefs,
+    change({
       savedViews: prefs.savedViews.filter((v) => v.id !== id),
       activeViewId: prefs.activeViewId === id ? null : prefs.activeViewId,
     });
@@ -114,7 +122,7 @@ export function FeedViewsRow({ compact = false }: { compact?: boolean }) {
               }`}
             >
               <button
-                onClick={() => setFeedPrefs(applyView(prefs, v))}
+                onClick={() => change(applyView(prefs, v))}
                 className="inline-flex items-center gap-1"
               >
                 <Bookmark className="h-3.5 w-3.5" />
@@ -185,22 +193,21 @@ export function FeedViewsRow({ compact = false }: { compact?: boolean }) {
  * layout (Feed layout).
  */
 export function FeedPreferencesBody({
+  shown,
   onClearAll,
 }: {
+  shown: ShownFeedPrefs;
   /**
    * The page's own reset, which also clears what only the page holds (the feed's position filter). Left out, the
    * button clears the saved filters alone.
    */
   onClearAll?: () => void;
-} = {}) {
-  const prefs = useFeedPrefs();
+}) {
+  const { prefs, change: patch } = shown;
   const profile = useMyProfile();
   const hasCity = Boolean(profile?.city?.trim());
   const unit = useDistanceUnit();
   const sections = prefs.sections;
-
-  /** Any filter edit drops the "unchanged saved view" link unless it matches again. */
-  const patch = (p: Partial<typeof prefs>) => setFeedPrefs({ ...prefs, ...p });
 
   const toggleSport = (s: Sport) =>
     patch({
@@ -219,7 +226,7 @@ export function FeedPreferencesBody({
   return (
     <>
       <FilterSection label="My views">
-        <FeedViewsRow />
+        <FeedViewsRow shown={shown} />
       </FilterSection>
 
       <FilterSection label="Narrow results · Sports">
@@ -356,7 +363,7 @@ export function FeedPreferencesBody({
 
       <button
         type="button"
-        onClick={onClearAll ?? (() => setFeedPrefs(clearFilters(prefs)))}
+        onClick={onClearAll ?? (() => patch(clearFilters(prefs)))}
         className="mt-2 w-full rounded-full border border-border bg-surface px-4 py-2.5 text-xs font-bold text-coral"
       >
         Clear all filters

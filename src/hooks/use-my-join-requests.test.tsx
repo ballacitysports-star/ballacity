@@ -267,6 +267,75 @@ describe("useMyJoinRequests", () => {
     });
   });
 
+  describe("the requests to their games, which the Requests tab speaks of by themselves", () => {
+    it("are in, or failed, whatever became of the member's own", async () => {
+      const { result } = renderHook(() => useMyJoinRequests("u1"));
+      expect(result.current.hostRequestsLoading).toBe(true);
+      hosted(1).reject(new Error("offline"));
+      await settle();
+      expect(result.current.hostRequestsLoading).toBe(false);
+      expect(result.current.hostRequestsFailed).toBe(true);
+      // The member's own requests are still to come, and did not fail.
+      expect(result.current.myRequestsLoading).toBe(true);
+      expect(result.current.myRequestsFailed).toBe(false);
+
+      // Try again: to come once more, not failed, and then in.
+      act(() => void result.current.refresh());
+      expect(result.current.hostRequestsLoading).toBe(true);
+      expect(result.current.hostRequestsFailed).toBe(false);
+      hosted(2).resolve([row("h1")]);
+      mine(2).reject(new Error("offline"));
+      await settle();
+      expect(ids(result.current.hostRequests)).toEqual(["h1"]);
+      expect(result.current.hostRequestsLoading).toBe(false);
+      expect(result.current.hostRequestsFailed).toBe(false);
+      expect(result.current.myRequestsFailed).toBe(true);
+    });
+
+    it("keep their rows when a later read fails, and an older failure changes nothing", async () => {
+      const { result } = renderHook(() => useMyJoinRequests("u1"));
+      hosted(1).resolve([row("h1")]);
+      await settle();
+      act(() => void result.current.refresh({ silent: true }));
+      act(() => void result.current.refresh({ silent: true }));
+      hosted(3).resolve([row("h2")]);
+      await settle();
+      hosted(2).reject(new Error("offline"));
+      await settle();
+      expect(result.current.hostRequestsFailed).toBe(false);
+
+      act(() => void result.current.refresh({ silent: true }));
+      hosted(4).reject(new Error("offline"));
+      await settle();
+      expect(ids(result.current.hostRequests)).toEqual(["h2"]);
+      expect(result.current.hostRequestsFailed).toBe(true);
+      expect(result.current.hostRequestsLoading).toBe(false);
+    });
+
+    it("keep waiting for Try again's read when an older read fails late", async () => {
+      const { result } = renderHook(() => useMyJoinRequests("u1"));
+      act(() => void result.current.refresh());
+      hosted(1).reject(new Error("timed out"));
+      await settle();
+      expect(result.current.hostRequestsLoading).toBe(true);
+      expect(result.current.hostRequestsFailed).toBe(false);
+    });
+
+    it("carry no failure over to the next member, whose own are still to come", async () => {
+      const { result, rerender } = renderHook(({ id }) => useMyJoinRequests(id), {
+        initialProps: { id: "u1" as string | undefined },
+      });
+      hosted(1).reject(new Error("offline"));
+      await settle();
+      expect(result.current.hostRequestsFailed).toBe(true);
+
+      rerender({ id: "u2" });
+      await settle();
+      expect(result.current.hostRequestsFailed).toBe(false);
+      expect(result.current.hostRequestsLoading).toBe(true);
+    });
+  });
+
   describe("a row's action on the Requests tab, made while a read is out", () => {
     const approved = (r: JoinRequest): JoinRequest => ({ ...r, status: "approved" });
     type Hook = { current: ReturnType<typeof useMyJoinRequests> };

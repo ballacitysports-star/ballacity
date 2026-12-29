@@ -4,6 +4,7 @@ import { ListOrdered } from "lucide-react";
 import { supabase } from "@/integrations/supabase/client";
 import type { WaitlistEntry } from "@/lib/waitlist-store";
 import { WaitlistStatusPill } from "@/components/WaitlistManager";
+import { ErrorLine } from "@/components/ui/error-state";
 
 /**
  * "My waitlist" card: positions the signed-in user is waiting on, with the host's approval status (waiting /
@@ -11,13 +12,18 @@ import { WaitlistStatusPill } from "@/components/WaitlistManager";
  * one for a game that is over, and a leftover row for another position of a game they are already in, host or asked
  * to join), so no row is shown twice and none is lost. Such a game can appear in both: under Upcoming with its label,
  * and here with the position still waited on.
+ *
+ * Me reads the waitlist, and says here when that failed. The rows it already has stay, also while it reads again.
  */
 export function MyWaitlistCard({
   entries,
-  loading,
+  failed,
+  onRetry,
 }: {
   entries: WaitlistEntry[];
-  loading: boolean;
+  /** The waitlist could not be read: no rows is then not "on no waitlist". */
+  failed: boolean;
+  onRetry: () => void;
 }) {
   const [titles, setTitles] = useState<Record<string, string>>({});
   const ids = entries.map((e) => e.gameId).join(",");
@@ -41,7 +47,13 @@ export function MyWaitlistCard({
     };
   }, [ids]);
 
-  if (loading || entries.length === 0) return null;
+  if (failed && entries.length === 0)
+    return (
+      <ErrorLine className="mt-8" onRetry={onRetry}>
+        Couldn't load your waitlist spots.
+      </ErrorLine>
+    );
+  if (entries.length === 0) return null;
 
   return (
     <section className="mt-8">
@@ -54,6 +66,11 @@ export function MyWaitlistCard({
           <p className="text-[10px] text-muted-foreground">Approval status from each host</p>
         </div>
       </div>
+      {failed && (
+        <ErrorLine className="mb-3" onRetry={onRetry}>
+          Couldn't load your waitlist spots.
+        </ErrorLine>
+      )}
       <div className="space-y-2">
         {entries.map((e) => (
           <Link

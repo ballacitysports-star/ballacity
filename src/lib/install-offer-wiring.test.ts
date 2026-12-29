@@ -95,11 +95,13 @@ describe("first-success wiring", () => {
     expect(count(button, "recordFirstSuccess(")).toBe(1);
   });
 
-  it("records a published game beside the publish event", () => {
+  it("records a published game with the first one of a press that is live, not after the last", () => {
     const create = read("src/routes/_tabs.create.tsx");
+    // Reached only once publishOnce has answered: it throws on a refusal and on an unknown outcome.
     expect(create).toMatch(
-      /trackEvent\("create_game", \{ count: plans\.length \}\);\s*recordFirstSuccess\(user\.id\);/,
+      /await publishOnce\([\s\S]*?createdCount \+= 1;\s*recordFirstSuccess\(user\.id\);/,
     );
+    expect(count(create, "createdCount += 1;")).toBe(1);
     expect(count(create, "recordFirstSuccess(")).toBe(1);
   });
 

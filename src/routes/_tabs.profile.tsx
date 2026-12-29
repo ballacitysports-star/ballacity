@@ -27,6 +27,7 @@ import { RequestGameCardSkeleton } from "@/components/RequestGameCardSkeleton";
 import { GameCardSkeleton } from "@/components/GameCardSkeleton";
 import { InfiniteList } from "@/components/InfiniteList";
 import { EmptyRequestsState } from "@/components/EmptyRequestsState";
+import { ErrorLine, ListError } from "@/components/ui/error-state";
 import { ReviewsSection } from "@/components/ReviewsSection";
 import { SkillRatingCard } from "@/components/SkillRatingCard";
 import { HERO_IMAGE } from "@/lib/sample-data";
@@ -38,10 +39,16 @@ import { useEffect, useMemo, useState } from "react";
 import type { User } from "@supabase/supabase-js";
 import { getCurrentUser, useAuth } from "@/hooks/use-auth";
 import { toast } from "sonner";
-import { errorText, userErrorMessage } from "@/lib/user-error";
-import { useJoinedGameIds } from "@/lib/games-store";
+import { userErrorMessage } from "@/lib/user-error";
+import { retryRosterLoad, useJoinedGameIds, useRosterLoadState } from "@/lib/games-store";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useHostedGames } from "@/lib/hosted-games-store";
+import {
+  retryHostedGames,
+  useHostedGames,
+  useHostedGamesStatus,
+  type HostedGamesLoad,
+} from "@/lib/hosted-games-store";
+import { hiddenGamesRead } from "@/lib/feed-mine";
 import { myHiddenGamesQuery, resendMyHiddenGames } from "@/lib/my-hidden-games-query";
 import { readOverrides, useMyProfile } from "@/lib/user-prefs-store";
 import { ProfileLinksList } from "@/components/ProfileLinks";
@@ -52,6 +59,7 @@ import {
   type JoinRequest,
 } from "@/lib/payments";
 import { withdrawFromGame } from "@/lib/leave-game";
+import { AttachReelDialog } from "@/components/profile/AttachReelDialog";
 import { MySignups } from "@/components/profile/MySignups";
 import { MyUpcomingGames } from "@/components/profile/MyUpcomingGames";
 import { MyGamesProfileNotice } from "@/components/profile/MyGamesProfileNotice";
@@ -71,7 +79,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { attachReelToGame, deleteReels, listAttachableGames } from "@/lib/reels.functions";
+import { deleteReels } from "@/lib/reels.functions";
 import { setSelectedReelsHidden } from "@/lib/reels-bulk-hidden";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { BadgeList } from "@/components/BadgeList";
@@ -114,6 +122,18 @@ export const Route = createFileRoute("/_tabs/profile")({
   validateSearch: zodValidator(z.object({ req: fallback(z.string(), "").default("") })),
   component: ProfileRouteGate,
 });
+
+/** How one read stands, from the two flags the requests hook gives for each of its lists. */
+function loadOf(loading: boolean, failed: boolean): HostedGamesLoad {
+  if (failed) return "error";
+  return loading ? "loading" : "ready";
+}
+
+/** Several reads as one: failed if any failed, and ready (an empty list means "none") only once all have answered. */
+function loadOfAll(...loads: HostedGamesLoad[]): HostedGamesLoad {
+  if (loads.includes("error")) return "error";
+  return loads.includes("loading") ? "loading" : "ready";
+}
 
 /** A signed-out visitor gets a blurred sample preview; the real page mounts only for a member. */
 function ProfileRouteGate() {
@@ -184,6 +204,17 @@ function PlayerProfile() {
     ...myHiddenGamesQuery(profileUser?.id),
     enabled: !!profileUser,
   });
+  const gamesLoad = useHostedGamesStatus();
+  const rosterLoad = useRosterLoadState();
+  // Offline its first read is never sent (it waits for a connection): that reads as failed too (hiddenGamesRead).
+  const hiddenLoad = hiddenGamesRead(hiddenMine);
+  const hostingLoad = loadOfAll(gamesLoad, hiddenLoad);
+  const myGamesLoad = loadOfAll(hostingLoad, rosterLoad);
+  const retryMyGames = () => {
+    if (gamesLoad === "error") retryHostedGames();
+    if (rosterLoad === "error") retryRosterLoad();
+    if (hiddenLoad === "error") void resendMyHiddenGames(queryClient, profileUser?.id);
+  };
   const upcomingGroups = useMemo(
     () =>
       groupProfileGames(
@@ -194,8 +225,8 @@ function PlayerProfile() {
     [joinedGameIds, hosted, hiddenMine.data, profileUser?.id],
   );
 
-  // Pending / recently-reviewed join requests for player and host views. requestsLoading is for the Requests tab;
-  // the Upcoming list rests on the member's own requests only (myRequestsLoading, myRequestsFailed).
+  // Pending / recently-reviewed join requests for player and host views. The Upcoming list rests on the member's own
+  // requests only (myRequestsLoading, myRequestsFailed); the Requests tab says of each list how its read went.
   const {
     myRequests,
     setMyRequests,
@@ -204,6 +235,8 @@ function PlayerProfile() {
     requestsLoading,
     myRequestsLoading,
     myRequestsFailed,
+    hostRequestsLoading,
+    hostRequestsFailed,
     refresh: refreshRequests,
     claimWrite: claimRequestsWrite,
   } = useMyJoinRequests(profileUser?.id);
@@ -315,7 +348,7 @@ function PlayerProfile() {
     [myRequests, joinedGameIds],
   );
   // Upcoming: every game ahead of the member, in one list by date (Home's "My games" opens Me at it).
-  const myWaitlist = useMyWaitlist();
+  const myWaitlist = useMyWaitlist(profileUser?.id);
   const upcoming = useMemo(
     () =>
       buildMyUpcoming({
@@ -337,9 +370,33 @@ function PlayerProfile() {
   const recentlyReviewed = filteredRequests.filter((r) => r.status !== "pending").slice(0, 3);
   const pendingWithGame = pendingRequests.filter((r) => gameLookup.has(r.game_id));
   const reviewedWithGame = recentlyReviewed.filter((r) => gameLookup.has(r.game_id));
-  // The Requests tab shows the rows it has. Placeholders stand in only while its lists are still to come and the
-  // filter in use has nothing to show: a read that is still out never hides rows the tab holds.
-  const requestsWaiting = requestsLoading && pendingWithGame.length + reviewedWithGame.length === 0;
+  // What the chosen filter shows rests on these reads, and on the games when a request's game is not here yet. Each
+  // list speaks for itself: one that failed or is still out says nothing about the other.
+  const mineLoad = requestFilter === "host" ? "ready" : loadOf(myRequestsLoading, myRequestsFailed);
+  const hostLoad =
+    requestFilter === "player" ? "ready" : loadOf(hostRequestsLoading, hostRequestsFailed);
+  const requestGamesLoad =
+    pendingWithGame.length + reviewedWithGame.length <
+    pendingRequests.length + recentlyReviewed.length
+      ? gamesLoad
+      : "ready";
+  const shownRequestsLoad = loadOfAll(mineLoad, hostLoad, requestGamesLoad);
+  const requestsFailedTitle =
+    mineLoad === "error" && hostLoad === "error"
+      ? "Couldn't load your requests."
+      : hostLoad === "error"
+        ? "Couldn't load requests to join your games."
+        : mineLoad === "error"
+          ? "Couldn't load the requests you sent."
+          : "Couldn't load the games for your requests.";
+  const retryRequests = () => {
+    if (mineLoad === "error" || hostLoad === "error") void refreshRequests();
+    if (requestGamesLoad === "error") retryHostedGames();
+  };
+  // The Requests tab shows the rows it has. Placeholders stand in only while what the filter in use rests on is
+  // still to come and it has nothing to show: a read that is still out never hides rows the tab holds.
+  const requestsWaiting =
+    shownRequestsLoad === "loading" && pendingWithGame.length + reviewedWithGame.length === 0;
   // The filters stay in reach once anything is in, so an empty one is no dead end while a read is out.
   const requestFiltersShown = !requestsLoading || allRequests.length > 0;
   // A row's action on the Requests tab: `to` is the row as it then reads, or null when it leaves the list. The
@@ -368,7 +425,14 @@ function PlayerProfile() {
   // Recaps (highlight reels) per finished game, for the Archive status + inline player.
   const [recapsByGame, setRecapsByGame] = useState<Record<string, RecapSummary[]>>({});
   const [allRecaps, setAllRecaps] = useState<RecapSummary[]>([]);
+  const [recapsFailed, setRecapsFailed] = useState(false);
   const [recapTick, setRecapTick] = useState(0);
+  useEffect(() => {
+    // Nothing of the last account stays: a failed load would keep it on screen.
+    setAllRecaps([]);
+    setRecapsByGame({});
+    setRecapsFailed(false);
+  }, [profileUser?.id]);
   useEffect(() => {
     if (!profileUser) {
       setRecapsByGame({});
@@ -388,11 +452,17 @@ function PlayerProfile() {
         .select(RECAP_COLUMNS)
         .eq("user_id", profileUser.id)
         .order("created_at", { ascending: false })
-        .then(({ data }) => {
+        .then(({ data, error }) => {
+          if (error) {
+            // Not "no reels": what was here stays.
+            if (!cancelled && loadNo > newestLoadApplied) setRecapsFailed(true);
+            return;
+          }
           if (cancelled || loadNo < newestLoadApplied) return;
           newestLoadApplied = loadNo;
           const rows = (data ?? []) as RecapSummary[];
           setAllRecaps(rows);
+          setRecapsFailed(false);
           const map: Record<string, RecapSummary[]> = {};
           rows.forEach((r) => {
             if (!r.game_id) return;
@@ -572,7 +642,9 @@ function PlayerProfile() {
           >
             {follow.following} following
           </button>,
-          `${upcomingGroups.total} game${upcomingGroups.total === 1 ? "" : "s"}`,
+          upcomingGroups.total > 0 || myGamesLoad === "ready"
+            ? `${upcomingGroups.total} game${upcomingGroups.total === 1 ? "" : "s"}`
+            : null,
         ].filter(Boolean)}
         description={me.bio}
         onOpenAbout={() => setAboutOpen(true)}
@@ -662,6 +734,17 @@ function PlayerProfile() {
       </ProfileAboutSheet>
 
       <div className="px-4">
+        {recapsFailed && (
+          <ErrorLine
+            className="mt-5"
+            onRetry={() => {
+              setRecapsFailed(false);
+              setRecapTick((t) => t + 1);
+            }}
+          >
+            Couldn't load your highlight reels.
+          </ErrorLine>
+        )}
         <ProfileReelsSection recaps={allRecaps} onChanged={() => setRecapTick((t) => t + 1)} />
         <ChannelTabs
           className="mt-5"
@@ -727,6 +810,12 @@ function PlayerProfile() {
               </TabsList>
             </Tabs>
           )}
+          <ListError
+            failed={shownRequestsLoad === "error"}
+            hasRows={pendingWithGame.length > 0 || reviewedWithGame.length > 0}
+            title={requestsFailedTitle}
+            onRetry={retryRequests}
+          />
           {requestsWaiting ? (
             <div className="space-y-3">
               <RequestGameCardSkeleton />
@@ -818,8 +907,15 @@ function PlayerProfile() {
                 );
               }}
             />
-          ) : (
+          ) : shownRequestsLoad === "ready" ? (
             <EmptyRequestsState filter={requestFilter} />
+          ) : null}
+          {/* One list's rows are in and the other's are still to come: say so below them. */}
+          {shownRequestsLoad === "loading" && !requestsWaiting && (
+            <div className="mt-3 space-y-3">
+              <RequestGameCardSkeleton />
+              <RequestGameCardSkeleton />
+            </div>
           )}
         </section>
 
@@ -841,6 +937,12 @@ function PlayerProfile() {
               </span>
             )}
           </div>
+          <ListError
+            failed={hostingLoad === "error"}
+            hasRows={upcomingGroups.hosting.length > 0}
+            title="Couldn't load your hosted games."
+            onRetry={retryMyGames}
+          />
           {upcomingGroups.hosting.length > 0 ? (
             <InfiniteList
               items={upcomingGroups.hosting}
@@ -850,7 +952,9 @@ function PlayerProfile() {
               renderSkeleton={() => <GameCardSkeleton />}
               resetKey="hosting"
             />
-          ) : (
+          ) : hostingLoad === "loading" ? (
+            <GameCardSkeleton />
+          ) : hostingLoad === "error" ? null : (
             <Link
               to="/create"
               className="block rounded-2xl border border-dashed border-border bg-surface/40 p-5 text-center transition-colors hover:border-lime/40"
@@ -904,7 +1008,15 @@ function PlayerProfile() {
 
         {/* Archive — completed games */}
         <section className={`mt-6 ${activeTab === "archive" ? "" : "hidden"}`}>
-          {upcomingGroups.archiveTotal === 0 ? (
+          <ListError
+            failed={myGamesLoad === "error"}
+            hasRows={upcomingGroups.archiveTotal > 0}
+            title="Couldn't load your completed games."
+            onRetry={retryMyGames}
+          />
+          {upcomingGroups.archiveTotal === 0 && myGamesLoad !== "ready" ? (
+            myGamesLoad === "loading" && <GameCardSkeleton />
+          ) : upcomingGroups.archiveTotal === 0 ? (
             <div className="rounded-2xl border border-dashed border-border bg-surface/40 p-5 text-center">
               <div className="font-display text-base font-bold">No completed games yet</div>
               <p className="text-xs text-muted-foreground mt-1">
@@ -988,7 +1100,8 @@ function PlayerProfile() {
         <div className={activeTab === "games" ? "" : "hidden"}>
           <MyWaitlistCard
             entries={waitlistOutsideUpcoming(myWaitlist.entries, upcoming)}
-            loading={myWaitlist.loading}
+            failed={myWaitlist.failed}
+            onRetry={myWaitlist.reload}
           />
         </div>
 
@@ -1170,104 +1283,6 @@ function ProfileReelItem({
         </button>
       </div>
     </div>
-  );
-}
-
-type AttachableGame = { id: string; title: string; sport: string | null; date: string | null };
-
-/** Dialog that links a reel to one of the caller's hosted/joined games. */
-function AttachReelDialog({
-  reel,
-  onClose,
-  onChanged,
-}: {
-  reel: RecapSummary;
-  onClose: () => void;
-  onChanged?: () => void;
-}) {
-  const [games, setGames] = useState<AttachableGame[] | null>(null);
-  const [busy, setBusy] = useState(false);
-
-  useEffect(() => {
-    let cancelled = false;
-    listAttachableGames()
-      .then((rows) => {
-        if (!cancelled) setGames(rows as AttachableGame[]);
-      })
-      .catch(() => {
-        if (!cancelled) setGames([]);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
-  const attach = async (gameId: string | null) => {
-    setBusy(true);
-    try {
-      await attachReelToGame({ data: { reelId: reel.id, gameId } });
-      toast.success(gameId ? "Reel attached to game" : "Game link removed");
-      onChanged?.();
-      onClose();
-    } catch (e) {
-      // attachReelToGame's own refusal when the picked game was deleted meanwhile.
-      toast.error(
-        errorText(e) === "That game is no longer available"
-          ? "That game is no longer available."
-          : userErrorMessage(e, "Couldn't update the reel. Please try again."),
-      );
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <Dialog open onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="max-w-md">
-        <DialogHeader>
-          <DialogTitle>Attach to game</DialogTitle>
-        </DialogHeader>
-        <p className="text-xs text-muted-foreground">
-          Linking a reel places it with that game in feeds and the Archive.
-        </p>
-        <div className="mt-2 max-h-72 space-y-2 overflow-y-auto">
-          {games === null && <p className="text-xs text-muted-foreground">Loading your games…</p>}
-          {games?.length === 0 && (
-            <p className="text-xs text-muted-foreground">
-              No games yet — host or join a game, then come back.
-            </p>
-          )}
-          {games?.map((g) => (
-            <button
-              key={g.id}
-              type="button"
-              disabled={busy}
-              onClick={() => attach(g.id)}
-              className={`w-full rounded-xl border px-3 py-2 text-left text-xs disabled:opacity-60 ${
-                g.id === reel.game_id ? "border-lime bg-lime/10" : "border-border hover:border-lime"
-              }`}
-            >
-              <span className="block truncate font-semibold text-foreground">{g.title}</span>
-              <span className="block truncate text-[10px] text-muted-foreground">
-                {[g.sport, g.date ? new Date(g.date).toLocaleDateString() : null]
-                  .filter(Boolean)
-                  .join(" · ")}
-              </span>
-            </button>
-          ))}
-        </div>
-        {reel.game_id && (
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => attach(null)}
-            className="mt-2 w-full rounded-xl border border-border px-3 py-2 text-xs font-semibold text-muted-foreground hover:border-destructive hover:text-destructive disabled:opacity-60"
-          >
-            Remove game link
-          </button>
-        )}
-      </DialogContent>
-    </Dialog>
   );
 }
 

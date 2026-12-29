@@ -160,4 +160,58 @@ describe("useMyWaitlist", () => {
     expect(result.current.entries).toEqual([]);
     expect(db.reads).toBe(0);
   });
+
+  it("reads again by itself when the connection comes back after a failed read", async () => {
+    db.answers = [
+      { data: null, error: { message: "offline" } },
+      { data: [row("w1", "g1")], error: null },
+    ];
+    const { result } = renderHook(() => useMyWaitlist());
+    await waitFor(() => expect(result.current.failed).toBe(true));
+    act(() => void window.dispatchEvent(new Event("online")));
+    await waitFor(() => expect(result.current.entries.map((e) => e.id)).toEqual(["w1"]));
+    expect(result.current.failed).toBe(false);
+
+    // Nothing failed any more: another reconnect sends nothing.
+    act(() => void window.dispatchEvent(new Event("online")));
+    expect(result.current.loading).toBe(false);
+    expect(db.reads).toBe(2);
+  });
+
+  describe("for the member a page shows", () => {
+    it("drops the previous member's rows at once and reads the new one's", async () => {
+      db.answers = [
+        { data: [row("w1", "g1")], error: null },
+        { data: null, error: { message: "offline" } },
+      ];
+      const { result, rerender } = renderHook(({ id }) => useMyWaitlist(id), {
+        initialProps: { id: "u1" },
+      });
+      await waitFor(() => expect(result.current.entries).toHaveLength(1));
+
+      db.uid = "u2";
+      rerender({ id: "u2" });
+      expect(result.current.entries).toEqual([]);
+      expect(result.current.loading).toBe(true);
+      // The new member's read fails: that brings none of the previous one's rows back.
+      await waitFor(() => expect(result.current.loading).toBe(false));
+      expect(result.current.failed).toBe(true);
+      expect(result.current.entries).toEqual([]);
+      expect(db.filters).toEqual([
+        ["user_id", "u1"],
+        ["user_id", "u2"],
+      ]);
+    });
+
+    it.each([null, "someone-else"])(
+      "is a failed read when the session is not theirs (%s), and nothing is asked",
+      async (uid) => {
+        db.uid = uid;
+        const { result } = renderHook(() => useMyWaitlist("u1"));
+        await waitFor(() => expect(result.current.loading).toBe(false));
+        expect(result.current.failed).toBe(true);
+        expect(db.reads).toBe(0);
+      },
+    );
+  });
 });

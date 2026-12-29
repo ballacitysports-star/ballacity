@@ -51,9 +51,12 @@ describe("conversation thread realtime channel", () => {
       /const readThread = async \(\): Promise<Message\[\] \| null> => \{[\s\S]*?if \(cancelled\) return null;[\s\S]*?setMsgs\(\(prev\) => upsertMessages\(prev, m\)\);/,
     );
     expect(thread).toMatch(
-      /const catchUp = async \(\) => \{\s*try \{\s*const m = await readThread\(\);[\s\S]*?await loadReactions\(/,
+      /const catchUp = async \(aloud = false\) => \{[^}]*?try \{\s*const m = await readThread\(\);[\s\S]*?await loadReactions\(/,
     );
-    expect(thread).toContain("if (cancelled || readNo < newestReactionReadApplied) return;");
+    // Per message: a read of earlier messages' reactions says nothing about the others.
+    expect(thread).toContain(
+      "part.filter((id) => readNo > (newestReactionReadApplied.get(id) ?? 0))",
+    );
   });
 
   it("reads who the thread is with on a catch-up too, until it is known", () => {
@@ -119,7 +122,7 @@ describe("conversation thread message box", () => {
     expect(opening).toBeLessThan(submit.indexOf("sendMessage("));
     expect(submit).not.toContain("requestView.opening");
     expect(submit).toMatch(
-      /if \(latestRequestView\.current\.opening\) \{[\s\S]*?const latest = await listMessages\(conversationId\);\s*if \(requestArrivedFirst\(latest, user\?\.id\)\) \{[\s\S]*?return;\s*\}\s*\}\s*const sent = await sendMessage\(/,
+      /if \(latestRequestView\.current\.opening\) \{[\s\S]*?const \{ messages: latest \} = await listMessagePage\(conversationId\);\s*if \(requestArrivedFirst\(latest, user\?\.id\)\) \{[\s\S]*?return;\s*\}\s*\}\s*const sent = await sendMessage\(/,
     );
     expect(thread).toContain("latestRequestView.current = requestView;");
   });

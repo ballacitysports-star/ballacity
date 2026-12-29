@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Link } from "@tanstack/react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useServerFn } from "@tanstack/react-start";
+import { FAILS_OFFLINE } from "@/lib/query-offline";
 import { CalendarClock, ClipboardList, Dumbbell, Loader2, MapPin } from "lucide-react";
 import { toast } from "sonner";
 import { errorText, userErrorMessage } from "@/lib/user-error";
@@ -93,10 +94,12 @@ export function MySignups() {
     queryKey: ["my-signups", "tryouts", user?.id ?? null],
     queryFn: () => tryoutsFn(),
     enabled: !!user,
+    ...FAILS_OFFLINE,
   });
   const sessions = useQuery({
     queryKey: ["my-signups", "sessions", user?.id ?? null],
     enabled: !!user,
+    ...FAILS_OFFLINE,
     queryFn: async () => {
       const rows = (await listMyTrainerRequests("outbox")).filter(
         (r) => r.status === "pending" || r.status === "accepted",
@@ -183,9 +186,10 @@ export function MySignups() {
     })),
   ];
 
-  // A failed read is not "no tryout sign-ups"; a failed refresh keeps them on screen.
+  // A failed read is not "no tryout sign-ups" or "no sessions"; a failed refresh keeps them on screen.
   const tryoutsFailed = !tryouts.data && tryouts.isError;
-  if (!user || (items.length === 0 && !tryoutsFailed)) return null;
+  const sessionsFailed = !sessions.data && sessions.isError;
+  if (!user || (items.length === 0 && !tryoutsFailed && !sessionsFailed)) return null;
 
   const run = async () => {
     if (!target) return;
@@ -227,6 +231,14 @@ export function MySignups() {
           title="Couldn't load your tryout sign-ups."
           description="It's usually temporary — try again in a moment."
           onRetry={() => void tryouts.refetch()}
+        />
+      )}
+      {sessionsFailed && (
+        <ErrorState
+          className="mb-2 rounded-lg px-4 py-5"
+          title="Couldn't load your trainer sessions."
+          description="It's usually temporary — try again in a moment."
+          onRetry={() => void sessions.refetch()}
         />
       )}
       <ul className="space-y-2">

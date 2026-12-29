@@ -17,7 +17,10 @@ const h = vi.hoisted(() => {
     summaries: null as unknown,
     summariesError: null as unknown,
     fallbackMessages: [] as Record<string, unknown>[],
+    /** Fails the read of each thread's newest message. */
     fallbackError: null as unknown,
+    /** Fails the read of the unread messages. */
+    unreadError: null as unknown,
     /** What a read of one profile by id answers: null when this member cannot read it (a private profile). */
     oneProfile: null as Record<string, unknown> | null,
     oneProfileError: null as unknown,
@@ -25,14 +28,19 @@ const h = vi.hoisted(() => {
     userError: null as unknown,
   };
   const table = (
-    result: () => { data: unknown; error: unknown },
+    result: (columns: string) => { data: unknown; error: unknown },
     one?: () => { data: unknown; error: unknown },
   ) => {
     const b: Record<string, unknown> = {};
-    for (const m of ["select", "eq", "in", "order"]) b[m] = () => b;
-    b.maybeSingle = async () => (one ?? result)();
+    let columns = "";
+    for (const m of ["eq", "neq", "is", "in", "order", "limit"]) b[m] = () => b;
+    b.select = (c: string) => {
+      columns = c;
+      return b;
+    };
+    b.maybeSingle = async () => (one ? one() : result(columns));
     b.then = (res: (v: unknown) => unknown, rej: (e: unknown) => unknown) =>
-      Promise.resolve(result()).then(res, rej);
+      Promise.resolve(result(columns)).then(res, rej);
     return b;
   };
   const supabase = {
@@ -46,7 +54,18 @@ const h = vi.hoisted(() => {
             : { data: state.participants, error: null },
         );
       }
-      if (name === "conversations") return table(() => ({ data: state.convs, error: null }));
+      if (name === "conversations") {
+        return table((columns) => {
+          if (!columns.includes("messages(")) return { data: state.convs, error: null };
+          if (state.fallbackError) return { data: null, error: state.fallbackError };
+          // The newest message of each thread, however many the others have.
+          const data = state.convs.map(({ id }) => ({
+            id,
+            messages: state.fallbackMessages.filter((m) => m.conversation_id === id).slice(0, 1),
+          }));
+          return { data, error: null };
+        });
+      }
       if (name === "profiles") {
         return table(
           () => ({
@@ -60,7 +79,14 @@ const h = vi.hoisted(() => {
         );
       }
       if (name === "messages") {
-        return table(() => ({ data: state.fallbackMessages, error: state.fallbackError }));
+        return table(() =>
+          state.unreadError
+            ? { data: null, error: state.unreadError }
+            : {
+                data: state.fallbackMessages.filter((m) => m.sender_id !== "me-id" && !m.read_at),
+                error: null,
+              },
+        );
       }
       throw new Error(`unexpected table ${name}`);
     },
@@ -116,6 +142,7 @@ beforeEach(() => {
     summariesError: null,
     fallbackMessages: [],
     fallbackError: null,
+    unreadError: null,
     oneProfile: null,
     oneProfileError: null,
     participantsError: null,
@@ -155,21 +182,26 @@ describe("listMyConversations", () => {
     expect(rows.map((r) => [r.id, r.unread])).toEqual([["request", 1]]);
   });
 
-  it("keeps every thread listed when the older read may have been cut short", async () => {
+  it("keeps an older thread listed, with its preview, behind one with a thousand newer messages", async () => {
     h.state.summaries = null;
     h.state.summariesError = { message: "timeout" };
-    // A full page: the API stops at its row cap without saying so, so "written" may simply be past the cut.
+    // Read in one list, "written" would be past the API's row cap: gone from the inbox, though somebody wrote in it.
     h.state.fallbackMessages = Array.from({ length: 1000 }, () => ({
       conversation_id: "request",
       body: "hi",
       sender_id: THEM,
       read_at: "2026-12-01T12:00:00Z",
     }));
+    h.state.fallbackMessages.push({
+      conversation_id: "written",
+      body: "see you there",
+      sender_id: ME,
+      read_at: null,
+    });
     const rows = await listMyConversations();
     expect(rows.map((r) => [r.id, r.last_message])).toEqual([
-      ["written", null],
+      ["written", "see you there"],
       ["request", "hi"],
-      ["empty", null],
     ]);
   });
 
@@ -191,6 +223,17 @@ describe("listMyConversations", () => {
     h.state.summariesError = { message: "offline" };
     h.state.fallbackError = new Error("offline");
     await expect(listMyConversations()).rejects.toThrow("offline");
+  });
+
+  it("still lists the chats, without a count, when only the unread messages cannot be read", async () => {
+    h.state.summaries = null;
+    h.state.summariesError = { message: "timeout" };
+    h.state.fallbackMessages = [
+      { conversation_id: "request", body: "hi", sender_id: THEM, read_at: null },
+    ];
+    h.state.unreadError = { message: "timeout" };
+    const rows = await listMyConversations();
+    expect(rows.map((r) => [r.id, r.last_message, r.unread])).toEqual([["request", "hi", 0]]);
   });
 
   it("is empty for a signed-out visitor", async () => {

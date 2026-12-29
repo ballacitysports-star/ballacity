@@ -2,6 +2,14 @@ import { repeatOf } from "@/lib/game-series-api";
 import { useSyncExternalStore } from "react";
 import type { Game, Sport } from "@/lib/sample-data";
 import { normalizeCutoff } from "@/lib/cancel-window";
+import {
+  gameIdTaken,
+  GameUnconfirmedError,
+  NEW_GAME_LOOKUP_DEADLINE_MS,
+  NEW_GAME_WRITE_DEADLINE_MS,
+  newHostedGameId,
+  within,
+} from "@/lib/game-publish";
 import { imageFor, ME, resolveSportAsset, toStoredCover } from "@/lib/sample-data";
 import type { RealtimeChannel } from "@supabase/supabase-js";
 import { supabase } from "@/integrations/supabase/client";
@@ -71,7 +79,7 @@ function setLoadStatus(next: HostedGamesLoad) {
   listeners.forEach((l) => l());
 }
 /**
- * How long the identity's load (ensureDbHydrated) may go unanswered before the store reports it failed, so the feed
+ * How long a page of the identity's load (ensureDbHydrated) may go unanswered before the store reports it failed, so the feed
  * shows Try again instead of waiting with no way out. The read is not cancelled: a late answer is used like any other
  * (fetchAll's order rules) and the store reports ready.
  */
@@ -469,25 +477,47 @@ function fullReadCanList(r: DbRow): boolean {
 }
 
 /**
+ * Rows per page of a full read. The server cuts an answer at its own row limit (1,000 unless the project lowers it) and
+ * does not say so, so a page with fewer rows than this is the last one. Never ask for more than that limit.
+ */
+const GAMES_PAGE_ROWS = 1000;
+
+/**
  * Read every game and replace the cache with the answer (keepLaterChanges). False when the read was sent as an identity
  * the store has since left: nothing was applied, and its answer says nothing about the current identity's load.
+ *
+ * The read goes page by page in id order, each page from the last id of the one before, so a game added, moved to
+ * another date or deleted meanwhile never shifts another one out of the read. It is still one read: it counts as sent
+ * when its first page is, it applies once, when complete, and a page that fails fails all of it. `onNextPage` runs as
+ * each page after the first is sent.
  */
-async function fetchAll(): Promise<boolean> {
+async function fetchAll(onNextPage?: () => void): Promise<boolean> {
   const since = changeCount;
   const sentUnder = identity;
   const sentAt = ++readsSent;
-  const { data, error } = await supabase
-    .from("hosted_games")
-    .select("*")
-    // Moderator-hidden games must never surface in the feed or on the map. fullReadCanList states this filter for a
-    // row read by id: change the two together.
-    .is("hidden_at", null)
-    .order("date", { ascending: true });
-  if (error) throw error;
-  if (sentUnder !== identity) return false;
-  if (sentAt < newestFullReadApplied) return true;
+  const rows: DbRow[] = [];
+  for (;;) {
+    let page = supabase
+      .from("hosted_games")
+      .select("*")
+      // Moderator-hidden games must never surface in the feed or on the map. fullReadCanList states this filter for a
+      // row read by id: change the two together.
+      .is("hidden_at", null);
+    const last: DbRow | undefined = rows[rows.length - 1];
+    if (last) page = page.gt("id", last.id);
+    const { data, error } = await page.order("id", { ascending: true }).limit(GAMES_PAGE_ROWS);
+    if (error) throw error;
+    if (sentUnder !== identity) return false;
+    if (sentAt < newestFullReadApplied) return true;
+    const got = (data as DbRow[] | null) ?? [];
+    rows.push(...got);
+    if (got.length < GAMES_PAGE_ROWS) break;
+    onNextPage?.();
+  }
   newestFullReadApplied = sentAt;
-  const games = keepLaterChanges((data as DbRow[] | null)?.map(rowToGame) ?? [], since, sentAt);
+  // The list goes by date. The rows came in id order and the sort is stable, so games at the same time stay in id order.
+  rows.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+  const games = keepLaterChanges(rows.map(rowToGame), since, sentAt);
   // Keep the games only this device holds (no hostUserId, not in the database): this copy is the only one.
   const dbIds = new Set(games.map((g) => g.id));
   const deviceOnly = cache.filter((g) => !dbIds.has(g.id) && !g.hostUserId);
@@ -509,7 +539,19 @@ function ensureDbHydrated() {
   // answer, if it comes, is used like any other; its failure says nothing about the newer load, so only the newest one
   // reports one, and not once an earlier one has loaded the store. A load sent as an identity the store has since left
   // applies nothing (fetchAll), so it does not count as loaded either: startNewIdentity has sent the new identity's.
-  const attempt: Promise<void> = fetchAll()
+  const startDeadline = () => {
+    clearReadDeadline();
+    readDeadline = setTimeout(() => {
+      readDeadline = undefined;
+      if (dbHydratePromise !== attempt || dbHydrated) return;
+      // Not answered in time: say so (Try again), and keep waiting for it. No retry goes beside it.
+      setLoadStatus("error");
+    }, HOSTED_GAMES_READ_DEADLINE_MS);
+  };
+  // Each page has the whole deadline to itself. A load that is no longer the newest leaves the newer one's alone.
+  const attempt: Promise<void> = fetchAll(() => {
+    if (dbHydratePromise === attempt) startDeadline();
+  })
     .then((current) => {
       if (!current) return;
       dbHydrated = true;
@@ -532,13 +574,7 @@ function ensureDbHydrated() {
       setLoadStatus("error");
     });
   dbHydratePromise = attempt;
-  clearReadDeadline();
-  readDeadline = setTimeout(() => {
-    readDeadline = undefined;
-    if (dbHydratePromise !== attempt || dbHydrated) return;
-    // Not answered in time: say so (Try again), and keep waiting for it. No retry goes beside it.
-    setLoadStatus("error");
-  }, HOSTED_GAMES_READ_DEADLINE_MS);
+  startDeadline();
 }
 
 /**
@@ -880,6 +916,10 @@ followSignedInUser();
 // ---------- Public API ----------
 
 export type HostedGameInput = {
+  /** Set by a caller that may send this game again: every try of one game uses the same id. */
+  id?: string;
+  /** An earlier try under this id may be in the table: a refusal of this one doesn't say that it isn't. */
+  sentBefore?: boolean;
   sport: Sport;
   title: string;
   date: string; // ISO
@@ -920,9 +960,29 @@ export type HostedGameInput = {
   gameRules?: string | null;
 };
 
-export async function addHostedGame(input: HostedGameInput): Promise<Game> {
+/**
+ * The database or the API answered and refused the insert, so this try wrote nothing: a 4xx other than a timeout, or a
+ * SQLSTATE or PostgREST code other than a connection lost mid-request. The same rule as a payment claim's
+ * (claimNotWritten in payments.ts, which this file does not import: the main bundle holds this one).
+ */
+function insertRefused(error: { code?: string | null }, status: number | undefined): boolean {
+  if (status === 0) return false;
+  if (status && status >= 400 && status < 500 && status !== 408) return true;
+  return /^(?!08|57P0[12]|PGRST001)(?:[0-9A-Z]{5}|PGRST\w+)$/.test(error.code ?? "");
+}
+
+/**
+ * Publish a game. When the insert's answer is lost or late, or says this id is already in the table (an earlier try
+ * landed), or refuses a try that isn't the first (`sentBefore`: some rules are checked before the id), the row is read
+ * back: this host's game is a success, marked `alreadyPublished` because it may hold an earlier try's details. Throws a
+ * GameUnconfirmedError when the outcome is not known, and otherwise the refusal. A copy in this browser's list proves
+ * nothing: it may be the card of an earlier try that never landed.
+ */
+export async function addHostedGame(
+  input: HostedGameInput,
+): Promise<Game & { alreadyPublished?: boolean }> {
   loadLocal();
-  const id = `host-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  const id = input.id ?? newHostedGameId();
   const host = input.host
     ? {
         name: input.host.name,
@@ -971,18 +1031,51 @@ export async function addHostedGame(input: HostedGameInput): Promise<Game> {
     gameRules: input.gameRules ?? null,
   };
 
-  // Optimistic local insert.
-  cache = [game, ...cache];
-  emit();
+  // Optimistic local insert. A second try may find its row here already (a realtime change, a late read): that one stays.
+  if (!cache.some((g) => g.id === id)) {
+    cache = [game, ...cache];
+    emit();
+  }
 
   // Persist to DB when signed in.
   if (input.hostUserId) {
+    const row = gameToInsertRow(game);
     try {
-      const { error } = await supabase.from("hosted_games").insert(gameToInsertRow(game));
-      if (error) throw error;
+      const lost = { error: {}, status: 0 };
+      const cancel = new AbortController();
+      const answer = await within(
+        supabase
+          .from("hosted_games")
+          .insert(row)
+          .abortSignal(cancel.signal)
+          .then(
+            (answered) => answered,
+            () => lost,
+          ),
+        NEW_GAME_WRITE_DEADLINE_MS,
+      );
+      // Given up, so it must not land later from here, as it could once a stalled token refresh answers.
+      if (!answer) cancel.abort();
+      const { error, status } = answer ?? lost;
+      if (error) {
+        const taken = gameIdTaken(error);
+        const refused = taken || insertRefused(error, status);
+        if (refused && !taken && !input.sentBefore) throw error;
+        // The row, null when the database shows no such game, undefined when that can't be told in time.
+        const there = await within(
+          readHostedGame(id).catch(() => undefined),
+          NEW_GAME_LOOKUP_DEADLINE_MS,
+        );
+        if (there && there.hostUserId === input.hostUserId) {
+          return { ...there, alreadyPublished: true };
+        }
+        // Refused, and no game of this host has this id (someone else's may).
+        if (refused && there !== undefined) throw error;
+        throw new GameUnconfirmedError();
+      }
     } catch (err) {
-      // Roll back local insert on failure so UI reflects reality.
-      cache = cache.filter((g) => g.id !== id);
+      // Roll back the local insert on failure so UI reflects reality: only this try's own copy, never the row itself.
+      cache = cache.filter((g) => g !== game);
       emit();
       throw err;
     }

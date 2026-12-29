@@ -5,6 +5,7 @@ import { useAuth } from "@/hooks/use-auth";
 import { listMyConversations } from "@/lib/messages";
 import { withoutGuardianOnly } from "@/lib/payments";
 import { buildNeedsAction, type NeedsActionItem, type TodayGame } from "@/lib/needs-action";
+import { readByIds } from "@/lib/read-by-ids";
 
 const STALE_MS = 60_000;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -19,17 +20,19 @@ type GameRow = {
 
 /** Hosted games by id, keeping only ones that are still on. */
 async function liveGames(ids: string[], fromIso: string, toIso: string): Promise<GameRow[]> {
-  if (ids.length === 0) return [];
-  const { data } = await supabase
-    .from("hosted_games")
-    .select("id, title, date, cancelled_at, completed_at")
-    .in("id", ids)
-    .gte("date", fromIso)
-    .lte("date", toIso)
-    .is("cancelled_at", null)
-    .is("completed_at", null)
-    .order("date", { ascending: true });
-  return (data ?? []) as GameRow[];
+  // `ids` holds every game the member ever joined.
+  const games = await readByIds<GameRow>(ids, (part) =>
+    supabase
+      .from("hosted_games")
+      .select("id, title, date, cancelled_at, completed_at")
+      .in("id", part)
+      .gte("date", fromIso)
+      .lte("date", toIso)
+      .is("cancelled_at", null)
+      .is("completed_at", null)
+      .order("date", { ascending: true }),
+  );
+  return games.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
 }
 
 /**

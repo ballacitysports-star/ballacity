@@ -116,27 +116,9 @@ vi.mock("@/lib/message-request", async (importOriginal) => ({
 }));
 vi.mock("@/lib/messages", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/messages")>()),
-  listMessages: () => {
-    const answer =
-      env.messageReads[Math.min(env.messageReadCount, env.messageReads.length - 1)] ?? [];
-    env.messageReadCount += 1;
-    if (answer === "fail") return Promise.reject(new Error("offline"));
-    if (answer === "hang") return new Promise(() => {});
-    return Promise.resolve(
-      answer.map((m) => ({
-        conversation_id: "c1",
-        created_at: "2026-12-01T10:00:00Z",
-        read_at: null,
-        deleted_at: null,
-        reply_to_id: null,
-        attachment_path: null,
-        attachment_name: null,
-        attachment_type: null,
-        attachment_size: null,
-        ...m,
-      })),
-    );
-  },
+  // Its newest page as the chat opens, and everything from the oldest loaded message on after that.
+  listMessagePage: async () => ({ messages: await readMessages(), hasEarlier: false }),
+  listMessagesFrom: () => readMessages(),
   getConversationOther: async () => {
     env.otherReads += 1;
     return env.otherRead ? env.otherRead(env.otherReads) : env.other;
@@ -149,6 +131,29 @@ vi.mock("@/lib/messages", async (importOriginal) => ({
   uploadMessageAttachment: env.upload,
   discardMessageAttachment: vi.fn(),
 }));
+
+/** The next answer of env.messageReads. */
+function readMessages(): Promise<unknown[]> {
+  const answer =
+    env.messageReads[Math.min(env.messageReadCount, env.messageReads.length - 1)] ?? [];
+  env.messageReadCount += 1;
+  if (answer === "fail") return Promise.reject(new Error("offline"));
+  if (answer === "hang") return new Promise(() => {});
+  return Promise.resolve(
+    answer.map((m) => ({
+      conversation_id: "c1",
+      created_at: "2026-12-01T10:00:00Z",
+      read_at: null,
+      deleted_at: null,
+      reply_to_id: null,
+      attachment_path: null,
+      attachment_name: null,
+      attachment_type: null,
+      attachment_size: null,
+      ...m,
+    })),
+  );
+}
 
 // What the notice says and saves is tested in SeenAsNotice.test.tsx. Here: when the chat shows it.
 vi.mock("@/components/profile/SeenAsNotice", () => ({

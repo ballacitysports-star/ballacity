@@ -22,7 +22,7 @@ import {
   serializeSportList,
   toggleSport,
 } from "@/lib/sport-filter";
-import { markSportChoice, useProfileSportDefault } from "@/lib/default-sports";
+import { listState, markSportChoice, useProfileSportDefault } from "@/lib/default-sports";
 import { ViewDensityToggle, type ViewMode, type Density } from "@/components/ViewDensityToggle";
 import { TeamsMapView } from "@/components/TeamsMapView";
 import { TrainerActions } from "@/components/TrainerActions";
@@ -145,22 +145,31 @@ function TrainersPage() {
   type TrainersSearch = typeof search;
   const navigate = useNavigate({ from: "/trainers" });
   const updateSearch = (patch: Partial<TrainersSearch>) =>
-    navigate({ search: (prev: TrainersSearch) => ({ ...prev, ...patch }), replace: true });
-  const { hydrated } = usePersistedSearch("openrun:trainers-search-v2", search, "/trainers", {
-    q: "",
-    mode: "trainers",
-    sport: "",
-    specialty: "",
-    venue: "",
-    orgId: "",
-    radius: 0,
-    maxRate: 0,
-    age: "",
-    avail: "any",
-    sort: "nearest",
-    view: "list",
-    density: "list",
-  });
+    navigate({
+      search: (prev: TrainersSearch) => ({ ...prev, ...patch }),
+      state: listState(patch),
+      replace: true,
+    });
+  const { hydrated, openedByLink } = usePersistedSearch(
+    "openrun:trainers-search-v2",
+    search,
+    "/trainers",
+    {
+      q: "",
+      mode: "trainers",
+      sport: "",
+      specialty: "",
+      venue: "",
+      orgId: "",
+      radius: 0,
+      maxRate: 0,
+      age: "",
+      avail: "any",
+      sort: "nearest",
+      view: "list",
+      density: "list",
+    },
+  );
 
   const q = search.q;
   const sports = useMemo(() => parseSportList(search.sport), [search.sport]);
@@ -198,9 +207,9 @@ function TrainersPage() {
     markSportChoice("trainers");
     updateSearch({ sport: serializeSportList(toggleSport(sports, v)), specialty: "" });
   };
-  // Default to the viewer's profile sports until they pick for themselves.
+  // Default to the viewer's profile sports until they pick for themselves. A link's sports stay for the visit.
   useProfileSportDefault("trainers", {
-    ready: hydrated,
+    ready: hydrated && !openedByLink,
     current: sports,
     apply: (next) => updateSearch({ sport: serializeSportList(next) }),
   });

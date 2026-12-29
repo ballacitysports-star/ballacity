@@ -1,4 +1,5 @@
 import { computeAthleteProgress, type AthleteProgress } from "@/lib/athlete-xp";
+import { readByIds } from "@/lib/read-by-ids";
 
 /**
  * Level and XP for one athlete from host-verified activity, using the same rules and
@@ -38,11 +39,11 @@ export async function loadAthleteProgress(admin: any, userId: string): Promise<A
   );
   let dateOf = new Map<string, number>();
   if (marked.length > 0) {
-    const { data: games } = await admin
-      .from("hosted_games")
-      .select("id, date")
-      .in("id", marked.map((r) => r.game_id));
-    dateOf = new Map(((games ?? []) as { id: string; date: string }[]).map((g) => [g.id, +new Date(g.date)]));
+    const games = await readByIds<{ id: string; date: string }>(
+      marked.map((r) => r.game_id),
+      (part) => admin.from("hosted_games").select("id, date").in("id", part),
+    );
+    dateOf = new Map(games.map((g) => [g.id, +new Date(g.date)]));
   }
   const history = [...marked]
     .sort((a, b) => (dateOf.get(b.game_id) ?? 0) - (dateOf.get(a.game_id) ?? 0))

@@ -8,6 +8,7 @@ import {
 } from "@/lib/message-attachment-validation";
 import { finalizeMessageAttachment } from "@/lib/message-attachments.functions";
 import { createNotification } from "@/lib/notifications";
+import { readByIds } from "@/lib/read-by-ids";
 
 export type Conversation = {
   id: string;
@@ -64,6 +65,9 @@ export type ConversationWithMeta = Conversation & {
   accepted_by: string[];
 };
 
+/** The most rows the server answers per request (1,000 unless the project lowers it); it does not say when there are more. */
+const MAX_ROWS = 1000;
+
 // Find or create a 1:1 conversation between current user and otherUserId
 export async function getOrCreateDirectConversation(
   otherUserId: string,
@@ -88,9 +92,6 @@ export async function getOrCreateDirectConversation(
   return data as unknown as string;
 }
 
-/** The most rows one read returns (the API's default cap): a read this long may be missing its older rows. */
-const FALLBACK_ROW_CAP = 1000;
-
 /**
  * Per-conversation preview and unread count.
  *
@@ -107,12 +108,7 @@ const FALLBACK_ROW_CAP = 1000;
 async function conversationSummaries(
   ids: string[],
   me: string,
-): Promise<{
-  lastByConv: Record<string, any>;
-  unreadByConv: Record<string, number>;
-  /** False when the read may have been cut short, so a thread with no entry is not known to be empty. */
-  complete: boolean;
-}> {
+): Promise<{ lastByConv: Record<string, any>; unreadByConv: Record<string, number> }> {
   const lastByConv: Record<string, any> = {};
   const unreadByConv: Record<string, number> = {};
 
@@ -128,28 +124,39 @@ async function conversationSummaries(
       }
       if (row.unread) unreadByConv[row.conversation_id] = row.unread;
     }
-    return { lastByConv, unreadByConv, complete: true };
+    return { lastByConv, unreadByConv };
   }
 
-  // Fallback: the function is not deployed yet.
-  const { data: lastMsgs, error: lastMsgsError } = await supabase
-    .from("messages" as any)
-    .select("conversation_id, body, created_at, sender_id, read_at")
-    .in("conversation_id", ids)
-    .order("created_at", { ascending: false });
-  // A read that failed is not "no messages": a thread without one is left out of the inbox (see
-  // listMyConversations), so swallowing this would show an empty inbox instead of the retry.
-  if (lastMsgsError) throw lastMsgsError;
-  const rows = (lastMsgs ?? []) as any[];
-  for (const m of rows) {
-    if (!lastByConv[m.conversation_id]) lastByConv[m.conversation_id] = m;
-    if (m.sender_id !== me && !m.read_at) {
-      unreadByConv[m.conversation_id] = (unreadByConv[m.conversation_id] ?? 0) + 1;
-    }
+  // Fallback: the function is not deployed yet, or failed. The newest message of each thread, and the unread ones
+  // alone (the newest 1,000 of them), so a long thread neither hides the others' previews nor costs more than a short one.
+  const [{ data: newest, error: newestError }, { data: unread }] = await Promise.all([
+    supabase
+      .from("conversations")
+      .select("id, messages(body, created_at, sender_id)")
+      .in("id", ids)
+      .order("created_at", { referencedTable: "messages", ascending: false })
+      .limit(1, { referencedTable: "messages" }),
+    supabase
+      .from("messages")
+      .select("conversation_id")
+      .in("conversation_id", ids)
+      .neq("sender_id", me)
+      .is("read_at", null)
+      .order("created_at", { ascending: false })
+      .limit(MAX_ROWS),
+  ]);
+  // A read that failed is not "no messages": a thread without one is left out of the inbox (see listMyConversations),
+  // so swallowing this would show an empty inbox instead of the retry. It answers one message per thread, so a busy
+  // thread never cuts another one off: a thread that comes back without a message has none. The unread count may
+  // fail: the inbox is still right without it, only its badges are missing until the next load.
+  if (newestError) throw newestError;
+  for (const c of newest ?? []) {
+    if (c.messages[0]) lastByConv[c.id] = c.messages[0];
   }
-  // This read is every message of every thread, newest first, and the API stops at its row cap without saying so. A
-  // full page may have been cut short: an older thread then has no row here, and that is not "nobody wrote in it".
-  return { lastByConv, unreadByConv, complete: rows.length < FALLBACK_ROW_CAP };
+  for (const m of unread ?? []) {
+    unreadByConv[m.conversation_id] = (unreadByConv[m.conversation_id] ?? 0) + 1;
+  }
+  return { lastByConv, unreadByConv };
 }
 
 export async function listMyConversations(): Promise<ConversationWithMeta[]> {
@@ -194,7 +201,7 @@ export async function listMyConversations(): Promise<ConversationWithMeta[]> {
     profilesById = Object.fromEntries(((profs ?? []) as any[]).map((p) => [p.id, p]));
   }
 
-  const { lastByConv, unreadByConv, complete } = await conversationSummaries(ids, me);
+  const { lastByConv, unreadByConv } = await conversationSummaries(ids, me);
 
   const list = buildConversationList({
     me,
@@ -204,9 +211,7 @@ export async function listMyConversations(): Promise<ConversationWithMeta[]> {
     lastByConv,
     unreadByConv,
   });
-  // Only a read that saw every thread can say a thread is empty. After one that may have been cut short, every
-  // thread stays listed (an older one without its preview), as before threads were ever left out.
-  return complete ? list.filter(hasMessages) : list;
+  return list.filter(hasMessages);
 }
 
 /**
@@ -391,14 +396,72 @@ export async function getConversationOther(convId: string): Promise<{
   };
 }
 
-export async function listMessages(convId: string): Promise<Message[]> {
-  const { data, error } = await supabase
-    .from("messages" as any)
-    .select("*")
-    .eq("conversation_id", convId)
-    .order("created_at", { ascending: true });
+/** Messages a thread loads at a time: the newest ones as it opens, then one more page per tap. */
+const MESSAGES_PAGE = 200;
+
+/**
+ * The order of a thread: when sent, then id, so that messages sent at the same moment have one order everywhere and a
+ * page that ends between them neither skips nor repeats one. The database orders both columns the same way.
+ */
+export function compareMessages(a: Message, b: Message): number {
+  if (a.created_at !== b.created_at) return a.created_at < b.created_at ? -1 : 1;
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
+
+const messagesOf = (convId: string) =>
+  supabase.from("messages").select("*").eq("conversation_id", convId);
+
+/**
+ * One page of a thread, oldest first: its newest messages, or the ones just before `before`. `hasEarlier` is known
+ * from asking for one row more than the page holds.
+ */
+export async function listMessagePage(
+  convId: string,
+  before?: Message,
+): Promise<{ messages: Message[]; hasEarlier: boolean }> {
+  let query = messagesOf(convId);
+  if (before) {
+    query = query
+      .lte("created_at", before.created_at)
+      .or(`created_at.lt."${before.created_at}",id.lt.${before.id}`);
+  }
+  const { data, error } = await query
+    .order("created_at", { ascending: false })
+    .order("id", { ascending: false })
+    .limit(MESSAGES_PAGE + 1);
   if (error) throw error;
-  return (data ?? []) as unknown as Message[];
+  const rows: Message[] = data ?? [];
+  return {
+    messages: rows.slice(0, MESSAGES_PAGE).reverse(),
+    hasEarlier: rows.length > MESSAGES_PAGE,
+  };
+}
+
+/** Every message of a thread from `from` on, itself included, oldest first, in as many requests as that takes. */
+export async function listMessagesFrom(convId: string, from: Message): Promise<Message[]> {
+  const rows: Message[] = [];
+  for (;;) {
+    const last: Message | undefined = rows[rows.length - 1];
+    let query = messagesOf(convId).gte("created_at", (last ?? from).created_at);
+    if (last) query = query.or(`created_at.gt."${last.created_at}",id.gt.${last.id}`);
+    const { data, error } = await query
+      .order("created_at", { ascending: true })
+      .order("id", { ascending: true })
+      .limit(MAX_ROWS);
+    if (error) throw error;
+    const got: Message[] = data ?? [];
+    rows.push(...got);
+    if (got.length < MAX_ROWS) return rows;
+  }
+}
+
+/** These messages of a thread: the ones a reply answers, when they are further back than what is loaded. */
+export async function listMessagesByIds(convId: string, ids: string[]): Promise<Message[]> {
+  return readByIds<Message>(ids, async (part) => {
+    const { data, error } = await messagesOf(convId).in("id", part);
+    if (error) throw error;
+    return { data };
+  });
 }
 
 /**
@@ -415,9 +478,7 @@ export function upsertMessages(current: Message[], incoming: Message[]): Message
   if (incoming.length === 0) return current;
   const byId = new Map(current.map((m) => [m.id, m]));
   for (const m of incoming) byId.set(m.id, m);
-  return [...byId.values()].sort((a, b) =>
-    a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : 0,
-  );
+  return [...byId.values()].sort(compareMessages);
 }
 
 export type UploadOptions = {
@@ -707,11 +768,13 @@ export async function removeReaction(messageId: string, emoji: string) {
     .eq("emoji", emoji);
 }
 
+/** One request, so at most IDS_PER_READ messages. A failure throws: it is not "no reactions". */
 export async function listReactionsFor(messageIds: string[]): Promise<MessageReaction[]> {
   if (messageIds.length === 0) return [];
-  const { data } = await supabase
+  const { data, error } = await supabase
     .from("message_reactions" as any)
     .select("message_id, user_id, emoji")
     .in("message_id", messageIds);
+  if (error) throw error;
   return (data ?? []) as unknown as MessageReaction[];
 }

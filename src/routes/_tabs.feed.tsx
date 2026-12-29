@@ -41,14 +41,13 @@ import {
 } from "@/lib/feed-mine";
 import { countActiveFilters } from "@/lib/feed-views";
 import { retryRosterLoad, useJoinedGameIds, useRosterLoadState } from "@/lib/games-store";
+import { DEFAULT_PREFS, useMyProfile } from "@/lib/user-prefs-store";
 import {
-  useFeedPrefs,
-  setFeedPrefs,
-  DEFAULT_PREFS,
-  useMyProfile,
-  getFeedPrefsSnapshot,
-} from "@/lib/user-prefs-store";
-import { useDefaultSports, useFeedSportDefault } from "@/lib/default-sports";
+  OWN_SPORTS,
+  useDefaultSports,
+  useFeedSportDefault,
+  useShownFeedPrefs,
+} from "@/lib/default-sports";
 import { clearFilters } from "@/lib/feed-views";
 import { useAuth } from "@/hooks/use-auth";
 import { useUserLocation } from "@/lib/geo";
@@ -178,7 +177,8 @@ function Feed() {
   const hosted = useHostedGames();
   const loadStatus = useHostedGamesStatus();
   const joinedIds = useJoinedGameIds();
-  const prefs = useFeedPrefs();
+  const shownPrefs = useShownFeedPrefs(parseSportList(search.sport));
+  const { prefs, fromLink, change: changePrefs } = shownPrefs;
   const { user: authUser } = useAuth();
   // A guardian's Profile tab is the Parent Center, which has no Upcoming list: the empty list must not send them there.
   const { upcomingOnMe } = useParentMode();
@@ -230,15 +230,13 @@ function Feed() {
   );
 
   // One-time hydration: URL wins over the stored prefs so a shared link
-  // reproduces exactly what the sender saw. Runs once on mount.
+  // reproduces exactly what the sender saw. Runs once on mount. Its sports
+  // are not stored: useShownFeedPrefs shows them for this visit.
   const hydratedRef = useRef(false);
   useEffect(() => {
     if (hydratedRef.current) return;
     hydratedRef.current = true;
     const patch: Partial<typeof DEFAULT_PREFS> = {};
-    if (search.sport) {
-      patch.preferredSports = parseSportList(search.sport) as Sport[];
-    }
     if (search.sort === "nearest" || search.sort === "soonest") patch.sortBy = search.sort;
     if (search.dist !== undefined) patch.maxDistanceMi = search.dist;
     const sec = { ...prefs.sections };
@@ -257,7 +255,7 @@ function Feed() {
       }
     }
     if (secTouched) patch.sections = sec;
-    if (Object.keys(patch).length > 0) setFeedPrefs({ ...prefs, ...patch });
+    if (Object.keys(patch).length > 0) changePrefs(patch);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -298,12 +296,12 @@ function Feed() {
     if (!authUser) return;
     if (!router.state.location.pathname.startsWith("/feed")) return;
     try {
-      navigate({ search: next as any, replace: true });
+      navigate({ search: next as any, state: fromLink ? {} : OWN_SPORTS, replace: true });
     } catch (e) {
       console.warn("feed url sync skipped", e);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [q, prefs, positionFilter, viewMode, tab, authUser, feedTypeState]);
+  }, [q, prefs, fromLink, positionFilter, viewMode, tab, authUser, feedTypeState]);
 
   const userCityToken = useMemo(
     () => (profile?.city ?? "").toLowerCase().split(",")[0].trim(),
@@ -322,13 +320,13 @@ function Feed() {
 
   const setChipSport = (s: string | null) => {
     if (s === null) {
-      setFeedPrefs({ ...prefs, preferredSports: [], sportsPicked: true });
+      changePrefs({ preferredSports: [], sportsPicked: true });
     } else {
       const has = prefs.preferredSports.includes(s as Sport);
       const next = has
         ? prefs.preferredSports.filter((x) => x !== s)
         : [...prefs.preferredSports, s as Sport];
-      setFeedPrefs({ ...prefs, preferredSports: next, sportsPicked: true });
+      changePrefs({ preferredSports: next, sportsPicked: true });
     }
     setPositionFilter(null);
   };
@@ -449,10 +447,11 @@ function Feed() {
   // always brings the count to zero.
   const activeFilterCount = countActiveFilters(prefs) + (positionFilter ? 1 : 0);
   // "Show all games" on an empty list and "Clear all" on the filter bar: every filter goes, saved views stay. "All
-  // sports" is the member's own choice from here on, so their profile's sports do not come back (clearFilters).
+  // sports" is the member's own choice from here on, so their profile's sports do not come back (clearFilters), and a
+  // link's sports end with it (useShownFeedPrefs).
   const showAllGames = () => {
     setPositionFilter(null);
-    setFeedPrefs(clearFilters(prefs));
+    changePrefs(clearFilters(prefs));
   };
 
   // Infinite scroll: paginate the main filtered list. Page size scales with
@@ -765,7 +764,7 @@ function Feed() {
           onFindGames={() => {
             // Home's "Find games": everyone's games, then the list. "My games" is a link to the Upcoming list on Me
             // and never filters this one.
-            setFeedPrefs({ ...getFeedPrefsSnapshot(), mineFilter: "all" });
+            changePrefs({ mineFilter: "all" });
             requestAnimationFrame(() =>
               document
                 .getElementById("feed-games")
@@ -902,9 +901,9 @@ function Feed() {
                           </div>
                         </section>
                       )}
-                      {prefs.savedViews.length > 0 && <FeedViewsRow compact />}
+                      {prefs.savedViews.length > 0 && <FeedViewsRow shown={shownPrefs} compact />}
                       {/* The sheet's own "Clear all filters" is the same reset as the bar's and the empty list's. */}
-                      <FeedPreferencesBody onClearAll={showAllGames} />
+                      <FeedPreferencesBody shown={shownPrefs} onClearAll={showAllGames} />
                       {tab === "upcoming" && finishedCount > 0 && (
                         <button
                           type="button"

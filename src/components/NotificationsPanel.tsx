@@ -18,7 +18,7 @@ import {
   UserPlus,
   CalendarClock,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useAuth } from "@/hooks/use-auth";
 import {
   listMyNotifications,
@@ -55,7 +55,7 @@ import {
 } from "@/lib/notification-prefs";
 
 import { Switch } from "@/components/ui/switch";
-import { ErrorState } from "@/components/ui/error-state";
+import { ErrorLine, ErrorState } from "@/components/ui/error-state";
 
 import { resolveNotificationTarget } from "@/lib/deep-links";
 import { useNotificationActorId, usePrefetchNotificationActors } from "@/lib/notification-actors";
@@ -81,11 +81,21 @@ const iconFor = (type: string) => {
   return Zap;
 };
 
+/** Each account gets a panel of its own, so no list, count or error of the last one is left on screen. */
 export function NotificationsPanel() {
+  const { user } = useAuth();
+  return <AccountNotifications key={user?.id} />;
+}
+
+function AccountNotifications() {
   const { user, loading } = useAuth();
   const authSearch = useAuthSearchHere();
   const [items, setItems] = useState<Notification[]>([]);
   const [fetching, setFetching] = useState(true);
+  // The newest load failed: what is on screen may be missing alerts, and an empty list is not "all caught up".
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [retrying, setRetrying] = useState(false);
+  const loadRef = useRef<() => Promise<void>>(async () => {});
   const nav = useNavigate();
   const { access } = useStaffAccess();
   // The true unread total on the server, not the (at most 100) loaded rows. No type is left out: "Mark all read"
@@ -113,19 +123,26 @@ export function NotificationsPanel() {
     // and answer in either order, and each replaces the list: an older answer must not replace a newer one.
     let loadsSent = 0;
     let newestLoadApplied = 0;
+    let newestLoadFailed = 0;
     const load = async () => {
       const loadNo = ++loadsSent;
+      let data: Notification[] | null = null;
       try {
-        const data = await listMyNotifications();
-        if (!cancelled && loadNo > newestLoadApplied) {
-          newestLoadApplied = loadNo;
-          setItems(data);
-        }
-      } finally {
-        if (!cancelled) setFetching(false);
+        data = await listMyNotifications();
+      } catch {
+        newestLoadFailed = Math.max(newestLoadFailed, loadNo);
       }
+      if (cancelled) return;
+      if (data && loadNo > newestLoadApplied) {
+        newestLoadApplied = loadNo;
+        setItems(data);
+      }
+      // A failure counts until a load sent after it answers.
+      setLoadFailed(newestLoadFailed > newestLoadApplied);
+      setFetching(false);
     };
-    load();
+    loadRef.current = load;
+    void load();
 
     const upsert = (row: Notification) =>
       setItems((prev) => {
@@ -207,6 +224,7 @@ export function NotificationsPanel() {
 
     return () => {
       cancelled = true;
+      loadRef.current = async () => {};
       document.removeEventListener("visibilitychange", resync);
       window.removeEventListener("online", resync);
       supabase.removeChannel(channel);
@@ -220,6 +238,15 @@ export function NotificationsPanel() {
   // behind: unread rows on screen always count, so "Mark all read" is never disabled while some are showing.
   const loadedUnread = useMemo(() => items.filter((n) => !n.read_at).length, [items]);
   const unreadCount = Math.max(serverUnread ?? 0, loadedUnread);
+  // Mark all read marks every unread alert on the server, so it waits until the list has shown them.
+  const canMarkAll = unreadCount > 0 && !markingAll && !fetching && !loadFailed;
+
+  const retryLoad = async () => {
+    setRetrying(true);
+    refreshUnread();
+    await loadRef.current();
+    setRetrying(false);
+  };
 
   const handleClick = (n: Notification) => {
     if (!n.read_at) {
@@ -283,7 +310,7 @@ export function NotificationsPanel() {
   };
 
   const handleMarkAll = async () => {
-    if (!user || unreadCount === 0 || markingAll) return;
+    if (!user || !canMarkAll) return;
     setMarkingAll(true);
     const stamp = new Date().toISOString();
     const before = serverUnread;
@@ -335,7 +362,7 @@ export function NotificationsPanel() {
         </Link>
         <button
           onClick={handleMarkAll}
-          disabled={unreadCount === 0 || markingAll}
+          disabled={!canMarkAll}
           className="inline-flex items-center gap-1.5 rounded-full border border-border bg-surface px-3 py-1.5 text-xs font-semibold text-foreground hover:border-lime/60 hover:text-lime disabled:opacity-40 disabled:hover:border-border disabled:hover:text-foreground"
         >
           <CheckCheck className="h-3.5 w-3.5" />
@@ -348,8 +375,20 @@ export function NotificationsPanel() {
       {access.isSuperadmin && <PushDeliveryFallback userId={user?.id} />}
       <NotificationPreferences />
 
+      {loadFailed && !fetching && items.length > 0 && (
+        <ErrorLine className="mb-3" onRetry={() => void retryLoad()} retryBusy={retrying}>
+          Couldn't load all your alerts.
+        </ErrorLine>
+      )}
       {fetching ? (
         <ListSkeleton rows={4} label="Loading your notifications…" />
+      ) : loadFailed && items.length === 0 ? (
+        <ErrorState
+          title="Couldn't load your alerts."
+          description="It's usually temporary — try again in a moment."
+          onRetry={() => void retryLoad()}
+          retryBusy={retrying}
+        />
       ) : items.length === 0 ? (
         <EmptyState
           icon={<Bell className="h-6 w-6" aria-hidden />}
