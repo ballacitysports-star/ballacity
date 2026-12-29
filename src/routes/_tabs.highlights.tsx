@@ -11,6 +11,7 @@ import {
   Send,
 } from "lucide-react";
 
+import { APP_TIME_ZONE } from "@/lib/all-day";
 import { pageHead } from "@/lib/seo";
 import { InlineVideoPlayer } from "@/components/InlineVideoPlayer";
 import { FollowButton } from "@/components/FollowButton";
@@ -484,6 +485,7 @@ function FeedReelCard({ item }: { item: HighlightFeedItem }) {
             {gameDate && (
               <span>
                 {gameDate.toLocaleDateString(undefined, {
+                  timeZone: APP_TIME_ZONE,
                   month: "short",
                   day: "numeric",
                 })}

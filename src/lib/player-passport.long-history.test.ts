@@ -2,7 +2,8 @@ import { beforeEach, expect, it, vi } from "vitest";
 
 /**
  * The passport of someone who joined hundreds of games: their ids went into one request's address, which a server
- * refuses when it is too long, and the refused read showed as no upcoming runs. The ids go in parts now.
+ * refuses when it is too long, and the refused read showed as no upcoming runs. The ids go in parts now, in the read of
+ * upcoming games and in the one of all-day games that have begun (running-games.ts).
  */
 const USER = "11111111-1111-4111-8111-111111111111";
 const DAY = 86_400_000;
@@ -11,6 +12,7 @@ const h = vi.hoisted(() => ({
   joined: [] as { game_id: string; attended: boolean | null }[],
   dates: new Map<string, string>(),
   idsAsked: [] as number[],
+  runningIdsAsked: [] as number[],
 }));
 
 vi.mock("@tanstack/react-start", () => ({
@@ -39,9 +41,15 @@ vi.mock("@/integrations/supabase/client.server", () => ({
       let ids: string[] | null = null;
       let from = "";
       let limit = 1000;
+      // Set by a read of games that started before now: by ids, the all-day ones that have begun. None here is all day.
+      let begun = false;
       const rows = () => {
         if (table === "game_participants") return h.joined;
         if (table !== "hosted_games" || !ids) return [];
+        if (begun) {
+          h.runningIdsAsked.push(ids.length);
+          return [];
+        }
         h.idsAsked.push(ids.length);
         return ids
           .map((id) => ({
@@ -60,7 +68,8 @@ vi.mock("@/integrations/supabase/client.server", () => ({
         select: () => q,
         eq: () => q,
         is: () => q,
-        lt: () => q,
+        or: () => q,
+        lt: () => ((begun = true), q),
         order: () => q,
         in: (_column: string, list: string[]) => ((ids = list), q),
         gte: (_column: string, value: string) => ((from = value), q),
@@ -83,6 +92,7 @@ const passport = () =>
 
 beforeEach(() => {
   h.idsAsked = [];
+  h.runningIdsAsked = [];
   h.dates = new Map(
     Array.from({ length: 350 }, (_, i) => [
       `game-${i}`,
@@ -105,4 +115,5 @@ it("shows the soonest five of all the games, from requests of at most 100 ids", 
     "game-0",
   ]);
   expect(h.idsAsked).toEqual([100, 100, 100, 50]);
+  expect(h.runningIdsAsked).toEqual([100, 100, 100, 50]);
 });

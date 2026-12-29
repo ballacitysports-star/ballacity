@@ -53,8 +53,12 @@ BEGIN
 END $$;
 
 -- A join request written the way the app writes one: by the player, then answered by the host.
+-- Sent before the game closed: the database takes no new request after that (20261228180000).
 CREATE FUNCTION pg_temp.request(_who text, _game text, _approve boolean) RETURNS void LANGUAGE plpgsql AS $$
+DECLARE g public.hosted_games;
 BEGIN
+  SELECT * INTO g FROM public.hosted_games WHERE id = _game;
+  UPDATE public.hosted_games SET date = now() + interval '9 days', joins_closed = false, signup_cutoff_min = 0 WHERE id = _game;
   PERFORM t.as_user(t.id(_who));
   INSERT INTO public.join_requests (id, game_id, player_id, host_id, idempotency_key)
   VALUES (t.id('req-' || _who || _game), _game, t.id(_who), t.id('host'), 'k-' || _who || _game);
@@ -63,6 +67,8 @@ BEGIN
     UPDATE public.join_requests SET status = 'approved', reviewed_at = now() WHERE id = t.id('req-' || _who || _game);
   END IF;
   PERFORM t.reset();
+  UPDATE public.hosted_games SET date = g.date, joins_closed = g.joins_closed, signup_cutoff_min = g.signup_cutoff_min
+   WHERE id = _game;
 END $$;
 
 -- ---- 1. who may ask -------------------------------------------------------------------------------------------
@@ -242,14 +248,15 @@ SELECT t.reset();
 -- open games, #71): a minor with a guardian needs a valid guardian approval for a place in any game, which for a paid
 -- game paypal_payment_block already asks (GUARDIAN_APPROVAL_REQUIRED, through game_payment_guardian_ready).
 -- enforce_game_join_gate has a second, from 20261202100000 (removal sticks): a player the host removed from the game is
--- refused (REMOVED_BY_HOST), which paypal_payment_block answers through payment_claim_block, replaced with it.
+-- refused (REMOVED_BY_HOST), which paypal_payment_block answers through payment_claim_block, replaced with it. And a
+-- third, from 20261228180000 (all-day games): the time a game is over, changed the same way in payment_claim_block.
 SELECT t.ok(md5(pg_get_functiondef(p.oid)) = ANY (w.hashes), 'unchanged: ' || w.fn)
   FROM (VALUES ('enforce_approval_before_payment',  ARRAY['3ffff8c3b95ae10ce43cdc4197cc886a']),
                ('enforce_game_payment_cohort',      ARRAY['aadeafedb16085a27b6e67f46fc4abfa', '1dc979d906a05301645d9a67f42262c5']),
                ('enforce_payment_destination',      ARRAY['9966e4bbbab1c529c669a5f0d0b4a6f8']),
                ('enforce_guardian_before_payment',  ARRAY['e75b6f828c5626f77418f279a2abcdc0']),
                ('payment_submissions_state_guard',  ARRAY['16e42f30df68ac4be5298e1370883c72']),
-               ('enforce_game_join_gate',           ARRAY['9d4924a2d53915fca8fa245e15281a25', '2bdfe7df2e0abbedc2dd5045e8099165']),
+               ('enforce_game_join_gate',           ARRAY['9d4924a2d53915fca8fa245e15281a25', '2bdfe7df2e0abbedc2dd5045e8099165', '495d17812f0f8b335cf0a92f71c0cea6']),
                ('enforce_game_age_requirement',     ARRAY['a978b62c4004040d8388fe5a87803788']),
                ('enforce_child_game_participation', ARRAY['81eec75a132cc28db4fc4926980e283b', '918954dc17f017a0133454fddecea1c4',
                                                     '98f6998a6034f5b0263b0793648d8ef7']),

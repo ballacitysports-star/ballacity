@@ -15,7 +15,7 @@ type Try = {
   game: string;
   /** All the details of each send that may have landed. Empty: its press has not sent it yet. */
   details: string[];
-  /** When it was last sent, or found published with a draft on the form. */
+  /** When its id was saved, when it was last sent, or when it was last found published and the host was told. */
   at: number;
   /** The host was told that it is published, on a visit without a draft. */
   told?: boolean;
@@ -188,7 +188,7 @@ export async function publishOnce<G extends PlannedGame & { alreadyPublished?: b
 export type Series = { id: string; firstGameId: string | null; sport: string; location: string };
 type SeriesGame = { id: string; seriesId?: string | null; repeat?: unknown };
 
-/** A game published on an earlier try, when the series it is in is one of several days and not a repeating one. */
+/** The series of a game published on an earlier try, unless that series is a repeating one. */
 export const seriesOf = (game: SeriesGame) => (game.repeat ? null : game.seriesId || null);
 
 /**

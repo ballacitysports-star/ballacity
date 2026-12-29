@@ -5,13 +5,14 @@
  */
 import type { NearbyAvailabilityQuery } from "./availability";
 import type { GameInvite, BulkInviteResult } from "./game-invites";
-import { gameEndsAt, isGameFinished, type GameTiming } from "./game-time";
+import { gameEndsAt, gameTakesPlayersUntil, isGameFinished, type GameTiming } from "./game-time";
 import { SPORTS, type Game } from "./sample-data";
 
 /** How far from the game to look, in miles. Posts must also be within the poster's own travel radius. */
 export const INVITE_SEARCH_RADIUS_MI = 25;
 /** The bulk invitation takes at most this many players at once. */
 export const INVITE_BATCH_MAX = 30;
+const HOUR_MS = 60 * 60 * 1000;
 const DECLINE_COOLDOWN_MS = 7 * 24 * 60 * 60 * 1000;
 
 /** The availability posts' name for a game's sport ("basketball" → "Basketball"), or null when posts never use it. */
@@ -28,17 +29,25 @@ export type InviteSearch =
 
 /**
  * The search for players to invite: posts near the game's place whose times overlap the game, for its sport, nearest first.
- * A game that has started (or is over, or cancelled) takes no invitations, as on the server; one without a mapped place
- * cannot be searched by distance.
+ * A game that has started (an all-day one: that its host started) or is over or cancelled takes no invitations, as on the
+ * server; one without a mapped place cannot be searched by distance.
  */
 export function inviteSearchFor(game: InviteGame, now: Date = new Date()): InviteSearch {
-  const start = new Date(game.date);
-  if (isGameFinished(game, now.getTime()) || !(start.getTime() > now.getTime())) {
+  if (
+    isGameFinished(game, now.getTime()) ||
+    game.status === "in_progress" ||
+    !(gameTakesPlayersUntil(game) > now.getTime())
+  ) {
     return { ok: false, reason: "finished" };
   }
   if (typeof game.lat !== "number" || typeof game.lng !== "number") {
     return { ok: false, reason: "no_location" };
   }
+  // An all-day game that is on: from this hour. Whole hours, so the same search is not a new one a moment later.
+  const thisHour = Math.floor(now.getTime() / HOUR_MS) * HOUR_MS;
+  const start = new Date(
+    game.allDay ? Math.max(new Date(game.date).getTime(), thisHour) : game.date,
+  );
   const end = new Date(gameEndsAt(game));
   return {
     ok: true,

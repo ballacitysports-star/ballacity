@@ -4,6 +4,7 @@ import {
   deviceTimeZone,
   formatRelativeDay,
   formatTimeOfDay,
+  formatWhenShort,
   isValidTimeZone,
   timeZoneAbbr,
   zoneOffsetMin,
@@ -19,6 +20,7 @@ export type TodayGame = {
   id: string;
   title: string;
   startsAt: string;
+  allDay?: boolean;
   role: "host" | "player";
 };
 
@@ -27,7 +29,7 @@ export type NeedsActionInput = {
   hostRequests: { count: number; oldestGameId: string | null; oldestGameTitle: string | null };
   unreadMessages: number;
   messageRequests: number;
-  /** Games the member hosts or has joined that start within the day, soonest first. */
+  /** Games the member hosts or has joined that start within the day, or are all-day and still on, soonest first. */
   gamesToday: readonly TodayGame[];
 };
 
@@ -69,6 +71,29 @@ export function formatStartTime(
   return sameDay ? label : `${formatRelativeDay(d, zone, now)} ${label}`;
 }
 
+/** An all-day game's line in the same words as its page. It is "Today" on each of its days, not only on the first. */
+function formatAllDay(iso: string, now: Date): string {
+  const start = new Date(iso) < now ? now.toISOString() : iso;
+  return formatWhenShort({ start, allDay: true, timezone: DEFAULT_TIME_ZONE }, now);
+}
+
+/**
+ * The order the today row names games in: by the day a game is on, and on one day a timed game before an all-day one, so
+ * an all-day event that runs for days does not hide tonight's game. An all-day game that is on counts for today.
+ */
+function inRowOrder(games: readonly TodayGame[], now: Date): TodayGame[] {
+  const day = (g: TodayGame) => {
+    const start = new Date(g.startsAt);
+    return dateKeyInZone(g.allDay && start < now ? now : start, DEFAULT_TIME_ZONE);
+  };
+  return [...games].sort(
+    (a, b) =>
+      day(a).localeCompare(day(b)) ||
+      Number(!!a.allDay) - Number(!!b.allDay) ||
+      Date.parse(a.startsAt) - Date.parse(b.startsAt),
+  );
+}
+
 export function buildNeedsAction(
   input: NeedsActionInput,
   now: Date = new Date(),
@@ -88,9 +113,11 @@ export function buildNeedsAction(
     });
   }
 
-  const [next, ...later] = input.gamesToday;
+  const [next, ...later] = inRowOrder(input.gamesToday, now);
   if (next) {
-    const when = formatStartTime(next.startsAt, now);
+    const when = next.allDay
+      ? formatAllDay(next.startsAt, now)
+      : formatStartTime(next.startsAt, now);
     const role = next.role === "host" ? "hosting" : "you're in";
     items.push({
       id: "today",
