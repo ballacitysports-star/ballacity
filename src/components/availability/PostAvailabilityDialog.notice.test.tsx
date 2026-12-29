@@ -23,6 +23,8 @@ const env = vi.hoisted(() => ({
   useStored: vi.fn(),
   toastError: vi.fn(),
   create: vi.fn(async () => "new-id"),
+  /** The member's name as saved, or null while it is not known. */
+  ownName: "Sam Okafor" as string | null,
 }));
 
 vi.mock("sonner", () => ({ toast: { error: env.toastError, success: vi.fn() } }));
@@ -39,7 +41,13 @@ vi.mock("@/lib/profile-sport-level", () => ({
   },
 }));
 vi.mock("@/lib/user-prefs-store", () => ({
-  useMyProfile: () => ({ name: "Sam", sports: [] }),
+  // `profile.name` is never empty: without a saved name it is a stand-in made from the sign-in details.
+  useMyProfileState: () => ({
+    profile: { name: "sam.okafor7", sports: [] },
+    loaded: true,
+    rowRead: env.ownName !== null,
+    ownName: env.ownName,
+  }),
   useDistanceUnit: () => "mi",
 }));
 vi.mock("@/lib/default-sports", () => ({ useDefaultSports: () => ({ sports: [] }) }));
@@ -52,7 +60,15 @@ vi.mock("@/components/availability/AvailabilitySchedulePicker", () => ({
   AvailabilitySchedulePicker: () => null,
 }));
 vi.mock("@/components/DistanceSlider", () => ({ DistanceSlider: () => null }));
-vi.mock("@/components/profile/SeenAsNotice", () => ({ SeenAsNotice: () => null }));
+vi.mock("@/components/profile/SeenAsNotice", () => ({
+  SeenAsNotice: ({ context, name }: { context: string; name?: string | null }) => (
+    <div
+      data-testid="seen-as"
+      data-context={context}
+      data-name={name === undefined ? "(left out)" : String(name)}
+    />
+  ),
+}));
 vi.mock("@/components/availability/AvailabilityRequiredNotice", () => ({
   AvailabilityRequiredNotice: ({
     reason,
@@ -86,6 +102,7 @@ beforeEach(() => {
     profilePending: false,
   };
   env.stored = { status: "idle", sports: null };
+  env.ownName = "Sam Okafor";
 });
 afterEach(() => {
   cleanup();
@@ -198,5 +215,25 @@ describe("the full availability form: why saving would be refused", () => {
       "refused: incomplete_profile name=false level=true",
     );
     expect(env.create).not.toHaveBeenCalled();
+  });
+});
+
+describe("the full availability form: how others will see the post", () => {
+  it("gives the notice the member's saved name", () => {
+    form();
+    const seenAs = screen.getByTestId("seen-as");
+    expect(seenAs.getAttribute("data-context")).toBe("post");
+    expect(seenAs.getAttribute("data-name")).toBe("Sam Okafor");
+  });
+
+  it("and no name while the saved one is not known: the profile's stand-in name is a guess", () => {
+    env.ownName = null;
+    form();
+    expect(screen.getByTestId("seen-as").getAttribute("data-name")).toBe("null");
+  });
+
+  it("an edit shows no notice: it tells the people who showed interest, by the member's name", () => {
+    form({ id: "a1", sports: ["Basketball"], time_slots: [] } as unknown as PlayerAvailability);
+    expect(screen.queryByTestId("seen-as")).toBeNull();
   });
 });

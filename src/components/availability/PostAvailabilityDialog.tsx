@@ -38,7 +38,7 @@ import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Label } from "@/components/ui/label";
 import { kmToMi, miToKm, maxDistanceInUnit } from "@/lib/distance";
-import { useDistanceUnit, useMyProfile } from "@/lib/user-prefs-store";
+import { useDistanceUnit, useMyProfileState } from "@/lib/user-prefs-store";
 import { DistanceSlider } from "@/components/DistanceSlider";
 import { levelTiers, scaleForSport } from "@/lib/sport-levels";
 import { TierChips } from "@/components/sports/TierChips";
@@ -83,7 +83,7 @@ export function PostAvailabilityDialog({
   onPosted: () => void;
 }) {
   const { user } = useAuth();
-  const myProfile = useMyProfile();
+  const { profile: myProfile, ownName } = useMyProfileState();
   const gate = useAvailabilityGate();
   const isEdit = !!initial;
   // "No sport with a level" is said only once the stored profile has been read and holds none. The check alone may
@@ -324,7 +324,7 @@ export function PostAvailabilityDialog({
           </div>
           {/* A new post only: how others will see it. Not on an edit, which tells the people who showed interest
               that the post changed, by the member's name. */}
-          {!isEdit && <SeenAsNotice context="post" name={myProfile?.name ?? null} />}
+          {!isEdit && <SeenAsNotice context="post" name={ownName} />}
         </div>
         <DialogFooter>
           <Button variant="ghost" onClick={onClose}>

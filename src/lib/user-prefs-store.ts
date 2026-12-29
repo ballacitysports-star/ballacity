@@ -431,10 +431,19 @@ function defaultsFromUser(user: User): MyProfile {
  * Forms must wait for `loaded` before seeding their fields: until then the
  * returned profile can be a fallback derived from the auth user (email
  * local-part as name, no sports), which would overwrite real saved data.
+ *
+ * `loaded` turns true after a read that failed, too, and the profile is then still that fallback. Two more answers
+ * are for whatever states a fact about the stored profile:
+ * - `rowRead`: the saved row really was read. Until then an empty `profile.city` says nothing about the stored area.
+ * - `ownName`: the member's name as it was saved (in the row, or in this browser), or null while that is not known.
+ *   `profile.name` is never empty: without a saved name it is a guess from the sign-in details, in the end the start
+ *   of the email address, which nobody else sees.
  */
 export function useMyProfileState(currentUser?: User | null): {
   profile: MyProfile | null;
   loaded: boolean;
+  rowRead: boolean;
+  ownName: string | null;
 } {
   const { user: authUser } = useAuth();
   const user = currentUser === undefined ? authUser : currentUser;
@@ -442,6 +451,7 @@ export function useMyProfileState(currentUser?: User | null): {
   const activityQuery = usePlayerActivityStats(user?.id);
   const [tick, setTick] = useState(0);
   const [loaded, setLoaded] = useState(false);
+  const [rowRead, setRowRead] = useState(false);
   const [dbProfile, setDbProfile] = useState<{
     display_name?: string | null;
     username?: string | null;
@@ -469,10 +479,12 @@ export function useMyProfileState(currentUser?: User | null): {
     if (!user) {
       setDbProfile(null);
       setLoaded(false);
+      setRowRead(false);
       return;
     }
     let cancelled = false;
     setLoaded(false);
+    setRowRead(false);
     supabase
       .from("profiles")
       .select(
@@ -481,18 +493,19 @@ export function useMyProfileState(currentUser?: User | null): {
 
       .eq("id", user.id)
       .maybeSingle()
-      .then(async ({ data }) => {
+      .then(async ({ data, error }) => {
         if (cancelled) return;
         const { data: bday } = await (supabase.rpc as any)("get_my_birthday");
         if (cancelled) return;
         setDbProfile({ ...(data as any), birthday: (bday as string | null) ?? null });
+        setRowRead(!error && !!data);
         setLoaded(true);
       });
     return () => {
       cancelled = true;
     };
   }, [user?.id]);
-  if (!user) return { profile: null, loaded: false };
+  if (!user) return { profile: null, loaded: false, rowRead: false, ownName: null };
 
   const overrides = readOverrides(user.id);
   const activity = activityQuery.data ?? EMPTY_PLAYER_STATS;
@@ -543,7 +556,8 @@ export function useMyProfileState(currentUser?: User | null): {
 
     links: overrides.links?.length ? overrides.links : dbLinks,
   };
-  return { profile, loaded };
+  const ownName = (overrides.name ?? dbProfile?.display_name ?? "").trim() || null;
+  return { profile, loaded, rowRead, ownName };
 }
 
 export function useMyProfile(currentUser?: User | null): MyProfile | null {

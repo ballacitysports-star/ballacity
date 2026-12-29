@@ -44,7 +44,14 @@ vi.mock("@/lib/child-safety", () => ({
   useMyChildStatus: () => ({ status: db.cohort ? { cohort: db.cohort } : undefined }),
 }));
 vi.mock("@/lib/user-prefs-store", () => ({
-  useMyProfile: () => (db.profileName === null ? null : { name: db.profileName }),
+  // `profile.name` is never empty: without a saved name it is a stand-in made from the sign-in details, which nobody
+  // else sees. The notice must take the saved name (`ownName`) and never that one.
+  useMyProfileState: () => ({
+    profile: { name: "dana.lee83" },
+    loaded: true,
+    rowRead: db.profileName !== null,
+    ownName: db.profileName,
+  }),
 }));
 vi.mock("@/integrations/supabase/client", () => ({
   supabase: {
@@ -243,6 +250,15 @@ describe("SeenAsNotice: a hidden member about to post", () => {
     renderNotice("post");
     const group = await screen.findByRole("group");
     expect(group.textContent).toContain("signed-in members see \u201cSam Okafor\u201d and");
+  });
+
+  it("left to read the name itself, it says your name while the saved one is not known: never a guess", async () => {
+    // The profile could not be read: its name is the stand-in made from the email address.
+    db.profileName = null;
+    renderNotice("post");
+    const group = await screen.findByRole("group");
+    expect(group.textContent).toContain("signed-in members see your name and can open");
+    expect(group.textContent).not.toContain("dana.lee83");
   });
 
   it("Show saves profile visibility only, as signed-in members, then says who can see the profile now", async () => {

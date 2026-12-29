@@ -13,7 +13,7 @@ import {
   whatShowingOpens,
   type ShownVisibility,
 } from "@/lib/profile-visibility";
-import { useMyProfile } from "@/lib/user-prefs-store";
+import { useMyProfileState } from "@/lib/user-prefs-store";
 
 /**
  * How others see a member, said where it matters: when they post that they're free, on what they posted, and before
@@ -103,8 +103,9 @@ function WithOwnName(props: {
   className: string;
   attention: number;
 }) {
-  const profile = useMyProfile();
-  return <SeenAs {...props} name={profile?.name ?? null} />;
+  // The name as saved, never a guess from the sign-in details: null until it is known.
+  const { ownName } = useMyProfileState();
+  return <SeenAs {...props} name={ownName} />;
 }
 
 const PLAYER = "\u201cPlayer\u201d";

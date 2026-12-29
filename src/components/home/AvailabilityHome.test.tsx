@@ -32,6 +32,10 @@ const env = vi.hoisted(() => ({
   navigate: vi.fn(),
   reconfirm: vi.fn(async () => {}),
   games: vi.fn(),
+  // How often the sheet was put on the page and taken off it. It knows of a post still on its way only while it
+  // stays on the page.
+  sheetMounts: 0,
+  sheetUnmounts: 0,
 }));
 
 vi.mock("@tanstack/react-router", () => ({
@@ -125,22 +129,42 @@ vi.mock("@/lib/game-invites", () => ({
   respondToGameInvite: vi.fn(),
   gameInviteErrorMessage: () => "",
 }));
-vi.mock("@/components/availability/QuickAvailabilitySheet", () => ({
-  QuickAvailabilitySheet: ({
-    open,
-    onMoreOptions,
-  }: {
-    open: boolean;
-    onMoreOptions?: () => void;
-  }) =>
-    open ? (
-      <div role="dialog" aria-label="I'm available sheet">
-        <button type="button" onClick={onMoreOptions}>
-          More options
-        </button>
-      </div>
-    ) : null,
-}));
+vi.mock("@/components/availability/QuickAvailabilitySheet", async () => {
+  const { useEffect } = await import("react");
+  return {
+    QuickAvailabilitySheet: ({
+      open,
+      onOpenChange,
+      onPosted,
+      onMoreOptions,
+    }: {
+      open: boolean;
+      onOpenChange: (open: boolean) => void;
+      onPosted: () => void;
+      onMoreOptions?: () => void;
+    }) => {
+      useEffect(() => {
+        env.sheetMounts += 1;
+        return () => {
+          env.sheetUnmounts += 1;
+        };
+      }, []);
+      return open ? (
+        <div role="dialog" aria-label="I'm available sheet">
+          <button type="button" onClick={() => onOpenChange(false)}>
+            Close sheet
+          </button>
+          <button type="button" onClick={onPosted}>
+            Posted
+          </button>
+          <button type="button" onClick={onMoreOptions}>
+            More options
+          </button>
+        </div>
+      ) : null;
+    },
+  };
+});
 
 // What the notice says and saves is tested in SeenAsNotice.test.tsx. Here: when the card shows it.
 vi.mock("@/components/profile/SeenAsNotice", () => ({
@@ -196,6 +220,8 @@ beforeEach(() => {
   env.gateLoading = false;
   env.profilePending = false;
   env.settingHold = null;
+  env.sheetMounts = 0;
+  env.sheetUnmounts = 0;
 });
 afterEach(() => {
   cleanup();
@@ -406,6 +432,29 @@ describe("AvailabilityHome", () => {
     await waitFor(() =>
       expect(screen.queryByRole("dialog", { name: "Post your availability" })).toBeNull(),
     );
+  });
+
+  it("the sheet joins the page at its first opening and stays: a post still on its way is not forgotten", async () => {
+    show();
+    const card = await screen.findByRole("button", { name: /I'm available/ });
+    // Most visits to Home never post: nothing is mounted, and no profile is read for it, until the first tap.
+    expect(env.sheetMounts).toBe(0);
+    fireEvent.click(card);
+    expect(screen.getByRole("dialog", { name: "I'm available sheet" })).toBeTruthy();
+    expect(env.sheetMounts).toBe(1);
+    // Closed, by the member or after a post that stalled: the sheet is only hidden. Taken off the page it would
+    // start from nothing at the next opening, and the same post could be sent a second time.
+    fireEvent.click(screen.getByRole("button", { name: "Close sheet" }));
+    expect(screen.queryByRole("dialog", { name: "I'm available sheet" })).toBeNull();
+    expect(env.sheetUnmounts).toBe(0);
+    fireEvent.click(screen.getByRole("button", { name: /I'm available/ }));
+    expect(screen.getByRole("dialog", { name: "I'm available sheet" })).toBeTruthy();
+    expect(env.sheetMounts).toBe(1);
+    expect(env.sheetUnmounts).toBe(0);
+    // A post that lands closes it, and it is still the same sheet afterwards.
+    fireEvent.click(screen.getByRole("button", { name: "Posted" }));
+    expect(screen.queryByRole("dialog", { name: "I'm available sheet" })).toBeNull();
+    expect(env.sheetUnmounts).toBe(0);
   });
 
   it("More options in the sheet opens the full form on My availability & invitations", async () => {

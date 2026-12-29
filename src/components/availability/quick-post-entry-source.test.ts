@@ -65,7 +65,8 @@ describe("the full availability form", () => {
   // tells the people who showed interest that the post changed, by the member's name, so "others see this post as
   // Player" would not be the whole truth there.
   it("says how others will see a new post, after the note and before the buttons, and not on an edit", () => {
-    const line = '{!isEdit && <SeenAsNotice context="post" name={myProfile?.name ?? null} />}';
+    // The name is the saved one (`ownName`), never the profile's stand-in name, which may be a guess.
+    const line = '{!isEdit && <SeenAsNotice context="post" name={ownName} />}';
     const body = flat(dialog);
     const at = body.indexOf(line);
     expect(at).toBeGreaterThan(-1);

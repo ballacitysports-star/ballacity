@@ -22,6 +22,8 @@ const db = vi.hoisted(() => ({
   /** The `updated_at` filter matches nothing, whatever it says. */
   guardNeverMatches: false,
   reads: 0,
+  /** The columns each read asked for. */
+  selects: [] as string[],
   writes: [] as unknown[],
 }));
 
@@ -29,11 +31,12 @@ vi.mock("@/integrations/supabase/client", () => {
   const from = (table: string) => {
     if (table !== "profiles") throw new Error(`unexpected table ${table}`);
     return {
-      select: (_columns: string) => ({
+      select: (columns: string) => ({
         eq: (_column: string, _id: string) => ({
           maybeSingle: async () => {
             if (db.readHangs) return new Promise(() => {});
             db.reads += 1;
+            db.selects.push(columns);
             if (db.readError) return { data: null, error: db.readError };
             const data = db.row ? { ...db.row } : null;
             db.afterRead?.(db.reads);
@@ -92,6 +95,8 @@ import { readOverrides, setProfileOverrides } from "./user-prefs-store";
 
 const REC = { system: "Level", tier: "Rec League" };
 const HIGH = { system: "Level", tier: "High School" };
+const NTRP_35 = { system: "NTRP", tier: "3.5" };
+const NTRP_40 = { system: "NTRP", tier: "4.0" };
 const writes = () => db.writes as Write[];
 const row = () => db.row as Row;
 
@@ -104,6 +109,7 @@ beforeEach(() => {
   db.updateError = null;
   db.guardNeverMatches = false;
   db.reads = 0;
+  db.selects = [];
   db.writes = [];
   window.localStorage.clear();
 });
@@ -325,18 +331,68 @@ describe("saveSportLevelToProfile", () => {
   });
 
   it("this browser's copy keeps its own entries whole, in its order, with what else the sheet knew", async () => {
+    db.row = {
+      sport: "Golf",
+      sport_levels: { Golf: { system: "Handicap", tier: "Scratch" }, Tennis: NTRP_35 },
+      updated_at: "t0",
+    };
     setProfileOverrides("me", {
       sports: [{ name: "Soccer", positions: ["Midfielder"], level: null }],
     });
     await save({
       known: [
         { name: "Soccer", level: null },
-        { name: "Tennis", level: { system: "NTRP", tier: "3.5" } },
+        { name: "Tennis", level: NTRP_35 },
+      ],
+    });
+    // Its own entry first and untouched, then the sheet's order (Tennis before the row's main sport), then the rest.
+    expect(readOverrides("me").sports).toEqual([
+      { name: "Soccer", positions: ["Midfielder"], level: null },
+      { name: "Tennis", level: NTRP_35 },
+      { name: "Golf", level: { system: "Handicap", tier: "Scratch" } },
+      { name: "Basketball", level: REC },
+    ]);
+  });
+
+  it("a sport the sheet had read and the profile no longer holds is not brought back", async () => {
+    // The sheet read Soccer (the main sport, no level) when it opened. Edit profile on another device has since
+    // replaced it with Tennis. A copy that kept Soccer, first, would write it back as the main sport at this
+    // browser's next whole-profile save.
+    db.row = { sport: "Tennis", sport_levels: { Tennis: NTRP_35 }, updated_at: "t0" };
+    await save({ known: [{ name: "Soccer", level: null }] });
+    expect(row().sport).toBe("Tennis");
+    expect(readOverrides("me").sports).toEqual([
+      { name: "Tennis", level: NTRP_35 },
+      { name: "Basketball", level: REC },
+    ]);
+  });
+
+  it("a level the sheet had read for another sport gives way to the one the profile holds now", async () => {
+    db.row = { sport: "Tennis", sport_levels: { Tennis: NTRP_40 }, updated_at: "t0" };
+    await save({ known: [{ name: "Tennis", level: NTRP_35 }] });
+    expect(readOverrides("me").sports).toEqual([
+      { name: "Tennis", level: NTRP_40 },
+      { name: "Basketball", level: REC },
+    ]);
+  });
+
+  it("but what this browser saved itself stays as it is, though the profile no longer holds it", async () => {
+    db.row = { sport: "Tennis", sport_levels: { Tennis: NTRP_40 }, updated_at: "t0" };
+    setProfileOverrides("me", {
+      sports: [
+        { name: "Soccer", level: null },
+        { name: "Tennis", level: NTRP_35 },
+      ],
+    });
+    await save({
+      known: [
+        { name: "Soccer", level: null },
+        { name: "Tennis", level: NTRP_35 },
       ],
     });
     expect(readOverrides("me").sports).toEqual([
-      { name: "Soccer", positions: ["Midfielder"], level: null },
-      { name: "Tennis", level: { system: "NTRP", tier: "3.5" } },
+      { name: "Soccer", level: null },
+      { name: "Tennis", level: NTRP_35 },
       { name: "Basketball", level: REC },
     ]);
   });
@@ -426,6 +482,30 @@ describe("useStoredSportLevels", () => {
       { name: "Soccer", level: null },
       { name: "Basketball", level: REC },
     ]);
+  });
+
+  it("and with the stored area, for a sheet whose profile could not be read any other way", async () => {
+    db.row = { sport: "Soccer", sport_levels: {}, updated_at: "t0", city: "Buford, GA" };
+    const { result } = renderHook(() => useStoredSportLevels("me", true));
+    await waitFor(() => expect(result.current.status).toBe("ok"));
+    expect(result.current).toMatchObject({ status: "ok", city: "Buford, GA" });
+    // The one read brings both: "Try again" in the sheet restores the sports and the area together.
+    expect(db.reads).toBe(1);
+    expect(db.selects[0].split(", ")).toContain("city");
+  });
+
+  it("a profile with no area answers ok with none", async () => {
+    db.row = { sport: "Soccer", sport_levels: {}, updated_at: "t0", city: null };
+    const { result } = renderHook(() => useStoredSportLevels("me", true));
+    await waitFor(() => expect(result.current.status).toBe("ok"));
+    expect(result.current).toMatchObject({ status: "ok", city: null });
+  });
+
+  it("a failed read answers nothing about the area", async () => {
+    db.readError = { message: "connection reset" };
+    const { result } = renderHook(() => useStoredSportLevels("me", true));
+    await waitFor(() => expect(result.current.status).toBe("failed"));
+    expect("city" in result.current).toBe(false);
   });
 
   it("a read that failed is 'failed', never an empty profile; Try again reads once more", async () => {

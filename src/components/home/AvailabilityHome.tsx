@@ -130,6 +130,11 @@ function Section({
   const navigate = useNavigate();
   const gate = useAvailabilityGate();
   const [quickOpen, setQuickOpen] = useState(false);
+  // The sheet is mounted at its first opening and kept from then on. It knows of a post that is still on its way
+  // only while it stays mounted: taken away at each closing, it could be opened again to send the same post twice.
+  // Not before the first opening: most visits to Home never post, and the sheet reads the profile when it mounts.
+  const [sheetMounted, setSheetMounted] = useState(false);
+  if (quickOpen && !sheetMounted) setSheetMounted(true);
   // Why posting isn't possible yet, in a dialog with the next step (never a silent redirect).
   const [gateOpen, setGateOpen] = useState(false);
   // A tap that came while the posting check was still loading; answered as soon as it settles.
@@ -287,7 +292,7 @@ function Section({
         <Shortcut to="/availability" icon={Mail} label="Invitations" count={pending} />
       </nav>
 
-      {quickOpen && (
+      {sheetMounted && (
         <QuickAvailabilitySheet
           open={quickOpen}
           onOpenChange={setQuickOpen}

@@ -56,8 +56,8 @@ const ALL_SPORTS = orderSportsByPriority(SPORTS).map((s) => s.name as string);
 export const CLOSE_HELD_MS = 10_000;
 
 /**
- * How long Post waits for the profile to answer when this browser holds no area of its own. Where the sheet stays
- * mounted the profile has answered long before it opens; on Home it is read as the sheet opens.
+ * How long Post waits for the stored area when this browser holds none of its own. Where the sheet has been mounted
+ * for a while the profile has answered long before it opens; at its first opening on Home it is read as it opens.
  */
 export const AREA_ANSWER_MS = 10_000;
 
@@ -108,10 +108,10 @@ export function QuickAvailabilitySheet({
   onMoreOptions,
 }: SheetProps) {
   const { user } = useAuth();
-  // Read here and not in the body, which is new at every opening: where the sheet stays mounted (My availability,
-  // Find players) the profile and the posting check have answered long before the sheet opens, so the area is
-  // filled in and "More options" is there when it does.
-  const { profile, loaded: profileLoaded } = useMyProfileState();
+  // Read here and not in the body, which is new at every opening: once the sheet has been mounted for a moment the
+  // profile and the posting check have answered before it opens, so the area is filled in and "More options" is
+  // there when it does.
+  const { profile, loaded: profileLoaded, rowRead, ownName } = useMyProfileState();
   const gate = useAvailabilityGate();
   const [saving, setSavingState] = useState(false);
   // A new body for every opening and every account, so each opening starts from fresh defaults with nothing picked.
@@ -138,8 +138,9 @@ export function QuickAvailabilitySheet({
       open={open}
       onOpenChange={(next) => {
         // A save and a post are on their way: closing now would hide how they end. One that stalls is not waited on
-        // for ever. `saving` stays as it is, so where the sheet stays mounted, opening it again cannot start a
-        // second post beside the first; the toast still says how the first one ended.
+        // for ever. `saving` stays as it is, so opening the sheet again cannot start a second post beside the first;
+        // the toast still says how the first one ended. That holds only while this component stays mounted: every
+        // page keeps it mounted once it has been opened, and none renders it only while it is open.
         if (!next && closeHeld) return;
         onOpenChange(next);
       }}
@@ -151,6 +152,8 @@ export function QuickAvailabilitySheet({
           userId={user?.id ?? null}
           profile={profile}
           profileLoaded={profileLoaded}
+          profileRowRead={rowRead}
+          ownName={ownName}
           gate={gate}
           saving={saving}
           setSaving={setSaving}
@@ -166,6 +169,8 @@ function QuickAvailabilityBody({
   userId,
   profile,
   profileLoaded,
+  profileRowRead,
+  ownName,
   gate,
   saving,
   setSaving,
@@ -176,6 +181,10 @@ function QuickAvailabilityBody({
   profile: MyProfile | null;
   /** The stored profile has answered. Until then `profile` is this browser's copy alone. */
   profileLoaded: boolean;
+  /** It answered with the saved row. False after an answer: the read failed, and `profile` is still that copy. */
+  profileRowRead: boolean;
+  /** The member's name as saved, or null while it is not known (`profile.name` may be a guess). */
+  ownName: string | null;
   gate: AvailabilityGate;
   saving: boolean;
   setSaving: (saving: boolean) => void;
@@ -184,8 +193,12 @@ function QuickAvailabilityBody({
 }) {
   const localSports = profile?.sports ?? [];
   const localHasLevel = localSports.some((s) => !!s.level?.tier);
-  // Only a member with no level in this browser's copy needs the stored profile looked at: is there really none?
-  const stored = useStoredSportLevels(userId, !localHasLevel);
+  const localCity = profile?.city ?? "";
+  // The profile answered without its row (the read failed) and this browser holds no area: the area may still be
+  // stored. The profile is not read again while the page stays, so the sheet's own look at it brings the area.
+  const areaUnread = !!userId && profileLoaded && !profileRowRead && !localCity.trim();
+  // A member with no level in this browser's copy needs the stored profile looked at: is there really none?
+  const stored = useStoredSportLevels(userId, !localHasLevel || areaUnread);
 
   // Day, time, repeat and intents. The sport and the area follow the profile until the member touches them.
   const [base, setBase] = useState<QuickChoice>(() => quickDefaults(null));
@@ -195,7 +208,8 @@ function QuickAvailabilityBody({
   const [picks, setPicks] = useState<Record<string, SportLevel | null>>({});
   // Levels this opening has already saved to the profile, so trying again after a failed post never saves twice.
   const [savedLevels, setSavedLevels] = useState<Record<string, SportLevel>>({});
-  // Every tier this opening has sent to the profile, by sport, whether or not the answer came back: a save can reach
+  // Every tier this opening may have left on the profile, by sport: what its last answered save stored (the member
+  // saw each of those as picked), and what it has sent since, whether or not the answer came back. A save can reach
   // the profile and lose its answer on the way, and a tier the member then takes off must not be kept as if it had
   // been stored before.
   const sentTiers = useRef<Record<string, string[]>>({});
@@ -252,19 +266,26 @@ function QuickAvailabilityBody({
   const defaultSport =
     firstKnown ?? (mode === "ask" && cameFrom ? cameFrom : sportOptions[0]) ?? "Basketball";
   const sport = pickedSport ?? defaultSport;
-  const city = typedCity ?? profile?.city ?? "";
+  // The stored area, from whichever read of the profile brought it.
+  const storedCity = stored.status === "ok" ? (stored.city ?? "") : "";
+  const city = typedCity ?? (localCity.trim() ? localCity : storedCity);
 
-  // This browser holds no area and the stored profile has not answered: the area may be on its way. Post waits for
-  // it, for AREA_ANSWER_MS at most, so a quick tap cannot send a post that nobody nearby can find. Typing an area
-  // ends the wait.
+  // Whether the stored area is known (it may be none), and whether an answer about it can still come: from the
+  // profile, or from the sheet's own look where the profile answered without its row.
+  const areaKnown = (profileLoaded && profileRowRead) || stored.status === "ok";
+  const areaComing = !areaKnown && (!profileLoaded || (areaUnread && stored.status !== "failed"));
+  // This browser holds no area and the stored one may be on its way. Post waits for it, for AREA_ANSWER_MS at most,
+  // so a quick tap cannot send a post that nobody nearby can find. Typing an area ends the wait.
   const [areaWaitOver, setAreaWaitOver] = useState(false);
-  const areaPending = !!userId && !profileLoaded && typedCity === null && !city.trim();
+  const areaPending = !!userId && areaComing && typedCity === null && !city.trim();
   useEffect(() => {
     if (!areaPending) return;
     const timer = setTimeout(() => setAreaWaitOver(true), AREA_ANSWER_MS);
     return () => clearTimeout(timer);
   }, [areaPending]);
   const waitingForArea = areaPending && !areaWaitOver;
+  // No read of the profile brought the stored area: an empty field does not mean the profile has none.
+  const areaNotRead = !!userId && !areaKnown;
 
   // After a refusal for want of a level: the question takes the keyboard and comes into view, once its message is
   // drawn. A question taller than the part of the sheet that scrolls is shown from its top, where it says what it
@@ -303,9 +324,9 @@ function QuickAvailabilityBody({
       return;
     }
     // From here on the area is the member's: a profile that answers late must not swap it under a second try. An
-    // area that is empty only because the profile has not answered is not one the member chose, so it stays open
-    // for the profile to fill in.
-    if (profileLoaded || typedCity !== null || city.trim()) setTypedCity(city);
+    // area that is empty only because the answer has not come is not one the member chose, so it stays open for
+    // that answer to fill in.
+    if (!areaPending) setTypedCity(city);
     if (mode === "loading" || mode === "failed") return;
     if (mode === "ask" && !level?.tier) {
       setRefusals((n) => n + 1);
@@ -320,12 +341,16 @@ function QuickAvailabilityBody({
     setSaving(true);
     try {
       let posted = level;
-      if (mode === "ask" && level?.tier && !sameLevel(level, knownLevel)) {
+      const replaces = sentTiers.current[sport] ?? [];
+      // Saved when the pick is not what the profile is known to hold, and also when this opening sent a tier that is
+      // no longer picked: a save whose answer was lost may have left it on the profile.
+      const unsaved =
+        !sameLevel(level, knownLevel) || replaces.some((tier) => !levelTiers(level).includes(tier));
+      if (mode === "ask" && level?.tier && unsaved) {
         if (!userId) {
           toast.error(availabilityGateMessage("signed_out"));
           return;
         }
-        const replaces = sentTiers.current[sport] ?? [];
         sentTiers.current = {
           ...sentTiers.current,
           [sport]: Array.from(new Set([...replaces, ...levelTiers(level)])),
@@ -337,6 +362,9 @@ function QuickAvailabilityBody({
           return;
         }
         const saved = posted;
+        // The profile now holds these tiers for the sport and no other this opening sent. Each shows as picked,
+        // one the save found there and kept included, so each is the member's to take off again.
+        sentTiers.current = { ...sentTiers.current, [sport]: levelTiers(saved) };
         setSavedLevels((all) => ({ ...all, [sport]: saved }));
         setPicks((all) => ({ ...all, [sport]: saved }));
       }
@@ -554,14 +582,16 @@ function QuickAvailabilityBody({
             ) : (
               !city.trim() && (
                 <span className="mt-1 block text-xs text-muted-foreground">
-                  Add your area so players nearby can find you.
+                  {areaNotRead
+                    ? "Couldn't get your area from your profile. Add it here so players nearby can find you."
+                    : "Add your area so players nearby can find you."}
                 </span>
               )
             )}
           </label>
 
           {/* How others will see this post: a hidden member is "Player" to them, and can choose here. */}
-          <SeenAsNotice context="post" name={profile?.name ?? null} attention={noticeAttention} />
+          <SeenAsNotice context="post" name={ownName} attention={noticeAttention} />
         </div>
       </div>
 
@@ -574,13 +604,16 @@ function QuickAvailabilityBody({
           onClick={post}
           disabled={saving || waitingForArea || mode === "loading" || mode === "failed"}
         >
-          {saving ? "Posting…" : "Post availability"}
+          {/* The reason for the wait is said here too: the line under Area is below the fold on a phone. */}
+          {saving ? "Posting…" : waitingForArea ? "Getting your area…" : "Post availability"}
         </Button>
         {onMoreOptions && gate.reason !== "incomplete_profile" && (
           <button
             type="button"
             onClick={onMoreOptions}
-            className="mx-auto mt-1 block min-h-11 px-3 text-sm font-semibold text-muted-foreground underline-offset-2 hover:underline"
+            // A post is on its way: the full form opened now could send a second one beside it.
+            disabled={saving}
+            className="mx-auto mt-1 block min-h-11 px-3 text-sm font-semibold text-muted-foreground underline-offset-2 hover:underline disabled:pointer-events-none disabled:opacity-50"
           >
             More options
           </button>

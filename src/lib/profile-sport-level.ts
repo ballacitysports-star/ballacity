@@ -23,7 +23,12 @@ import { readOverrides, setProfileOverrides, type ProfileOverrides } from "@/lib
 /** A sport the member has, with its level if one is stored. */
 export type KnownSport = { name: string; level: SportLevel | null };
 
-type StoredRow = { sport: string | null; sport_levels: unknown; updated_at: string | null };
+type StoredRow = {
+  sport: string | null;
+  sport_levels: unknown;
+  updated_at: string | null;
+  city: string | null;
+};
 
 /** How long the sheet waits for the profile before it offers "Try again". */
 export const STORED_SPORTS_ANSWER_MS = 10_000;
@@ -38,7 +43,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 async function readRow(userId: string): Promise<StoredRow> {
   const { data, error } = await supabase
     .from("profiles")
-    .select("sport, sport_levels, updated_at")
+    .select("sport, sport_levels, updated_at, city")
     .eq("id", userId)
     .maybeSingle();
   if (error) throw error;
@@ -87,12 +92,15 @@ export function sameLevel(a: SportLevel | null | undefined, b: SportLevel | null
 }
 
 export type StoredSportLevels =
-  { status: "idle" | "loading" | "failed"; sports: null } | { status: "ok"; sports: KnownSport[] };
+  | { status: "idle" | "loading" | "failed"; sports: null }
+  | { status: "ok"; sports: KnownSport[]; city: string | null };
 
 /**
  * The sheet's own look at the stored sports and levels, made each time it is turned on. It answers "ok" only after a
  * read that worked, and "failed" after one that did not or took too long: a profile that could not be read is never
  * mistaken for a profile with no sport. Turning it off keeps the last answer.
+ *
+ * The answer carries the stored area as well, for a sheet whose profile could not be read any other way.
  */
 export function useStoredSportLevels(
   userId: string | null | undefined,
@@ -116,7 +124,7 @@ export function useStoredSportLevels(
       STORED_SPORTS_ANSWER_MS,
     );
     readRow(userId).then(
-      (row) => settle({ status: "ok", sports: sportsFromRow(row) }),
+      (row) => settle({ status: "ok", sports: sportsFromRow(row), city: row.city ?? null }),
       () => settle({ status: "failed", sports: null }),
     );
     return () => {
@@ -152,12 +160,16 @@ export function sportsForLocalCopy(
  *
  * It reads the row afresh first and throws if that read fails, so a profile it could not see is never written over.
  * Tiers already stored for the sport are kept beside the ones picked, except those this same opening of the sheet
- * sent a moment ago (`replaces`), which the member may have taken off again. The write names `updated_at` as it was
- * read: if the profile was saved from somewhere else in between, nothing is written and the save starts over.
+ * sent a moment ago or showed as picked (`replaces`), which the member may have taken off again. The write names
+ * `updated_at` as it was read: if the profile was saved from somewhere else in between, nothing is written and the
+ * save starts over.
  *
- * This browser's copy of the sports is then brought up to the row as it was just read, so a sport saved from another
- * device in the meantime shows here too. A copy that listed fewer sports than the row would hide the others in this
- * browser, and the next whole-profile save from it would take them off the profile.
+ * This browser's copy of the sports is then brought up to the row as it was just read. A sport saved from another
+ * device in the meantime shows here too: a copy that listed fewer sports than the row would hide the others in this
+ * browser, and the next whole-profile save from it would take them off the profile. What the sheet had read earlier
+ * gives the order and nothing else. A sport it knew and the row no longer holds was taken off somewhere else and is
+ * not brought back, and a level it knew gives way to the row's: the same whole-profile save would write the old
+ * sport or level over the newer profile. This browser's own entries are kept whole either way.
  */
 export async function saveSportLevelToProfile(input: {
   userId: string;
@@ -166,8 +178,9 @@ export async function saveSportLevelToProfile(input: {
   /** The sports the sheet knew, in its order, for this browser's copy. */
   known: KnownSport[];
   /**
-   * The tiers this opening already sent for the sport, whether or not an answer came back: a save can reach the
-   * profile and lose its answer on the way.
+   * The tiers this opening may have left on the profile for the sport: those an earlier save of it stored (the
+   * member saw each as picked), and those it sent since without an answer, because a save can reach the profile and
+   * lose its answer on the way.
    */
   replaces?: readonly string[];
 }): Promise<SportLevel> {
@@ -177,7 +190,7 @@ export async function saveSportLevelToProfile(input: {
 
   let stored: SportLevel | null = null;
   // The row as the save that worked left it: what this browser's copy is brought up to.
-  let written: { sport: string | null; sport_levels: unknown } | null = null;
+  let written: Pick<StoredRow, "sport" | "sport_levels"> | null = null;
   for (let attempt = 0; attempt <= GUARDED_ATTEMPTS && !stored; attempt += 1) {
     const row = await readRow(userId);
     const raw = isPlainObject(row.sport_levels) ? row.sport_levels : {};
@@ -214,7 +227,12 @@ export async function saveSportLevelToProfile(input: {
   // can be full or switched off, and the next read of the row brings the level anyway.
   try {
     const current = readOverrides(userId);
-    const everySport = mergeKnownSports(known, written ? sportsFromRow(written) : null);
+    const inRow = written ? sportsFromRow(written) : null;
+    // The sheet's order, for the sports the row still holds; their levels are the row's.
+    const order = inRow
+      ? known.filter((s) => inRow.some((r) => r.name === s.name)).map((s) => ({ name: s.name }))
+      : known;
+    const everySport = mergeKnownSports(order, inRow);
     setProfileOverrides(userId, {
       ...current,
       sports: sportsForLocalCopy(current.sports, everySport, sport, stored),
