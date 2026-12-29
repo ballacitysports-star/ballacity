@@ -4,13 +4,14 @@ import { ListOrdered } from "lucide-react";
 import { supabase } from "@/integrations/supabase/client";
 import { useMyWaitlist } from "@/lib/waitlist-store";
 import { WaitlistStatusPill } from "@/components/WaitlistManager";
+import { ErrorLine } from "@/components/ui/error-state";
 
 /**
  * "My waitlist" card: every position the signed-in user is waiting on, with the
  * host's approval status (waiting / approved / declined).
  */
 export function MyWaitlistCard() {
-  const { entries, loading } = useMyWaitlist();
+  const { entries, loading, failed, retry } = useMyWaitlist();
   const [titles, setTitles] = useState<Record<string, string>>({});
   const ids = entries.map((e) => e.gameId).join(",");
 
@@ -33,6 +34,12 @@ export function MyWaitlistCard() {
     };
   }, [ids]);
 
+  if (failed && entries.length === 0)
+    return (
+      <ErrorLine className="mt-8" onRetry={retry} retryBusy={loading}>
+        Couldn't load your waitlist spots.
+      </ErrorLine>
+    );
   if (loading || entries.length === 0) return null;
 
   return (
