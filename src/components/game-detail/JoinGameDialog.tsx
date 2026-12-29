@@ -64,7 +64,8 @@ export function JoinGameDialog({
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-md">
-        <DialogHeader>
+        {/* min-w-0: a one-line title longer than the phone is cut with "…" instead of widening the whole dialog. */}
+        <DialogHeader className="min-w-0">
           <DialogTitle>{JOIN_GAME_TITLE}</DialogTitle>
           <DialogDescription className="truncate">{gameTitle}</DialogDescription>
         </DialogHeader>

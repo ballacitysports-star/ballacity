@@ -60,12 +60,27 @@ vi.mock("@/lib/profile-sport-level", async (importOriginal) => ({
 vi.mock("sonner", () => ({ toast: { error: mocks.toastError, success: vi.fn() } }));
 // What the notice says and saves is tested in SeenAsNotice.test.tsx. Here: where it sits and what it is given.
 vi.mock("@/components/profile/SeenAsNotice", () => ({
-  SeenAsNotice: ({ context, name }: { context: string; name?: string | null }) => (
+  SeenAsNotice: ({
+    context,
+    name,
+    attention,
+  }: {
+    context: string;
+    name?: string | null;
+    attention?: number;
+  }) => (
     <div
       data-testid="seen-as"
       data-context={context}
       data-name={name === undefined ? "(left out)" : String(name)}
+      data-attention={String(attention ?? 0)}
     />
+  ),
+  // The real one shows itself only to a hidden member who has not answered; here it is always there.
+  SeenAsPointer: ({ onChoose, className }: { onChoose: () => void; className?: string }) => (
+    <button type="button" data-testid="seen-as-pointer" className={className} onClick={onChoose}>
+      how others see this post
+    </button>
   ),
 }));
 
@@ -682,5 +697,46 @@ describe("QuickAvailabilitySheet: how others will see the post", () => {
     open();
     expect(screen.getByRole("group", { name: "Sport" })).toBeTruthy();
     expect(screen.getByTestId("seen-as").getAttribute("data-context")).toBe("post");
+  });
+
+  // The notice ends a form that is longer than a phone's screen (measured: 600 px below the fold at 360 x 640), so
+  // a member could pick a time and post without coming past it. One line beside the Post button, which never
+  // scrolls away, says it too and leads to the notice.
+  it("the line beside Post sits with the button, outside the part that scrolls", () => {
+    mocks.profile = { ...LEVELED, name: "Dana Lee" };
+    open();
+    const pointer = screen.getByTestId("seen-as-pointer");
+    const postButton = screen.getByRole("button", { name: "Post availability" });
+    expect(screen.getAllByTestId("seen-as-pointer")).toHaveLength(1);
+    expect(pointer.parentElement).toBe(postButton.parentElement);
+    expect(follows(pointer, postButton)).toBe(true);
+    const scroller = screen.getByTestId("seen-as").closest(".overflow-y-auto");
+    expect(scroller).toBeTruthy();
+    expect(scroller!.contains(pointer)).toBe(false);
+    expect(scroller!.contains(postButton)).toBe(false);
+  });
+
+  it("the notice is left alone when the sheet opens, and each tap on the line calls it into view", () => {
+    mocks.profile = { ...LEVELED, name: "Dana Lee" };
+    open();
+    const attention = () => screen.getByTestId("seen-as").getAttribute("data-attention");
+    expect(attention()).toBe("0");
+    fireEvent.click(screen.getByTestId("seen-as-pointer"));
+    expect(attention()).toBe("1");
+    fireEvent.click(screen.getByTestId("seen-as-pointer"));
+    expect(attention()).toBe("2");
+    // It leads to the notice and does nothing else: nothing is posted or saved.
+    expect(mocks.createAvailability).not.toHaveBeenCalled();
+    expect(mocks.save).not.toHaveBeenCalled();
+  });
+
+  it("a new opening starts over: the notice is not called into view by an earlier tap", () => {
+    mocks.profile = { ...LEVELED, name: "Dana Lee" };
+    const view = render(sheet({ open: true }));
+    fireEvent.click(screen.getByTestId("seen-as-pointer"));
+    expect(screen.getByTestId("seen-as").getAttribute("data-attention")).toBe("1");
+    view.rerender(sheet({ open: false }));
+    view.rerender(sheet({ open: true }));
+    expect(screen.getByTestId("seen-as").getAttribute("data-attention")).toBe("0");
   });
 });

@@ -165,6 +165,44 @@ describe("JoinGameDialog (free game, one dialog)", () => {
   });
 });
 
+// Measured in a browser at 360 px: the game's title is kept to one line, and the dialog is a grid, so a title longer
+// than the phone made every row of the dialog as wide as the title (572 px of text in a 360 px dialog, the buttons
+// off the right edge). The header has to be allowed to shrink for the title to be cut instead.
+describe("a game title longer than the phone is cut, and does not widen the dialog", () => {
+  const LONG =
+    "Early Bird Small-Sided 5v5 With A Very Long Title That Should Wrap Or Truncate Gracefully";
+
+  it.each([
+    [
+      "the join dialog",
+      () => renderJoin({ gameTitle: LONG }),
+      () => screen.getByRole("dialog", { name: /join this game/i }),
+    ],
+    [
+      "Before you join",
+      () =>
+        render(
+          <RiskAcknowledgmentDialog
+            open
+            onOpenChange={() => {}}
+            gameTitle={LONG}
+            onConfirm={() => {}}
+          />,
+        ),
+      () => screen.getByRole("dialog", { name: /before you join/i }),
+    ],
+  ])("%s", (_name, show, find) => {
+    show();
+    const dialog = find();
+    const title = screen.getByText(LONG);
+    expect(title.className.split(" ")).toContain("truncate");
+    // The row of the dialog's grid that holds the title: it may be narrower than its one-line content.
+    const row = [...dialog.children].find((child) => child.contains(title));
+    expect(row).toBeTruthy();
+    expect(row!.className.split(" ")).toContain("min-w-0");
+  });
+});
+
 describe("RiskAcknowledgmentDialog (request, parent ask and pay page) is unchanged", () => {
   it("keeps role=dialog named Before you join, unticked, Agree & join disabled until ticked", () => {
     const onConfirm = vi.fn();

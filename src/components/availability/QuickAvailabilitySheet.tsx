@@ -10,7 +10,7 @@ import {
   SheetHeader,
   SheetTitle,
 } from "@/components/ui/sheet";
-import { SeenAsNotice } from "@/components/profile/SeenAsNotice";
+import { SeenAsNotice, SeenAsPointer } from "@/components/profile/SeenAsNotice";
 import { TierChips } from "@/components/sports/TierChips";
 import { useAuth } from "@/hooks/use-auth";
 import { createAvailability } from "@/lib/availability";
@@ -153,6 +153,8 @@ function QuickAvailabilityBody({
   const [refusals, setRefusals] = useState(0);
   const levelMissing = refusals > 0;
   const [cameFrom] = useState<Sport | null>(() => readSportContext());
+  // Raised by "Change" beside the Post button: the notice at the end of the form comes into view.
+  const [noticeAttention, setNoticeAttention] = useState(0);
   const levelRef = useRef<HTMLFieldSetElement>(null);
   const ids = useId();
 
@@ -474,12 +476,14 @@ function QuickAvailabilityBody({
           </label>
 
           {/* How others will see this post: a hidden member is "Player" to them, and can choose here. */}
-          <SeenAsNotice context="post" name={profile?.name ?? null} />
+          <SeenAsNotice context="post" name={profile?.name ?? null} attention={noticeAttention} />
         </div>
       </div>
 
       {/* Outside the scrolling part, so the button is in reach however long the questions above it are. */}
       <div className="shrink-0 border-t border-border bg-background px-6 pb-[max(1.25rem,env(safe-area-inset-bottom))] pt-3">
+        {/* The notice above is below the fold on a phone: a hidden member who has not answered is told here too. */}
+        <SeenAsPointer onChoose={() => setNoticeAttention((n) => n + 1)} className="-mt-2 mb-1" />
         <Button
           className="h-12 w-full text-base"
           onClick={post}

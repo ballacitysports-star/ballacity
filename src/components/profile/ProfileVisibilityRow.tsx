@@ -16,6 +16,12 @@ import {
 } from "@/lib/profile-visibility";
 
 /**
+ * A link inside a sentence is only as tall as its line of small text. Padding above and below gives a thumb 44 px to
+ * hit without moving a line: an inline box's vertical padding takes taps but no room.
+ */
+const TAP_ROOM = "py-3.5";
+
+/**
  * Quick Hide / Show for your own player profile. It flips the same
  * "Profile visibility" setting as Account → Privacy, which the database
  * enforces, so a hidden profile is hidden for real and not just in the UI.
@@ -97,14 +103,14 @@ export function ProfileVisibilityRow() {
                 still see your name.{" "}
                 <Link
                   to="/account/privacy"
-                  className="font-semibold text-foreground underline underline-offset-2"
+                  className={`font-semibold text-foreground underline underline-offset-2 ${TAP_ROOM}`}
                 >
                   Change who can see it
                 </Link>
               </>
             ) : (
               <>
-                <Link to="/account/privacy" className="underline underline-offset-2">
+                <Link to="/account/privacy" className={`underline underline-offset-2 ${TAP_ROOM}`}>
                   Privacy settings
                 </Link>{" "}
                 for finer control.

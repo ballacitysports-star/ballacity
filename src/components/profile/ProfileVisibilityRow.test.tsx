@@ -32,7 +32,11 @@ const db = vi.hoisted(() => ({
 }));
 
 vi.mock("@tanstack/react-router", () => ({
-  Link: ({ children, to }: { children: ReactNode; to: string }) => <a href={to}>{children}</a>,
+  Link: ({ children, to, className }: { children: ReactNode; to: string; className?: string }) => (
+    <a href={to} className={className}>
+      {children}
+    </a>
+  ),
 }));
 vi.mock("@/hooks/use-auth", () => ({
   useAuth: () => ({
@@ -222,6 +226,9 @@ describe("ProfileVisibilityRow", () => {
     ).toBeTruthy();
     const link = screen.getByRole("link", { name: "Change who can see it" });
     expect(link.getAttribute("href")).toBe("/account/privacy");
+    // A link inside small text is one 16 px line high. Measured on a 320 px phone it was 33 px over two lines: the
+    // padding above and below brings it to 44 px for a thumb, and an inline box's padding moves no line.
+    expect(link.className.split(" ")).toContain("py-3.5");
   });
 
   it("a visible profile says who sees it, with Hide profile and the way to Privacy", async () => {
@@ -229,9 +236,9 @@ describe("ProfileVisibilityRow", () => {
     renderRow();
     expect(await screen.findByText("Visible to everyone")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Hide profile" })).toBeTruthy();
-    expect(screen.getByRole("link", { name: "Privacy settings" }).getAttribute("href")).toBe(
-      "/account/privacy",
-    );
+    const link = screen.getByRole("link", { name: "Privacy settings" });
+    expect(link.getAttribute("href")).toBe("/account/privacy");
+    expect(link.className.split(" ")).toContain("py-3.5");
     expect(screen.queryByText(/Player/)).toBeNull();
   });
 

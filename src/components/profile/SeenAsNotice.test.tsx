@@ -66,13 +66,19 @@ vi.mock("@/integrations/supabase/client", () => ({
 }));
 
 import { DEFAULT_PRIVACY } from "@/lib/privacy";
-import { HostSeesNameNotice, SeenAsNotice, type SeenAsContext } from "./SeenAsNotice";
+import {
+  HostSeesNameNotice,
+  SeenAsNotice,
+  SeenAsPointer,
+  type SeenAsContext,
+} from "./SeenAsNotice";
 
 const HIDDEN = { ...DEFAULT_PRIVACY, user_id: "u1", profile_visibility: "private" };
 const TO_MEMBERS = { ...HIDDEN, profile_visibility: "members" };
 const SHOW = "Show my name to signed-in members";
 const STAY = "Stay hidden";
 const STAY_KEY = (id: string) => `ballacity.stay-hidden.${id}`;
+const REMEMBERED_KEY = (id: string) => `ballacity.shown-to-before-hide.${id}`;
 const POST_LINE = "Others see this post as \u201cPlayer\u201d.";
 const POSTS_LINE = "Others see your posts as \u201cPlayer\u201d.";
 const CHAT_LINE = "This chat shows you as \u201cPlayer\u201d, but message alerts show your name.";
@@ -337,6 +343,33 @@ describe("SeenAsNotice: a hidden member about to post", () => {
     renderNotice("post", "Dana");
     expect(await screen.findByRole("button", { name: SHOW })).toBeTruthy();
   });
+
+  // Show is the member's new answer to "who should see me". What this browser remembered of an older answer is
+  // dropped: "Stay hidden", and an "Everyone" from before an earlier hide, which the Me row would offer to restore.
+  it("Show after an earlier Stay hidden forgets that answer, and an Everyone remembered from before", async () => {
+    window.localStorage.setItem(STAY_KEY("u1"), "1");
+    window.localStorage.setItem(REMEMBERED_KEY("u1"), "public");
+    renderNotice("post", "Dana");
+    fireEvent.click(await screen.findByRole("button", { name: "Change" }));
+    db.read = { data: TO_MEMBERS, error: null };
+    fireEvent.click(await screen.findByRole("button", { name: SHOW }));
+    expect(await screen.findByText(MEMBERS_SEE_IT)).toBeTruthy();
+    expect(db.upserts).toEqual([{ user_id: "u1", profile_visibility: "members" }]);
+    expect(window.localStorage.getItem(STAY_KEY("u1"))).toBeNull();
+    expect(window.localStorage.getItem(REMEMBERED_KEY("u1"))).toBeNull();
+  });
+
+  it("a Show that failed forgets nothing", async () => {
+    window.localStorage.setItem(STAY_KEY("u1"), "1");
+    window.localStorage.setItem(REMEMBERED_KEY("u1"), "public");
+    db.upsertError = { message: "nope" };
+    renderNotice("post", "Dana");
+    fireEvent.click(await screen.findByRole("button", { name: "Change" }));
+    fireEvent.click(await screen.findByRole("button", { name: SHOW }));
+    expect(await screen.findByRole("alert")).toBeTruthy();
+    expect(window.localStorage.getItem(STAY_KEY("u1"))).toBe("1");
+    expect(window.localStorage.getItem(REMEMBERED_KEY("u1"))).toBe("public");
+  });
 });
 
 describe("SeenAsNotice: a member who is not hidden", () => {
@@ -468,6 +501,209 @@ describe("SeenAsNotice: a hidden member about to send a first message", () => {
     fireEvent.click(screen.getByRole("button", { name: STAY }));
     await screen.findByRole("button", { name: "Change" });
     expect((container.firstElementChild as HTMLElement).className).toContain("mt-4");
+  });
+});
+
+describe("SeenAsPointer: the line beside a posting button that stays in reach", () => {
+  it("tells a hidden member who has not answered, and Change asks for the notice", async () => {
+    const onChoose = vi.fn();
+    renderWith(<SeenAsPointer onChoose={onChoose} className="mb-1" />);
+    const change = await screen.findByRole("button", { name: "Change" });
+    expect(screen.getByText(POST_LINE)).toBeTruthy();
+    expect(change.className).toContain("min-h-11");
+    expect(change.getAttribute("type")).toBe("button");
+    expect(change.parentElement!.className).toContain("mb-1");
+    expect(onChoose).not.toHaveBeenCalled();
+    fireEvent.click(change);
+    expect(onChoose).toHaveBeenCalledTimes(1);
+    // It leads to the choice; it saves nothing itself.
+    expect(db.upserts).toEqual([]);
+    expect(window.localStorage.getItem(STAY_KEY("u1"))).toBeNull();
+  });
+
+  it("is gone once the member chose to stay hidden: the notice alone says it then", async () => {
+    window.localStorage.setItem(STAY_KEY("u1"), "1");
+    const { container } = renderWith(<SeenAsPointer onChoose={() => {}} />);
+    await waitFor(() => expect(db.reads).toBe(1));
+    await settle();
+    expect(container.textContent).toBe("");
+  });
+
+  it("says nothing to a member whose profile is shown", async () => {
+    db.read = { data: TO_MEMBERS, error: null };
+    const { container } = renderWith(<SeenAsPointer onChoose={() => {}} />);
+    await waitFor(() => expect(db.reads).toBe(1));
+    await settle();
+    expect(container.textContent).toBe("");
+  });
+
+  it("says nothing before the stored setting is known, or when it could not be read", async () => {
+    let release = () => {};
+    db.hold = new Promise<void>((r) => (release = r));
+    const { container } = renderWith(<SeenAsPointer onChoose={() => {}} />);
+    await settle();
+    expect(container.textContent).toBe("");
+    release();
+    expect(await screen.findByRole("button", { name: "Change" })).toBeTruthy();
+    cleanup();
+
+    db.hold = null;
+    db.read = { data: null, error: { message: "boom", code: "500" } };
+    const failed = renderWith(<SeenAsPointer onChoose={() => {}} />);
+    await settle();
+    await settle();
+    expect(failed.container.textContent).toBe("");
+  });
+
+  it.each([
+    ["a younger member", { cohort: "teen_16_17", managed: false, signedIn: true }],
+    ["an unknown age group", { cohort: undefined, managed: false, signedIn: true }],
+    ["a managed account", { cohort: "adult", managed: true, signedIn: true }],
+    ["a visitor", { cohort: "adult", managed: false, signedIn: false }],
+  ])("says nothing to %s", async (_who, who) => {
+    db.cohort = who.cohort;
+    db.user = who.signedIn
+      ? { id: "u1", app_metadata: who.managed ? { managed: true } : {} }
+      : null;
+    const { container } = renderWith(<SeenAsPointer onChoose={() => {}} />);
+    await settle();
+    expect(container.textContent).toBe("");
+    expect(db.reads).toBe(0);
+  });
+
+  it("follows the answer given in the notice: Stay hidden takes the line away at once", async () => {
+    renderWith(
+      <>
+        <SeenAsNotice context="post" name="Dana" />
+        <SeenAsPointer onChoose={() => {}} />
+      </>,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: STAY }));
+    // One line with Change is left, and it is the notice's own.
+    await waitFor(() => expect(screen.getAllByRole("button", { name: "Change" })).toHaveLength(1));
+    expect(screen.getAllByText(POST_LINE)).toHaveLength(1);
+  });
+
+  it("follows the answer given in the notice: after Show nothing says Player any more", async () => {
+    renderWith(
+      <>
+        <SeenAsNotice context="post" name="Dana" />
+        <SeenAsPointer onChoose={() => {}} />
+      </>,
+    );
+    const show = await screen.findByRole("button", { name: SHOW });
+    expect(screen.getAllByRole("button", { name: "Change" })).toHaveLength(1);
+    db.read = { data: TO_MEMBERS, error: null };
+    fireEvent.click(show);
+    expect(await screen.findByText(MEMBERS_SEE_IT)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Change" })).toBeNull();
+    expect(screen.queryByText(POST_LINE)).toBeNull();
+  });
+});
+
+describe("SeenAsNotice: called into view from beside the posting button", () => {
+  const scrolled = vi.fn();
+  const realScroll = Element.prototype.scrollIntoView;
+  beforeEach(() => {
+    scrolled.mockReset();
+    Element.prototype.scrollIntoView = scrolled;
+  });
+  afterEach(() => {
+    Element.prototype.scrollIntoView = realScroll;
+  });
+
+  function Harness({ attention }: { attention: number }) {
+    return (
+      <>
+        <button type="button">elsewhere</button>
+        <SeenAsNotice context="post" name="Dana" attention={attention} />
+      </>
+    );
+  }
+  const tree = (attention: number) => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrap = (n: number) => (
+      <QueryClientProvider client={qc}>
+        <Harness attention={n} />
+      </QueryClientProvider>
+    );
+    const view = render(wrap(attention));
+    return { ...view, raise: (n: number) => view.rerender(wrap(n)) };
+  };
+
+  it("is left alone when it first appears: the keyboard stays where it was and nothing scrolls", async () => {
+    const view = tree(0);
+    const elsewhere = screen.getByRole("button", { name: "elsewhere" });
+    elsewhere.focus();
+    await screen.findByRole("group");
+    expect(document.activeElement).toBe(elsewhere);
+    expect(scrolled).not.toHaveBeenCalled();
+    view.unmount();
+  });
+
+  // A second opening of the sheet: the setting is already held, so the box is there in the first render.
+  it("is left alone when it appears with the setting already known", async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const once = () =>
+      render(
+        <QueryClientProvider client={qc}>
+          <Harness attention={0} />
+        </QueryClientProvider>,
+      );
+    const first = once();
+    await screen.findByRole("group");
+    first.unmount();
+    scrolled.mockReset();
+
+    once();
+    const box = screen.getByRole("group");
+    expect(document.activeElement).not.toBe(box);
+    await settle();
+    expect(document.activeElement).not.toBe(box);
+    expect(scrolled).not.toHaveBeenCalled();
+  });
+
+  it("comes into view and takes the keyboard each time it is asked for", async () => {
+    const view = tree(0);
+    const box = await screen.findByRole("group");
+    view.raise(1);
+    await waitFor(() => expect(document.activeElement).toBe(box));
+    expect(scrolled).toHaveBeenCalledTimes(1);
+    expect(scrolled).toHaveBeenLastCalledWith({ block: "nearest", behavior: "smooth" });
+    screen.getByRole("button", { name: "elsewhere" }).focus();
+    view.raise(2);
+    await waitFor(() => expect(document.activeElement).toBe(box));
+    expect(scrolled).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not glide for a member who asked for less motion", async () => {
+    const realMatch = window.matchMedia;
+    window.matchMedia = ((query: string) => ({
+      matches: query.includes("prefers-reduced-motion"),
+      media: query,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    })) as unknown as typeof window.matchMedia;
+    try {
+      const view = tree(0);
+      await screen.findByRole("group");
+      view.raise(1);
+      await waitFor(() => expect(scrolled).toHaveBeenCalledTimes(1));
+      expect(scrolled).toHaveBeenLastCalledWith({ block: "nearest", behavior: "auto" });
+    } finally {
+      window.matchMedia = realMatch;
+    }
+  });
+
+  it("asked for while nothing is shown (the setting is not read yet): nothing happens, and nothing breaks", async () => {
+    let release = () => {};
+    db.hold = new Promise<void>((r) => (release = r));
+    const view = tree(0);
+    view.raise(1);
+    await settle();
+    expect(scrolled).not.toHaveBeenCalled();
+    release();
+    await screen.findByRole("group");
   });
 });
 

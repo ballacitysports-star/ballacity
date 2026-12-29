@@ -51,6 +51,7 @@ export function SeenAsNotice({
   context,
   name,
   className = "",
+  attention = 0,
 }: {
   context: SeenAsContext;
   /**
@@ -59,17 +60,32 @@ export function SeenAsNotice({
    */
   name?: string | null;
   className?: string;
+  /**
+   * Raised by the caller to bring the notice into view and put the keyboard on it (see SeenAsPointer). 0: never.
+   */
+  attention?: number;
 }) {
   const userId = useChoiceAccount();
   if (!userId) return null;
   return name === undefined ? (
-    <WithOwnName userId={userId} context={context} className={className} />
+    <WithOwnName userId={userId} context={context} className={className} attention={attention} />
   ) : (
-    <SeenAs userId={userId} context={context} name={name} className={className} />
+    <SeenAs
+      userId={userId}
+      context={context}
+      name={name}
+      className={className}
+      attention={attention}
+    />
   );
 }
 
-function WithOwnName(props: { userId: string; context: SeenAsContext; className: string }) {
+function WithOwnName(props: {
+  userId: string;
+  context: SeenAsContext;
+  className: string;
+  attention: number;
+}) {
   const profile = useMyProfile();
   return <SeenAs {...props} name={profile?.name ?? null} />;
 }
@@ -93,11 +109,13 @@ function SeenAs({
   context,
   name,
   className,
+  attention,
 }: {
   userId: string;
   context: SeenAsContext;
   name: string | null;
   className: string;
+  attention: number;
 }) {
   const { prefs, saving, update } = useMyPrivacy();
   const stay = useStayHidden(userId);
@@ -113,6 +131,14 @@ function SeenAs({
   useEffect(() => {
     if (moveFocus) rootRef.current?.focus();
   }, [moveFocus]);
+  // Asked for from outside (the line beside the posting button): come into view, and take the keyboard.
+  useEffect(() => {
+    const root = rootRef.current;
+    if (!attention || !root) return;
+    const calm = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    root.focus({ preventScroll: true });
+    root.scrollIntoView?.({ block: "nearest", behavior: calm ? "auto" : "smooth" });
+  }, [attention]);
   const leadId = useId();
 
   // No answer yet, or a failed read: nothing. The notice is advice; the Me row and the Privacy page say when the
@@ -243,6 +269,57 @@ function SeenAs({
           Stay hidden
         </button>
       </div>
+    </div>
+  );
+}
+
+/**
+ * One line for beside a posting button that stays in reach while the form above it scrolls.
+ *
+ * The notice sits at the end of the "I'm available" form, which is longer than a phone's screen: a member who
+ * picked a time and pressed Post never came past it. So a hidden member who has not answered yet is also told here,
+ * where the button is, and "Change" takes them to the choice. Once they have answered (either way) it is gone, and
+ * the notice alone speaks.
+ *
+ * The same members as SeenAsNotice, and nothing before the stored setting has been read.
+ */
+export function SeenAsPointer({
+  onChoose,
+  className = "",
+}: {
+  /** Bring the notice into view: raise its `attention`. */
+  onChoose: () => void;
+  className?: string;
+}) {
+  const userId = useChoiceAccount();
+  if (!userId) return null;
+  return <Pointer userId={userId} onChoose={onChoose} className={className} />;
+}
+
+function Pointer({
+  userId,
+  onChoose,
+  className,
+}: {
+  userId: string;
+  onChoose: () => void;
+  className: string;
+}) {
+  const { prefs } = useMyPrivacy();
+  const stay = useStayHidden(userId);
+  if (!prefs || !isProfileHidden(prefs.profile_visibility) || stay) return null;
+  return (
+    <div
+      className={`flex items-center justify-between gap-3 text-xs text-muted-foreground ${className}`}
+    >
+      <span>{hiddenLine("post")}</span>
+      <button
+        type="button"
+        onClick={onChoose}
+        className="inline-flex min-h-11 shrink-0 items-center font-semibold text-foreground underline underline-offset-2"
+      >
+        Change
+      </button>
     </div>
   );
 }

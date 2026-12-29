@@ -412,6 +412,17 @@ describe("how the other person will see whoever writes first", () => {
     expect(screen.queryByTestId("seen-as")).toBeNull();
   });
 
+  // They wrote once and that message is no longer in the thread. The request went then, with the alert that carries
+  // their name: this is not "before a first message" any more, though the other person has still not answered.
+  it("is not said again in an empty chat this member already wrote in, while the other has not answered", async () => {
+    env.acceptedBy = [ME];
+    await open();
+    expect(screen.getByText(/No messages yet/)).toBeTruthy();
+    // The line about the request keeps showing: nothing here tells the sender whether it was answered.
+    expect(screen.getByText("Sam Lee will see this as a message request.")).toBeTruthy();
+    expect(screen.queryByTestId("seen-as")).toBeNull();
+  });
+
   it("is not said while the thread is loading, when it could not be loaded, or to someone who cannot send", async () => {
     env.messageReads = ["hang"];
     await open();
