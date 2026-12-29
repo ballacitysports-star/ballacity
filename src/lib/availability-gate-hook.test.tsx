@@ -250,6 +250,27 @@ describe("useQuickPostFlow", () => {
     expect(shows(view)).toEqual({ ...NOTHING, waiting: true });
   });
 
+  it("a tap before the answer never shows the refusal, not even for one render", () => {
+    // The dialog would be taken back a render later; a screen reader would have started to read it by then.
+    const seen: boolean[] = [];
+    const view = renderHook(
+      (g: Answer) => {
+        const state = useQuickPostFlow(g);
+        seen.push(state.refusalOpen);
+        return state;
+      },
+      { initialProps: LOADING },
+    );
+    tap(view);
+    tap(view);
+    expect(seen.length).toBeGreaterThan(1);
+    expect(seen).not.toContain(true);
+    // And the answer that follows is the one shown.
+    view.rerender(MAY);
+    expect(seen).not.toContain(true);
+    expect(view.result.current.sheetOpen).toBe(true);
+  });
+
   it("the tap that waited is answered when the check is: the sheet, or the dialog", () => {
     const yes = flow(LOADING);
     tap(yes);

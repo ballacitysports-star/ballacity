@@ -558,10 +558,34 @@ describe("/availability", () => {
       expect(screen.getByRole("dialog", { name: "Full availability form" })).toBeTruthy();
       shows(view, MAY_POST);
       expect(sheet()).toBeNull();
-      // Nor once the form is closed: the tap on the switch was answered by what the member did next.
+      // Nor once the form is closed: the tap on the switch was answered when the switch showed.
       fireEvent.click(screen.getByRole("button", { name: "Close form" }));
       view.again();
       expect(screen.queryByRole("dialog")).toBeNull();
+    });
+
+    it("a post the member edits after the switch has shown: no sheet opens over the form", () => {
+      const view = asTeam();
+      tapSwitch();
+      shows(view, MAY_POST);
+      fireEvent.click(screen.getByRole("button", { name: "Close sheet" }));
+      fireEvent.click(screen.getByRole("button", { name: "Stub: edit a post" }));
+      expect(screen.getByRole("dialog", { name: "Full availability form" })).toBeTruthy();
+      view.again();
+      view.again();
+      expect(sheet()).toBeNull();
+      expect(screen.getAllByRole("dialog")).toHaveLength(1);
+    });
+
+    // The posting check never goes out again by itself once it has answered; if it did, the tap is still answered
+    // by what it says in the end, not by a "no" from the middle of it.
+    it("a check that is out again when the switch shows is waited for", () => {
+      const view = asTeam();
+      tapSwitch();
+      shows(view, { ...MAY_POST, gateLoading: true });
+      expect(screen.queryByRole("dialog")).toBeNull();
+      shows(view, { gateLoading: false });
+      expect(sheet()).toBeTruthy();
     });
   });
 

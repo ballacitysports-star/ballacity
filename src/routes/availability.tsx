@@ -63,8 +63,12 @@ function AvailabilityPage() {
   const [reloadTick, setReloadTick] = useState(0);
   // Set by a tap on "Switch to my player profile". The switch shows in the app at once, before it is saved, and the
   // posting check then answers for the player profile: the sheet opens if it may, and a player profile that still
-  // has no name gets "Complete my profile" instead of a sheet that can't post.
+  // has no name gets "Complete my profile" instead of a sheet that can't post. It answers that one tap: it is
+  // taken back as the switch shows, a moment after the tap, so nothing opens later by itself, whatever the save
+  // of the switch does.
   const [recheckGate, setRecheckGate] = useState(false);
+  // The full form is on screen: for a new post, or for one being edited.
+  const formShowing = formOpen || !!editing;
 
   // Arriving to post (back from "Complete my profile", or Home's "More options"): open it once if the check allows.
   // The flag is cleared either way, so a member who still can't post sees the explanation below and never loops.
@@ -99,14 +103,9 @@ function AvailabilityPage() {
     // Still the other profile: the switch has not shown yet. That takes a moment, not the seconds the save takes.
     if (!recheckGate || gate.checking || gate.reason === "wrong_profile") return;
     setRecheckGate(false);
-    if (gate.canStartQuickPost) setQuickOpen(true);
-  }, [recheckGate, gate.checking, gate.reason, gate.canStartQuickPost]);
-  // It answers that one tap and nothing later: once the member opens or closes posting themselves it is forgotten, so
-  // it can never open the sheet over a form they are filling in, or again after they have posted.
-  const editingId = editing?.id;
-  useEffect(() => {
-    setRecheckGate(false);
-  }, [quickOpen, formOpen, editingId]);
+    // Not over the full form, should the member have opened one of their posts in that moment.
+    if (gate.canStartQuickPost && !formShowing) setQuickOpen(true);
+  }, [recheckGate, gate.checking, gate.reason, gate.canStartQuickPost, formShowing]);
 
   // Parent mode is decided by a separate guardian check; nothing here (posting included) shows until it settles.
   if (parentLoading) {
@@ -203,7 +202,7 @@ function AvailabilityPage() {
         }}
       />
 
-      {(formOpen || editing) && (
+      {formShowing && (
         <PostAvailabilityDialog
           initial={editing}
           onClose={() => {

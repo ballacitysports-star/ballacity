@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type FocusEvent } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { Link } from "@tanstack/react-router";
 import { useAuth } from "@/hooks/use-auth";
 import { useMyChildStatus } from "@/lib/child-safety";
@@ -141,6 +141,8 @@ function SeenAs({
   // follows it answers or fails. A control taken off the page leaves the keyboard nowhere, and no event says so. If
   // it was inside this notice, it goes to the notice itself. A member who has moved on by then, to type a message
   // for one, is left where they are; so is the page's scroll.
+  // This runs as the change is drawn, ahead of anything else that watches the page: a sheet around the notice
+  // would otherwise send a keyboard left nowhere to its own frame first.
   const keyboardInside = useRef(false);
   const noticeRoot = {
     ref: rootRef,
@@ -148,29 +150,35 @@ function SeenAs({
     onFocus: () => {
       keyboardInside.current = true;
     },
-    onBlur: (e: FocusEvent<HTMLDivElement>) => {
-      if (!e.currentTarget.contains(e.relatedTarget as Node | null)) keyboardInside.current = false;
+    // From one control in here to another, onFocus follows at once and notes it again.
+    onBlur: () => {
+      keyboardInside.current = false;
     },
   };
-  useEffect(() => {
+  useLayoutEffect(() => {
     const root = rootRef.current;
+    const active = document.activeElement;
     if (!root) {
       keyboardInside.current = false;
-      return;
-    }
-    const active = document.activeElement;
-    if (keyboardInside.current && (!active || active === document.body)) {
+    } else if (active && active !== document.body) {
+      // The keyboard is somewhere. Whether that is in here is noted afresh: it can also move with no event that
+      // reaches this notice, and a note left standing would bring it back here later.
+      keyboardInside.current = root.contains(active);
+    } else if (keyboardInside.current) {
       root.focus({ preventScroll: true });
     }
   });
   // The read is being tried again from "Couldn't check…" below.
   const [rechecking, setRechecking] = useState(false);
   // A Show that got no answer and was stored after all: the settings, read again, say so. It then counts as the
-  // Show it was, by the member's own tap.
+  // Show it was, by the member's own tap. Stored as anything else that is not hidden (Everyone, picked somewhere
+  // else meanwhile), it is not this notice's doing and nothing is written down; but the failure has nothing left to
+  // say, and must not be there waiting if the profile is hidden again later.
   useEffect(() => {
-    if (!failed || visibility !== "members") return;
-    recordVisibilityChoice(userId, "members");
+    if (!failed || !visibility || isProfileHidden(visibility)) return;
     setFailed(false);
+    if (visibility !== "members") return;
+    recordVisibilityChoice(userId, "members");
     setShown("members");
   }, [failed, visibility, userId]);
   // Asked for from outside (the line beside the posting button): come into view, and take the keyboard.

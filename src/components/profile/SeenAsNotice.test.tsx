@@ -79,7 +79,7 @@ vi.mock("@/integrations/supabase/client", () => ({
   },
 }));
 
-import { DEFAULT_PRIVACY } from "@/lib/privacy";
+import { DEFAULT_PRIVACY, useMyPrivacy } from "@/lib/privacy";
 import {
   HostSeesNameNotice,
   SeenAsNotice,
@@ -665,6 +665,97 @@ describe("SeenAsNotice: after a Show, when the settings cannot be read", () => {
     expect(document.activeElement).toBe(message);
   });
 
+  it("a member who put the keyboard down (a click on the page) is not handed it back", async () => {
+    let answerRead = () => {};
+    renderNotice("post", "Dana");
+    const show = await screen.findByRole("button", { name: SHOW });
+    show.focus();
+    db.upsertError = NO_ANSWER;
+    db.read = READ_FAILS;
+    db.hold = new Promise<void>((resolve) => {
+      answerRead = resolve;
+    });
+    fireEvent.click(show);
+    await screen.findByRole("alert");
+    show.blur();
+    expect(document.activeElement).toBe(document.body);
+    answerRead();
+    await screen.findByText(CANNOT_TELL);
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  // The keyboard can leave the notice with no event that reaches it. What the notice had noted about it must not
+  // bring the keyboard back later, when it is nowhere for another reason. (A click in Safari does not move the
+  // keyboard to the button, so "Try again" here is pressed with the keyboard still elsewhere.)
+  it("a keyboard that left unnoticed is not brought back later", async () => {
+    let answerRead = () => {};
+    renderWith(
+      <>
+        <SeenAsNotice context="message" name="Dana" />
+        <input aria-label="Message" />
+      </>,
+    );
+    const show = await screen.findByRole("button", { name: SHOW });
+    show.focus();
+    db.upsertError = NO_ANSWER;
+    db.read = READ_FAILS;
+    db.hold = new Promise<void>((resolve) => {
+      answerRead = resolve;
+    });
+    fireEvent.click(show);
+    await screen.findByRole("alert");
+    // The keyboard goes to the message field, and the notice is told nothing.
+    const unheard = (e: Event) => e.stopPropagation();
+    for (const type of ["focusout", "blur", "focusin", "focus"]) {
+      window.addEventListener(type, unheard, true);
+    }
+    const message = screen.getByRole("textbox", { name: "Message" });
+    message.focus();
+    for (const type of ["focusout", "blur", "focusin", "focus"]) {
+      window.removeEventListener(type, unheard, true);
+    }
+    answerRead();
+    await screen.findByText(CANNOT_TELL);
+    expect(document.activeElement).toBe(message);
+    // Later the keyboard is nowhere, and the notice draws again.
+    message.blur();
+    expect(document.activeElement).toBe(document.body);
+    db.hold = null;
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(db.reads).toBe(3));
+    await settle();
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  // In the "I'm available" sheet the notice sits inside a frame that watches for exactly this: something taken
+  // off the page with the keyboard left nowhere, which it then takes itself. The notice has to be first.
+  it("the keyboard is on the notice before anything else that watches the page can take it", async () => {
+    const { container } = renderWith(
+      <div tabIndex={-1} data-testid="frame">
+        <SeenAsNotice context="post" name="Dana" />
+      </div>,
+    );
+    const frame = container.querySelector<HTMLElement>("[data-testid=frame]")!;
+    const seen: (Element | null)[] = [];
+    const watcher = new MutationObserver((changes) => {
+      if (!changes.some((c) => c.removedNodes.length > 0)) return;
+      seen.push(document.activeElement);
+      if (document.activeElement === document.body) frame.focus();
+    });
+    watcher.observe(frame, { childList: true, subtree: true });
+    try {
+      await showWithNoAnswer();
+      await settle();
+      const box = screen.getByRole("group");
+      expect(document.activeElement).toBe(box);
+      // Whenever the watcher looked after something was removed, the keyboard was not nowhere.
+      expect(seen.length).toBeGreaterThan(0);
+      expect(seen).not.toContain(document.body);
+    } finally {
+      watcher.disconnect();
+    }
+  });
+
   it("Try again, and the profile is still hidden: the choice is back, saying the change did not go through", async () => {
     renderNotice("post", "Dana");
     await showWithNoAnswer();
@@ -762,6 +853,64 @@ describe("SeenAsNotice: after a Show, when the settings cannot be read", () => {
     expect(window.localStorage.getItem(REMEMBERED_KEY("u1"))).toBe("members");
     // The button that was pressed went with the choice: the keyboard is on what replaced it.
     expect(document.activeElement?.textContent).toContain(MEMBERS_SEE_IT);
+  });
+
+  /** Something else on the page that reads the settings again, as the app does when the connection is back. */
+  function ReadAgainElsewhere() {
+    const { refetch } = useMyPrivacy();
+    return (
+      <button type="button" onClick={() => void refetch()}>
+        Read again elsewhere
+      </button>
+    );
+  }
+
+  it("the settings come back by themselves while the keyboard is on Try again: it goes to the notice", async () => {
+    renderWith(
+      <>
+        <SeenAsNotice context="message" name="Dana" />
+        <input aria-label="Message" />
+        <ReadAgainElsewhere />
+      </>,
+    );
+    const show = await screen.findByRole("button", { name: SHOW });
+    db.upsertError = NO_ANSWER;
+    db.read = READ_FAILS;
+    // Pressed with the keyboard in the message field, so the notice has no note of it yet.
+    screen.getByRole("textbox", { name: "Message" }).focus();
+    fireEvent.click(show);
+    await screen.findByText(CANNOT_TELL);
+    // The member tabs to "Try again"; nothing is drawn anew for that.
+    const again = screen.getByRole("button", { name: "Try again" });
+    again.focus();
+    db.read = { data: HIDDEN, error: null };
+    fireEvent.click(screen.getByRole("button", { name: "Read again elsewhere" }));
+    expect(await screen.findByRole("button", { name: SHOW })).toBeTruthy();
+    expect(again.isConnected).toBe(false);
+    expect(document.activeElement).toBe(screen.getByRole("group"));
+  });
+
+  it("stored as Everyone from somewhere else meanwhile: nothing is written down, and no failure waits for later", async () => {
+    renderWith(
+      <>
+        <SeenAsNotice context="post" name="Dana" />
+        <ReadAgainElsewhere />
+      </>,
+    );
+    const show = await screen.findByRole("button", { name: SHOW });
+    db.upsertError = NO_ANSWER;
+    db.read = { data: { ...HIDDEN, profile_visibility: "public" }, error: null };
+    fireEvent.click(show);
+    // Not hidden any more: the quiet line of a visible member, and no word of this notice having shown anything.
+    expect(await screen.findByText("Others see this post as \u201cDana\u201d.")).toBeTruthy();
+    expect(screen.queryByText(MEMBERS_SEE_IT)).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(window.localStorage.getItem(REMEMBERED_KEY("u1"))).toBeNull();
+    // Hidden again later, from the row on Me say: the choice comes back clean.
+    db.read = { data: HIDDEN, error: null };
+    fireEvent.click(screen.getByRole("button", { name: "Read again elsewhere" }));
+    expect(await screen.findByRole("button", { name: SHOW })).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 
   it("a member who has not used the notice still sees nothing when the read fails", async () => {

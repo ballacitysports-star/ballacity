@@ -14,6 +14,8 @@ import type { User } from "@supabase/supabase-js";
 const db = vi.hoisted(() => ({
   row: null as null | Record<string, unknown>,
   error: null as null | { message: string },
+  /** The failed read hands the row back all the same. The real client does not; the hook must not rely on that. */
+  rowWithError: false,
   /** Held until released: the read has not answered yet. */
   hold: null as null | Promise<void>,
   reads: 0,
@@ -34,7 +36,8 @@ vi.mock("@/integrations/supabase/client", () => ({
             maybeSingle: async () => {
               db.reads += 1;
               await db.hold;
-              return db.error ? { data: null, error: db.error } : { data: db.row, error: null };
+              if (db.error) return { data: db.rowWithError ? db.row : null, error: db.error };
+              return { data: db.row, error: null };
             },
           }),
         }),
@@ -52,6 +55,7 @@ const state = () => renderHook(() => useMyProfileState(JANE)).result;
 beforeEach(() => {
   db.row = { display_name: "Jane D", city: "Buford, GA" };
   db.error = null;
+  db.rowWithError = false;
   db.hold = null;
   db.reads = 0;
   window.localStorage.clear();
@@ -89,6 +93,14 @@ describe("useMyProfileState: what is known about the stored profile", () => {
     expect(result.current.profile).toMatchObject({ name: "jane.doe83", city: "" });
     // And the hook does not read again while it stays mounted.
     expect(db.reads).toBe(1);
+  });
+
+  it("a read that failed is not a row that was read, whatever came back with the failure", async () => {
+    db.error = { message: "connection reset" };
+    db.rowWithError = true;
+    const result = state();
+    await waitFor(() => expect(result.current.loaded).toBe(true));
+    expect(result.current.rowRead).toBe(false);
   });
 
   it("no row at all is not a row that was read", async () => {
