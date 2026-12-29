@@ -311,8 +311,9 @@ function Section({
         <QuickAvailabilitySheet
           open={quickOpen}
           onOpenChange={setQuickOpen}
-          onPosted={() => {
-            setQuickOpen(false);
+          onPosted={(stillOpen) => {
+            // A post that stalled can end after its sheet was closed and opened again: that opening stays.
+            if (stillOpen) setQuickOpen(false);
             void refresh();
             toast.success("You're listed. Players near you can see when you're free.");
           }}

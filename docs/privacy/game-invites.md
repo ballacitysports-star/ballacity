@@ -81,7 +81,8 @@ No database change, and no change to who can read a name. Every new account star
 nearby" and in Find Players most new players read "Player", and nothing told them. An adult whose profile is private is now
 told where it matters (`src/components/profile/SeenAsNotice.tsx`): when posting availability ("Others see this post as
 “Player”."), on what they posted, and before a first message, with "Show my name to signed-in members" and "Stay hidden".
-Show saves `profile_visibility = 'members'` through the same code as the Privacy page; nothing else is written.
+Show saves `profile_visibility = 'members'` through the same code as the Privacy page. "Stay hidden" is an answer, not a
+setting, and saves nothing, with the one exception below; nothing else is written.
 
 - Adults only (the stored cohort, failing closed), and never a managed account: a younger member's visibility stays with their
   guardian's controls. Nothing is shown before the stored setting has been read.
@@ -93,10 +94,16 @@ Show saves `profile_visibility = 'members'` through the same code as the Privacy
 - A save that got no answer may or may not have been stored, so the setting is read again. If that read fails too, a notice
   the member has just used stays, says "Couldn't check who can see your profile." and offers "Try again"; it names neither
   "Player" nor the name. Before the member has used it, a failed read still shows nothing.
+- Between a Show that got no answer and the read after it, the notice still offers both answers, on settings that may no
+  longer be what is stored. "Stay hidden", tapped then, also saves `profile_visibility = 'private'`, so the member's last
+  answer holds whatever became of the Show; that write can only hide. If it fails too, the notice says "Couldn't make sure
+  your profile is still hidden." and then tells what the settings say once they are read: hidden (the answer is finished as
+  given), visible to signed-in members (said, with the way to Privacy), or not readable ("Couldn't check…"). A Show the
+  database refused changed nothing, so "Stay hidden" after it saves nothing.
 - What the quick Show goes back to is the member's own pick, written down in the browser. A pick on the Privacy page is
   written down only for the members the quick Show is offered to (the stored cohort is adult, and the account is not
   managed). A pick of signed-in members there takes an earlier "Everyone" back at the tap, for any member and whether or
-  not the save then succeeds.
+  not the save then succeeds. Show in the notice is the same pick and does the same.
 - When asking a host for a spot, a hidden member is told "The host will see your name on this request": requests have always
   carried the name (`managed_profile_names`).
 - The default for new accounts is unchanged. Whether new adults should start hidden is an open owner decision.

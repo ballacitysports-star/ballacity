@@ -5,6 +5,7 @@ import { useMyChildStatus } from "@/lib/child-safety";
 import { isManagedUser } from "@/lib/managed-children";
 import { useStoredVisibility } from "@/lib/privacy";
 import {
+  forgetVisibilityPick,
   isProfileHidden,
   nowVisibleMessage,
   recordVisibilityChoice,
@@ -29,6 +30,10 @@ import { useMyProfileState } from "@/lib/user-prefs-store";
  * Confirmed adults only, and never an account a guardian manages: a younger member's visibility is governed by their
  * guardian's controls, so they are offered no way to widen it here. Nothing is shown until the stored setting has
  * been read, so the defaults are never shown or saved.
+ *
+ * "Stay hidden" is an answer, not a setting: the profile is hidden already, so it saves nothing. With one exception.
+ * While what is stored is in doubt (a Show that got no answer may have been stored, and the read that will tell has
+ * not answered), staying hidden is also saved, as "Only me". That can only hide.
  */
 export type SeenAsContext =
   /** About to post availability: the choice, or one quiet line. */
@@ -93,6 +98,9 @@ function WithOwnName(props: {
 
 const PLAYER = "\u201cPlayer\u201d";
 
+/** The two answers the notice offers. */
+type Answer = "show" | "stay";
+
 /** What others see now, for a hidden member. */
 function hiddenLine(context: SeenAsContext): string {
   switch (context) {
@@ -120,23 +128,34 @@ function SeenAs({
 }) {
   // What these notices say about who sees the member follows what is stored (`visibility`), never a save that is
   // still on its way.
-  const { prefs, saving, update, visibility, refetch } = useStoredVisibility();
-  // This notice's own "Show" is on its way: its button says so.
-  const [showing, setShowing] = useState(false);
+  const { prefs, saving, update, visibility, refetch, unconfirmed } = useStoredVisibility();
+  // A save of this notice's own is on its way, and which: that button says so.
+  const [sending, setSending] = useState<Answer | null>(null);
   const stay = useStayHidden(userId);
   // What this notice did in this visit: showed the profile, or was told to leave it hidden.
   const [shown, setShown] = useState<ShownVisibility | null>(null);
   const [stayedHere, setStayedHere] = useState(false);
   // "Change" was tapped: the choice is open again.
   const [reconsidering, setReconsidering] = useState(false);
-  const [failed, setFailed] = useState(false);
+  // The answer whose save ended with nothing known to be stored, while nothing read since has settled it.
+  const [failed, setFailed] = useState<Answer | null>(null);
   // After a tap that takes the tapped button away, the keyboard and a screen reader go to what replaced it. While a
-  // Show is being saved, and after one that failed, the buttons stay where they are, so the keyboard does too.
+  // save is on its way, and after one that failed, the buttons stay where they are, so the keyboard does too.
   const rootRef = useRef<HTMLDivElement>(null);
   const [moveFocus, setMoveFocus] = useState(0);
   useEffect(() => {
     if (moveFocus) rootRef.current?.focus();
   }, [moveFocus]);
+  // A save can take a while, and with no connection it waits for as long as there is none. When it answers, the
+  // keyboard follows what replaced the buttons only if it is still here: in the notice, or on what holds the
+  // notice. That is a sheet's frame, where a tap that does not put the keyboard on the button leaves it, and the
+  // page itself, which is where the keyboard is when it is nowhere. A member who has gone on meanwhile, to type
+  // their message for one, is left where they are.
+  const followWithKeyboard = () => {
+    const at = document.activeElement;
+    const root = rootRef.current;
+    if (!at || !root || root.contains(at) || at.contains(root)) setMoveFocus((n) => n + 1);
+  };
   // What the keyboard is on can also go with no tap: seconds after a save that got no answer, when the read that
   // follows it answers or fails. A control taken off the page leaves the keyboard nowhere, and no event says so. If
   // it was inside this notice, it goes to the notice itself. A member who has moved on by then, to type a message
@@ -168,19 +187,31 @@ function SeenAs({
       root.focus({ preventScroll: true });
     }
   });
-  // The read is being tried again from "Couldn't check…" below.
+  // The read is being tried again from "Couldn't check…" below; and how often that failed again.
   const [rechecking, setRechecking] = useState(false);
+  const [recheckFailures, setRecheckFailures] = useState(0);
   // A Show that got no answer and was stored after all: the settings, read again, say so. It then counts as the
   // Show it was, by the member's own tap. Stored as anything else that is not hidden (Everyone, picked somewhere
   // else meanwhile), it is not this notice's doing and nothing is written down; but the failure has nothing left to
   // say, and must not be there waiting if the profile is hidden again later.
   useEffect(() => {
     if (!failed || !visibility || isProfileHidden(visibility)) return;
-    setFailed(false);
+    setFailed(null);
     if (visibility !== "members") return;
     recordVisibilityChoice(userId, "members");
     setShown("members");
   }, [failed, visibility, userId]);
+  // A "Stay hidden" that could not be saved, and the settings read since say the profile is hidden: the member has
+  // what they asked for. It is finished as the answer it was, with no second tap.
+  const stayedAfterAll =
+    failed === "stay" && !unconfirmed && !saving && !!visibility && isProfileHidden(visibility);
+  useEffect(() => {
+    if (!stayedAfterAll) return;
+    rememberStayHidden(userId);
+    setStayedHere(true);
+    setReconsidering(false);
+    setFailed(null);
+  }, [stayedAfterAll, userId]);
   // Asked for from outside (the line beside the posting button): come into view, and take the keyboard.
   useEffect(() => {
     const root = rootRef.current;
@@ -196,15 +227,17 @@ function SeenAs({
   if (!prefs || !visibility) {
     // No answer yet, or a failed read: nothing. The notice is advice; the Me row and the Privacy page say when the
     // setting could not be loaded, with their own "Try again".
-    if (!failed && !shown) return null;
-    // Unless the member has just used this notice: a Show that got no answer, or one that was stored, and then a
-    // read that failed. It does not vanish with what it was saying. Whether the name is shown is not known, so it
-    // says that, and offers the read again.
+    if (!failed && !shown && !stayedHere) return null;
+    // Unless the member has just used this notice: a save of theirs that got no answer, or one that was stored,
+    // and then a read that failed. It does not vanish with what it was saying. Whether the name is shown is not
+    // known, so it says that, and offers the read again.
     const recheck = async () => {
       if (rechecking) return;
       setRechecking(true);
       try {
-        await refetch();
+        // Never rejects: a read that fails again says so in what it returns.
+        const again = await refetch();
+        if (again.isError) setRecheckFailures((n) => n + 1);
       } finally {
         setRechecking(false);
       }
@@ -216,7 +249,9 @@ function SeenAs({
         aria-labelledby={leadId}
         className={`rounded-2xl border border-border bg-surface px-4 py-3 text-left text-sm ${focusable} ${className}`}
       >
-        <p id={leadId} role="alert" className="font-semibold">
+        {/* Drawn anew for each read that fails again, so that it is said again: the words are the same, and a
+            screen reader says nothing about an alert that did not change. */}
+        <p key={recheckFailures} id={leadId} role="alert" className="font-semibold">
           Couldn&apos;t check who can see your profile.
         </p>
         <button
@@ -237,15 +272,21 @@ function SeenAs({
   const centred = context === "message";
   const quiet = `text-xs text-muted-foreground ${centred ? "text-center" : ""} ${className}`;
 
+  // What this notice's Show came to: stored on its own answer, or, for one that got no answer, found stored by the
+  // settings read since (the effect above then writes it down). Told in this same draw and not one later. The box
+  // with the button that holds the keyboard is replaced in one step, and the keyboard goes to what replaced it; a
+  // draw in between, without the box, would leave it nowhere.
+  const said: ShownVisibility | null =
+    shown ?? (failed && visibility === "members" ? "members" : null);
   // Said only while the stored setting agrees: after the save the settings are read again, and what the database
   // stored is what counts.
-  if (shown && visibility === shown) {
+  if (said && visibility === said) {
     return (
       <div
         {...noticeRoot}
         className={`text-sm ${centred ? "text-center" : ""} ${focusable} ${className}`}
       >
-        <p>{nowVisibleMessage(shown, gamesShown)}</p>
+        <p>{nowVisibleMessage(said, gamesShown)}</p>
         <Link
           to="/account/privacy"
           className="inline-flex min-h-11 items-center text-xs font-semibold underline underline-offset-2"
@@ -269,12 +310,12 @@ function SeenAs({
   }
 
   const asking = context === "post" || context === "message";
-  const choiceOpen = reconsidering || (asking && !stay);
+  const choiceOpen = !stayedAfterAll && (reconsidering || (asking && !stay));
 
   if (!choiceOpen) {
     // Already answered "Stay hidden": said once more in passing where they are about to be seen, and no longer on
     // what is already up. An answer given in this very notice stays in view, so the tap is seen to have landed.
-    if (stay && !asking && !stayedHere) return null;
+    if (stay && !asking && !stayedHere && !stayedAfterAll) return null;
     return (
       <div
         {...noticeRoot}
@@ -297,31 +338,51 @@ function SeenAs({
 
   // A save is on its way, this notice's or another's: neither button acts. They are not switched off the way a
   // `disabled` button is, which would drop the keyboard from the one just pressed.
-  const busy = saving || showing;
+  const busy = saving || !!sending;
   const show = async () => {
     if (busy) return;
-    setFailed(false);
-    setShowing(true);
+    setFailed(null);
+    setSending("show");
+    // A pick of signed-in members takes back an earlier pick of Everyone at the tap, whatever the save then does.
+    // It may be stored with no answer, and this notice gone before the settings are read again: Show on Me must
+    // not go back to Everyone after it. Only a note is taken away.
+    forgetVisibilityPick(userId);
     try {
       await update({ profile_visibility: "members" });
       recordVisibilityChoice(userId, "members");
       setShown("members");
-      setMoveFocus((n) => n + 1);
+      followWithKeyboard();
     } catch {
       // The buttons never left, so the keyboard is still on the one pressed, ready for another try; the message
       // below is an alert and is read out by itself.
-      setFailed(true);
+      setFailed("show");
     } finally {
-      setShowing(false);
+      setSending(null);
     }
   };
-  const stayHidden = () => {
+  const stayHidden = async () => {
     if (busy) return;
+    setFailed(null);
+    // What is stored is in doubt: a save may have changed it (a Show that got no answer, from this notice or
+    // another), and the read that will tell has not answered. The member's answer is then saved as well, so that
+    // it holds whatever became of that Show. Otherwise the profile is known to be hidden, and nothing is saved.
+    if (unconfirmed) {
+      setSending("stay");
+      try {
+        await update({ profile_visibility: "private" });
+      } catch {
+        // Nothing is written down: whether the profile is hidden is still not known. The buttons never left,
+        // and the message below is an alert. The settings are being read again, and what they say is told.
+        setFailed("stay");
+        return;
+      } finally {
+        setSending(null);
+      }
+    }
     rememberStayHidden(userId);
     setStayedHere(true);
     setReconsidering(false);
-    setFailed(false);
-    setMoveFocus((n) => n + 1);
+    followWithKeyboard();
   };
 
   return (
@@ -339,7 +400,9 @@ function SeenAs({
       </p>
       {failed && (
         <p role="alert" className="mt-2 text-xs font-semibold text-destructive">
-          Couldn&apos;t change your profile visibility. Try again.
+          {failed === "stay"
+            ? "Couldn't make sure your profile is still hidden. Try again."
+            : "Couldn't change your profile visibility. Try again."}
         </p>
       )}
       {/* Stacked, each as wide as the box: two full-size targets that can wrap their words on a narrow phone. */}
@@ -350,15 +413,15 @@ function SeenAs({
           aria-disabled={busy || undefined}
           className="min-h-11 w-full rounded-full bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground aria-disabled:opacity-60"
         >
-          {showing ? "Saving…" : "Show my name to signed-in members"}
+          {sending === "show" ? "Saving…" : "Show my name to signed-in members"}
         </button>
         <button
           type="button"
-          onClick={stayHidden}
+          onClick={() => void stayHidden()}
           aria-disabled={busy || undefined}
           className="min-h-11 w-full rounded-full border border-border bg-background px-4 py-2 text-sm font-semibold aria-disabled:opacity-60"
         >
-          Stay hidden
+          {sending === "stay" ? "Saving…" : "Stay hidden"}
         </button>
       </div>
     </div>

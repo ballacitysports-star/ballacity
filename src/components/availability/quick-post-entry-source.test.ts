@@ -23,8 +23,11 @@ describe("Find players: Post availability", () => {
 
   it("a tap is answered by the flow it shares with Home, and by nothing of the page's own", () => {
     expect(body).toContain(
-      "const { start: openPostFlow, waiting: postWaiting, sheetOpen: quickOpen, setSheetOpen: setQuickOpen, refusalOpen: gateOpen, setRefusalOpen: setGateOpen, } = useQuickPostFlow(availGate);",
+      "const { start: openPostFlow, waiting: postWaiting, sheetOpen: quickOpen, setSheetOpen: setQuickOpen, refusalOpen: gateOpen, setRefusalOpen: setGateOpen, } = useQuickPostFlow(availGate, !isParentMode);",
     );
+    // Parent Mode, where the page draws neither the sheet nor the dialog, is told to the flow: it keeps nothing open
+    // unseen there (what that does is tested in availability-gate-hook.test.tsx).
+    expect(body).toContain("const { isParentMode } = useParentMode();");
     // The page keeps no second copy of the decision, and no state of its own for the sheet or the dialog.
     expect(players).not.toContain("quickPostStep");
     expect(players).not.toMatch(/useState[^;]*\b(quickOpen|gateOpen|postWaiting)\b/);
@@ -63,6 +66,14 @@ describe("Find players: Post availability", () => {
       "<Dialog open={gateOpen} onOpenChange={(o) => !o && setGateOpen(false)}>",
     );
     expect(body).toContain("<QuickAvailabilitySheet open={quickOpen} onOpenChange={setQuickOpen}");
+  });
+
+  it("a post always refreshes the list, and closes the sheet only if the opening that sent it is still on screen", () => {
+    // A post that stalled can land after the member closed the sheet and opened it again for another post.
+    expect(body).toContain(
+      "if (stillOpen) setQuickOpen(false); setReloadTick((t) => t + 1); toast.success(",
+    );
+    expect(body).toContain("onPosted={(stillOpen) => {");
   });
 
   it("the dialog's notice is handed the check as it stands, so it follows a switch of profile", () => {

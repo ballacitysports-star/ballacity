@@ -89,7 +89,11 @@ function Chip({
 type SheetProps = {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  onPosted: () => void;
+  /**
+   * A post was stored. `stillOpen` says whether the opening that sent it is still the one on screen: a post that
+   * stalls can end after its sheet was closed and opened again, and that later opening is not this post's to close.
+   */
+  onPosted: (stillOpen: boolean) => void;
   onMoreOptions?: () => void;
 };
 
@@ -111,7 +115,7 @@ export function QuickAvailabilitySheet({
   // Read here and not in the body, which is new at every opening: once the sheet has been mounted for a moment the
   // profile and the posting check have answered before it opens, so the area is filled in and "More options" is
   // there when it does.
-  const { profile, loaded: profileLoaded, rowRead, ownName } = useMyProfileState();
+  const { profile, loaded: profileLoaded, rowRead, rowCity, ownName } = useMyProfileState();
   const gate = useAvailabilityGate();
   const [saving, setSavingState] = useState(false);
   // A new body for every opening and every account, so each opening starts from fresh defaults with nothing picked.
@@ -153,6 +157,7 @@ export function QuickAvailabilitySheet({
           profile={profile}
           profileLoaded={profileLoaded}
           profileRowRead={rowRead}
+          profileRowCity={rowCity}
           ownName={ownName}
           gate={gate}
           saving={saving}
@@ -170,6 +175,7 @@ function QuickAvailabilityBody({
   profile,
   profileLoaded,
   profileRowRead,
+  profileRowCity,
   ownName,
   gate,
   saving,
@@ -183,12 +189,14 @@ function QuickAvailabilityBody({
   profileLoaded: boolean;
   /** It answered with the saved row. False after an answer: the read failed, and `profile` is still that copy. */
   profileRowRead: boolean;
+  /** The area in that row ("" for none), or null while the row is not read. */
+  profileRowCity: string | null;
   /** The member's name as saved, or null while it is not known (`profile.name` may be a guess). */
   ownName: string | null;
   gate: AvailabilityGate;
   saving: boolean;
   setSaving: (saving: boolean) => void;
-  onPosted: () => void;
+  onPosted: (stillOpen: boolean) => void;
   onMoreOptions?: () => void;
 }) {
   const localSports = profile?.sports ?? [];
@@ -208,11 +216,19 @@ function QuickAvailabilityBody({
   const [picks, setPicks] = useState<Record<string, SportLevel | null>>({});
   // Levels this opening has already saved to the profile, so trying again after a failed post never saves twice.
   const [savedLevels, setSavedLevels] = useState<Record<string, SportLevel>>({});
-  // Every tier this opening may have left on the profile, by sport: what its last answered save stored (the member
-  // saw each of those as picked), and what it has sent since, whether or not the answer came back. A save can reach
-  // the profile and lose its answer on the way, and a tier the member then takes off must not be kept as if it had
-  // been stored before.
-  const sentTiers = useRef<Record<string, string[]>>({});
+  // Every tier the member may have taken off again, by sport: each one drawn as picked when they changed the level
+  // (their own presses, and a level this browser came to know the profile holds), what the last answered save
+  // stored, and what was sent since, whether or not the answer came back. A save can reach the profile and lose its
+  // answer on the way. None of these may be kept as if it had been stored before and never shown.
+  const ownTiers = useRef<Record<string, string[]>>({});
+  // This opening is still the one on screen. Closing the sheet, or opening it again, replaces this body.
+  const onScreen = useRef(true);
+  useEffect(() => {
+    onScreen.current = true;
+    return () => {
+      onScreen.current = false;
+    };
+  }, []);
   // How many times Post was refused for want of a level: 0 shows no message, and each refusal says it afresh.
   const [refusals, setRefusals] = useState(0);
   const levelMissing = refusals > 0;
@@ -266,8 +282,9 @@ function QuickAvailabilityBody({
   const defaultSport =
     firstKnown ?? (mode === "ask" && cameFrom ? cameFrom : sportOptions[0]) ?? "Basketball";
   const sport = pickedSport ?? defaultSport;
-  // The stored area, from whichever read of the profile brought it.
-  const storedCity = stored.status === "ok" ? (stored.city ?? "") : "";
+  // The stored area, from whichever read of the profile brought it. An area left empty in this browser's copy is
+  // not an answer: the row may hold one saved from another device.
+  const storedCity = profileRowCity || (stored.status === "ok" ? (stored.city ?? "") : "");
   const city = typedCity ?? (localCity.trim() ? localCity : storedCity);
 
   // Whether the stored area is known (it may be none), and whether an answer about it can still come: from the
@@ -284,8 +301,9 @@ function QuickAvailabilityBody({
     return () => clearTimeout(timer);
   }, [areaPending]);
   const waitingForArea = areaPending && !areaWaitOver;
-  // No read of the profile brought the stored area: an empty field does not mean the profile has none.
-  const areaNotRead = !!userId && !areaKnown;
+  // No read of the profile brought the stored area, and none will: an empty field does not mean the profile has
+  // none. Not said while an answer can still come, nor of an area this browser held and the member has cleared.
+  const areaNotRead = !!userId && !areaKnown && !localCity.trim() && (!areaComing || areaWaitOver);
 
   // After a refusal for want of a level: the question takes the keyboard and comes into view, once its message is
   // drawn. A question taller than the part of the sheet that scrolls is shown from its top, where it says what it
@@ -341,9 +359,9 @@ function QuickAvailabilityBody({
     setSaving(true);
     try {
       let posted = level;
-      const replaces = sentTiers.current[sport] ?? [];
-      // Saved when the pick is not what the profile is known to hold, and also when this opening sent a tier that is
-      // no longer picked: a save whose answer was lost may have left it on the profile.
+      const replaces = ownTiers.current[sport] ?? [];
+      // Saved when the pick is not what the profile is known to hold, and also when a tier that may be on the profile
+      // is no longer picked: a save whose answer was lost may have left it there.
       const unsaved =
         !sameLevel(level, knownLevel) || replaces.some((tier) => !levelTiers(level).includes(tier));
       if (mode === "ask" && level?.tier && unsaved) {
@@ -351,12 +369,12 @@ function QuickAvailabilityBody({
           toast.error(availabilityGateMessage("signed_out"));
           return;
         }
-        sentTiers.current = {
-          ...sentTiers.current,
+        ownTiers.current = {
+          ...ownTiers.current,
           [sport]: Array.from(new Set([...replaces, ...levelTiers(level)])),
         };
         try {
-          posted = await saveSportLevelToProfile({ userId, sport, level, known, replaces });
+          posted = await saveSportLevelToProfile({ userId, sport, level, replaces });
         } catch {
           toast.error("Couldn't save your level. Please try again.");
           return;
@@ -364,7 +382,7 @@ function QuickAvailabilityBody({
         const saved = posted;
         // The profile now holds these tiers for the sport and no other this opening sent. Each shows as picked,
         // one the save found there and kept included, so each is the member's to take off again.
-        sentTiers.current = { ...sentTiers.current, [sport]: levelTiers(saved) };
+        ownTiers.current = { ...ownTiers.current, [sport]: levelTiers(saved) };
         setSavedLevels((all) => ({ ...all, [sport]: saved }));
         setPicks((all) => ({ ...all, [sport]: saved }));
       }
@@ -374,7 +392,7 @@ function QuickAvailabilityBody({
         return;
       }
       await createAvailability(built.payload);
-      onPosted();
+      onPosted(onScreen.current);
     } catch (e) {
       // createAvailability's own sign-in sentence still shows; anything else is never raw text (WP 4.0).
       toast.error(
@@ -396,6 +414,12 @@ function QuickAvailabilityBody({
 
   const toggleTier = (tier: string) => {
     setRefusals(0);
+    // What is drawn as picked at this moment is the member's to take off, wherever it came from: a level the profile
+    // turned out to hold is shown pressed exactly like one of their own.
+    ownTiers.current = {
+      ...ownTiers.current,
+      [sport]: Array.from(new Set([...(ownTiers.current[sport] ?? []), ...levelTiers(level)])),
+    };
     setPicks((all) => ({ ...all, [sport]: toggleSportTier(sport as Sport, level, tier) }));
   };
 

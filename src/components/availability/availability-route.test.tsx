@@ -67,8 +67,16 @@ vi.mock("@/components/layout/BackHeader", () => ({
   BackHeader: ({ title }: { title: string }) => <header>{title}</header>,
 }));
 vi.mock("@/components/players/MineView", () => ({
-  MineView: ({ onEdit }: { onEdit: (post: { id: string }) => void }) => (
+  MineView: ({
+    onEdit,
+    refreshKey,
+  }: {
+    onEdit: (post: { id: string }) => void;
+    refreshKey: number;
+  }) => (
     <section aria-label="Your posts, invitations and requests">
+      {/* How many times the page has asked for the list again. */}
+      <p data-testid="mine-reloads">{refreshKey}</p>
       <button type="button" onClick={() => onEdit({ id: "a1" })}>
         Stub: edit a post
       </button>
@@ -110,7 +118,7 @@ vi.mock("@/components/availability/QuickAvailabilitySheet", () => ({
   }: {
     open: boolean;
     onOpenChange: (open: boolean) => void;
-    onPosted: () => void;
+    onPosted: (stillOpen: boolean) => void;
     onMoreOptions?: () => void;
   }) =>
     open ? (
@@ -118,8 +126,12 @@ vi.mock("@/components/availability/QuickAvailabilitySheet", () => ({
         <button type="button" onClick={() => onOpenChange(false)}>
           Close sheet
         </button>
-        <button type="button" onClick={onPosted}>
+        <button type="button" onClick={() => onPosted(true)}>
           Posted
+        </button>
+        {/* A post that stalled and ends now: it was sent from an earlier opening of the sheet. */}
+        <button type="button" onClick={() => onPosted(false)}>
+          An earlier post lands
         </button>
         <button type="button" onClick={onMoreOptions}>
           More options
@@ -190,6 +202,25 @@ describe("/availability", () => {
     expect(screen.getByRole("dialog", { name: "I'm available sheet" })).toBeTruthy();
   });
 
+  it("a post closes the sheet and reloads the list; a stalled one that lands late leaves a reopened sheet alone", async () => {
+    const { toast } = await import("sonner");
+    show();
+    fireEvent.click(screen.getByRole("button", { name: /I'm available/ }));
+    // The member is filling in a second post when the first, sent from an earlier opening, lands at last.
+    fireEvent.click(screen.getByRole("button", { name: "An earlier post lands" }));
+    expect(screen.getByRole("dialog", { name: "I'm available sheet" })).toBeTruthy();
+    expect(screen.getByTestId("mine-reloads").textContent).toBe("1");
+    expect(toast.success).toHaveBeenCalledTimes(1);
+    expect(toast.success).toHaveBeenLastCalledWith(
+      "You're listed. Players near you can see when you're free.",
+    );
+    // A post from the sheet that is on screen closes it.
+    fireEvent.click(screen.getByRole("button", { name: "Posted" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByTestId("mine-reloads").textContent).toBe("2");
+    expect(toast.success).toHaveBeenCalledTimes(2);
+  });
+
   it("a member with no name sees why, with the way back to posting", () => {
     env.canPost = false;
     env.reason = "incomplete_profile";
@@ -242,6 +273,64 @@ describe("/availability", () => {
     expect(screen.queryByText(/Notice:/)).toBeNull();
   });
 
+  // A screen reader reads out a change to a line it already knows. A line that arrives with its words in place
+  // may not be read at all: so the line joins the page empty, and its words follow.
+  // The page itself comes after the Parent Mode check, in each of the three ways that check can keep it back.
+  it.each([
+    ["is still being decided", "parentLoading"],
+    ["could not be decided", "parentError"],
+    ["was on, and is off again", "parentMode"],
+  ] as const)(
+    "the line that says the page is waiting joins the page empty, and gets its words after (Parent Mode %s)",
+    async (_what, kept) => {
+      env.search = { compose: "more" };
+      env.canPost = false;
+      env.gateLoading = true;
+      env[kept] = true;
+      const view = show();
+      // The page shows nothing of its own yet, this line included.
+      expect(screen.queryByRole("status")).toBeNull();
+      const changes: MutationRecord[] = [];
+      const watcher = new MutationObserver((records) => void changes.push(...records));
+      watcher.observe(view.container, { childList: true, subtree: true });
+      try {
+        env[kept] = false;
+        view.again();
+        const status = screen.getByRole("status");
+        expect(status.textContent).toBe("Opening the full form…");
+        await Promise.resolve();
+        const arrived = changes.findIndex((c) =>
+          Array.from(c.addedNodes).some((n) => n === status || n.contains(status)),
+        );
+        const worded = changes.findIndex((c) => c.target === status && c.addedNodes.length > 0);
+        expect(arrived).toBeGreaterThanOrEqual(0);
+        expect(worded).toBeGreaterThan(arrived);
+      } finally {
+        watcher.disconnect();
+      }
+    },
+  );
+
+  it("no form is on its way: the status line is on the page, empty and out of sight", () => {
+    show();
+    const status = screen.getByRole("status");
+    expect(status.textContent).toBe("");
+    expect(status.className).toBe("sr-only");
+    // Waiting for the stored profile without having come to post says nothing either.
+    cleanup();
+    env.canPost = false;
+    env.reason = "incomplete_profile";
+    env.missing = { name: false, sportLevel: true };
+    env.profilePending = true;
+    show();
+    expect(screen.getByRole("status").textContent).toBe("");
+    // Nor does the posting check itself, on a visit that did not come to post.
+    cleanup();
+    env.gateLoading = true;
+    show();
+    expect(screen.getByRole("status").textContent).toBe("");
+  });
+
   it("waits for the posting check before acting on the flag", () => {
     env.search = { compose: "quick" };
     env.canPost = false;
@@ -249,6 +338,21 @@ describe("/availability", () => {
     show();
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(env.navigate).not.toHaveBeenCalled();
+    // And says that it is looking.
+    expect(screen.getByRole("status").textContent).toBe("Checking whether you can post…");
+  });
+
+  it("the same wait on the way to the full form says which form is coming", () => {
+    env.search = { compose: "more" };
+    env.canPost = false;
+    env.gateLoading = true;
+    const view = show();
+    expect(screen.getByRole("status").textContent).toBe("Opening the full form…");
+    env.canPost = true;
+    env.gateLoading = false;
+    view.again();
+    expect(screen.getByRole("dialog", { name: "Full availability form" })).toBeTruthy();
+    expect(screen.getByRole("status").textContent).toBe("");
   });
 
   it("nothing waits for the list of the member's own posts: no answer rests on it", () => {
@@ -316,7 +420,13 @@ describe("/availability", () => {
       const view = show();
       expect(screen.queryByRole("dialog")).toBeNull();
       expect(env.navigate).not.toHaveBeenCalled();
+      // The wait is shown and said: "More options" has not done nothing.
+      const status = screen.getByRole("status");
+      expect(status.textContent).toBe("Opening the full form…");
+      expect(status.className).not.toContain("sr-only");
+      expect(status.querySelector(".animate-spin")).toBeTruthy();
       answers(view, { canPost: true, reason: null, missing: { name: false, sportLevel: false } });
+      expect(screen.getByRole("status").textContent).toBe("");
       expect(screen.getByRole("dialog", { name: "Full availability form" })).toBeTruthy();
       expect(screen.queryByRole("dialog", { name: "I'm available sheet" })).toBeNull();
       expect(env.navigate).toHaveBeenCalledTimes(1);
@@ -326,7 +436,9 @@ describe("/availability", () => {
     it("compose=more, and the stored profile has no level either: then the sheet that asks for it", () => {
       env.search = { compose: "more" };
       const view = show();
+      expect(screen.getByRole("status").textContent).toBe("Opening the full form…");
       answers(view, {});
+      expect(screen.getByRole("status").textContent).toBe("");
       expect(screen.getByRole("dialog", { name: "I'm available sheet" })).toBeTruthy();
       expect(screen.queryByRole("dialog", { name: "Full availability form" })).toBeNull();
     });
@@ -334,6 +446,7 @@ describe("/availability", () => {
     it("compose=quick does not wait: the sheet opens and looks the level up itself", () => {
       env.search = { compose: "quick" };
       show();
+      expect(screen.getByRole("status").textContent).toBe("");
       expect(screen.getByRole("dialog", { name: "I'm available sheet" })).toBeTruthy();
       expect(env.navigate).toHaveBeenCalledWith({ search: { compose: "" }, replace: true });
     });
@@ -358,13 +471,15 @@ describe("/availability", () => {
 
     // The rare order: the sign-in details hold a blank name, so the copy lacks one before the stored profile has
     // answered. Usually the copy has a name by then (see availability-gate-hook.test.tsx for the usual order).
-    it("a copy without a name: nothing is said or opened until the stored profile answers", () => {
+    it("a copy without a name: no refusal is said and nothing opened until the stored profile answers", () => {
       env.search = { compose: "quick" };
       env.missing = { name: true, sportLevel: true };
       const view = show();
       expect(screen.queryByText(/Notice:/)).toBeNull();
       expect(screen.queryByRole("dialog")).toBeNull();
       expect(env.navigate).not.toHaveBeenCalled();
+      // Only that the page is looking.
+      expect(screen.getByRole("status").textContent).toBe("Checking whether you can post…");
       // It has a name and a level after all.
       answers(view, { canPost: true, reason: null, missing: { name: false, sportLevel: false } });
       expect(screen.getByRole("dialog", { name: "I'm available sheet" })).toBeTruthy();

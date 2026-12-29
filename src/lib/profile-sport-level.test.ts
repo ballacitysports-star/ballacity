@@ -120,7 +120,7 @@ afterEach(() => {
 });
 
 const save = (over: Partial<Parameters<typeof saveSportLevelToProfile>[0]> = {}) =>
-  saveSportLevelToProfile({ userId: "me", sport: "Basketball", level: REC, known: [], ...over });
+  saveSportLevelToProfile({ userId: "me", sport: "Basketball", level: REC, ...over });
 
 describe("saveSportLevelToProfile", () => {
   it("writes the sport and its level to an empty profile, and only those two columns", async () => {
@@ -262,14 +262,14 @@ describe("saveSportLevelToProfile", () => {
     ]);
   });
 
-  it("this browser's copy gains a sport the stored profile holds and the sheet did not know", async () => {
+  it("this browser's copy gains a sport the stored profile holds and this browser did not list", async () => {
     db.row = {
       sport: "Tennis",
       sport_levels: { Tennis: { system: "NTRP", tier: "3.5" } },
       updated_at: "t0",
     };
     setProfileOverrides("me", { sports: [{ name: "Soccer", level: null }] });
-    await save({ known: [{ name: "Soccer", level: null }] });
+    await save();
     expect(readOverrides("me").sports).toEqual([
       { name: "Soccer", level: null },
       { name: "Tennis", level: { system: "NTRP", tier: "3.5" } },
@@ -330,46 +330,50 @@ describe("saveSportLevelToProfile", () => {
     expect(window.localStorage.getItem(onboardingSaveKey("me"))).toBeNull();
   });
 
-  it("this browser's copy keeps its own entries whole, in its order, with what else the sheet knew", async () => {
+  it("this browser's copy keeps its own entries whole, in its order, then the row's sports with its main one first", async () => {
+    // The row lists Tennis before Golf in its levels, and names Golf as the main sport.
     db.row = {
       sport: "Golf",
-      sport_levels: { Golf: { system: "Handicap", tier: "Scratch" }, Tennis: NTRP_35 },
+      sport_levels: { Tennis: NTRP_35, Golf: { system: "Handicap", tier: "Scratch" } },
       updated_at: "t0",
     };
     setProfileOverrides("me", {
       sports: [{ name: "Soccer", positions: ["Midfielder"], level: null }],
     });
-    await save({
-      known: [
-        { name: "Soccer", level: null },
-        { name: "Tennis", level: NTRP_35 },
-      ],
-    });
-    // Its own entry first and untouched, then the sheet's order (Tennis before the row's main sport), then the rest.
+    await save();
+    // Its own entry first and untouched, then the row's main sport, then the row's others in the row's order.
     expect(readOverrides("me").sports).toEqual([
       { name: "Soccer", positions: ["Midfielder"], level: null },
-      { name: "Tennis", level: NTRP_35 },
       { name: "Golf", level: { system: "Handicap", tier: "Scratch" } },
+      { name: "Tennis", level: NTRP_35 },
       { name: "Basketball", level: REC },
     ]);
   });
 
-  it("a sport the sheet had read and the profile no longer holds is not brought back", async () => {
-    // The sheet read Soccer (the main sport, no level) when it opened. Edit profile on another device has since
-    // replaced it with Tennis. A copy that kept Soccer, first, would write it back as the main sport at this
-    // browser's next whole-profile save.
-    db.row = { sport: "Tennis", sport_levels: { Tennis: NTRP_35 }, updated_at: "t0" };
-    await save({ known: [{ name: "Soccer", level: null }] });
+  it("a browser with no copy: the profile's main sport comes first, whatever the levels list first", async () => {
+    // Tennis was made the main sport on another device while this sheet was open; Soccer was kept, and its level
+    // is still listed first. The first sport of this browser's copy is what its next whole-profile save writes as
+    // the main sport: Soccer there would undo the change.
+    db.row = {
+      sport: "Tennis",
+      sport_levels: { Soccer: { system: "Level", tier: "Rec League" }, Tennis: NTRP_35 },
+      updated_at: "t0",
+    };
+    await save();
     expect(row().sport).toBe("Tennis");
     expect(readOverrides("me").sports).toEqual([
       { name: "Tennis", level: NTRP_35 },
+      { name: "Soccer", level: { system: "Level", tier: "Rec League" } },
       { name: "Basketball", level: REC },
     ]);
   });
 
-  it("a level the sheet had read for another sport gives way to the one the profile holds now", async () => {
+  it("only what the row holds joins the copy, with the row's levels", async () => {
+    // Whatever the sheet read when it opened (a sport since taken off, an older level) is not asked: the row as it
+    // was just written is.
     db.row = { sport: "Tennis", sport_levels: { Tennis: NTRP_40 }, updated_at: "t0" };
-    await save({ known: [{ name: "Tennis", level: NTRP_35 }] });
+    await save();
+    expect(row().sport).toBe("Tennis");
     expect(readOverrides("me").sports).toEqual([
       { name: "Tennis", level: NTRP_40 },
       { name: "Basketball", level: REC },
@@ -384,12 +388,7 @@ describe("saveSportLevelToProfile", () => {
         { name: "Tennis", level: NTRP_35 },
       ],
     });
-    await save({
-      known: [
-        { name: "Soccer", level: null },
-        { name: "Tennis", level: NTRP_35 },
-      ],
-    });
+    await save();
     expect(readOverrides("me").sports).toEqual([
       { name: "Soccer", level: null },
       { name: "Tennis", level: NTRP_35 },

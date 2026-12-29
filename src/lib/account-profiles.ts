@@ -293,8 +293,17 @@ export async function fetchMyProfiles(userId: string): Promise<MyProfilesResult>
   return { profiles, activeId, defaultId, active, pendingKind };
 }
 
+/** Names the save of a profile switch, so a read of the profiles can tell that one is on its way. */
+const SWITCH_PROFILE_KEY = ["switch-active-profile"] as const;
+
 export function useMyProfiles() {
   const { user, loading } = useAuth();
+  const qc = useQueryClient();
+  // A switch of profile shows in the app before it is saved (useSwitchProfile). A read begun in between answers
+  // with the profile from before the switch, and would put it back on every page until the save ends: a sheet that
+  // has just opened for the player profile would refuse its post. So no read is begun while a switch is on its
+  // way. The switch ends with a read of its own, whether it was saved or not.
+  const switching = () => qc.isMutating({ mutationKey: SWITCH_PROFILE_KEY }) > 0;
   const query = useQuery({
     queryKey: myProfilesKey(user?.id),
     queryFn: () => fetchMyProfiles(user!.id),
@@ -306,8 +315,9 @@ export function useMyProfiles() {
     // so this only trades a background request for correctness. A refetch
     // whose read fails throws, so the last answer stays and is tried again.
     staleTime: 0,
-    refetchOnMount: "always",
-    refetchOnWindowFocus: true,
+    refetchOnMount: () => (switching() ? false : "always"),
+    refetchOnWindowFocus: () => !switching(),
+    refetchOnReconnect: () => !switching(),
     placeholderData: (prev) => prev,
   });
   return {
@@ -373,10 +383,15 @@ export function useSwitchProfile() {
   const { user } = useAuth();
   const key = myProfilesKey(user?.id);
   return useMutation({
+    mutationKey: SWITCH_PROFILE_KEY,
     mutationFn: (profile: AccountProfile) => setActiveProfile(profile),
     // Write the new active profile into the cache before the refetch lands so
-    // Settings, profile edit and the Profile tab flip over on the same tick.
-    onMutate: (profile) => {
+    // Settings, profile edit and the Profile tab flip over before the next paint.
+    onMutate: async (profile) => {
+      // A read of the profiles that is already on its way was begun before the switch. Its answer is the old
+      // active profile, and it would land on top of the new one written here. (Waited for: a read that is
+      // cancelled puts back what the list held before it, and that must not come after the write below.)
+      await qc.cancelQueries({ queryKey: key });
       const prev = qc.getQueryData<MyProfilesResult>(key);
       if (prev) {
         qc.setQueryData<MyProfilesResult>(key, {
@@ -390,6 +405,9 @@ export function useSwitchProfile() {
     onError: (_e, _profile, ctx) => {
       // Back to the list it came from, unless that one was dropped with the member it belongs to.
       if (ctx?.prev && qc.getQueryData(ctx.key)) qc.setQueryData(ctx.key, ctx.prev);
+      // That list is from before the tap, and the reads that would have refreshed it meanwhile were cancelled or
+      // held back. Read it now. Not waited for: whoever started the switch is told of the failure first.
+      void qc.invalidateQueries({ queryKey: ctx?.key ?? key });
     },
     onSuccess: async () => {
       // `refetchType: "all"` also refreshes queries that are currently

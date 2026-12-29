@@ -264,6 +264,21 @@ describe("ProfileVisibilityRow", () => {
     expect(link.className.split(" ")).toContain("py-3.5");
   });
 
+  // The text keeps 12rem beside the button, so the button drops under it on a narrow phone. A rem grows with the
+  // reader's text size and the card does not: at 320 px with text at 150% the card has 234 px and 12rem is 288.
+  // The text must never be held wider than the card.
+  it("the text block never asks for more room than the card has", async () => {
+    renderRow();
+    await screen.findByRole("button", { name: SHOW_TO_MEMBERS });
+    const text = screen.getByText("Your profile is hidden").parentElement!;
+    const classes = text.className.split(" ");
+    expect(classes).toContain("min-w-[min(12rem,100%)]");
+    expect(classes).toContain("flex-1");
+    expect(classes.filter((c) => c.startsWith("min-w-"))).toHaveLength(1);
+    // The row it sits in lets the button drop under it.
+    expect(text.parentElement!.className.split(" ")).toContain("flex-wrap");
+  });
+
   it("a visible profile says who sees it, with Hide profile and the way to Privacy", async () => {
     db.read = { data: { ...STORED, profile_visibility: "public" }, error: null };
     renderRow();

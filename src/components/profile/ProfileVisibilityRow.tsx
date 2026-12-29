@@ -91,14 +91,16 @@ export function ProfileVisibilityRow() {
 
   return (
     <div className="px-4 pt-3">
-      {/* Wraps: the button drops under the text on a narrow phone instead of squeezing it. */}
+      {/* Wraps: the button drops under the text on a narrow phone instead of squeezing it. The text keeps 12rem
+          to itself only where the card has that much: with a larger text size on a narrow phone it does not, and
+          the text then takes the card's width, not more. */}
       <div className="flex flex-wrap items-center gap-3 rounded-2xl border border-border bg-surface p-3">
         {hidden ? (
           <EyeOff className="h-5 w-5 shrink-0 text-muted-foreground" aria-hidden />
         ) : (
           <Eye className="h-5 w-5 shrink-0 text-muted-foreground" aria-hidden />
         )}
-        <div className="min-w-[12rem] flex-1" aria-live="polite">
+        <div className="min-w-[min(12rem,100%)] flex-1" aria-live="polite">
           <p className="text-sm font-semibold">
             {hidden ? "Your profile is hidden" : `Visible to ${visibleTo.toLowerCase()}`}
           </p>

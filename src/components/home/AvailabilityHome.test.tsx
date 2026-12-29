@@ -143,7 +143,7 @@ vi.mock("@/components/availability/QuickAvailabilitySheet", async () => {
     }: {
       open: boolean;
       onOpenChange: (open: boolean) => void;
-      onPosted: () => void;
+      onPosted: (stillOpen: boolean) => void;
       onMoreOptions?: () => void;
     }) => {
       useEffect(() => {
@@ -157,8 +157,12 @@ vi.mock("@/components/availability/QuickAvailabilitySheet", async () => {
           <button type="button" onClick={() => onOpenChange(false)}>
             Close sheet
           </button>
-          <button type="button" onClick={onPosted}>
+          <button type="button" onClick={() => onPosted(true)}>
             Posted
+          </button>
+          {/* A post that stalled and ends now: it was sent from an earlier opening of the sheet. */}
+          <button type="button" onClick={() => onPosted(false)}>
+            An earlier post lands
           </button>
           <button type="button" onClick={onMoreOptions}>
             More options
@@ -546,8 +550,8 @@ describe("AvailabilityHome", () => {
     await waitFor(() =>
       expect(screen.queryByRole("dialog", { name: "Post your availability" })).toBeNull(),
     );
-    // The dialog never showed that member "Complete my profile": the page hands the sheet over in the same step.
-    expect(screen.queryByRole("link", { name: "Complete my profile" })).toBeNull();
+    // What the dialog's notice shows meanwhile (never "Complete my profile" for this member) is the real notice's
+    // to say: AvailabilityRequiredNotice.switch.test.tsx. The stand-in here draws that link for every reason.
   });
 
   it("the sheet joins the page at its first opening and stays: a post still on its way is not forgotten", async () => {
@@ -571,6 +575,21 @@ describe("AvailabilityHome", () => {
     fireEvent.click(screen.getByRole("button", { name: "Posted" }));
     expect(screen.queryByRole("dialog", { name: "I'm available sheet" })).toBeNull();
     expect(env.sheetUnmounts).toBe(0);
+  });
+
+  it("a stalled post that lands after the sheet was opened again: Home shows it, says so, and that sheet stays", async () => {
+    const { toast } = await import("sonner");
+    show();
+    fireEvent.click(await screen.findByRole("button", { name: /I'm available/ }));
+    // The member is filling in a second post when the first one, sent from the earlier opening, lands at last.
+    env.posts = [weekly("a", 1)];
+    fireEvent.click(screen.getByRole("button", { name: "An earlier post lands" }));
+    expect(await screen.findByText("You're available")).toBeTruthy();
+    expect(toast.success).toHaveBeenCalledWith(
+      "You're listed. Players near you can see when you're free.",
+    );
+    // What they have picked in it is not thrown away.
+    expect(screen.getByRole("dialog", { name: "I'm available sheet" })).toBeTruthy();
   });
 
   it("More options in the sheet opens the full form on My availability & invitations", async () => {

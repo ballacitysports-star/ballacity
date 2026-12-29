@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { createFileRoute, Navigate, useNavigate } from "@tanstack/react-router";
 import { zodValidator, fallback } from "@tanstack/zod-adapter";
 import { z } from "zod";
-import { Plus } from "lucide-react";
+import { Loader2, Plus } from "lucide-react";
 import { toast } from "sonner";
 import { useQueryClient } from "@tanstack/react-query";
 import { withRequireAuth } from "@/components/RequireAuth";
@@ -107,6 +107,22 @@ function AvailabilityPage() {
     if (gate.canStartQuickPost && !formShowing) setQuickOpen(true);
   }, [recheckGate, gate.checking, gate.reason, gate.canStartQuickPost, formShowing]);
 
+  // Arrived to post, and the answer the page acts on has not come: the first effect above is waiting for the same
+  // things. Shown and said. After "More options" the page would otherwise look finished, as if that tap had done
+  // nothing, until the form opens by itself.
+  const composeAllowed = search.compose === "more" ? gate.canPost : gate.canStartQuickPost;
+  const composeWaits =
+    !!search.compose &&
+    !parentLoading &&
+    !parentUnknown &&
+    !isParentMode &&
+    (gate.checking || (!composeAllowed && gate.profilePending));
+  // The line that says so is on the page first, empty, and gets its words a moment later. A screen reader reads
+  // out a change to a line it already knows, and may say nothing of one that arrives with its words in place.
+  const [waitSaid, setWaitSaid] = useState(false);
+  useEffect(() => setWaitSaid(composeWaits), [composeWaits]);
+  const sayingWait = composeWaits && waitSaid;
+
   // Parent mode is decided by a separate guardian check; nothing here (posting included) shows until it settles.
   if (parentLoading) {
     return (
@@ -154,6 +170,26 @@ function AvailabilityPage() {
           Post when you're free to play. Hosts near you can invite you to their games.
         </p>
 
+        {/* While the page waits before opening what the member came for (see composeWaits). */}
+        <p
+          role="status"
+          className={
+            sayingWait ? "flex items-center gap-2 text-sm text-muted-foreground" : "sr-only"
+          }
+        >
+          {sayingWait && (
+            <>
+              <Loader2
+                className="h-4 w-4 shrink-0 animate-spin motion-reduce:animate-none"
+                aria-hidden
+              />
+              {search.compose === "more"
+                ? "Opening the full form…"
+                : "Checking whether you can post…"}
+            </>
+          )}
+        </p>
+
         {/* Only for what the sheet cannot fix (signed out, another profile, no name). A missing sport and level is
             asked for in the sheet, so that member gets the button. Not on the word of this browser's copy of the
             profile alone: the stored profile is waited for. The list of the member's posts is not: no answer
@@ -191,8 +227,9 @@ function AvailabilityPage() {
       <QuickAvailabilitySheet
         open={quickOpen}
         onOpenChange={setQuickOpen}
-        onPosted={() => {
-          setQuickOpen(false);
+        onPosted={(stillOpen) => {
+          // A post that stalled can end after its sheet was closed and opened again: that opening stays.
+          if (stillOpen) setQuickOpen(false);
           reload();
           toast.success("You're listed. Players near you can see when you're free.");
         }}

@@ -41,7 +41,7 @@ vi.mock("@/lib/profile-sport-level", () => ({
   },
 }));
 vi.mock("@/lib/user-prefs-store", () => ({
-  // `profile.name` is never empty: without a saved name it is a stand-in made from the sign-in details.
+  // `profile.name` is never null: with no saved name it is a stand-in made from the sign-in details.
   useMyProfileState: () => ({
     profile: { name: "sam.okafor7", sports: [] },
     loaded: true,

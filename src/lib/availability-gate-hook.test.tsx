@@ -161,11 +161,11 @@ describe("useAvailabilityGate", () => {
       expect(result.current.profilePending).toBe(false);
     });
 
-    // The order the profile store really produces for a member whose stored name is blank. Before the stored
-    // profile answers, the copy's name is a stand-in made from the sign-in details (never empty), so the name is not
-    // what is pending. The blank name shows only afterwards: the answer goes from "the sheet may open" to "add your
-    // name", never the other way.
-    it("a name is never what is pending: a blank stored name shows only once the profile has answered", () => {
+    // The usual order for a member whose stored name is blank. Before the stored profile answers, the copy's name is
+    // a stand-in made from the sign-in details, which hold a name or at least the start of an email address, so the
+    // name is not what is pending. The blank name shows only afterwards: the answer goes from "the sheet may open" to
+    // "add your name". (Sign-in details that hold a blank name are the other order: that name waits like a level.)
+    it("the usual order: a blank stored name shows only once the profile has answered", () => {
       env.profile = { name: "jane.doe83", sports: [] };
       env.profileLoaded = false;
       const { result, rerender } = renderHook(() => useAvailabilityGate(), { wrapper });
@@ -211,6 +211,16 @@ describe("useQuickPostFlow", () => {
 
   const flow = (gate: Answer) =>
     renderHook((g: Answer) => useQuickPostFlow(g), { initialProps: gate });
+  /** The same on a page that may stop offering posting (Find players, in Parent Mode). */
+  const flowOffered = (gate: Answer, offered = true) =>
+    renderHook((p: { gate: Answer; offered: boolean }) => useQuickPostFlow(p.gate, p.offered), {
+      initialProps: { gate, offered },
+    });
+  const showsOffered = (view: ReturnType<typeof flowOffered>) => ({
+    sheet: view.result.current.sheetOpen,
+    dialog: view.result.current.refusalOpen,
+    waiting: view.result.current.waiting,
+  });
   const shows = (view: ReturnType<typeof flow>) => ({
     sheet: view.result.current.sheetOpen,
     dialog: view.result.current.refusalOpen,
@@ -299,6 +309,87 @@ describe("useQuickPostFlow", () => {
     view.rerender(MAY);
     view.rerender(REFUSED);
     expect(shows(view)).toEqual(NOTHING);
+  });
+
+  describe("on a page that stops offering posting (Find players, when Parent Mode starts)", () => {
+    // A guardian acting as their team taps "Switch to my player profile". The switch shows at once, and for a
+    // guardian the player profile is Parent Mode: the page draws neither the sheet nor the dialog any more.
+    it("a switch that then fails opens nothing by itself when the team profile comes back", () => {
+      const view = flowOffered(REFUSED);
+      act(() => view.result.current.start());
+      expect(showsOffered(view)).toEqual({ ...NOTHING, dialog: true });
+      // The switch shows: the check passes for the player profile, and posting is no longer offered.
+      view.rerender({ gate: MAY, offered: false });
+      expect(showsOffered(view)).toEqual(NOTHING);
+      // The save fails: the team profile is back, and with it the refusal.
+      view.rerender({ gate: REFUSED, offered: true });
+      expect(showsOffered(view)).toEqual(NOTHING);
+      // Nor does a check that passes later open a sheet that was never seen.
+      view.rerender({ gate: MAY, offered: true });
+      expect(showsOffered(view)).toEqual(NOTHING);
+    });
+
+    it("the same when the check changes a moment before the page stops offering", () => {
+      const view = flowOffered(REFUSED);
+      act(() => view.result.current.start());
+      view.rerender({ gate: MAY, offered: true });
+      expect(showsOffered(view)).toEqual({ ...NOTHING, sheet: true });
+      view.rerender({ gate: MAY, offered: false });
+      expect(showsOffered(view)).toEqual(NOTHING);
+      view.rerender({ gate: REFUSED, offered: true });
+      expect(showsOffered(view)).toEqual(NOTHING);
+      view.rerender({ gate: MAY, offered: true });
+      expect(showsOffered(view)).toEqual(NOTHING);
+    });
+
+    it("a tap that was waiting for the check is forgotten too", () => {
+      const view = flowOffered(LOADING);
+      act(() => view.result.current.start());
+      expect(showsOffered(view)).toEqual({ ...NOTHING, waiting: true });
+      view.rerender({ gate: LOADING, offered: false });
+      expect(showsOffered(view)).toEqual(NOTHING);
+      view.rerender({ gate: MAY, offered: true });
+      expect(showsOffered(view)).toEqual(NOTHING);
+    });
+
+    it("while posting is not offered, a tap does nothing", () => {
+      const view = flowOffered(MAY, false);
+      act(() => view.result.current.start());
+      expect(showsOffered(view)).toEqual(NOTHING);
+      view.rerender({ gate: MAY, offered: true });
+      expect(showsOffered(view)).toEqual(NOTHING);
+      // Offered again, a tap is answered as always.
+      act(() => view.result.current.start());
+      expect(showsOffered(view)).toEqual({ ...NOTHING, sheet: true });
+    });
+
+    // What was open is put away a moment after the page stops offering. In the render before that, the page must
+    // not be told that it is still open.
+    it.each([
+      ["the sheet", MAY, "sheetOpen"],
+      ["the dialog", REFUSED, "refusalOpen"],
+      ["the wait", LOADING, "waiting"],
+    ] as const)(
+      "%s is never reported in a render where posting is not offered",
+      (_what, gate, field) => {
+        const seen: Array<{ offered: boolean; open: boolean }> = [];
+        const view = renderHook(
+          (p: { gate: Answer; offered: boolean }) => {
+            const state = useQuickPostFlow(p.gate, p.offered);
+            seen.push({ offered: p.offered, open: state[field] });
+            return state;
+          },
+          { initialProps: { gate, offered: true } },
+        );
+        act(() => view.result.current.start());
+        // It was there, so a flow that never opened anything does not pass what follows.
+        expect(view.result.current[field]).toBe(true);
+        view.rerender({ gate, offered: false });
+        view.rerender({ gate, offered: true });
+        expect(seen.some((s) => !s.offered)).toBe(true);
+        expect(seen.filter((s) => !s.offered).every((s) => !s.open)).toBe(true);
+      },
+    );
   });
 
   describe("a refusal that ends while its dialog is open (Switch to my player profile)", () => {

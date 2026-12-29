@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import type { ReactElement, ReactNode } from "react";
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { defaultParseSearch } from "@tanstack/react-router";
 import { AVAILABILITY_POST_RETURN } from "@/lib/profile-return";
@@ -64,9 +64,15 @@ vi.mock("@/components/legal/LegalConsent", () => ({
 }));
 vi.mock("@/components/RolePicker", () => ({
   RolePicker: ({ onChange }: { onChange: (setup: string) => void }) => (
-    <button type="button" onClick={() => onChange("player")}>
-      Pick player
-    </button>
+    <>
+      <button type="button" onClick={() => onChange("player")}>
+        Pick player
+      </button>
+      {/* "child" is what a Parent / Guardian sets up: the one role that needs an adult. */}
+      <button type="button" onClick={() => onChange("child")}>
+        Pick parent
+      </button>
+    </>
   ),
 }));
 vi.mock("sonner", () => ({ toast: h.toast }));
@@ -94,6 +100,22 @@ const switches = () =>
   screen
     .getAllByRole("button")
     .filter((b) => b.textContent === TO_CREATE || b.textContent === TO_SIGN_IN);
+
+/** Fills in what both forms ask for, and for sign-up a birth date `age` years back. */
+const fillForm = (age?: number) => {
+  if (age !== undefined) {
+    // The first of January: that many years old all year, whatever day the test runs.
+    fireEvent.change(screen.getByLabelText("Birth month"), { target: { value: "1" } });
+    fireEvent.change(screen.getByLabelText("Birth day"), { target: { value: "1" } });
+    fireEvent.change(screen.getByLabelText("Birth year"), {
+      target: { value: String(new Date().getFullYear() - age) },
+    });
+  }
+  fireEvent.change(screen.getByPlaceholderText("Email"), { target: { value: "dana@example.com" } });
+  fireEvent.change(screen.getByPlaceholderText("Password"), {
+    target: { value: "a-long-enough-password" },
+  });
+};
 
 /** A full-width outlined button a thumb can hit, not a line of small grey text. */
 const expectOutlinedButton = (el: HTMLElement) => {
@@ -362,6 +384,165 @@ describe("/auth: the switch between Sign in and Create account", () => {
       fireEvent.click(screen.getByRole("button", { name: "Continue" }));
       expect(screen.queryByRole("alert")).toBeNull();
       expect(screen.getByRole("button", { name: "Create account" })).toBeTruthy();
+    });
+  });
+
+  // The role is checked against the birth date on "Create account", and the refusal sends the visitor back to
+  // pick another role. It used to be standing under the date when they came back with one that is allowed, as if
+  // that one had been refused too.
+  describe("a message belongs to the step it was shown on", () => {
+    const REFUSAL = "Parent / Guardian accounts are for adults. Choose another role to continue.";
+    const DATE_FIELDS = ["Birth month", "Birth day", "Birth year"];
+
+    /** A 16-year-old picks Parent / Guardian, fills in the form and presses Create account. */
+    const refusedAsParent = async () => {
+      h.search = { mode: "signup" };
+      render(<AuthPage />);
+      fireEvent.click(screen.getByRole("button", { name: "Pick parent" }));
+      fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+      fillForm(16);
+      fireEvent.click(screen.getByRole("button", { name: "Create account" }));
+      const refusal = await screen.findByText(REFUSAL);
+      expect(refusal.getAttribute("role")).toBe("alert");
+      for (const label of DATE_FIELDS) {
+        expect(screen.getByLabelText(label).getAttribute("aria-invalid")).toBe("true");
+      }
+      expect(h.signUp).not.toHaveBeenCalled();
+      await waitFor(() =>
+        expect(screen.getByRole("button", { name: "Create account" })).toBeTruthy(),
+      );
+    };
+
+    it.each(["Change", "Back to role"])(
+      "a role refused for the birth date: after %s and another role, the refusal is gone",
+      async (wayBack) => {
+        await refusedAsParent();
+        fireEvent.click(screen.getByRole("button", { name: wayBack }));
+        // The role step shows none of the form's messages.
+        expect(screen.queryByRole("alert")).toBeNull();
+        fireEvent.click(screen.getByRole("button", { name: "Pick player" }));
+        fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+        expect(screen.getByText(/Signing up as/).textContent).toContain("Player");
+        expect(screen.queryByText(REFUSAL)).toBeNull();
+        expect(screen.queryByRole("alert")).toBeNull();
+        for (const label of DATE_FIELDS) {
+          const field = screen.getByLabelText(label);
+          expect(field.getAttribute("aria-invalid")).toBeNull();
+          expect(field.getAttribute("aria-describedby")).toBe("dob-hint");
+        }
+        // Only the message went: what they typed is still there.
+        expect((screen.getByLabelText("Birth year") as HTMLInputElement).value).toBe(
+          String(new Date().getFullYear() - 16),
+        );
+        expect((screen.getByPlaceholderText("Email") as HTMLInputElement).value).toBe(
+          "dana@example.com",
+        );
+      },
+    );
+
+    it("the same role again is refused again, on the next try and not before", async () => {
+      await refusedAsParent();
+      fireEvent.click(screen.getByRole("button", { name: "Change" }));
+      fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+      expect(screen.queryByText(REFUSAL)).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "Create account" }));
+      expect(await screen.findByText(REFUSAL)).toBeTruthy();
+    });
+
+    it("a sign-up the server refused: its summary goes with the step too", async () => {
+      h.signUp.mockResolvedValue({ data: { user: null, session: null }, error: new Error("x") });
+      h.search = { mode: "signup" };
+      render(<AuthPage />);
+      fireEvent.click(screen.getByRole("button", { name: "Pick player" }));
+      fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+      fillForm(30);
+      fireEvent.click(screen.getByRole("button", { name: "Create account" }));
+      await screen.findByRole("alert");
+      await waitFor(() =>
+        expect(screen.getByRole("button", { name: "Create account" })).toBeTruthy(),
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Change" }));
+      expect(screen.queryByRole("alert")).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+      expect(screen.queryByRole("alert")).toBeNull();
+    });
+
+    it("the role step's own message goes once a role is picked and Continue pressed", () => {
+      h.search = { mode: "signup" };
+      render(<AuthPage />);
+      fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+      expect(screen.getByRole("alert").textContent).toBe("Pick a role to continue.");
+      fireEvent.click(screen.getByRole("button", { name: "Pick player" }));
+      fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+      expect(screen.queryByRole("alert")).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "Change" }));
+      expect(screen.queryByRole("alert")).toBeNull();
+    });
+  });
+
+  // "Check your inbox" replaces the whole form, the pressed button with it. The keyboard was left nowhere, and a
+  // screen reader said "Submitting, please wait." and then nothing: not that the account exists, nor that there
+  // is an email to open.
+  describe("where the keyboard goes when the form gives way to Check your inbox", () => {
+    const inboxPanel = () => screen.findByRole("heading", { level: 2, name: "Check your inbox" });
+
+    it("after Create account, for an account that still needs its email confirmed: the heading, which says so", async () => {
+      h.signUp.mockResolvedValue({
+        data: { user: { id: "u1", identities: [{ id: "i1" }] }, session: null },
+        error: null,
+      });
+      h.search = { next: AVAILABILITY_POST_RETURN, mode: "signup" };
+      render(<AuthPage />);
+      fireEvent.click(screen.getByRole("button", { name: "Pick player" }));
+      fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+      fillForm(30);
+      const pressed = screen.getByRole("button", { name: "Create account" });
+      pressed.focus();
+      fireEvent.click(pressed);
+      await inboxPanel();
+      expect(h.signUp).toHaveBeenCalledTimes(1);
+      expect(pressed.isConnected).toBe(false);
+      expect(heading()).toBe("Confirm your email");
+      expect(document.activeElement).toBe(h1());
+      // The address is there to be read next.
+      expect(screen.getByText("dana@example.com")).toBeTruthy();
+    });
+
+    it("an account created with a session shows no such panel, and the keyboard is left where it is", async () => {
+      h.signUp.mockResolvedValue({
+        data: { user: { id: "u1", identities: [{ id: "i1" }] }, session: { access_token: "t" } },
+        error: null,
+      });
+      h.search = { mode: "signup" };
+      render(<AuthPage />);
+      fireEvent.click(screen.getByRole("button", { name: "Pick player" }));
+      fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+      fillForm(30);
+      const pressed = screen.getByRole("button", { name: "Create account" });
+      pressed.focus();
+      fireEvent.click(pressed);
+      await waitFor(() => expect(h.toast.success).toHaveBeenCalledWith("Account created!"));
+      expect(screen.queryByRole("heading", { level: 2, name: "Check your inbox" })).toBeNull();
+      expect(document.activeElement).not.toBe(h1());
+    });
+
+    it("after Send the confirmation email again, on Sign in: the same", async () => {
+      h.signInWithPassword.mockResolvedValue({
+        data: { user: null, session: null },
+        error: { message: "Email not confirmed" },
+      });
+      render(<AuthPage />);
+      fillForm();
+      fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+      const again = await screen.findByRole("button", {
+        name: "Send the confirmation email again",
+      });
+      again.focus();
+      fireEvent.click(again);
+      await inboxPanel();
+      expect(again.isConnected).toBe(false);
+      expect(heading()).toBe("Confirm your email");
+      expect(document.activeElement).toBe(h1());
     });
   });
 

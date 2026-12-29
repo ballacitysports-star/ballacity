@@ -432,17 +432,22 @@ function defaultsFromUser(user: User): MyProfile {
  * returned profile can be a fallback derived from the auth user (email
  * local-part as name, no sports), which would overwrite real saved data.
  *
- * `loaded` turns true after a read that failed, too, and the profile is then still that fallback. Two more answers
+ * `loaded` turns true after a read that failed, too, and the profile is then still that fallback. Three more answers
  * are for whatever states a fact about the stored profile:
  * - `rowRead`: the saved row really was read. Until then an empty `profile.city` says nothing about the stored area.
- * - `ownName`: the member's name as it was saved (in the row, or in this browser), or null while that is not known.
- *   `profile.name` is never empty: without a saved name it is a guess from the sign-in details, in the end the start
- *   of the email address, which nobody else sees.
+ * - `rowCity`: the area in the saved row ("" for none), or null while the row has not been read. `profile.city` is
+ *   this browser's copy first, and an area left empty there hides one saved from another device.
+ * - `ownName`: the member's name as it is saved, or null while that is not known. Once the row is read it is the
+ *   row's name, the one other people see; before that, and after a read that failed, the name last saved in this
+ *   browser. `profile.name` is never null, but it is not always the saved name: with none saved it is a guess from
+ *   the sign-in details, in the end the start of the email address, which nobody else sees; and a saved name that
+ *   is blank is passed on as it is.
  */
 export function useMyProfileState(currentUser?: User | null): {
   profile: MyProfile | null;
   loaded: boolean;
   rowRead: boolean;
+  rowCity: string | null;
   ownName: string | null;
 } {
   const { user: authUser } = useAuth();
@@ -505,7 +510,7 @@ export function useMyProfileState(currentUser?: User | null): {
       cancelled = true;
     };
   }, [user?.id]);
-  if (!user) return { profile: null, loaded: false, rowRead: false, ownName: null };
+  if (!user) return { profile: null, loaded: false, rowRead: false, rowCity: null, ownName: null };
 
   const overrides = readOverrides(user.id);
   const activity = activityQuery.data ?? EMPTY_PLAYER_STATS;
@@ -556,8 +561,12 @@ export function useMyProfileState(currentUser?: User | null): {
 
     links: overrides.links?.length ? overrides.links : dbLinks,
   };
-  const ownName = (overrides.name ?? dbProfile?.display_name ?? "").trim() || null;
-  return { profile, loaded, rowRead, ownName };
+  // The row, once read, is what other people see: a name this browser saved earlier may have been changed from
+  // another device since.
+  const savedName = rowRead ? dbProfile?.display_name : (overrides.name ?? dbProfile?.display_name);
+  const ownName = (savedName ?? "").trim() || null;
+  const rowCity = rowRead ? (dbProfile?.city ?? "").trim() : null;
+  return { profile, loaded, rowRead, rowCity, ownName };
 }
 
 export function useMyProfile(currentUser?: User | null): MyProfile | null {

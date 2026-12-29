@@ -398,7 +398,7 @@ function PlayersPage() {
     setSheetOpen: setQuickOpen,
     refusalOpen: gateOpen,
     setRefusalOpen: setGateOpen,
-  } = useQuickPostFlow(availGate);
+  } = useQuickPostFlow(availGate, !isParentMode);
 
   // Focused post (`/players?post=<id>`) — shared links open the dialog even
   // when the post isn't in the current filtered list.
@@ -966,8 +966,9 @@ function PlayersPage() {
         <QuickAvailabilitySheet
           open={quickOpen}
           onOpenChange={setQuickOpen}
-          onPosted={() => {
-            setQuickOpen(false);
+          onPosted={(stillOpen) => {
+            // A post that stalled can end after its sheet was closed and opened again: that opening stays.
+            if (stillOpen) setQuickOpen(false);
             setReloadTick((t) => t + 1);
             toast.success("You're listed. Players near you can see when you're free.");
           }}

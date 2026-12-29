@@ -139,7 +139,8 @@ function AuthPage() {
   const emailRef = useRef<HTMLInputElement | null>(null);
   const passwordRef = useRef<HTMLInputElement | null>(null);
   const headingRef = useRef<HTMLHeadingElement | null>(null);
-  // Raised each time the visitor switches between Sign in and Create account, or between sign-up's two steps.
+  // Raised each time what is on the page is replaced: a switch between Sign in and Create account, between
+  // sign-up's two steps, or to "Check your inbox".
   const [switched, setSwitched] = useState(0);
   // Never pre-checked: the user must tick each document themselves.
   const [consent, setConsent] = useState(emptyConsentValue);
@@ -335,9 +336,9 @@ function AuthPage() {
     try {
       if (mode === "signup") {
         if (!setup || !accountType || !role) {
+          goToSignupStep("type");
           setErrors((p) => ({ ...p, type: "Pick a role first." }));
           toast.error("Pick a role first.");
-          goToSignupStep("type");
           return;
         }
         // Age is determined BEFORE the account exists. The date itself is only
@@ -406,7 +407,7 @@ function AuthPage() {
         if (data.session) {
           toast.success("Account created!");
         } else {
-          setConfirmEmail(cleanEmail);
+          showConfirmEmail(cleanEmail);
         }
       } else {
         const { error } = await supabase.auth.signInWithPassword({ email: cleanEmail, password });
@@ -493,9 +494,21 @@ function AuthPage() {
   };
 
   // Sign-up's two steps, the role and then the form, replace each other the same way: "Continue", "Change" and
-  // "Back to role" each take the pressed button off the page.
+  // "Back to role" each take the pressed button off the page. A message belongs to the step it was shown on, and
+  // goes with it: a role refused for the birth date ("… accounts are for adults. Choose another role to
+  // continue.") must not be standing under the date when the visitor comes back with another role.
   const goToSignupStep = (step: "type" | "form") => {
     setSignupStep(step);
+    setErrors({ type: null, dob: null, email: null, password: null, consent: null, form: null });
+    setSwitched((n) => n + 1);
+  };
+
+  // "Check your inbox" replaces the whole form the same way, the pressed button with it: after "Create account"
+  // for an account that still needs its email confirmed, and after "Send the confirmation email again". The
+  // heading, which then reads "Confirm your email", takes the keyboard, so what follows is said and not searched
+  // for.
+  const showConfirmEmail = (address: string) => {
+    setConfirmEmail(address);
     setSwitched((n) => n + 1);
   };
 
@@ -770,7 +783,6 @@ function AuthPage() {
                   toast.error("Pick a role to continue.");
                   return;
                 }
-                setErrors((p) => ({ ...p, type: null }));
                 goToSignupStep("form");
               }}
               className="w-full rounded-full bg-lime-gradient px-4 py-3 text-sm font-bold text-primary-foreground disabled:opacity-50"
@@ -883,7 +895,7 @@ function AuthPage() {
                       else {
                         setUnconfirmed(false);
                         setErrors((p) => ({ ...p, form: null }));
-                        setConfirmEmail(cleanEmail);
+                        showConfirmEmail(cleanEmail);
                       }
                     }}
                     className="mt-2 block font-semibold underline"

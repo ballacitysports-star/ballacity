@@ -37,6 +37,8 @@ const mocks = vi.hoisted(() => ({
   profileLoaded: true,
   /** It answered with its row. Null: yes, whenever it has answered. False: the read failed. */
   profileRowRead: null as boolean | null,
+  /** The area in that row. Undefined: the same as this browser's copy, the usual case. */
+  profileRowCity: undefined as string | undefined,
   /** The member's name as saved. `profile.name` alone may be a guess from the sign-in details. */
   ownName: null as string | null,
   /** How many times something began reading the profile: once per mount of whoever calls the hook. */
@@ -61,10 +63,13 @@ vi.mock("@/lib/user-prefs-store", async () => {
       useEffect(() => {
         mocks.profileReads += 1;
       }, []);
+      const rowRead = mocks.profileRowRead ?? mocks.profileLoaded;
       return {
         profile: mocks.profile,
         loaded: mocks.profileLoaded,
-        rowRead: mocks.profileRowRead ?? mocks.profileLoaded,
+        rowRead,
+        // As the real hook: null until the row is read, then its area, "" for none.
+        rowCity: rowRead ? (mocks.profileRowCity ?? mocks.profile?.city ?? "") : null,
         ownName: mocks.ownName,
       };
     },
@@ -121,6 +126,7 @@ beforeEach(() => {
   mocks.profile = LEVELED;
   mocks.profileLoaded = true;
   mocks.profileRowRead = null;
+  mocks.profileRowCity = undefined;
   mocks.ownName = null;
   mocks.profileReads = 0;
   mocks.user = { id: "me" };
@@ -185,6 +191,8 @@ describe("QuickAvailabilitySheet", () => {
     fireEvent.click(screen.getByRole("switch"));
     post();
     await waitFor(() => expect(onPosted).toHaveBeenCalled());
+    // The opening that sent the post is the one on screen: it is the caller's to close.
+    expect(onPosted.mock.calls).toEqual([[true]]);
 
     const tomorrow = new Date();
     tomorrow.setDate(tomorrow.getDate() + 1);
@@ -361,9 +369,10 @@ describe("QuickAvailabilitySheet", () => {
     // Nor can the full form be opened to send one from there.
     fireEvent.click(screen.getByRole("button", { name: "More options" }));
     expect(onMoreOptions).not.toHaveBeenCalled();
-    // It ends, and says so, though the opening that started it is gone.
+    // It ends, and says so, though the opening that started it is gone. It also says that it is gone: the sheet on
+    // screen is a later opening, with choices of its own, and not this post's to close.
     await act(async () => finish("new-id"));
-    expect(onPosted).toHaveBeenCalledTimes(1);
+    expect(onPosted.mock.calls).toEqual([[false]]);
     expect(postButton()).toHaveProperty("disabled", false);
 
     // A new post is waited on from its own start, not let go because an earlier one was.
@@ -507,6 +516,9 @@ describe("QuickAvailabilitySheet: the area, when the profile has not answered ye
     fireEvent.change(area(), { target: { value: "" } });
     expect(postButton()).toHaveProperty("disabled", false);
     expect(screen.queryByRole("status")).toBeNull();
+    // The profile is still being read: nothing has failed, and the hint does not say that anything did.
+    expect(screen.getByText("Add your area so players nearby can find you.")).toBeTruthy();
+    expect(screen.queryByText(/Couldn't get your area/)).toBeNull();
     arrives(view);
     expect(area().value).toBe("");
     expect(postButton()).toHaveProperty("disabled", false);
@@ -518,6 +530,35 @@ describe("QuickAvailabilitySheet: the area, when the profile has not answered ye
     expect(area().value).toBe("Buford, GA");
     expect(postButton()).toHaveProperty("disabled", false);
     expect(screen.queryByRole("status")).toBeNull();
+  });
+
+  it("an area left empty in this browser does not hide the one the profile holds", async () => {
+    // Setup on this device saved no area, so its copy holds an empty one. One was added on another device since.
+    // When the profile answers, `profile.city` is still this browser's empty copy.
+    const view = render(sheet());
+    expect(postButton().textContent).toBe("Getting your area…");
+    mocks.profileLoaded = true;
+    mocks.profileRowCity = "Buford";
+    view.rerender(sheet());
+    expect(area().value).toBe("Buford");
+    expect(screen.queryByText(/Add your area|Add it here/)).toBeNull();
+    expect(postButton()).toHaveProperty("disabled", false);
+    // The row was read: the sheet has no reason to look at the stored profile a second time.
+    expect(mocks.useStored).toHaveBeenLastCalledWith("me", false);
+    fireEvent.click(screen.getByRole("button", { name: "Tomorrow" }));
+    post();
+    await waitFor(() => expect(mocks.createAvailability).toHaveBeenCalled());
+    expect(mocks.createAvailability.mock.calls[0][0]).toMatchObject({ city: "Buford" });
+  });
+
+  it("the profile's area, once shown, is the member's to clear: it does not come back", () => {
+    mocks.profileLoaded = true;
+    mocks.profileRowCity = "Buford";
+    render(sheet());
+    expect(area().value).toBe("Buford");
+    fireEvent.change(area(), { target: { value: "" } });
+    expect(area().value).toBe("");
+    expect(screen.getByText("Add your area so players nearby can find you.")).toBeTruthy();
   });
 
   it("signed out, there is no profile to wait for", () => {
@@ -663,6 +704,29 @@ describe("QuickAvailabilitySheet: the area, when the profile answered without it
     expect(postButton()).toHaveProperty("disabled", false);
   });
 
+  it("an area this browser holds and the member clears: the hint does not say the profile could not be read", () => {
+    // The area was there, from this browser's copy. Emptying it is the member's doing, not a failed read.
+    mocks.profile = LEVELED;
+    open();
+    fireEvent.change(area(), { target: { value: "" } });
+    expect(screen.getByText(HINT_NONE)).toBeTruthy();
+    expect(screen.queryByText(HINT_NOT_READ)).toBeNull();
+  });
+
+  it("while the sheet's own look is still out, a typed and cleared area is not called a failed read", () => {
+    mocks.stored = { status: "loading", sports: null };
+    const view = render(sheet());
+    fireEvent.change(area(), { target: { value: "Atlanta" } });
+    fireEvent.change(area(), { target: { value: "" } });
+    expect(screen.getByText(HINT_NONE)).toBeTruthy();
+    expect(screen.queryByText(HINT_NOT_READ)).toBeNull();
+    // The look then fails: now there is no answer to come, and the hint says so.
+    mocks.stored = { status: "failed", sports: null };
+    view.rerender(sheet());
+    expect(screen.getByText(HINT_NOT_READ)).toBeTruthy();
+    expect(screen.queryByText(HINT_NONE)).toBeNull();
+  });
+
   it("an area this browser holds comes before the stored one", () => {
     // A member with no level here is looked up anyway; the area saved in this browser is the newer one.
     mocks.profile = { sports: [], city: "Duluth, GA" };
@@ -801,7 +865,6 @@ describe("QuickAvailabilitySheet: a member with no sport and level yet", () => {
       userId: "me",
       sport: "Basketball",
       level: REC_PICKED,
-      known: [],
       replaces: [],
     });
     expect(mocks.createAvailability.mock.calls[0][0]).toMatchObject({
@@ -1126,7 +1189,7 @@ describe("QuickAvailabilitySheet: a member with no sport and level yet", () => {
     expect(screen.getByRole("button", { name: "Soccer", pressed: true })).toBeTruthy();
   });
 
-  it("a second sport saved in the same opening is told about the first, for this browser's copy", async () => {
+  it("a second sport saved in the same opening is saved by itself: the row says what else the profile holds", async () => {
     asNewcomer();
     mocks.createAvailability.mockRejectedValue(new Error("network down"));
     open();
@@ -1138,10 +1201,83 @@ describe("QuickAvailabilitySheet: a member with no sport and level yet", () => {
     fireEvent.click(screen.getByRole("button", { name: "Soccer Rec League" }));
     post();
     await waitFor(() => expect(mocks.save).toHaveBeenCalledTimes(2));
-    expect(mocks.save.mock.calls[1][0]).toMatchObject({
+    // Nothing of what the sheet read when it opened goes with the save: this browser's copy is built from the row.
+    expect(mocks.save.mock.calls[1][0]).toEqual({
+      userId: "me",
       sport: "Soccer",
-      known: [{ name: "Basketball", level: REC_PICKED }],
+      level: REC_PICKED,
       replaces: [],
+    });
+  });
+
+  it("a level this browser comes to know for another sport is drawn as picked, and can be taken off", async () => {
+    // Tennis 4.0 was saved on another device while this sheet was open and asking.
+    const TENNIS_40 = { system: "NTRP", tier: "4.0", tiers: ["4.0"] };
+    asNewcomer();
+    mocks.createAvailability.mockRejectedValueOnce(new Error("network down"));
+    const onPosted = vi.fn();
+    const view = render(sheet({ onPosted }));
+    fireEvent.click(screen.getByRole("button", { name: "Basketball Rec League" }));
+    fireEvent.click(screen.getByRole("button", { name: "Tomorrow" }));
+    post();
+    await waitFor(() => expect(mocks.toastError).toHaveBeenCalledTimes(1));
+    // The save worked and brought this browser's copy up to the row: Tennis is in it now.
+    mocks.profile = {
+      sports: [
+        { name: "Basketball", level: REC_PICKED },
+        { name: "Tennis", level: TENNIS_40 },
+      ],
+      city: "",
+    };
+    view.rerender(sheet({ onPosted }));
+    fireEvent.click(screen.getByRole("button", { name: "Tennis" }));
+    const chip = (tier: string) => screen.getByRole("button", { name: `Tennis ${tier}` });
+    expect(chip("4.0").getAttribute("aria-pressed")).toBe("true");
+    // The member swaps it for 3.5. The save must be told that 4.0 may go, or it would keep it beside 3.5, post
+    // both, and draw 4.0 as picked again.
+    fireEvent.click(chip("3.5"));
+    fireEvent.click(chip("4.0"));
+    expect(chip("4.0").getAttribute("aria-pressed")).toBe("false");
+    post();
+    await waitFor(() => expect(onPosted).toHaveBeenCalled());
+    expect(mocks.save).toHaveBeenCalledTimes(2);
+    expect(mocks.save.mock.calls[1][0]).toMatchObject({
+      sport: "Tennis",
+      level: { system: "NTRP", tier: "3.5", tiers: ["3.5"] },
+    });
+    expect(mocks.save.mock.calls[1][0].replaces).toContain("4.0");
+    expect(mocks.createAvailability.mock.calls[1][0]).toMatchObject({
+      sports: ["Tennis"],
+      skill_levels: { Tennis: "3.5" },
+    });
+  });
+
+  it("a level shown from the profile and left as it is: nothing is saved, and nothing is told to go", async () => {
+    const TENNIS_40 = { system: "NTRP", tier: "4.0", tiers: ["4.0"] };
+    asNewcomer();
+    mocks.createAvailability.mockRejectedValueOnce(new Error("network down"));
+    const onPosted = vi.fn();
+    const view = render(sheet({ onPosted }));
+    fireEvent.click(screen.getByRole("button", { name: "Basketball Rec League" }));
+    fireEvent.click(screen.getByRole("button", { name: "Tomorrow" }));
+    post();
+    await waitFor(() => expect(mocks.toastError).toHaveBeenCalledTimes(1));
+    mocks.profile = {
+      sports: [
+        { name: "Basketball", level: REC_PICKED },
+        { name: "Tennis", level: TENNIS_40 },
+      ],
+      city: "",
+    };
+    view.rerender(sheet({ onPosted }));
+    fireEvent.click(screen.getByRole("button", { name: "Tennis" }));
+    post();
+    await waitFor(() => expect(onPosted).toHaveBeenCalled());
+    // The profile already holds what is picked.
+    expect(mocks.save).toHaveBeenCalledTimes(1);
+    expect(mocks.createAvailability.mock.calls[1][0]).toMatchObject({
+      sports: ["Tennis"],
+      skill_levels: { Tennis: "4.0" },
     });
   });
 });

@@ -6,10 +6,11 @@ import type { User } from "@supabase/supabase-js";
 /**
  * What the profile hook says about the stored profile, beside the profile itself.
  *
- * `loaded` turns true after a read that failed, too, and `profile.name` is never empty: without a saved name it is a
- * stand-in made from the sign-in details, in the end the start of the email address. So whatever states a fact about
- * the stored profile needs two more answers: was the row really read (`rowRead`), and what name was saved
- * (`ownName`), if any.
+ * `loaded` turns true after a read that failed, too, and `profile.name` is never null: with no saved name it is a
+ * stand-in made from the sign-in details, in the end the start of the email address (a saved name that is blank is
+ * passed on as it is). The profile also puts this browser's copy first, as the edit form needs. So whatever states a
+ * fact about the stored profile needs more answers: was the row really read (`rowRead`), what area does it hold
+ * (`rowCity`), and what name was saved (`ownName`), if any.
  */
 const db = vi.hoisted(() => ({
   row: null as null | Record<string, unknown>,
@@ -70,6 +71,7 @@ describe("useMyProfileState: what is known about the stored profile", () => {
     await waitFor(() => expect(result.current.loaded).toBe(true));
     expect(result.current.rowRead).toBe(true);
     expect(result.current.ownName).toBe("Jane D");
+    expect(result.current.rowCity).toBe("Buford, GA");
     expect(result.current.profile).toMatchObject({ name: "Jane D", city: "Buford, GA" });
   });
 
@@ -77,7 +79,12 @@ describe("useMyProfileState: what is known about the stored profile", () => {
     let release = () => {};
     db.hold = new Promise<void>((resolve) => (release = resolve));
     const result = state();
-    expect(result.current).toMatchObject({ loaded: false, rowRead: false, ownName: null });
+    expect(result.current).toMatchObject({
+      loaded: false,
+      rowRead: false,
+      rowCity: null,
+      ownName: null,
+    });
     expect(result.current.profile?.name).toBe("jane.doe83");
     release();
     await waitFor(() => expect(result.current.ownName).toBe("Jane D"));
@@ -89,6 +96,7 @@ describe("useMyProfileState: what is known about the stored profile", () => {
     await waitFor(() => expect(result.current.loaded).toBe(true));
     expect(result.current.rowRead).toBe(false);
     expect(result.current.ownName).toBeNull();
+    expect(result.current.rowCity).toBeNull();
     // The stand-in and an empty area: neither says anything about the stored profile.
     expect(result.current.profile).toMatchObject({ name: "jane.doe83", city: "" });
     // And the hook does not read again while it stays mounted.
@@ -101,6 +109,8 @@ describe("useMyProfileState: what is known about the stored profile", () => {
     const result = state();
     await waitFor(() => expect(result.current.loaded).toBe(true));
     expect(result.current.rowRead).toBe(false);
+    // Nor is its area taken for the stored one.
+    expect(result.current.rowCity).toBeNull();
   });
 
   it("no row at all is not a row that was read", async () => {
@@ -137,9 +147,57 @@ describe("useMyProfileState: what is known about the stored profile", () => {
     expect(result.current.ownName).toBe("Jane Doe");
   });
 
+  it("once the row is read its name is the one given: a name saved here earlier may have been changed elsewhere", async () => {
+    // Set up as "Jane Doe" in this browser; renamed "Jane D" on another device since. Other people see the row.
+    setProfileOverrides("u1", { name: "Jane Doe" });
+    let release = () => {};
+    db.hold = new Promise<void>((resolve) => (release = resolve));
+    const result = state();
+    expect(result.current.ownName).toBe("Jane Doe");
+    release();
+    await waitFor(() => expect(result.current.rowRead).toBe(true));
+    expect(result.current.ownName).toBe("Jane D");
+    // The profile itself still puts this browser's copy first: the edit form is seeded from it.
+    expect(result.current.profile?.name).toBe("Jane Doe");
+  });
+
+  it("a name saved only in this browser is not one the row holds: once the row is read, no name is given", async () => {
+    // Setup writes this browser's copy before the row. A row save that failed leaves the name here alone.
+    setProfileOverrides("u1", { name: "Jane Doe" });
+    db.row = { display_name: null, city: null };
+    const result = state();
+    await waitFor(() => expect(result.current.rowRead).toBe(true));
+    expect(result.current.ownName).toBeNull();
+  });
+
+  it("an area left empty in this browser hides the row's area in the profile, and not in what the row holds", async () => {
+    // Setup on this device saved no area; "Buford, GA" was added on another device since.
+    setProfileOverrides("u1", { city: "" });
+    const result = state();
+    await waitFor(() => expect(result.current.rowRead).toBe(true));
+    expect(result.current.profile?.city).toBe("");
+    expect(result.current.rowCity).toBe("Buford, GA");
+  });
+
+  it.each([null, "", "   "])(
+    "a row with no area (%j): read, and its area is empty, not unknown",
+    async (city) => {
+      db.row = { display_name: "Jane D", city };
+      const result = state();
+      await waitFor(() => expect(result.current.rowRead).toBe(true));
+      expect(result.current.rowCity).toBe("");
+    },
+  );
+
   it("signed out: nothing", () => {
     const { result } = renderHook(() => useMyProfileState(null));
-    expect(result.current).toEqual({ profile: null, loaded: false, rowRead: false, ownName: null });
+    expect(result.current).toEqual({
+      profile: null,
+      loaded: false,
+      rowRead: false,
+      rowCity: null,
+      ownName: null,
+    });
     expect(db.reads).toBe(0);
   });
 });

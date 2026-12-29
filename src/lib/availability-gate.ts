@@ -157,31 +157,50 @@ export function quickPostStep(
  *   what "Switch to my player profile" does: the switch shows in the app at once, before it is saved, so the check
  *   answers for the player profile at the tap. Nothing here waits for the save, which ends seconds later, when the
  *   member may have closed the dialog or posted already.
+ * - `offered` is false where the page offers no posting, and so draws neither the sheet nor the dialog (Find
+ *   players in Parent Mode). Nothing is open or waiting then, and nothing is kept for later. A guardian acting as
+ *   a team who taps that switch is in Parent Mode at once; a sheet marked open unseen would slide up by itself if
+ *   the save then failed and the team profile came back.
  */
 export function useQuickPostFlow(
   gate: Pick<AvailabilityGate, "checking" | "canStartQuickPost" | "profilePending">,
+  offered = true,
 ) {
   const step = quickPostStep(gate);
   const [sheetOpen, setSheetOpen] = useState(false);
   const [refusalOpen, setRefusalOpen] = useState(false);
   const [waiting, setWaiting] = useState(false);
   const start = () => {
+    if (!offered) return;
     if (step === "wait") setWaiting(true);
     else if (step === "sheet") setSheetOpen(true);
     else setRefusalOpen(true);
   };
   useEffect(() => {
-    if (!waiting || step === "wait") return;
+    if (offered) return;
+    setSheetOpen(false);
+    setRefusalOpen(false);
+    setWaiting(false);
+  }, [offered]);
+  useEffect(() => {
+    if (!offered || !waiting || step === "wait") return;
     setWaiting(false);
     if (step === "sheet") setSheetOpen(true);
     else setRefusalOpen(true);
-  }, [waiting, step]);
+  }, [offered, waiting, step]);
   useEffect(() => {
-    if (!refusalOpen || step === "refuse") return;
+    if (!offered || !refusalOpen || step === "refuse") return;
     setRefusalOpen(false);
     setWaiting(true);
-  }, [refusalOpen, step]);
-  return { start, waiting, sheetOpen, setSheetOpen, refusalOpen, setRefusalOpen };
+  }, [offered, refusalOpen, step]);
+  return {
+    start,
+    waiting: offered && waiting,
+    sheetOpen: offered && sheetOpen,
+    setSheetOpen,
+    refusalOpen: offered && refusalOpen,
+    setRefusalOpen,
+  };
 }
 
 export function availabilityGateMessage(
