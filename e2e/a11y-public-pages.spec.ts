@@ -14,6 +14,8 @@ import AxeBuilder from "@axe-core/playwright";
 const PAGES = [
   "/",
   "/auth",
+  // Create account, where the landing page's main buttons lead.
+  "/auth?mode=signup",
   "/privacy",
   "/terms",
   "/safety",
