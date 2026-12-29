@@ -5,9 +5,11 @@ import { describe, expect, it } from "vitest";
  * Two entries to posting whose pages have no rendered test of their own (Find players is a 1,000-line page; the full
  * form needs a dozen providers). These pin, in the source, the lines that carry change 4 there:
  *
- * - Find players opens the "I'm available" sheet by `quickPostStep`: a member who lacks only a sport and level gets
- *   the sheet (which asks for them), not the "finish your profile" dialog, and a tap while the check is still
- *   loading waits for the answer instead of refusing.
+ * - Find players answers a tap on its two post buttons with `useQuickPostFlow`, the same as Home: a member who lacks
+ *   only a sport and level gets the sheet (which asks for them), not the "finish your profile" dialog, and a tap
+ *   while the check is still loading waits for the answer instead of refusing. What that does is tested in
+ *   availability-gate-hook.test.tsx; here, that the page uses it for both buttons, the sheet and the dialog, and
+ *   shows and says the wait.
  * - The full form explains a closed gate inline, with "Complete my profile", and says exactly what is missing. Its
  *   own save stays refused: it has no level question. When the notice shows is tested with the form rendered, in
  *   PostAvailabilityDialog.notice.test.tsx; here only where it sits.
@@ -17,19 +19,55 @@ const dialog = readFileSync("src/components/availability/PostAvailabilityDialog.
 const flat = (s: string) => s.replace(/\s+/g, " ");
 
 describe("Find players: Post availability", () => {
-  it("decides by quickPostStep, computed at render so the effect does not run on every render", () => {
-    expect(players).toContain("const postStep = quickPostStep(availGate);");
-    expect(players).not.toMatch(/\[[^\]]*\bavailGate\b[^\].]*\]/);
+  const body = flat(players);
+
+  it("a tap is answered by the flow it shares with Home, and by nothing of the page's own", () => {
+    expect(body).toContain(
+      "const { start: openPostFlow, waiting: postWaiting, sheetOpen: quickOpen, setSheetOpen: setQuickOpen, refusalOpen: gateOpen, setRefusalOpen: setGateOpen, } = useQuickPostFlow(availGate);",
+    );
+    // The page keeps no second copy of the decision, and no state of its own for the sheet or the dialog.
+    expect(players).not.toContain("quickPostStep");
+    expect(players).not.toMatch(/useState[^;]*\b(quickOpen|gateOpen|postWaiting)\b/);
+    expect(players).not.toMatch(/\[(quickOpen|gateOpen|postWaiting), set/);
   });
 
-  it("a tap waits while the check loads, opens the sheet when it may, and explains otherwise", () => {
-    const body = flat(players);
+  it("both post buttons start that flow, and nothing else does", () => {
+    expect(body.split("onClick={openPostFlow}")).toHaveLength(3);
+    expect(body.split("openPostFlow")).toHaveLength(4);
+  });
+
+  it("the + button shows a tap that waits: busy, with a spinner in place of the plus", () => {
     expect(body).toContain(
-      'const openPostFlow = () => { if (postStep === "wait") setRecheckGate(true); else if (postStep === "sheet") setQuickOpen(true); else setGateOpen(true); };',
+      'onClick={openPostFlow} aria-busy={postWaiting || undefined} className="grid h-11 w-11 shrink-0 place-items-center rounded-full bg-lime-gradient text-primary-foreground glow-lime" aria-label="I\'m available: post availability" >',
     );
-    // The answer to a tap that waited, and to "Switch to my player profile": the same decision.
+    // The spinner stands still for a member who asked for less motion, and is not read out: the words below are.
     expect(body).toContain(
-      'if (!recheckGate || postStep === "wait") return; setRecheckGate(false); if (postStep === "sheet") setQuickOpen(true); else setGateOpen(true); }, [recheckGate, postStep]);',
+      '{postWaiting ? ( <Loader2 className="h-5 w-5 animate-spin motion-reduce:animate-none" aria-hidden /> ) : ( <Plus className="h-5 w-5" strokeWidth={2.5} /> )}',
+    );
+  });
+
+  it("the empty list's button shows it too, in its own words", () => {
+    expect(body).toContain(
+      'onClick={openPostFlow} aria-busy={postWaiting || undefined} className="rounded-full bg-lime-gradient text-primary-foreground" > {postWaiting ? "Checking…" : "Post availability"} </Button>',
+    );
+  });
+
+  it("the wait is said for a screen reader, in a status line that is on the page before the tap", () => {
+    expect(body).toContain(
+      '{!isParentMode && ( <p role="status" className="sr-only"> {postWaiting ? "Checking whether you can post…" : ""} </p> )}',
+    );
+  });
+
+  it("the sheet and the dialog open and close with the flow", () => {
+    expect(body).toContain(
+      "<Dialog open={gateOpen} onOpenChange={(o) => !o && setGateOpen(false)}>",
+    );
+    expect(body).toContain("<QuickAvailabilitySheet open={quickOpen} onOpenChange={setQuickOpen}");
+  });
+
+  it("the dialog's notice is handed the check as it stands, so it follows a switch of profile", () => {
+    expect(body).toContain(
+      "<AvailabilityRequiredNotice reason={availGate.reason} missing={availGate.missing} />",
     );
   });
 

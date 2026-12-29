@@ -1,7 +1,16 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { CalendarCheck, CalendarDays, ChevronRight, Mail, Plus, Search, Users } from "lucide-react";
+import {
+  CalendarCheck,
+  CalendarDays,
+  ChevronRight,
+  Loader2,
+  Mail,
+  Plus,
+  Search,
+  Users,
+} from "lucide-react";
 import { toast } from "sonner";
 import { userErrorMessage } from "@/lib/user-error";
 import { useAuth } from "@/hooks/use-auth";
@@ -14,8 +23,8 @@ import {
 } from "@/lib/availability";
 import {
   availabilityGateMessage,
-  quickPostStep,
   useAvailabilityGate,
+  useQuickPostFlow,
 } from "@/lib/availability-gate";
 import { listMyPendingGameInvites } from "@/lib/game-invites";
 import {
@@ -129,16 +138,23 @@ function Section({
   const qc = useQueryClient();
   const navigate = useNavigate();
   const gate = useAvailabilityGate();
-  const [quickOpen, setQuickOpen] = useState(false);
+  // A tap on "I'm available" or "Add a time", as Find players answers it too. The sheet opens for anyone who may
+  // post, and for a member who only lacks a sport with a level: it asks for that itself. The dialog says why posting
+  // isn't possible yet, with the next step (never a silent redirect); it is left for what the sheet cannot fix (the
+  // wrong profile, or no name). A tap that comes before the check has answered waits for it.
+  const {
+    start: post,
+    waiting,
+    sheetOpen: quickOpen,
+    setSheetOpen: setQuickOpen,
+    refusalOpen: gateOpen,
+    setRefusalOpen: setGateOpen,
+  } = useQuickPostFlow(gate);
   // The sheet is mounted at its first opening and kept from then on. It knows of a post that is still on its way
   // only while it stays mounted: taken away at each closing, it could be opened again to send the same post twice.
   // Not before the first opening: most visits to Home never post, and the sheet reads the profile when it mounts.
   const [sheetMounted, setSheetMounted] = useState(false);
   if (quickOpen && !sheetMounted) setSheetMounted(true);
-  // Why posting isn't possible yet, in a dialog with the next step (never a silent redirect).
-  const [gateOpen, setGateOpen] = useState(false);
-  // A tap that came while the posting check was still loading; answered as soon as it settles.
-  const [waiting, setWaiting] = useState(false);
   const [busy, setBusy] = useState(false);
 
   // Same query key as the posting gate, so both read one cached list.
@@ -162,22 +178,6 @@ function Section({
 
   const summary = summarizeHomeAvailability((mine.data ?? []) as unknown as HomePost[]);
   const refresh = () => qc.invalidateQueries({ queryKey: ["my-availabilities", userId] });
-
-  // The sheet opens for anyone who may post, and for a member who only lacks a sport with a level: it asks for that
-  // itself. The dialog is left for what the sheet cannot fix (the wrong profile, or no name), and waits for all it
-  // rests on. The same decision as Find players makes (quickPostStep).
-  const postStep = quickPostStep(gate);
-  const post = () => {
-    if (postStep === "wait") setWaiting(true);
-    else if (postStep === "sheet") setQuickOpen(true);
-    else setGateOpen(true);
-  };
-  useEffect(() => {
-    if (!waiting || postStep === "wait") return;
-    setWaiting(false);
-    if (postStep === "sheet") setQuickOpen(true);
-    else setGateOpen(true);
-  }, [waiting, postStep]);
 
   const stillAvailable = async (p: HomePost) => {
     setBusy(true);
@@ -209,7 +209,12 @@ function Section({
           className="flex w-full items-center gap-4 rounded-3xl bg-lime-gradient p-5 text-left text-primary-foreground glow-lime"
         >
           <span className="grid h-12 w-12 shrink-0 place-items-center rounded-2xl bg-black/15">
-            <Plus className="h-6 w-6" strokeWidth={2.5} aria-hidden />
+            {/* A tap that waits for the posting check shows it: the plus turns. */}
+            {waiting ? (
+              <Loader2 className="h-6 w-6 animate-spin motion-reduce:animate-none" aria-hidden />
+            ) : (
+              <Plus className="h-6 w-6" strokeWidth={2.5} aria-hidden />
+            )}
           </span>
           <span className="min-w-0 flex-1">
             <span className="block text-xl font-extrabold leading-tight">I'm available</span>
@@ -267,11 +272,21 @@ function Section({
               aria-busy={waiting || undefined}
               className="inline-flex min-h-11 items-center gap-1 rounded-full border border-border px-4 text-sm font-semibold"
             >
-              <Plus className="h-4 w-4" aria-hidden /> Add a time
+              {waiting ? (
+                <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" aria-hidden />
+              ) : (
+                <Plus className="h-4 w-4" aria-hidden />
+              )}{" "}
+              Add a time
             </button>
           </div>
         </div>
       )}
+
+      {/* The same wait in words, for a screen reader: a turning icon says nothing there. */}
+      <p role="status" className="sr-only">
+        {waiting ? "Checking whether you can post…" : ""}
+      </p>
 
       <nav
         aria-label="Shortcuts"
@@ -318,16 +333,9 @@ function Section({
               {availabilityGateMessage(gate.reason, gate.missing)}
             </DialogDescription>
           </DialogHeader>
-          <AvailabilityRequiredNotice
-            reason={gate.reason}
-            missing={gate.missing}
-            onSwitched={() => {
-              // Ask the posting check again for the player profile: a missing name belongs in this dialog, a missing
-              // sport and level in the sheet, which asks for them.
-              setGateOpen(false);
-              setWaiting(true);
-            }}
-          />
+          {/* After "Switch to my player profile" the check answers for the player profile: a missing name stays in
+              this dialog; anything the sheet can deal with closes it (useQuickPostFlow). */}
+          <AvailabilityRequiredNotice reason={gate.reason} missing={gate.missing} />
         </DialogContent>
       </Dialog>
     </section>

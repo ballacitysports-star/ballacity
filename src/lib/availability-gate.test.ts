@@ -108,17 +108,29 @@ describe("canStartQuickPost", () => {
 });
 
 describe("quickPostStep", () => {
-  const step = (loading: boolean, canStartQuickPost: boolean, profilePending = false) =>
-    quickPostStep({ loading, canStartQuickPost, profilePending });
+  const step = (checking: boolean, canStartQuickPost: boolean, profilePending = false) =>
+    quickPostStep({ checking, canStartQuickPost, profilePending });
 
-  it("opens the sheet as soon as it may: that answer never waits for the list of the member's posts", () => {
-    // `loading` also covers the posts; `canStartQuickPost` is only ever true once sign-in and the profiles are known.
+  it("opens the sheet as soon as it may", () => {
+    // `canStartQuickPost` is only ever true once sign-in and the profiles are known.
     expect(step(true, true)).toBe("sheet");
     expect(step(false, true)).toBe("sheet");
     expect(step(false, true, true)).toBe("sheet");
   });
   it("waits while the check loads and the sheet may not open yet", () => {
     expect(step(true, false)).toBe("wait");
+  });
+  it("no answer waits for the list of the member's posts: a refusal does not rest on it either", () => {
+    // `loading` also covers that list. A member acting as their team would wait for it, and for its retries when it
+    // fails, before being told to switch profiles.
+    const postsStillLoading = {
+      checking: false,
+      loading: true,
+      canStartQuickPost: false,
+      profilePending: false,
+    };
+    expect(quickPostStep(postsStillLoading)).toBe("refuse");
+    expect(quickPostStep({ ...postsStillLoading, canStartQuickPost: true })).toBe("sheet");
   });
   it("a refusal waits for the stored profile: this browser's copy alone does not send a member away", () => {
     expect(step(false, false, true)).toBe("wait");

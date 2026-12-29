@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, renderHook, waitFor } from "@testing-library/react";
+import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
 /**
@@ -35,7 +35,7 @@ vi.mock("@/lib/availability", () => ({
   listMyAvailabilities: () => env.posts ?? Promise.resolve([]),
 }));
 
-import { useAvailabilityGate } from "./availability-gate";
+import { quickPostStep, useAvailabilityGate, useQuickPostFlow } from "./availability-gate";
 
 function wrapper({ children }: { children: ReactNode }) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -78,19 +78,35 @@ describe("useAvailabilityGate", () => {
     const { result, rerender } = renderHook(() => useAvailabilityGate(), { wrapper });
     expect(result.current.canPost).toBe(false);
     expect(result.current.canStartQuickPost).toBe(false);
+    expect(result.current.checking).toBe(true);
     env.profilesLoading = false;
     env.authLoading = true;
     rerender();
     expect(result.current.canPost).toBe(false);
     expect(result.current.canStartQuickPost).toBe(false);
+    expect(result.current.checking).toBe(true);
+    env.authLoading = false;
+    rerender();
+    expect(result.current.checking).toBe(false);
+    expect(result.current.canPost).toBe(true);
   });
 
   it("both answers come without waiting for the member's posts, which only `loading` waits for", async () => {
     env.posts = new Promise(() => {});
     const { result } = renderHook(() => useAvailabilityGate(), { wrapper });
     expect(result.current.loading).toBe(true);
+    expect(result.current.checking).toBe(false);
     expect(result.current.canStartQuickPost).toBe(true);
     expect(result.current.canPost).toBe(false);
+  });
+
+  it("a refusal is ready before the member's posts have loaded: a tap is told at once to switch profiles", () => {
+    env.posts = new Promise(() => {});
+    env.active = { kind: "team" };
+    const { result } = renderHook(() => useAvailabilityGate(), { wrapper });
+    expect(result.current.loading).toBe(true);
+    expect(result.current.reason).toBe("wrong_profile");
+    expect(quickPostStep(result.current)).toBe("refuse");
   });
 
   it("`missing` is the same object from render to render while its answer is the same", async () => {
@@ -145,6 +161,27 @@ describe("useAvailabilityGate", () => {
       expect(result.current.profilePending).toBe(false);
     });
 
+    // The order the profile store really produces for a member whose stored name is blank. Before the stored
+    // profile answers, the copy's name is a stand-in made from the sign-in details (never empty), so the name is not
+    // what is pending. The blank name shows only afterwards: the answer goes from "the sheet may open" to "add your
+    // name", never the other way.
+    it("a name is never what is pending: a blank stored name shows only once the profile has answered", () => {
+      env.profile = { name: "jane.doe83", sports: [] };
+      env.profileLoaded = false;
+      const { result, rerender } = renderHook(() => useAvailabilityGate(), { wrapper });
+      expect(result.current.missing).toEqual({ name: false, sportLevel: true });
+      expect(result.current.profilePending).toBe(true);
+      expect(result.current.canStartQuickPost).toBe(true);
+      expect(quickPostStep(result.current)).toBe("sheet");
+      env.profile = { name: " ", sports: [] };
+      env.profileLoaded = true;
+      rerender();
+      expect(result.current.missing).toEqual({ name: true, sportLevel: true });
+      expect(result.current.profilePending).toBe(false);
+      expect(result.current.canStartQuickPost).toBe(false);
+      expect(quickPostStep(result.current)).toBe("refuse");
+    });
+
     it("no other no is ever pending: they do not rest on the profile", () => {
       env.profileLoaded = false;
       env.active = { kind: "team" };
@@ -156,6 +193,157 @@ describe("useAvailabilityGate", () => {
       rerender();
       expect(result.current.reason).toBe("signed_out");
       expect(result.current.profilePending).toBe(false);
+    });
+  });
+});
+
+/**
+ * A tap on "post" as Home and Find players answer it. Find players has no rendered test of its own (see
+ * quick-post-entry-source.test.ts), so what its two buttons do is tested here.
+ */
+describe("useQuickPostFlow", () => {
+  type Answer = Parameters<typeof useQuickPostFlow>[0];
+  const MAY: Answer = { checking: false, canStartQuickPost: true, profilePending: false };
+  const REFUSED: Answer = { checking: false, canStartQuickPost: false, profilePending: false };
+  const LOADING: Answer = { checking: true, canStartQuickPost: false, profilePending: false };
+  // The player profile's own answer rests on a stored profile that has not answered yet.
+  const PENDING: Answer = { checking: false, canStartQuickPost: false, profilePending: true };
+
+  const flow = (gate: Answer) =>
+    renderHook((g: Answer) => useQuickPostFlow(g), { initialProps: gate });
+  const shows = (view: ReturnType<typeof flow>) => ({
+    sheet: view.result.current.sheetOpen,
+    dialog: view.result.current.refusalOpen,
+    waiting: view.result.current.waiting,
+  });
+  const tap = (view: ReturnType<typeof flow>) => act(() => view.result.current.start());
+  const NOTHING = { sheet: false, dialog: false, waiting: false };
+
+  it("nothing is open or waiting before a tap, whatever the answer", () => {
+    for (const gate of [MAY, REFUSED, LOADING, PENDING]) {
+      expect(shows(flow(gate))).toEqual(NOTHING);
+      cleanup();
+    }
+  });
+
+  it("may post: the tap opens the sheet at once", () => {
+    const view = flow(MAY);
+    tap(view);
+    expect(shows(view)).toEqual({ ...NOTHING, sheet: true });
+  });
+
+  it("refused: the tap opens the dialog that says why", () => {
+    const view = flow(REFUSED);
+    tap(view);
+    expect(shows(view)).toEqual({ ...NOTHING, dialog: true });
+  });
+
+  it.each([
+    ["the check itself", LOADING],
+    ["the stored profile", PENDING],
+  ])("a tap before %s has answered waits, and shows that it does", (_what, gate) => {
+    const view = flow(gate);
+    tap(view);
+    expect(shows(view)).toEqual({ ...NOTHING, waiting: true });
+    // A second tap changes nothing: one answer is on its way.
+    tap(view);
+    expect(shows(view)).toEqual({ ...NOTHING, waiting: true });
+  });
+
+  it("the tap that waited is answered when the check is: the sheet, or the dialog", () => {
+    const yes = flow(LOADING);
+    tap(yes);
+    yes.rerender(MAY);
+    expect(shows(yes)).toEqual({ ...NOTHING, sheet: true });
+    cleanup();
+
+    const no = flow(LOADING);
+    tap(no);
+    no.rerender(REFUSED);
+    expect(shows(no)).toEqual({ ...NOTHING, dialog: true });
+  });
+
+  it("a tap that waited is answered once: what the check says later opens nothing more", () => {
+    const view = flow(LOADING);
+    tap(view);
+    view.rerender(MAY);
+    act(() => view.result.current.setSheetOpen(false));
+    view.rerender(REFUSED);
+    view.rerender(MAY);
+    expect(shows(view)).toEqual(NOTHING);
+  });
+
+  it("without a tap, an answer that arrives opens nothing", () => {
+    const view = flow(LOADING);
+    view.rerender(MAY);
+    view.rerender(REFUSED);
+    expect(shows(view)).toEqual(NOTHING);
+  });
+
+  describe("a refusal that ends while its dialog is open (Switch to my player profile)", () => {
+    it("gives way to the sheet at once: nothing waits for the switch to be saved", () => {
+      const view = flow(REFUSED);
+      tap(view);
+      view.rerender(MAY);
+      expect(shows(view)).toEqual({ ...NOTHING, sheet: true });
+    });
+
+    it("gives way to the wait while the player profile's own answer is on its way, then to that answer", () => {
+      const toSheet = flow(REFUSED);
+      tap(toSheet);
+      toSheet.rerender(PENDING);
+      expect(shows(toSheet)).toEqual({ ...NOTHING, waiting: true });
+      toSheet.rerender(MAY);
+      expect(shows(toSheet)).toEqual({ ...NOTHING, sheet: true });
+      cleanup();
+
+      // The player profile has no name: the dialog comes back, with that next step.
+      const toDialog = flow(REFUSED);
+      tap(toDialog);
+      toDialog.rerender(PENDING);
+      toDialog.rerender(REFUSED);
+      expect(shows(toDialog)).toEqual({ ...NOTHING, dialog: true });
+    });
+
+    it("a refusal that only changes its reason keeps the dialog: it has the new next step to show", () => {
+      // From "another profile" to "no name": both are refusals, and the page hands the dialog the reason.
+      const view = flow(REFUSED);
+      tap(view);
+      view.rerender({ ...REFUSED });
+      expect(shows(view)).toEqual({ ...NOTHING, dialog: true });
+    });
+
+    it("a dialog the member has closed is not followed: nothing opens by itself later", () => {
+      const view = flow(REFUSED);
+      tap(view);
+      act(() => view.result.current.setRefusalOpen(false));
+      view.rerender(MAY);
+      expect(shows(view)).toEqual(NOTHING);
+    });
+
+    it("a sheet the member then closes stays closed when the switch ends, saved or not", () => {
+      const view = flow(REFUSED);
+      tap(view);
+      view.rerender(MAY);
+      act(() => view.result.current.setSheetOpen(false));
+      // Saved: the answer stays. Not saved: the refusal is back. Neither opens anything.
+      view.rerender({ ...MAY });
+      expect(shows(view)).toEqual(NOTHING);
+      view.rerender(REFUSED);
+      expect(shows(view)).toEqual(NOTHING);
+    });
+
+    it("a switch that fails after the sheet has opened leaves the sheet: its Post says why it cannot post", () => {
+      // The notice says that the switch failed (a toast). The sheet is not swapped for the dialog under the
+      // member's hands; the next tap on "post" gets the dialog again.
+      const view = flow(REFUSED);
+      tap(view);
+      view.rerender(MAY);
+      view.rerender(REFUSED);
+      expect(shows(view)).toEqual({ ...NOTHING, sheet: true });
+      act(() => view.result.current.setSheetOpen(false));
+      tap(view);
+      expect(shows(view)).toEqual({ ...NOTHING, dialog: true });
     });
   });
 });

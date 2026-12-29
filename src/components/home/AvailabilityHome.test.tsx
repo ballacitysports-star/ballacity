@@ -9,8 +9,12 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
  * follow, Invitations counting pending requests. Hidden when signed out, in parent mode, or when the switch is off.
  *
  * WP 4.1: a member who can't post yet gets a dialog saying why with the next step (never a silent redirect); a tap
- * while the check loads is answered once it settles; a placeholder holds the space while the switch loads; "My
- * availability" and "Invitations" open /availability.
+ * while the check loads is answered once it settles, and shows and says that it is waiting; a placeholder holds the
+ * space while the switch loads; "My availability" and "Invitations" open /availability.
+ *
+ * "Switch to my player profile" in that dialog shows in the app at once, before it is saved, so the posting check
+ * answers for the player profile at the tap. Here the check's answer is changed and the page shown again, which is
+ * all that the page sees of a switch; the notice's own part is tested in AvailabilityRequiredNotice.switch.test.tsx.
  */
 const env = vi.hoisted(() => ({
   user: { id: "me" } as { id: string } | null,
@@ -26,6 +30,8 @@ const env = vi.hoisted(() => ({
   // What an incomplete profile lacks. A missing name is the case the sheet cannot fix.
   missing: { name: false, sportLevel: false },
   gateLoading: false,
+  // The posting check has its answer, and the list of the member's own posts is still loading.
+  postsLoading: false,
   // The stored profile has not answered: "incomplete profile" rests on this browser's copy alone.
   profilePending: false,
   settingHold: null as Promise<void> | null,
@@ -65,8 +71,9 @@ vi.mock("@/hooks/use-parent-mode", () => ({
 // The rule itself is tested in availability-gate.test.ts. Here the stand-in follows it: the sheet may open for a
 // member who may post, and for one who lacks nothing but a sport with a level.
 vi.mock("@/lib/availability-gate", async (importOriginal) => ({
-  // What a tap does with the answer is the real decision, shared with Find players.
-  quickPostStep: (await importOriginal<typeof import("@/lib/availability-gate")>()).quickPostStep,
+  // What a tap does with the answer is the real thing, shared with Find players.
+  useQuickPostFlow: (await importOriginal<typeof import("@/lib/availability-gate")>())
+    .useQuickPostFlow,
   availabilityGateMessage: (reason: string | null, missing?: { name: boolean }) =>
     reason ? `Why: ${reason}${missing?.name ? ", name" : ""}` : "",
   useAvailabilityGate: () => ({
@@ -77,28 +84,24 @@ vi.mock("@/lib/availability-gate", async (importOriginal) => ({
       !env.gateLoading &&
       (env.canPost || (env.reason === "incomplete_profile" && !env.missing.name)),
     profilePending: env.profilePending,
-    loading: env.gateLoading,
+    checking: env.gateLoading,
+    // The member's own posts are still being read: no answer rests on them.
+    loading: env.gateLoading || env.postsLoading,
   }),
 }));
-// The real notice reads profiles; here it only shows which reason it was given and the next step. Its switch
-// button stands in for a successful "Switch to my player profile".
+// The real notice reads profiles; here it only shows which reason it was given and the next step.
 vi.mock("@/components/availability/AvailabilityRequiredNotice", () => ({
   AvailabilityRequiredNotice: ({
     reason,
     missing,
-    onSwitched,
   }: {
     reason: string;
     missing?: { name: boolean; sportLevel: boolean };
-    onSwitched?: () => void;
   }) => (
     <div>
       <p>Reason: {reason}</p>
       <p>Missing name: {String(missing?.name)}</p>
       <a href="/profile/edit">Complete my profile</a>
-      <button type="button" onClick={() => onSwitched?.()}>
-        Stub: switched
-      </button>
     </div>
   ),
 }));
@@ -218,6 +221,7 @@ beforeEach(() => {
   env.reason = null;
   env.missing = { name: false, sportLevel: false };
   env.gateLoading = false;
+  env.postsLoading = false;
   env.profilePending = false;
   env.settingHold = null;
   env.sheetMounts = 0;
@@ -339,8 +343,82 @@ describe("AvailabilityHome", () => {
     expect(env.navigate).not.toHaveBeenCalled();
   });
 
-  it("a no that rests on this browser's copy of the profile alone waits for the stored profile", async () => {
-    // A browser the member never saved their profile in: the copy has no name, the stored profile may.
+  it("a refusal does not wait for the member's own posts: the dialog opens at the tap", async () => {
+    // A member acting as their team, on a connection where the read of their posts is slow or failing.
+    env.canPost = false;
+    env.reason = "wrong_profile";
+    env.postsLoading = true;
+    show();
+    const button = await screen.findByRole("button", { name: /I'm available/ });
+    fireEvent.click(button);
+    expect(await screen.findByRole("dialog", { name: "Post your availability" })).toBeTruthy();
+    expect(button.getAttribute("aria-busy")).toBeNull();
+  });
+
+  it("a tap that waits shows it and says it, and both end with the answer", async () => {
+    env.canPost = false;
+    env.gateLoading = true;
+    const view = show();
+    const button = await screen.findByRole("button", { name: /I'm available/ });
+    const said = () => screen.getByRole("status").textContent;
+    const turning = () => button.querySelector(".animate-spin");
+    // Before the tap: nothing is busy, nothing is said, and the card has its plus.
+    expect(button.getAttribute("aria-busy")).toBeNull();
+    expect(said()).toBe("");
+    expect(turning()).toBeNull();
+    expect(button.querySelector(".lucide-plus")).toBeTruthy();
+
+    fireEvent.click(button);
+    expect(button.getAttribute("aria-busy")).toBe("true");
+    // In words for a screen reader, which a turning icon does not reach.
+    expect(said()).toBe("Checking whether you can post…");
+    // The plus turns into a spinner, which stands still for a member who asked for less motion.
+    expect(turning()).toBeTruthy();
+    expect(turning()!.getAttribute("class")).toContain("motion-reduce:animate-none");
+    expect(button.querySelector(".lucide-plus")).toBeNull();
+    // The card keeps its name while it waits.
+    expect(screen.getByRole("button", { name: /I'm available/ })).toBe(button);
+
+    env.gateLoading = false;
+    env.canPost = true;
+    view.again();
+    expect(await screen.findByRole("dialog", { name: "I'm available sheet" })).toBeTruthy();
+    expect(button.getAttribute("aria-busy")).toBeNull();
+    expect(said()).toBe("");
+    expect(turning()).toBeNull();
+  });
+
+  it("Add a time shows the same wait", async () => {
+    env.posts = [weekly("a", 1)];
+    env.canPost = false;
+    env.gateLoading = true;
+    show();
+    const button = await screen.findByRole("button", { name: /Add a time/ });
+    expect(button.querySelector(".animate-spin")).toBeNull();
+    fireEvent.click(button);
+    expect(button.getAttribute("aria-busy")).toBe("true");
+    expect(button.querySelector(".animate-spin")).toBeTruthy();
+    expect(screen.getByRole("status").textContent).toBe("Checking whether you can post…");
+    expect(screen.getByRole("button", { name: /Add a time/ })).toBe(button);
+  });
+
+  it("in a browser that holds no copy of the profile, the sheet opens at once: it looks the level up itself", async () => {
+    // What the profile store gives before the stored profile answers: a name from the sign-in details and no sports.
+    env.canPost = false;
+    env.reason = "incomplete_profile";
+    env.missing = { name: false, sportLevel: true };
+    env.profilePending = true;
+    show();
+    const button = await screen.findByRole("button", { name: /I'm available/ });
+    fireEvent.click(button);
+    expect(await screen.findByRole("dialog", { name: "I'm available sheet" })).toBeTruthy();
+    expect(button.getAttribute("aria-busy")).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "Post your availability" })).toBeNull();
+  });
+
+  // The rare order: the sign-in details hold a blank name, so the copy lacks one before the stored profile has
+  // answered. "Add your name" would send the member to Edit profile; it waits until the stored profile says so too.
+  it("a refusal that rests on this browser's copy of the profile alone waits for the stored profile", async () => {
     env.canPost = false;
     env.reason = "incomplete_profile";
     env.missing = { name: true, sportLevel: true };
@@ -388,50 +466,88 @@ describe("AvailabilityHome", () => {
     );
   });
 
-  it("wrong profile: after switching to the player profile, the dialog closes and the quick sheet opens", async () => {
+  it("wrong profile: once the switch shows, the dialog closes and the quick sheet opens", async () => {
     env.canPost = false;
     env.reason = "wrong_profile";
-    show();
+    const view = show();
     fireEvent.click(await screen.findByRole("button", { name: /I'm available/ }));
     await screen.findByRole("dialog", { name: "Post your availability" });
-    // The switch writes the new active profile before it reports success, so the check already passes.
+    // The switch writes the new active profile at the tap, before it is saved: the check already passes.
     env.canPost = true;
     env.reason = null;
-    fireEvent.click(screen.getByRole("button", { name: "Stub: switched" }));
+    view.again();
     expect(await screen.findByRole("dialog", { name: "I'm available sheet" })).toBeTruthy();
     await waitFor(() =>
       expect(screen.queryByRole("dialog", { name: "Post your availability" })).toBeNull(),
     );
+    expect(screen.getByRole("status").textContent).toBe("");
   });
 
   it("switched, but the player profile has no name: the dialog shows that next step, not the sheet", async () => {
     env.canPost = false;
     env.reason = "wrong_profile";
-    show();
+    const view = show();
     fireEvent.click(await screen.findByRole("button", { name: /I'm available/ }));
     await screen.findByRole("dialog", { name: "Post your availability" });
     env.reason = "incomplete_profile";
     env.missing = { name: true, sportLevel: false };
-    fireEvent.click(screen.getByRole("button", { name: "Stub: switched" }));
+    view.again();
     const dialog = await screen.findByRole("dialog", { name: "Post your availability" });
     await waitFor(() => expect(dialog.textContent).toContain("Reason: incomplete_profile"));
     expect(screen.getByRole("link", { name: "Complete my profile" })).toBeTruthy();
     expect(screen.queryByRole("dialog", { name: "I'm available sheet" })).toBeNull();
   });
 
+  it("a dialog the member closed while switching stays closed: no sheet opens by itself afterwards", async () => {
+    env.canPost = false;
+    env.reason = "wrong_profile";
+    const view = show();
+    fireEvent.click(await screen.findByRole("button", { name: /I'm available/ }));
+    await screen.findByRole("dialog", { name: "Post your availability" });
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    // The switch shows, and later ends.
+    env.canPost = true;
+    env.reason = null;
+    view.again();
+    view.again();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByRole("status").textContent).toBe("");
+  });
+
+  it("a sheet the member used and closed is not opened again when the switch ends", async () => {
+    env.canPost = false;
+    env.reason = "wrong_profile";
+    const view = show();
+    fireEvent.click(await screen.findByRole("button", { name: /I'm available/ }));
+    await screen.findByRole("dialog", { name: "Post your availability" });
+    env.canPost = true;
+    env.reason = null;
+    view.again();
+    await screen.findByRole("dialog", { name: "I'm available sheet" });
+    // Posted before the save of the switch has ended.
+    fireEvent.click(screen.getByRole("button", { name: "Posted" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    view.again();
+    view.again();
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
   it("switched, and the player profile lacks only a level: the dialog closes and the sheet asks for it", async () => {
     env.canPost = false;
     env.reason = "wrong_profile";
-    show();
+    const view = show();
     fireEvent.click(await screen.findByRole("button", { name: /I'm available/ }));
     await screen.findByRole("dialog", { name: "Post your availability" });
     env.reason = "incomplete_profile";
     env.missing = { name: false, sportLevel: true };
-    fireEvent.click(screen.getByRole("button", { name: "Stub: switched" }));
+    view.again();
     expect(await screen.findByRole("dialog", { name: "I'm available sheet" })).toBeTruthy();
     await waitFor(() =>
       expect(screen.queryByRole("dialog", { name: "Post your availability" })).toBeNull(),
     );
+    // The dialog never showed that member "Complete my profile": the page hands the sheet over in the same step.
+    expect(screen.queryByRole("link", { name: "Complete my profile" })).toBeNull();
   });
 
   it("the sheet joins the page at its first opening and stays: a post still on its way is not forgotten", async () => {

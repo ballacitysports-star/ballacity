@@ -22,6 +22,8 @@ const env = vi.hoisted(() => ({
   // What an incomplete profile lacks. A missing name is the case the sheet cannot fix.
   missing: { name: false, sportLevel: false },
   gateLoading: false,
+  // The posting check has its answer, and the list of the member's own posts is still loading.
+  postsLoading: false,
   // The stored profile has not answered: "incomplete profile" rests on this browser's copy alone.
   profilePending: false,
   navigate: vi.fn(),
@@ -57,44 +59,82 @@ vi.mock("@/lib/availability-gate", () => ({
       !env.gateLoading &&
       (env.canPost || (env.reason === "incomplete_profile" && !env.missing.name)),
     profilePending: env.profilePending,
-    loading: env.gateLoading,
+    checking: env.gateLoading,
+    loading: env.gateLoading || env.postsLoading,
   }),
 }));
 vi.mock("@/components/layout/BackHeader", () => ({
   BackHeader: ({ title }: { title: string }) => <header>{title}</header>,
 }));
 vi.mock("@/components/players/MineView", () => ({
-  MineView: () => <section aria-label="Your posts, invitations and requests" />,
+  MineView: ({ onEdit }: { onEdit: (post: { id: string }) => void }) => (
+    <section aria-label="Your posts, invitations and requests">
+      <button type="button" onClick={() => onEdit({ id: "a1" })}>
+        Stub: edit a post
+      </button>
+    </section>
+  ),
 }));
+// The notice's switch button stands in for the tap on "Switch to my player profile": the page is told at the tap.
+// What the switch then does to the posting check is the test's to say (env), as the real switch writes the new
+// active profile into the app's memory before it is saved.
 vi.mock("@/components/availability/AvailabilityRequiredNotice", () => ({
   AvailabilityRequiredNotice: ({
     reason,
     missing,
     returnTo,
-    onSwitched,
+    onSwitching,
   }: {
     reason: string;
     missing?: { name: boolean; sportLevel: boolean };
     returnTo: string;
-    onSwitched?: () => void;
+    onSwitching?: () => void;
   }) => (
     <div>
       <p>
         Notice: {reason} back to {returnTo}
       </p>
       <p>Missing name: {String(missing?.name)}</p>
-      <button type="button" onClick={() => onSwitched?.()}>
-        Stub: switched
+      <button type="button" onClick={() => onSwitching?.()}>
+        Stub: switch tapped
       </button>
     </div>
   ),
 }));
 vi.mock("@/components/availability/QuickAvailabilitySheet", () => ({
-  QuickAvailabilitySheet: ({ open }: { open: boolean }) =>
-    open ? <div role="dialog" aria-label="I'm available sheet" /> : null,
+  QuickAvailabilitySheet: ({
+    open,
+    onOpenChange,
+    onPosted,
+    onMoreOptions,
+  }: {
+    open: boolean;
+    onOpenChange: (open: boolean) => void;
+    onPosted: () => void;
+    onMoreOptions?: () => void;
+  }) =>
+    open ? (
+      <div role="dialog" aria-label="I'm available sheet">
+        <button type="button" onClick={() => onOpenChange(false)}>
+          Close sheet
+        </button>
+        <button type="button" onClick={onPosted}>
+          Posted
+        </button>
+        <button type="button" onClick={onMoreOptions}>
+          More options
+        </button>
+      </div>
+    ) : null,
 }));
 vi.mock("@/components/availability/PostAvailabilityDialog", () => ({
-  PostAvailabilityDialog: () => <div role="dialog" aria-label="Full availability form" />,
+  PostAvailabilityDialog: ({ onClose }: { onClose: () => void }) => (
+    <div role="dialog" aria-label="Full availability form">
+      <button type="button" onClick={onClose}>
+        Close form
+      </button>
+    </div>
+  ),
 }));
 
 import { Route } from "@/routes/availability";
@@ -111,11 +151,14 @@ const options = (
 function show() {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const Page = options.component;
-  return render(
+  const tree = () => (
     <QueryClientProvider client={qc}>
       <Page />
-    </QueryClientProvider>,
+    </QueryClientProvider>
   );
+  const view = render(tree());
+  /** The page again, as it is, after the test changed what the posting check says. */
+  return { ...view, again: () => view.rerender(tree()) };
 }
 
 beforeEach(() => {
@@ -128,6 +171,7 @@ beforeEach(() => {
   env.reason = null;
   env.missing = { name: false, sportLevel: false };
   env.gateLoading = false;
+  env.postsLoading = false;
   env.profilePending = false;
 });
 afterEach(() => {
@@ -207,6 +251,30 @@ describe("/availability", () => {
     expect(env.navigate).not.toHaveBeenCalled();
   });
 
+  it("nothing waits for the list of the member's own posts: no answer rests on it", () => {
+    // That list can be slow, or fail and be tried again for seconds.
+    env.postsLoading = true;
+    env.canPost = false;
+    env.reason = "wrong_profile";
+    show();
+    expect(screen.getByText(/Notice: wrong_profile/)).toBeTruthy();
+    cleanup();
+
+    env.canPost = true;
+    env.reason = null;
+    env.search = { compose: "quick" };
+    show();
+    expect(screen.getByRole("dialog", { name: "I'm available sheet" })).toBeTruthy();
+    expect(env.navigate).toHaveBeenCalledWith({ search: { compose: "" }, replace: true });
+  });
+
+  it("a tap on I'm available changes nothing in the address when no form is waiting to open", () => {
+    show();
+    fireEvent.click(screen.getByRole("button", { name: /I'm available/ }));
+    expect(screen.getByRole("dialog", { name: "I'm available sheet" })).toBeTruthy();
+    expect(env.navigate).not.toHaveBeenCalled();
+  });
+
   it("compose=more opens the full form", () => {
     env.search = { compose: "more" };
     show();
@@ -270,6 +338,26 @@ describe("/availability", () => {
       expect(env.navigate).toHaveBeenCalledWith({ search: { compose: "" }, replace: true });
     });
 
+    it("compose=more, and the member opens the sheet while it waits: no full form lands on top of it", () => {
+      env.search = { compose: "more" };
+      const view = show();
+      // The page shows its usual button meanwhile, and the member uses it.
+      fireEvent.click(screen.getByRole("button", { name: /I'm available/ }));
+      expect(screen.getByRole("dialog", { name: "I'm available sheet" })).toBeTruthy();
+      // That tap is the answer to the form that was on its way: the flag goes, as the address then shows.
+      expect(env.navigate).toHaveBeenCalledTimes(1);
+      expect(env.navigate).toHaveBeenCalledWith({ search: { compose: "" }, replace: true });
+      env.search = { compose: "" };
+      // The stored profile answers with a level: the full form could open now.
+      answers(view, { canPost: true, reason: null, missing: { name: false, sportLevel: false } });
+      expect(screen.getByRole("dialog", { name: "I'm available sheet" })).toBeTruthy();
+      expect(screen.queryByRole("dialog", { name: "Full availability form" })).toBeNull();
+      expect(screen.getAllByRole("dialog")).toHaveLength(1);
+      expect(env.navigate).toHaveBeenCalledTimes(1);
+    });
+
+    // The rare order: the sign-in details hold a blank name, so the copy lacks one before the stored profile has
+    // answered. Usually the copy has a name by then (see availability-gate-hook.test.tsx for the usual order).
     it("a copy without a name: nothing is said or opened until the stored profile answers", () => {
       env.search = { compose: "quick" };
       env.missing = { name: true, sportLevel: true };
@@ -366,39 +454,115 @@ describe("/availability", () => {
     expect(env.askParentModeAgain).toHaveBeenCalledTimes(1);
   });
 
-  it("switched to the player profile and it can post: the quick sheet opens", () => {
-    env.canPost = false;
-    env.reason = "wrong_profile";
-    show();
-    // The switch writes the new active profile before it reports success, so the check already passes.
-    env.canPost = true;
-    env.reason = null;
-    fireEvent.click(screen.getByRole("button", { name: "Stub: switched" }));
-    expect(screen.getByRole("dialog", { name: "I'm available sheet" })).toBeTruthy();
-  });
+  describe("Switch to my player profile", () => {
+    // The member acts as their team; the notice is on the page with its switch button.
+    const asTeam = () => {
+      env.canPost = false;
+      env.reason = "wrong_profile";
+      return show();
+    };
+    const tapSwitch = () =>
+      fireEvent.click(screen.getByRole("button", { name: "Stub: switch tapped" }));
+    /** The switch shows in the app: the posting check now answers for the player profile. */
+    const shows = (view: ReturnType<typeof show>, over: Partial<typeof env>) => {
+      Object.assign(env, over);
+      view.again();
+    };
+    const MAY_POST = { canPost: true, reason: null, missing: { name: false, sportLevel: false } };
+    const sheet = () => screen.queryByRole("dialog", { name: "I'm available sheet" });
 
-  it("switched, but the player profile has no name: no sheet, the next step shows instead", () => {
-    env.canPost = false;
-    env.reason = "wrong_profile";
-    show();
-    env.reason = "incomplete_profile";
-    env.missing = { name: true, sportLevel: false };
-    fireEvent.click(screen.getByRole("button", { name: "Stub: switched" }));
-    expect(screen.queryByRole("dialog")).toBeNull();
-    expect(
-      screen.getByText("Notice: incomplete_profile back to /availability?compose=quick"),
-    ).toBeTruthy();
-  });
+    it("the player profile can post: the quick sheet opens as soon as the switch shows", () => {
+      const view = asTeam();
+      tapSwitch();
+      // Not at the tap itself: the check still answers for the team.
+      expect(screen.queryByRole("dialog")).toBeNull();
+      view.again();
+      expect(screen.queryByRole("dialog")).toBeNull();
+      shows(view, MAY_POST);
+      expect(sheet()).toBeTruthy();
+    });
 
-  it("switched, and the player profile lacks only a level: the sheet opens and asks for it", () => {
-    env.canPost = false;
-    env.reason = "wrong_profile";
-    show();
-    env.reason = "incomplete_profile";
-    env.missing = { name: false, sportLevel: true };
-    fireEvent.click(screen.getByRole("button", { name: "Stub: switched" }));
-    expect(screen.getByRole("dialog", { name: "I'm available sheet" })).toBeTruthy();
-    expect(screen.queryByText(/Notice:/)).toBeNull();
+    it("the player profile has no name: no sheet, the next step shows instead", () => {
+      const view = asTeam();
+      tapSwitch();
+      shows(view, { reason: "incomplete_profile", missing: { name: true, sportLevel: false } });
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(
+        screen.getByText("Notice: incomplete_profile back to /availability?compose=quick"),
+      ).toBeTruthy();
+      // And that was the answer to the tap: a name added later opens nothing by itself.
+      shows(view, MAY_POST);
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
+
+    it("the player profile lacks only a level: the sheet opens and asks for it", () => {
+      const view = asTeam();
+      tapSwitch();
+      shows(view, { reason: "incomplete_profile", missing: { name: false, sportLevel: true } });
+      expect(sheet()).toBeTruthy();
+      expect(screen.queryByText(/Notice:/)).toBeNull();
+    });
+
+    it("without a tap on the switch, a check that starts to pass opens nothing", () => {
+      // The member switched somewhere else (the profile menu, another tab): the button shows, and that is all.
+      const view = asTeam();
+      shows(view, MAY_POST);
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(screen.getByRole("button", { name: /I'm available/ })).toBeTruthy();
+    });
+
+    // The save of a switch ends seconds after the switch shows. Whatever the member has done by then stands.
+    it("a sheet the member has posted from is not opened again when the save ends", () => {
+      const view = asTeam();
+      tapSwitch();
+      shows(view, MAY_POST);
+      fireEvent.click(screen.getByRole("button", { name: "Posted" }));
+      expect(screen.queryByRole("dialog")).toBeNull();
+      view.again();
+      view.again();
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
+
+    it("a sheet the member has closed stays closed, also when the switch is then undone and made again", () => {
+      const view = asTeam();
+      tapSwitch();
+      shows(view, MAY_POST);
+      fireEvent.click(screen.getByRole("button", { name: "Close sheet" }));
+      expect(screen.queryByRole("dialog")).toBeNull();
+      // The save failed: back to the team, with the notice. Nothing opens.
+      shows(view, { canPost: false, reason: "wrong_profile" });
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(screen.getByText(/Notice: wrong_profile/)).toBeTruthy();
+      // Only a new tap on the switch asks again.
+      shows(view, MAY_POST);
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
+
+    it("More options from that sheet: the full form is not covered by a sheet that opens again", () => {
+      const view = asTeam();
+      tapSwitch();
+      shows(view, MAY_POST);
+      fireEvent.click(screen.getByRole("button", { name: "More options" }));
+      expect(screen.getByRole("dialog", { name: "Full availability form" })).toBeTruthy();
+      expect(sheet()).toBeNull();
+      view.again();
+      view.again();
+      expect(sheet()).toBeNull();
+      expect(screen.getAllByRole("dialog")).toHaveLength(1);
+    });
+
+    it("a post the member starts to edit before the switch shows: no sheet opens over the form", () => {
+      const view = asTeam();
+      tapSwitch();
+      fireEvent.click(screen.getByRole("button", { name: "Stub: edit a post" }));
+      expect(screen.getByRole("dialog", { name: "Full availability form" })).toBeTruthy();
+      shows(view, MAY_POST);
+      expect(sheet()).toBeNull();
+      // Nor once the form is closed: the tap on the switch was answered by what the member did next.
+      fireEvent.click(screen.getByRole("button", { name: "Close form" }));
+      view.again();
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
   });
 
   it("only known compose values are kept", () => {

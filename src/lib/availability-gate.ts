@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useAuth } from "@/hooks/use-auth";
 import { useMyProfiles } from "@/lib/account-profiles";
@@ -27,13 +27,23 @@ export type AvailabilityGate = {
   canStartQuickPost: boolean;
   /**
    * True while "incomplete profile" rests on this browser's copy of the profile alone: the stored profile has not
-   * answered yet, and may hold the level (or the name) this copy lacks, as it does in a browser the member never
-   * saved their profile in. A caller that would act on the refusal waits for it. It is false again once the stored
-   * profile has answered, whether or not it could be read.
+   * answered yet, and may hold the level this copy lacks, as it does in a browser the member never saved their
+   * profile in. A caller that would act on the refusal waits for it. It is false again once the stored profile has
+   * answered, whether or not it could be read.
+   *
+   * In practice it is a missing level that is pending. Until the stored profile answers, the copy's name falls back
+   * to the sign-in details (a name, or the start of the email address), so a name is missing that early only if
+   * those hold a blank one; that waits like the level does. A stored name that is blank shows only afterwards: the
+   * usual order is from "the sheet may open" to "add your name", not the other way.
    */
   profilePending: boolean;
   /** The viewer already has at least one usable open availability post. */
   hasOpenAvailability: boolean;
+  /**
+   * True while the answer itself is still loading: sign-in, and the account's profiles. The list of the member's own
+   * posts is no part of the answer; `loading` waits for that list as well, for `hasOpenAvailability`.
+   */
+  checking: boolean;
   loading: boolean;
 };
 
@@ -65,7 +75,7 @@ export function useAvailabilityGate(): AvailabilityGate {
     );
   }, [availQuery.data]);
 
-  const loading = authLoading || profilesLoading;
+  const checking = authLoading || profilesLoading;
 
   const { reason, missing } = availabilityGateReason({
     signedIn: !!user,
@@ -84,14 +94,15 @@ export function useAvailabilityGate(): AvailabilityGate {
   );
 
   return {
-    canPost: !loading && reason === null,
+    canPost: !checking && reason === null,
     reason,
     missing: stableMissing,
-    // The same loading as `canPost`: the posts query is not part of either answer.
-    canStartQuickPost: !loading && canStartQuickPost(reason, missing),
+    // The same wait as `canPost`: the posts query is not part of either answer.
+    canStartQuickPost: !checking && canStartQuickPost(reason, missing),
     profilePending: reason === "incomplete_profile" && !profileLoaded,
     hasOpenAvailability,
-    loading: loading || availQuery.isLoading,
+    checking,
+    loading: checking || availQuery.isLoading,
   };
 }
 
@@ -125,15 +136,52 @@ export function canStartQuickPost(
 /**
  * What a tap on "post" does for this answer: open the "I'm available" sheet, wait for the check, or explain why not.
  *
- * Whether the sheet may open is answered without the list of the member's posts, so a tap that may open it does not
- * wait for that list. A refusal sends the member away to fix something, so it waits for all it rests on, the stored
- * profile included.
+ * Neither answer rests on the list of the member's own posts, so no tap waits for that list (`checking`, not
+ * `loading`). A refusal sends the member away to fix something, so it waits for all it does rest on: sign-in, the
+ * account's profiles, and the stored profile.
  */
 export function quickPostStep(
-  gate: Pick<AvailabilityGate, "loading" | "canStartQuickPost" | "profilePending">,
+  gate: Pick<AvailabilityGate, "checking" | "canStartQuickPost" | "profilePending">,
 ): "wait" | "sheet" | "refuse" {
   if (gate.canStartQuickPost) return "sheet";
-  return gate.loading || gate.profilePending ? "wait" : "refuse";
+  return gate.checking || gate.profilePending ? "wait" : "refuse";
+}
+
+/**
+ * A tap on "post", from the tap to what opens: the "I'm available" sheet, or the dialog that explains a refusal.
+ * Home and Find players share it, so both answer a tap the same way.
+ *
+ * - `start` is the tap. It opens the sheet or the dialog at once when the check has its answer (`quickPostStep`),
+ *   and otherwise waits for it: `waiting` is true meanwhile, for the page to show and say.
+ * - The dialog explains a refusal. When the refusal ends while it is open, the next step takes its place. That is
+ *   what "Switch to my player profile" does: the switch shows in the app at once, before it is saved, so the check
+ *   answers for the player profile at the tap. Nothing here waits for the save, which ends seconds later, when the
+ *   member may have closed the dialog or posted already.
+ */
+export function useQuickPostFlow(
+  gate: Pick<AvailabilityGate, "checking" | "canStartQuickPost" | "profilePending">,
+) {
+  const step = quickPostStep(gate);
+  const [sheetOpen, setSheetOpen] = useState(false);
+  const [refusalOpen, setRefusalOpen] = useState(false);
+  const [waiting, setWaiting] = useState(false);
+  const start = () => {
+    if (step === "wait") setWaiting(true);
+    else if (step === "sheet") setSheetOpen(true);
+    else setRefusalOpen(true);
+  };
+  useEffect(() => {
+    if (!waiting || step === "wait") return;
+    setWaiting(false);
+    if (step === "sheet") setSheetOpen(true);
+    else setRefusalOpen(true);
+  }, [waiting, step]);
+  useEffect(() => {
+    if (!refusalOpen || step === "refuse") return;
+    setRefusalOpen(false);
+    setWaiting(true);
+  }, [refusalOpen, step]);
+  return { start, waiting, sheetOpen, setSheetOpen, refusalOpen, setRefusalOpen };
 }
 
 export function availabilityGateMessage(

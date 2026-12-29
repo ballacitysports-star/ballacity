@@ -48,7 +48,7 @@ import {
 import {
   useAvailabilityGate,
   availabilityGateMessage,
-  quickPostStep,
+  useQuickPostFlow,
 } from "@/lib/availability-gate";
 import { QuickAvailabilitySheet } from "@/components/availability/QuickAvailabilitySheet";
 import { AvailabilityRequiredNotice } from "@/components/availability/AvailabilityRequiredNotice";
@@ -386,26 +386,19 @@ function PlayersPage() {
   const [reloadTick, setReloadTick] = useState(0);
   // Availability lives on the player profile — gate posting on having one.
   const availGate = useAvailabilityGate();
-  const [gateOpen, setGateOpen] = useState(false);
-  // New posts start with the three-tap "I'm available" sheet; "More options" opens the full form.
-  const [quickOpen, setQuickOpen] = useState(false);
-  // Set by a tap that came before the posting check had answered, and after "Switch to my player profile": the
-  // check is asked again once it settles. The sheet opens for anyone who may post and for a member who lacks only a
-  // sport and level (it asks for them); every other reason gets the dialog with its own next step. It is the sheet,
-  // not the full form: the full form cannot save for a profile with no level.
-  const [recheckGate, setRecheckGate] = useState(false);
-  const postStep = quickPostStep(availGate);
-  useEffect(() => {
-    if (!recheckGate || postStep === "wait") return;
-    setRecheckGate(false);
-    if (postStep === "sheet") setQuickOpen(true);
-    else setGateOpen(true);
-  }, [recheckGate, postStep]);
-  const openPostFlow = () => {
-    if (postStep === "wait") setRecheckGate(true);
-    else if (postStep === "sheet") setQuickOpen(true);
-    else setGateOpen(true);
-  };
+  // A tap on the + button or on "Post availability", as Home answers it too. New posts start with the three-tap
+  // "I'm available" sheet ("More options" opens the full form): it opens for anyone who may post and for a member who
+  // lacks only a sport and level, which it asks for. It is the sheet, not the full form: the full form cannot save
+  // for a profile with no level. Every other reason gets the dialog with its own next step. A tap that comes before
+  // the posting check has answered waits for it (`postWaiting`).
+  const {
+    start: openPostFlow,
+    waiting: postWaiting,
+    sheetOpen: quickOpen,
+    setSheetOpen: setQuickOpen,
+    refusalOpen: gateOpen,
+    setRefusalOpen: setGateOpen,
+  } = useQuickPostFlow(availGate);
 
   // Focused post (`/players?post=<id>`) — shared links open the dialog even
   // when the post isn't in the current filtered list.
@@ -760,10 +753,16 @@ function PlayersPage() {
           isParentMode ? undefined : (
             <button
               onClick={openPostFlow}
+              aria-busy={postWaiting || undefined}
               className="grid h-11 w-11 shrink-0 place-items-center rounded-full bg-lime-gradient text-primary-foreground glow-lime"
               aria-label="I'm available: post availability"
             >
-              <Plus className="h-5 w-5" strokeWidth={2.5} />
+              {/* A tap that waits for the posting check shows it: the plus turns. */}
+              {postWaiting ? (
+                <Loader2 className="h-5 w-5 animate-spin motion-reduce:animate-none" aria-hidden />
+              ) : (
+                <Plus className="h-5 w-5" strokeWidth={2.5} />
+              )}
             </button>
           )
         }
@@ -883,9 +882,10 @@ function PlayersPage() {
             isParentMode ? undefined : user ? (
               <Button
                 onClick={openPostFlow}
+                aria-busy={postWaiting || undefined}
                 className="rounded-full bg-lime-gradient text-primary-foreground"
               >
-                Post availability
+                {postWaiting ? "Checking…" : "Post availability"}
               </Button>
             ) : (
               <Link
@@ -939,6 +939,13 @@ function PlayersPage() {
         </>
       )}
 
+      {/* A tap that waits for the posting check, in words for a screen reader: a turning icon says nothing there. */}
+      {!isParentMode && (
+        <p role="status" className="sr-only">
+          {postWaiting ? "Checking whether you can post…" : ""}
+        </p>
+      )}
+
       {!isParentMode && (
         <Dialog open={gateOpen} onOpenChange={(o) => !o && setGateOpen(false)}>
           <DialogContent className="max-w-md">
@@ -948,14 +955,9 @@ function PlayersPage() {
                 {availabilityGateMessage(availGate.reason, availGate.missing)}
               </DialogDescription>
             </DialogHeader>
-            <AvailabilityRequiredNotice
-              reason={availGate.reason}
-              missing={availGate.missing}
-              onSwitched={() => {
-                setGateOpen(false);
-                setRecheckGate(true);
-              }}
-            />
+            {/* After "Switch to my player profile" the check answers for the player profile: a missing name stays
+                in this dialog; anything the sheet can deal with closes it (useQuickPostFlow). */}
+            <AvailabilityRequiredNotice reason={availGate.reason} missing={availGate.missing} />
           </DialogContent>
         </Dialog>
       )}

@@ -61,8 +61,9 @@ function AvailabilityPage() {
   const [formOpen, setFormOpen] = useState(false);
   const [editing, setEditing] = useState<PlayerAvailability | null>(null);
   const [reloadTick, setReloadTick] = useState(0);
-  // Set after "Switch to my player profile": ask the posting check again once it settles, so a player profile that
-  // still has no name shows "Complete my profile" instead of a sheet that can't post.
+  // Set by a tap on "Switch to my player profile". The switch shows in the app at once, before it is saved, and the
+  // posting check then answers for the player profile: the sheet opens if it may, and a player profile that still
+  // has no name gets "Complete my profile" instead of a sheet that can't post.
   const [recheckGate, setRecheckGate] = useState(false);
 
   // Arriving to post (back from "Complete my profile", or Home's "More options"): open it once if the check allows.
@@ -75,7 +76,7 @@ function AvailabilityPage() {
   // browser the member never saved their profile in, the copy lacks a level the stored profile holds, and "More
   // options" would open the sheet they have just left instead of the full form.
   useEffect(() => {
-    if (!search.compose || gate.loading || parentLoading || parentUnknown || isParentMode) return;
+    if (!search.compose || gate.checking || parentLoading || parentUnknown || isParentMode) return;
     const which = search.compose;
     const allowed = which === "more" ? gate.canPost : gate.canStartQuickPost;
     if (!allowed && gate.profilePending) return;
@@ -84,7 +85,7 @@ function AvailabilityPage() {
     else if (gate.canStartQuickPost) setQuickOpen(true);
   }, [
     search.compose,
-    gate.loading,
+    gate.checking,
     gate.canPost,
     gate.canStartQuickPost,
     gate.profilePending,
@@ -95,10 +96,17 @@ function AvailabilityPage() {
   ]);
 
   useEffect(() => {
-    if (!recheckGate || gate.loading) return;
+    // Still the other profile: the switch has not shown yet. That takes a moment, not the seconds the save takes.
+    if (!recheckGate || gate.checking || gate.reason === "wrong_profile") return;
     setRecheckGate(false);
     if (gate.canStartQuickPost) setQuickOpen(true);
-  }, [recheckGate, gate.loading, gate.canStartQuickPost]);
+  }, [recheckGate, gate.checking, gate.reason, gate.canStartQuickPost]);
+  // It answers that one tap and nothing later: once the member opens or closes posting themselves it is forgotten, so
+  // it can never open the sheet over a form they are filling in, or again after they have posted.
+  const editingId = editing?.id;
+  useEffect(() => {
+    setRecheckGate(false);
+  }, [quickOpen, formOpen, editingId]);
 
   // Parent mode is decided by a separate guardian check; nothing here (posting included) shows until it settles.
   if (parentLoading) {
@@ -149,19 +157,25 @@ function AvailabilityPage() {
 
         {/* Only for what the sheet cannot fix (signed out, another profile, no name). A missing sport and level is
             asked for in the sheet, so that member gets the button. Not on the word of this browser's copy of the
-            profile alone: the stored profile is waited for. */}
-        {!gate.loading && !gate.canStartQuickPost && !gate.profilePending && (
+            profile alone: the stored profile is waited for. The list of the member's posts is not: no answer
+            rests on it. */}
+        {!gate.checking && !gate.canStartQuickPost && !gate.profilePending && (
           <AvailabilityRequiredNotice
             reason={gate.reason}
             missing={gate.missing}
             returnTo={AVAILABILITY_POST_RETURN}
-            onSwitched={() => setRecheckGate(true)}
+            onSwitching={() => setRecheckGate(true)}
           />
         )}
         {gate.canStartQuickPost && (
           <button
             type="button"
-            onClick={() => setQuickOpen(true)}
+            onClick={() => {
+              setQuickOpen(true);
+              // Arrived to open the full form, which is still waiting for the profile: this tap is the answer to
+              // that. Left in place, the form would open over the sheet when the profile answers.
+              if (search.compose) void navigate({ search: { compose: "" }, replace: true });
+            }}
             className="flex min-h-12 w-full items-center justify-center gap-2 rounded-2xl bg-lime-gradient text-base font-bold text-primary-foreground glow-lime"
           >
             <Plus className="h-5 w-5" strokeWidth={2.5} aria-hidden /> I'm available

@@ -160,13 +160,21 @@ describe("the full availability form: why saving would be refused", () => {
     expect(notice()!.textContent).toContain("name=true level=true");
   });
 
-  it("nothing about the profile is said on this browser's copy alone, before the stored profile answers", () => {
-    env.gate.missing = { name: true, sportLevel: true };
-    env.gate.profilePending = true;
-    env.stored = { status: "ok", sports: [] };
-    form();
-    expect(notice()).toBeNull();
-  });
+  // Before the stored profile answers, the copy usually has a name (from the sign-in details) and no level. A copy
+  // with no name either is rare: those details would have to hold a blank one.
+  it.each([
+    ["no level", { name: false, sportLevel: true }],
+    ["no name and no level", { name: true, sportLevel: true }],
+  ])(
+    "nothing about the profile is said on this browser's copy alone (%s), before the stored profile answers",
+    (_what, missing) => {
+      env.gate.missing = missing;
+      env.gate.profilePending = true;
+      env.stored = { status: "ok", sports: [] };
+      form();
+      expect(notice()).toBeNull();
+    },
+  );
 
   it("another profile is said at once, with no look at the stored sports", () => {
     env.gate.reason = "wrong_profile";
@@ -193,11 +201,12 @@ describe("the full availability form: why saving would be refused", () => {
     expect(env.useStored).toHaveBeenLastCalledWith("me", false);
   });
 
-  // A check still loading can already name a reason: "signed out" until the session is read, or a name this
+  // A check still loading can already name a reason: "signed out" until the session is read, or a level this
   // browser's copy lacks. Neither is said before the check has its answer.
   it.each([
     ["signed_out", { name: false, sportLevel: false }],
     ["wrong_profile", { name: false, sportLevel: false }],
+    ["incomplete_profile", { name: false, sportLevel: true }],
     ["incomplete_profile", { name: true, sportLevel: true }],
   ])("while the check loads, the reason it holds so far (%s) is not said", (reason, missing) => {
     env.gate.loading = true;
