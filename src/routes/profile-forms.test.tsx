@@ -148,7 +148,11 @@ vi.mock("@/lib/trainer-orgs.functions", () => ({ listTrainerOrgs: async () => []
 vi.mock("@/lib/availability-sync", () => ({ syncAvailabilitiesFromProfile: vi.fn(async () => 0) }));
 vi.mock("@/lib/analytics", () => ({ trackEvent: vi.fn() }));
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
-vi.mock("@/components/DistanceSlider", () => ({ DistanceSlider: () => null }));
+vi.mock("@/components/DistanceSlider", () => ({
+  DistanceSlider: (p: { onChange: (miles: number) => void }) => (
+    <button onClick={() => p.onChange(60)}>Up to 60 mi</button>
+  ),
+}));
 vi.mock("@/components/LocationAutocomplete", () => ({
   LocationAutocomplete: (p: { value: string; onChange: (value: string) => void }) => (
     <input aria-label="City" value={p.value} onChange={(e) => p.onChange(e.target.value)} />
@@ -329,13 +333,15 @@ beforeEach(() => {
     saving: "works",
   });
 });
-afterEach(() => {
+afterEach(async () => {
   cleanup();
-  vi.restoreAllMocks();
-  vi.clearAllMocks();
   vi.useRealTimers();
   release();
   onlineManager.setOnline(true);
+  // A form that is closed saves what it still holds. What that save says belongs to this test, not to the next one.
+  await new Promise((resolve) => setTimeout(resolve));
+  vi.restoreAllMocks();
+  vi.clearAllMocks();
 });
 
 describe.each([
@@ -828,6 +834,51 @@ describe("the profile editor's Done", () => {
     await waitFor(() => expect(page.at()).toBe("/profile"), slow);
     expect(h.row).toMatchObject({ username: "sam", search_radius_mi: 25 });
   });
+
+  it("says what the form lacks, and keeps the editor open", async () => {
+    const page = open("/profile/edit");
+    type(await showing("Samantha Rivera"), "");
+    pressDone();
+    await waitFor(
+      () => expect(vi.mocked(toast.error).mock.calls).toEqual([["Not saved: name is required."]]),
+      slow,
+    );
+    expect(page.at()).toBe("/profile/edit");
+    expect(h.saves).toEqual([]);
+  });
+
+  it("says what the form lacks once the save before it is answered, also when that came after the press", async () => {
+    const page = open("/profile/edit");
+    const name = await showing("Samantha Rivera");
+    holdSaves();
+    type(city(), "Decatur, GA, USA");
+    // Sent by now, and not answered yet.
+    await pause(1000);
+    pressDone();
+    type(name, "");
+    release();
+    await waitFor(
+      () => expect(vi.mocked(toast.error).mock.calls).toEqual([["Not saved: name is required."]]),
+      slow,
+    );
+    expect(page.at()).toBe("/profile/edit");
+  });
+
+  it("doesn't blame a name that was typed back before the save failed", async () => {
+    const page = open("/profile/edit");
+    const name = await showing("Samantha Rivera");
+    holdSaves();
+    type(city(), "Decatur, GA, USA");
+    // Sent by now, and not answered yet.
+    await pause(1000);
+    type(name, "");
+    pressDone();
+    type(name, "Samantha R.");
+    h.saving = "never arrives";
+    release();
+    await waitFor(() => expect(vi.mocked(toast.error).mock.calls).toEqual([[NO_CONNECTION]]), slow);
+    expect(page.at()).toBe("/profile/edit");
+  });
 });
 
 describe("the welcome setup", () => {
@@ -876,6 +927,34 @@ describe("the welcome setup", () => {
     await pause(50);
     expect(page.at()).toBe("/onboarding/welcome");
   });
+
+  it.each([
+    ["player", "Continue to feed", "/feed"],
+    ["team", "Continue", "/onboarding/welcome"],
+  ])(
+    "stores what a %s changes while the last details are on their way",
+    async (accountType, onward, next) => {
+      h.accountType = accountType;
+      const page = open("/onboarding/welcome");
+      await showing("Samantha Rivera");
+      type(city(), "Decatur, GA, USA");
+      press("Continue");
+      press("Continue");
+      holdSaves();
+      press(onward);
+      press("Up to 60 mi");
+      // The save that starts by itself has come up by now, while the first one is still not answered.
+      await pause(1000);
+      release();
+      await waitFor(() => expect(h.row).toMatchObject({ search_radius_mi: 60 }), slow);
+      expect(h.saves).toEqual([
+        { id: "u-1", city: "Decatur, GA, USA" },
+        { id: "u-1", search_radius_mi: 60 },
+      ]);
+      expect(page.at()).toBe(next);
+      expect(toast.error).not.toHaveBeenCalled();
+    },
+  );
 
   it("shows what is stored when it opens, also when the account couldn't be read before", async () => {
     h.accountType = null;

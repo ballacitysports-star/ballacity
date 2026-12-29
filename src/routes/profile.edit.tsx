@@ -286,6 +286,9 @@ function EditProfileForm({ profileUser, stored }: { profileUser: User; stored: S
 
   /** Why the last save failed, in the words the screen shows. */
   const failure = useRef(AUTOSAVE_ERROR_FALLBACK);
+  /** The check on what the form holds now, for whoever is answered later than they asked. */
+  const check = useRef(validate);
+  check.current = validate;
   /** "Done" was pressed by someone who never saved a form: what they are shown is not stored yet, and now has to be. */
   const [confirmed, setConfirmed] = useState(false);
   const autosave = useAutosave({
@@ -322,7 +325,9 @@ function EditProfileForm({ profileUser, stored }: { profileUser: User; stored: S
     // Leaving with a refused or failed save would drop the edit without a word.
     const ok = await autosave.flush();
     if (!ok) {
-      toast.error(validate() ? `Not saved: ${validate()}.` : failure.current);
+      // A save that was under way is answered first, and the form may have changed by then.
+      const refused = check.current();
+      toast.error(refused ? `Not saved: ${refused}.` : failure.current);
       return;
     }
     void leave();

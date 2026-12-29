@@ -505,6 +505,9 @@ function OnboardingWizard({
       return null;
     },
     save: async () => {
+      // A save that "Continue" started holds what the form showed then. This one is for what it shows now, so it
+      // goes after that one instead of counting as it.
+      await inFlightRef.current;
       const ok = await save();
       if (!ok) throw new Error("Couldn't save your profile");
     },
