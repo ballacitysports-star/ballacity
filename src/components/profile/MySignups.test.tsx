@@ -2,7 +2,7 @@
 import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, onlineManager } from "@tanstack/react-query";
 
 /**
  * "Tryouts, camps & sessions" on the profile. A failed tryout sign-ups read used to hide the section, as if the member
@@ -69,6 +69,7 @@ function renderSignups() {
 
 afterEach(() => {
   cleanup();
+  onlineManager.setOnline(true);
   vi.clearAllMocks();
   env.tryouts.mockReset();
   env.sessions.mockReset();
@@ -116,6 +117,33 @@ describe("MySignups", () => {
     fireEvent.click(screen.getByRole("button", { name: "Try again" }));
     expect(await screen.findByText("Fall tryout")).toBeTruthy();
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("a failed read of the trainer sessions says so, beside the sign-ups that loaded", async () => {
+    env.tryouts.mockResolvedValue([SIGNUP]);
+    env.sessions.mockRejectedValue(new Error("timeout"));
+    renderSignups();
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("Couldn't load your trainer sessions.");
+    expect(await screen.findByText("Fall tryout")).toBeTruthy();
+
+    env.sessions.mockResolvedValue([]);
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    expect(screen.getByText("Fall tryout")).toBeTruthy();
+  });
+
+  it("says so for both without a connection, instead of leaving the section out", async () => {
+    onlineManager.setOnline(false);
+    env.tryouts.mockRejectedValue(new Error("offline"));
+    env.sessions.mockRejectedValue(new Error("offline"));
+    renderSignups();
+    await waitFor(() => expect(screen.getAllByRole("alert")).toHaveLength(2));
+    env.tryouts.mockResolvedValue([SIGNUP]);
+    env.sessions.mockResolvedValue([]);
+    onlineManager.setOnline(true);
+    expect(await screen.findByText("Fall tryout")).toBeTruthy();
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
   });
 
   it("is left out when every read answered with none", async () => {

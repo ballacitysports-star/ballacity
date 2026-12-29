@@ -40,7 +40,8 @@ vi.mock("@/integrations/supabase/client", () => {
     select: () => query,
     is: () => query,
     eq: () => query,
-    order: () => pending(h.listReads),
+    order: () => query,
+    limit: () => pending(h.listReads),
     maybeSingle: () => pending(h.byIdReads),
     delete: () => ({ eq: () => pending(h.deletes) }),
   };
