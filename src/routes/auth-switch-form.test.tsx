@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import type { ReactElement, ReactNode } from "react";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { defaultParseSearch } from "@tanstack/react-router";
 import { AVAILABILITY_POST_RETURN } from "@/lib/profile-return";
@@ -18,7 +18,7 @@ const h = vi.hoisted(() => ({
   signUp: vi.fn(),
   resetPasswordForEmail: vi.fn(),
   signInWithOAuth: vi.fn(),
-  toast: { error: vi.fn(), success: vi.fn(), message: vi.fn() },
+  toast: { error: vi.fn(), success: vi.fn(), message: vi.fn(), dismiss: vi.fn() },
 }));
 
 vi.mock("@tanstack/react-router", async (importOriginal) => ({
@@ -140,6 +140,7 @@ beforeEach(() => {
     h.toast.error,
     h.toast.success,
     h.toast.message,
+    h.toast.dismiss,
   ]) {
     fn.mockReset();
   }
@@ -543,6 +544,70 @@ describe("/auth: the switch between Sign in and Create account", () => {
       expect(again.isConnected).toBe(false);
       expect(heading()).toBe("Confirm your email");
       expect(document.activeElement).toBe(h1());
+    });
+  });
+
+  // A sign-in refused for its email or password raises a toast that offers "Forgot password" for eight seconds.
+  // Tapped after the visitor had gone on to Create account, it asked for the reset email and said nothing there;
+  // its "a reset link is on its way" then turned up on the sign-up form.
+  describe("a refused sign-in's offer of a reset stays with the Sign in form", () => {
+    const REFUSED = "Email or password is incorrect.";
+    const ON_ITS_WAY = "If dana@example.com has an account, a reset link is on its way.";
+
+    /** A sign-in with a wrong password; gives back what the toast was raised with. */
+    const refusedSignIn = async () => {
+      h.signInWithPassword.mockResolvedValue({
+        data: { user: null, session: null },
+        error: { message: "Invalid login credentials" },
+      });
+      render(<AuthPage />);
+      fireEvent.change(screen.getByPlaceholderText("Email"), {
+        target: { value: "dana@example.com" },
+      });
+      fireEvent.change(screen.getByPlaceholderText("Password"), {
+        target: { value: "wrong-password" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+      await waitFor(() => expect(h.toast.error).toHaveBeenCalledTimes(1));
+      const [words, options] = h.toast.error.mock.calls[0] as [
+        string,
+        { id: string; action: { label: string; onClick: () => void } },
+      ];
+      expect(words).toBe(REFUSED);
+      expect(options.action.label).toBe("Forgot password");
+      return options;
+    };
+
+    it("the switch to Create account takes that toast down, and no other", async () => {
+      const raised = await refusedSignIn();
+      expect(h.toast.dismiss).not.toHaveBeenCalled();
+      fireEvent.click(theSwitch(TO_CREATE));
+      expect(h.toast.dismiss).toHaveBeenCalledTimes(1);
+      expect(h.toast.dismiss).toHaveBeenCalledWith(raised.id);
+      expect(raised.id).toBeTruthy();
+    });
+
+    it("on Sign in the toast's offer still works, and its answer is said on that form", async () => {
+      const raised = await refusedSignIn();
+      h.resetPasswordForEmail.mockResolvedValue({ data: {}, error: null });
+      await act(async () => raised.action.onClick());
+      expect((await screen.findByText(ON_ITS_WAY)).getAttribute("role")).toBe("status");
+      expect(h.toast.dismiss).not.toHaveBeenCalled();
+    });
+
+    it("a reset answered after the switch is not said on Create account, on either step", async () => {
+      const raised = await refusedSignIn();
+      // Asked for on Sign in; the answer is still out when the visitor goes on.
+      let answer!: (v: { data: object; error: null }) => void;
+      h.resetPasswordForEmail.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+      act(() => raised.action.onClick());
+      fireEvent.click(theSwitch(TO_CREATE));
+      await act(async () => answer({ data: {}, error: null }));
+      expect(screen.queryByText(ON_ITS_WAY)).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "Pick player" }));
+      fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+      expect(screen.getByRole("button", { name: "Create account" })).toBeTruthy();
+      expect(screen.queryByText(ON_ITS_WAY)).toBeNull();
     });
   });
 

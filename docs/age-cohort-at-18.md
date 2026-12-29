@@ -104,6 +104,14 @@ the profile is hidden and what that means for availability posts and for hosts, 
 upcoming games, never the age or teams. Neither looks for an open hold. Naming these on Me as well, or a separate
 confirmation for a person who has an open hold, would be a further owner decision.
 
+"Stay hidden" in that notice is such a save in one case. It normally saves nothing. Tapped after a Show that got no answer,
+and before the settings have been read again, it saves `profile_visibility = 'private'`, so that the profile is hidden
+whatever became of the Show. If the Show was never stored, this is the person's first privacy save: the profile stays hidden
+and the age stays covered with it, but the hold ends and the roster row opens, like after Hide on Me. Nothing on screen says
+so, and the notice does not look for an open hold here either. Reading the settings first and saving only when they say the
+profile is visible would keep the hold in that case, at the cost of a profile that may stay visible for as long as that read
+takes; that too would be an owner decision.
+
 Why not smaller: a missing privacy row, the reels, the posts, what others said on the person's content, their age and their
 roster row would all widen the day the cohort moves, which is exactly what the owner ruled out. Why not bigger: only the
 three readers above are touched (and the two read policies that call one of them), each answering exactly as before for every

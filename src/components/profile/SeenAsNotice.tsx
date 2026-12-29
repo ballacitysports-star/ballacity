@@ -33,7 +33,9 @@ import { useMyProfileState } from "@/lib/user-prefs-store";
  *
  * "Stay hidden" is an answer, not a setting: the profile is hidden already, so it saves nothing. With one exception.
  * While what is stored is in doubt (a Show that got no answer may have been stored, and the read that will tell has
- * not answered), staying hidden is also saved, as "Only me". That can only hide.
+ * not answered), staying hidden is also saved, as "Only me". For who can see the profile, that can only hide. Like
+ * any privacy save a member makes, the quick Hide on Me included, it also ends the hold on an account that has just
+ * turned 18, which opens that member's team listing (docs/age-cohort-at-18.md).
  */
 export type SeenAsContext =
   /** About to post availability: the choice, or one quiet line. */
@@ -141,10 +143,12 @@ function SeenAs({
   const [failed, setFailed] = useState<Answer | null>(null);
   // After a tap that takes the tapped button away, the keyboard and a screen reader go to what replaced it. While a
   // save is on its way, and after one that failed, the buttons stay where they are, so the keyboard does too.
+  // Nothing scrolls for it: right after a tap the notice is on screen, and a member who scrolled on while a slow
+  // save was out (a phone does not put the keyboard on a tapped button, so it is still "here") is not pulled back.
   const rootRef = useRef<HTMLDivElement>(null);
   const [moveFocus, setMoveFocus] = useState(0);
   useEffect(() => {
-    if (moveFocus) rootRef.current?.focus();
+    if (moveFocus) rootRef.current?.focus({ preventScroll: true });
   }, [moveFocus]);
   // A save can take a while, and with no connection it waits for as long as there is none. When it answers, the
   // keyboard follows what replaced the buttons only if it is still here: in the notice, or on what holds the

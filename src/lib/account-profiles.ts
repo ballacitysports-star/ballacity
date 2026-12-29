@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/hooks/use-auth";
 import { ACCOUNT_TYPE_META, isAccountType, type AccountType } from "@/lib/account-type";
@@ -295,6 +295,32 @@ export async function fetchMyProfiles(userId: string): Promise<MyProfilesResult>
 
 /** Names the save of a profile switch, so a read of the profiles can tell that one is on its way. */
 const SWITCH_PROFILE_KEY = ["switch-active-profile"] as const;
+/**
+ * The switches of this tab, numbered as they are tapped, whichever button made them. A member can tap a second
+ * profile before the first is saved. What shows then is the second, so the end of the first must not put its own
+ * answer over it, and neither may read the list while the other is still being saved (useSwitchProfile).
+ */
+let switchTurns = 0;
+/** The switches whose save has answered, while the client still counts them as on their way: until their end is over. */
+const answeredSwitches = new Set<number>();
+/**
+ * Whether another switch is still being saved: one tapped after this one, or one tapped before it. Asked of the
+ * client and not counted here, so a switch that was dropped with the member who made it, and never answers, is
+ * not waited for.
+ */
+function switchesStillOut(qc: QueryClient, turn: number): { newer: boolean; older: boolean } {
+  const held = qc
+    .getMutationCache()
+    .findAll({ mutationKey: SWITCH_PROFILE_KEY, status: "pending" })
+    // No turn yet: the tap was a moment ago, and its save has not been sent.
+    .map((m) => (m.state.context as { turn?: number } | undefined)?.turn);
+  for (const t of answeredSwitches) if (!held.includes(t)) answeredSwitches.delete(t);
+  const out = held.filter((t) => t === undefined || !answeredSwitches.has(t));
+  return {
+    newer: out.some((t) => t === undefined || t > turn),
+    older: out.some((t) => t !== undefined && t < turn),
+  };
+}
 
 export function useMyProfiles() {
   const { user, loading } = useAuth();
@@ -302,7 +328,8 @@ export function useMyProfiles() {
   // A switch of profile shows in the app before it is saved (useSwitchProfile). A read begun in between answers
   // with the profile from before the switch, and would put it back on every page until the save ends: a sheet that
   // has just opened for the player profile would refuse its post. So no read is begun while a switch is on its
-  // way. The switch ends with a read of its own, whether it was saved or not.
+  // way. The switch ends with a read of its own, whether it was saved or not; of several on their way at once,
+  // only the last to be answered reads.
   const switching = () => qc.isMutating({ mutationKey: SWITCH_PROFILE_KEY }) > 0;
   const query = useQuery({
     queryKey: myProfilesKey(user?.id),
@@ -388,6 +415,7 @@ export function useSwitchProfile() {
     // Write the new active profile into the cache before the refetch lands so
     // Settings, profile edit and the Profile tab flip over before the next paint.
     onMutate: async (profile) => {
+      const turn = ++switchTurns;
       // A read of the profiles that is already on its way was begun before the switch. Its answer is the old
       // active profile, and it would land on top of the new one written here. (Waited for: a read that is
       // cancelled puts back what the list held before it, and that must not come after the write below.)
@@ -400,20 +428,37 @@ export function useSwitchProfile() {
           active: prev.profiles.find((p) => p.id === profile.id) ?? profile,
         });
       }
-      return { prev, key };
+      return { prev, key, turn };
     },
     onError: (_e, _profile, ctx) => {
-      // Back to the list it came from, unless that one was dropped with the member it belongs to.
-      if (ctx?.prev && qc.getQueryData(ctx.key)) qc.setQueryData(ctx.key, ctx.prev);
+      if (ctx) answeredSwitches.add(ctx.turn);
+      const others = ctx ? switchesStillOut(qc, ctx.turn) : { newer: false, older: false };
+      // A switch tapped after this one is still being saved. What shows is its profile, and it reads the list
+      // when it ends: neither this one's old list nor a read begun now may land on top of it.
+      if (others.newer) return;
+      // Back to the list it came from, unless that one was dropped with the member it belongs to, or a switch
+      // tapped after this one has written the list since.
+      if (ctx?.prev && ctx.turn === switchTurns && qc.getQueryData(ctx.key)) {
+        qc.setQueryData(ctx.key, ctx.prev);
+      }
+      // A switch tapped before this one is still being saved, and the list just put back shows its profile. A read
+      // begun now would answer with the profile from before it. That switch reads when it ends.
+      if (others.older) return;
       // That list is from before the tap, and the reads that would have refreshed it meanwhile were cancelled or
       // held back. Read it now. Not waited for: whoever started the switch is told of the failure first.
       void qc.invalidateQueries({ queryKey: ctx?.key ?? key });
     },
-    onSuccess: async () => {
+    onSuccess: async (_data, _profile, ctx) => {
+      answeredSwitches.add(ctx.turn);
+      // As above: a switch tapped after this one, and still being saved, does the reading when it ends. One that
+      // has ended already is read again here, because the two saves may have been stored in either order.
+      if (switchesStillOut(qc, ctx.turn).newer) return;
       // `refetchType: "all"` also refreshes queries that are currently
       // unmounted (Settings / profile edit when opened from another tab), so
       // they never mount with pre-switch data.
       await qc.invalidateQueries({ queryKey: key });
+      // A switch tapped while that read was out cancelled it, and shows its own profile now.
+      if (switchesStillOut(qc, ctx.turn).newer) return;
       await qc.invalidateQueries({ refetchType: "all" });
     },
   });

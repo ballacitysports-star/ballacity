@@ -46,6 +46,8 @@ import {
 } from "@/lib/legal-consent";
 
 const RATE_LIMITED = "Too many attempts. Wait a few minutes and try again.";
+/** Names the toast of a sign-in refused for its email or password, so the switch to Create account can take it down. */
+const SIGN_IN_REFUSED_TOAST = "sign-in-refused";
 
 /**
  * What the sign-in form shows for a Supabase Auth refusal. The few refusals a person can fix get their own words
@@ -416,6 +418,7 @@ function AuthPage() {
           if (msg.includes("invalid login") || msg.includes("invalid credentials")) {
             setErrors((p) => ({ ...p, form: "Email or password is incorrect." }));
             toast.error("Email or password is incorrect.", {
+              id: SIGN_IN_REFUSED_TOAST,
               description:
                 "If you signed up with Google, continue with Google and set a password under Profile → Security, or use Forgot password to set one now.",
               action: {
@@ -487,6 +490,9 @@ function AuthPage() {
     setErrors({ type: null, dob: null, email: null, password: null, consent: null, form: null });
     setUnconfirmed(false);
     setNotice(null);
+    // The refused sign-in's toast stays up for seconds with "Forgot password" on it. That offer leaves with the
+    // form it belongs to: its answer is said on the Sign in form, and nowhere on Create account.
+    toast.dismiss(SIGN_IN_REFUSED_TOAST);
     // Sign-up starts over at the role step, except for a guardian from a consent link, who is never asked for a
     // role (see isGuardianEntry). From that link this switch is the only way to a new account.
     if (nextMode === "signup") setSignupStep(isGuardianEntry ? "form" : "type");
@@ -500,6 +506,8 @@ function AuthPage() {
   const goToSignupStep = (step: "type" | "form") => {
     setSignupStep(step);
     setErrors({ type: null, dob: null, email: null, password: null, consent: null, form: null });
+    // The Sign in form's reset line as well, should its answer arrive after the switch.
+    setNotice(null);
     setSwitched((n) => n + 1);
   };
 
