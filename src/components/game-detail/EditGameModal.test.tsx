@@ -1210,7 +1210,10 @@ describe("EditGameModal tells players about a changed schedule, by its dates", (
   };
   type Edit = { start?: string; end?: string; toggle?: boolean };
   const close = vi.fn();
+  const tz = process.env.TZ;
   beforeEach(() => {
+    // The host's device is in New York: the days and times below are entered as it shows them.
+    process.env.TZ = "America/New_York";
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-12-18T17:00:00Z"));
     env.roster = [{ user_id: "host-1" }, { user_id: "player-1" }];
@@ -1218,6 +1221,8 @@ describe("EditGameModal tells players about a changed schedule, by its dates", (
   });
   afterEach(() => {
     vi.useRealTimers();
+    if (tz === undefined) delete process.env.TZ;
+    else process.env.TZ = tz;
   });
 
   const editor = (game: object) =>
@@ -1290,6 +1295,22 @@ describe("EditGameModal tells players about a changed schedule, by its dates", (
     await save();
     expect(sent()).toEqual([["player-1", body]]);
   });
+
+  it.each(["America/Los_Angeles", "Asia/Tokyo"])(
+    "names the day the host picked, on a phone in %s",
+    async (phone) => {
+      process.env.TZ = phone;
+      render(editor(ALL_DAY));
+      const [day] = document.querySelectorAll<HTMLInputElement>('input[type^="date"]');
+      // The form shows the game's own day, whatever day it is on the phone.
+      expect(day!.value).toBe("2026-12-19");
+      fireEvent.change(day!, { target: { value: "2026-12-20" } });
+      await save();
+      expect(sent()).toEqual([
+        ["player-1", "Friday Night Run is now an all-day event on Sun, Dec 20."],
+      ]);
+    },
+  );
 
   it("tells players when putting old times right moves the day they were shown", async () => {
     // Saturday 10 PM in Los Angeles, made all-day before its times were put right: the app shows New York's Sunday.

@@ -11,6 +11,8 @@ const DAY = 86_400_000;
 const h = vi.hoisted(() => ({
   joined: [] as { game_id: string; attended: boolean | null }[],
   dates: new Map<string, string>(),
+  /** The games that are all day, each going on for two weeks. */
+  allDay: new Set<string>(),
   idsAsked: [] as number[],
   runningIdsAsked: [] as number[],
 }));
@@ -41,25 +43,31 @@ vi.mock("@/integrations/supabase/client.server", () => ({
       let ids: string[] | null = null;
       let from = "";
       let limit = 1000;
-      // Set by a read of games that started before now: by ids, the all-day ones that have begun. None here is all day.
-      let begun = false;
+      // Set by a read of games that started before then: by ids, the all-day ones that have begun, newest first.
+      let before = "";
+      const game = (id: string) => ({
+        id,
+        title: id,
+        sport: null,
+        location: null,
+        org_id: null,
+        date: h.dates.get(id)!,
+      });
       const rows = () => {
         if (table === "game_participants") return h.joined;
         if (table !== "hosted_games" || !ids) return [];
-        if (begun) {
+        if (before) {
           h.runningIdsAsked.push(ids.length);
-          return [];
+          return ids
+            .filter((id) => h.allDay.has(id))
+            .map((id) => ({ ...game(id), all_day: true, duration: `${14 * 1440} min` }))
+            .filter((g) => g.date < before)
+            .sort((a, b) => (a.date < b.date ? 1 : -1))
+            .slice(0, limit);
         }
         h.idsAsked.push(ids.length);
         return ids
-          .map((id) => ({
-            id,
-            title: id,
-            sport: null,
-            location: null,
-            org_id: null,
-            date: h.dates.get(id)!,
-          }))
+          .map(game)
           .filter((g) => g.date >= from)
           .sort((a, b) => (a.date < b.date ? -1 : 1))
           .slice(0, limit);
@@ -69,7 +77,7 @@ vi.mock("@/integrations/supabase/client.server", () => ({
         eq: () => q,
         is: () => q,
         or: () => q,
-        lt: () => ((begun = true), q),
+        lt: (_column: string, value: string) => ((before = value), q),
         order: () => q,
         in: (_column: string, list: string[]) => ((ids = list), q),
         gte: (_column: string, value: string) => ((from = value), q),
@@ -93,6 +101,7 @@ const passport = () =>
 beforeEach(() => {
   h.idsAsked = [];
   h.runningIdsAsked = [];
+  h.allDay = new Set();
   h.dates = new Map(
     Array.from({ length: 350 }, (_, i) => [
       `game-${i}`,
@@ -105,15 +114,45 @@ beforeEach(() => {
   h.joined = [...h.dates.keys()].map((game_id) => ({ game_id, attended: null }));
 });
 
+const SOONEST = ["game-340", "game-230", "game-120", "game-10", "game-0"];
+/** Makes these games all-day ones that began so many days ago. */
+function began(daysAgo: Record<string, number>) {
+  for (const [id, days] of Object.entries(daysAgo)) {
+    h.dates.set(id, new Date(Date.now() - DAY * days).toISOString());
+    h.allDay.add(id);
+  }
+}
+
 it("shows the soonest five of all the games, from requests of at most 100 ids", async () => {
   const { upcomingRuns } = await passport();
-  expect(upcomingRuns.map((r) => r.id)).toEqual([
-    "game-340",
-    "game-230",
-    "game-120",
-    "game-10",
-    "game-0",
-  ]);
+  expect(upcomingRuns.map((r) => r.id)).toEqual(SOONEST);
   expect(h.idsAsked).toEqual([100, 100, 100, 50]);
   expect(h.runningIdsAsked).toEqual([100, 100, 100, 50]);
+});
+
+it("shows the all-day games that have begun first, the oldest first, whichever part each came with", async () => {
+  began({ "game-5": 3, "game-250": 1 });
+  const { upcomingRuns } = await passport();
+  expect(upcomingRuns.map((r) => r.id)).toEqual(["game-5", "game-250", ...SOONEST]);
+});
+
+it("keeps the five newest of the all-day games that have begun, from all the parts", async () => {
+  began({
+    "game-1": 6,
+    "game-2": 2,
+    "game-3": 5,
+    "game-101": 4,
+    "game-102": 1,
+    "game-201": 3,
+    "game-301": 7,
+  });
+  const { upcomingRuns } = await passport();
+  expect(upcomingRuns.map((r) => r.id)).toEqual([
+    "game-3",
+    "game-101",
+    "game-201",
+    "game-2",
+    "game-102",
+    ...SOONEST,
+  ]);
 });

@@ -10,7 +10,11 @@ import type { Game } from "@/lib/sample-data";
  * a clock time, and the same day for a viewer in any zone. A timed game reads as before.
  */
 type Row = Record<string, unknown>;
-const db = vi.hoisted(() => ({ tables: {} as Record<string, Row[]> }));
+const db = vi.hoisted(() => ({
+  tables: {} as Record<string, Row[]>,
+  /** Each request that asked for rows by a list of values: its table, the columns it selected, and the list. */
+  lists: [] as { table: string; columns: string; values: string[] }[],
+}));
 
 vi.mock("@/integrations/supabase/client", () => {
   // Rows carry only the columns that were asked for, so a read that forgets all_day shows a clock time here too.
@@ -51,7 +55,11 @@ vi.mock("@/integrations/supabase/client", () => {
       order: () => q,
       limit: () => q,
       eq: add((c, v) => (r) => r[c] === v),
-      in: add((c, v) => (r) => (v as unknown[]).includes(r[c])),
+      in: (c: string, v: string[]) => {
+        db.lists.push({ table, columns, values: v });
+        filters.push((r) => v.includes(r[c] as string));
+        return q;
+      },
       is: add((c, v) => (r) => (r[c] ?? null) === v),
       gt: add((c, v) => (r) => (r[c] as number) > (v as number)),
       gte: add((c, v) => (r) => (r[c] as string) >= (v as string)),
@@ -228,6 +236,7 @@ const PLACES: Record<string, (r: Row) => ReactElement> = {
 const tz = process.env.TZ;
 beforeEach(() => {
   db.tables = {};
+  db.lists = [];
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(ny(16, "12:00"));
 });
@@ -321,7 +330,13 @@ describe("an all-day game on its day", () => {
 describe("Home's today row", () => {
   const today = async (now: number, ...games: Row[]) => {
     vi.setSystemTime(now);
-    db.tables = { hosted_games: games, game_participants: [], join_requests: [] };
+    // A game of another host is one the member joined.
+    const joined = games.filter((g) => g.host_id !== "me");
+    db.tables = {
+      hosted_games: games,
+      game_participants: joined.map((g) => ({ game_id: g.id, user_id: "me" })),
+      join_requests: [],
+    };
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const { result, unmount } = renderHook(() => useNeedsAction(), {
       wrapper: ({ children }: { children: ReactNode }) => (
@@ -353,6 +368,19 @@ describe("Home's today row", () => {
     expect(await today(ny(19, "19:30"), row(false))).toMatch(/^6:00 PM/);
     expect(await today(ny(19, "20:30"), row(false))).toBeNull();
   });
+
+  it("leaves out a game the member joined that is two days ahead", async () => {
+    // The row reads every game the member ever joined, so the day ahead is its own limit.
+    const tonight = row(false, { id: "tonight", host_id: "sam", date: "2026-12-17T23:00:00.000Z" });
+    const later = (allDay: boolean) => row(allDay, { id: "later", host_id: "sam" });
+    // Tonight's game alone, with no "+1 more game" after it.
+    const TONIGHT_ONLY = /^6:00 PM[^·]* · you're in$/;
+    expect(await today(ny(17, "12:00"), tonight)).toMatch(TONIGHT_ONLY);
+    for (const allDay of [false, true]) {
+      expect(await today(ny(17, "12:00"), later(allDay))).toBeNull();
+      expect(await today(ny(17, "12:00"), tonight, later(allDay))).toMatch(TONIGHT_ONLY);
+    }
+  });
 });
 
 describe("my availability calendar", () => {
@@ -364,6 +392,57 @@ describe("my availability calendar", () => {
       ["2026-12-19", true],
       ["2026-12-20", true],
       ["2026-12-21", true],
+    ]);
+  });
+
+  it("is blocked on every day of an all-day game the member joined, also one that began two days ago", async () => {
+    vi.setSystemTime(ny(21, "09:00"));
+    // Its stored end, the night after December 21, makes it three days.
+    const joined = row(true, { id: "j1", host_id: "sam", ends_at: "2026-12-22T05:00:00.000Z" });
+    db.tables.hosted_games = [joined, row(false, { id: "old", host_id: "sam" })];
+    db.tables.game_participants = [
+      { game_id: "j1", user_id: "me" },
+      { game_id: "old", user_id: "me" },
+    ];
+    const blocks = await listMyBusyBlocks();
+    expect(blocks.map((b) => [b.kind, b.date, b.start, b.end, b.allDay])).toEqual([
+      ["joined", "2026-12-19", "00:00", "24:00", true],
+      ["joined", "2026-12-20", "00:00", "24:00", true],
+      ["joined", "2026-12-21", "00:00", "24:00", true],
+    ]);
+  });
+
+  it("is still blocked on day 14 of a two-week event the member joined", async () => {
+    vi.setSystemTime(ny(21, "09:00"));
+    // December 8 to 21.
+    const fortnight = { date: "2026-12-08T05:00:00.000Z", ends_at: "2026-12-22T05:00:00.000Z" };
+    db.tables.hosted_games = [row(true, { id: "j1", host_id: "sam", ...fortnight })];
+    db.tables.game_participants = [{ game_id: "j1", user_id: "me" }];
+    const days = (await listMyBusyBlocks()).map((b) => b.date);
+    expect(days).toHaveLength(14);
+    expect([days[0], days[13]]).toEqual(["2026-12-08", "2026-12-21"]);
+  });
+
+  it("asks for a long list of joined games in parts, each with the all-day columns", async () => {
+    // A timed game's block is on the device's own day.
+    process.env.TZ = "America/New_York";
+    const ids = Array.from({ length: 150 }, (_, i) => `j${String(i).padStart(3, "0")}`);
+    db.tables.game_participants = ids.map((id) => ({ game_id: id, user_id: "me" }));
+    // One game in each part.
+    db.tables.hosted_games = [
+      row(false, { id: "j000", host_id: "sam" }),
+      row(true, { id: "j149", host_id: "sam", date: "2026-12-20T05:00:00.000Z" }),
+    ];
+    const blocks = await listMyBusyBlocks();
+    const asked = db.lists.filter((l) => l.table === "hosted_games");
+    expect(asked.map((l) => l.values.length)).toEqual([100, 50]);
+    expect(asked.flatMap((l) => l.values)).toEqual(ids);
+    for (const { columns } of asked) {
+      expect(columns.split(/,\s*/)).toEqual(expect.arrayContaining(["all_day", "ends_at"]));
+    }
+    expect(blocks.map((b) => [b.kind, b.date, b.allDay ?? false])).toEqual([
+      ["joined", "2026-12-19", false],
+      ["joined", "2026-12-20", true],
     ]);
   });
 });
