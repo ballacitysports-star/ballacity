@@ -465,8 +465,16 @@ describe("QuickAvailabilitySheet: the area, when the profile has not answered ye
     expect(screen.queryByRole("status")).toBeNull();
     arrives(view);
     expect(area().value).toBe("Atlanta");
-    // Cleared on purpose is still the member's choice: nothing waits again.
+  });
+
+  it("an area typed and cleared again before the profile answers is the member's choice: nothing waits again", () => {
+    const view = render(sheet());
+    fireEvent.change(area(), { target: { value: "Atlanta" } });
     fireEvent.change(area(), { target: { value: "" } });
+    expect(postButton()).toHaveProperty("disabled", false);
+    expect(screen.queryByRole("status")).toBeNull();
+    arrives(view);
+    expect(area().value).toBe("");
     expect(postButton()).toHaveProperty("disabled", false);
   });
 

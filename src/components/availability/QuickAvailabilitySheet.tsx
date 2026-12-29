@@ -293,7 +293,7 @@ function QuickAvailabilityBody({
   const todayKey = toDateKey(new Date());
 
   const post = async () => {
-    if (saving || waitingForArea) return;
+    if (saving) return;
     const refusedByGate =
       !gate.loading &&
       !gate.canPost &&

@@ -176,6 +176,20 @@ describe("the full availability form: why saving would be refused", () => {
     expect(env.useStored).toHaveBeenLastCalledWith("me", false);
   });
 
+  // A check still loading can already name a reason: "signed out" until the session is read, or a name this
+  // browser's copy lacks. Neither is said before the check has its answer.
+  it.each([
+    ["signed_out", { name: false, sportLevel: false }],
+    ["wrong_profile", { name: false, sportLevel: false }],
+    ["incomplete_profile", { name: true, sportLevel: true }],
+  ])("while the check loads, the reason it holds so far (%s) is not said", (reason, missing) => {
+    env.gate.loading = true;
+    env.gate.reason = reason;
+    env.gate.missing = missing;
+    form();
+    expect(notice()).toBeNull();
+  });
+
   it("saving stays refused without a level, whatever the notice shows: the form has no level question", () => {
     env.stored = { status: "failed", sports: null };
     form();

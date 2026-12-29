@@ -271,6 +271,20 @@ describe("saveSportLevelToProfile", () => {
     ]);
   });
 
+  it("a row with no main sport: the sport just saved leads this browser's copy, as it now leads the row", async () => {
+    db.row = {
+      sport: null,
+      sport_levels: { Tennis: { system: "NTRP", tier: "3.5" } },
+      updated_at: "t0",
+    };
+    await save();
+    expect(row().sport).toBe("Basketball");
+    expect(readOverrides("me").sports).toEqual([
+      { name: "Basketball", level: REC },
+      { name: "Tennis", level: { system: "NTRP", tier: "3.5" } },
+    ]);
+  });
+
   it("a row whose time stamp never matches still gets saved: the last try names the row alone", async () => {
     db.guardNeverMatches = true;
     await expect(save()).resolves.toEqual(REC);

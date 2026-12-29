@@ -53,16 +53,15 @@ function useChoiceAccount(): string | null {
  * A save shows in the settings at once, before it is stored (useMyPrivacy), and may yet fail, or wait for a
  * connection for as long as there is none. What these notices say about who sees the member follows what is stored:
  * while a save is on its way, `visibility` stays what it was, so no notice says a name is shown while it is not.
- * `holding` is for the notice that started the save, to cover the moment between the save ending and its own answer
- * to it. Null: not read yet, or first seen while a save was on its way.
+ * Null: not read yet, or first seen while a save was on its way.
  */
-function useStoredVisibility(holding = false) {
+function useStoredVisibility() {
   const privacy = useMyPrivacy();
   const current = privacy.prefs?.profile_visibility ?? null;
-  const unsettled = privacy.saving || holding;
-  const [stored, setStored] = useState<ProfileVisibility | null>(unsettled ? null : current);
-  if (!unsettled && stored !== current) setStored(current);
-  return { ...privacy, visibility: unsettled ? stored : current };
+  // `saving` counts the save from the tap itself, before the change shows in the settings.
+  const [stored, setStored] = useState<ProfileVisibility | null>(privacy.saving ? null : current);
+  if (!privacy.saving && stored !== current) setStored(current);
+  return { ...privacy, visibility: privacy.saving ? stored : current };
 }
 
 export function SeenAsNotice({
@@ -135,9 +134,9 @@ function SeenAs({
   className: string;
   attention: number;
 }) {
-  // This notice's own "Show" is on its way.
+  const { prefs, saving, update, visibility } = useStoredVisibility();
+  // This notice's own "Show" is on its way: its button says so.
   const [showing, setShowing] = useState(false);
-  const { prefs, saving, update, visibility } = useStoredVisibility(showing);
   const stay = useStayHidden(userId);
   // What this notice did in this visit: showed the profile, or was told to leave it hidden.
   const [shown, setShown] = useState<ShownVisibility | null>(null);
