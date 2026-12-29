@@ -323,7 +323,8 @@ function AuthPage() {
     showing.current = { signInForm: mode === "signin" && !confirmEmail, email: cleanEmail };
   }, [mode, confirmEmail, cleanEmail]);
   // That toast is mounted beside the page, not in it. Its "Forgot password" belongs to the Sign in form, so it
-  // goes when the page does; tapped while it fades, it asks for nothing.
+  // goes when the page does; tapped while it fades, it asks for nothing. A sign-in refused only after that is
+  // told without the offer (see submit).
   useEffect(
     () => () => {
       showing.current = { signInForm: false, email: "" };
@@ -433,6 +434,12 @@ function AuthPage() {
           const msg = error.message?.toLowerCase() ?? "";
           if (msg.includes("invalid login") || msg.includes("invalid credentials")) {
             setErrors((p) => ({ ...p, form: "Email or password is incorrect." }));
+            // The back arrow works while a sign-in is out. A refusal that arrives once the Sign in form is gone
+            // is still said, but without the offer of a reset, which would have no form left to ask from.
+            if (!showing.current.signInForm) {
+              toast.error("Email or password is incorrect.");
+              return;
+            }
             toast.error("Email or password is incorrect.", {
               id: SIGN_IN_REFUSED_TOAST,
               description:

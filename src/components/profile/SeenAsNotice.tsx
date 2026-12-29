@@ -145,7 +145,8 @@ function SeenAs({
   // While a save is on its way, and after one that failed, the buttons stay where they are, so the keyboard does
   // too. Nothing scrolls for it: what replaces the buttons is no taller than they were, and a member who scrolled
   // on while a slow save was out (a phone does not put the keyboard on a tapped button, so it is still "here") is
-  // not pulled back. "Change" is the other way round, and does scroll: see `opened`.
+  // not pulled back. "Change", and "Try again" where it brings the choice back, are the other way round, and do
+  // scroll: see `opened`.
   const rootRef = useRef<HTMLDivElement>(null);
   const [moveFocus, setMoveFocus] = useState(0);
   useEffect(() => {
@@ -156,10 +157,13 @@ function SeenAs({
   // notice. That is a sheet's frame, where a tap that does not put the keyboard on the button leaves it, and the
   // page itself, which is where the keyboard is when it is nowhere. A member who has gone on meanwhile, to type
   // their message for one, is left where they are.
-  const followWithKeyboard = () => {
+  const keyboardStillHere = () => {
     const at = document.activeElement;
     const root = rootRef.current;
-    if (!at || !root || root.contains(at) || at.contains(root)) setMoveFocus((n) => n + 1);
+    return !at || !root || root.contains(at) || at.contains(root);
+  };
+  const followWithKeyboard = () => {
+    if (keyboardStillHere()) setMoveFocus((n) => n + 1);
   };
   // What the keyboard is on can also go with no tap: seconds after a save that got no answer, when the read that
   // follows it answers or fails. A control taken off the page leaves the keyboard nowhere, and no event says so. If
@@ -218,7 +222,8 @@ function SeenAs({
     setFailed(null);
   }, [stayedAfterAll, userId]);
   // "Change" was tapped in the one line this notice shrinks to. The choice opens in its place and is taller: in a
-  // sheet that line is the last thing above the posting button, so the buttons would open out of sight.
+  // sheet that line is the last thing above the posting button, so the buttons would open out of sight. The same
+  // after "Try again" in the "Couldn't check…" box, which is as short, when the profile turns out to be hidden.
   const [opened, setOpened] = useState(0);
   // Asked for from outside (the line beside the posting button), or opened again in here: come into view, and take
   // the keyboard.
@@ -247,6 +252,15 @@ function SeenAs({
         // Never rejects: a read that fails again says so in what it returns.
         const again = await refetch();
         if (again.isError) setRecheckFailures((n) => n + 1);
+        // Hidden after all: what replaces this box is the choice again, or the one line. It comes into view as
+        // after "Change", unless the member has gone on to type elsewhere while the read was out.
+        else if (
+          again.data &&
+          isProfileHidden(again.data.prefs.profile_visibility) &&
+          keyboardStillHere()
+        ) {
+          setOpened((n) => n + 1);
+        }
       } finally {
         setRechecking(false);
       }

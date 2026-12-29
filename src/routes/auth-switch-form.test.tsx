@@ -603,6 +603,59 @@ describe("/auth: the switch between Sign in and Create account", () => {
       expect(h.toast.dismiss).toHaveBeenCalledWith(raised.id);
     });
 
+    // The back arrow works while a sign-in is out: the refusal can arrive after the only time the toast is
+    // taken down.
+    describe("a sign-in that is refused only after the page was left", () => {
+      /** Sign in is pressed and its answer held; gives back the way to refuse it. */
+      const heldSignIn = async () => {
+        let refuse = () => {};
+        h.signInWithPassword.mockReturnValue(
+          new Promise((resolve) => {
+            refuse = () =>
+              resolve({
+                data: { user: null, session: null },
+                error: { message: "Invalid login credentials" },
+              });
+          }),
+        );
+        render(<AuthPage />);
+        fireEvent.change(screen.getByPlaceholderText("Email"), {
+          target: { value: "dana@example.com" },
+        });
+        fireEvent.change(screen.getByPlaceholderText("Password"), {
+          target: { value: "wrong-password" },
+        });
+        fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+        await waitFor(() => expect(h.signInWithPassword).toHaveBeenCalledTimes(1));
+        return () => act(async () => refuse());
+      };
+
+      it("is still said, but with no offer of a reset: there is no form left to ask from", async () => {
+        const refuse = await heldSignIn();
+        cleanup();
+        await refuse();
+        expect(h.toast.error).toHaveBeenCalledTimes(1);
+        // The words alone: no "Forgot password" on it, no sentence about one, and nothing to take down later.
+        expect(h.toast.error.mock.calls[0]).toEqual([REFUSED]);
+        expect(h.resetPasswordForEmail).not.toHaveBeenCalled();
+      });
+
+      it("answered while the form is still there, it offers the reset as before", async () => {
+        const refuse = await heldSignIn();
+        await refuse();
+        expect(h.toast.error).toHaveBeenCalledTimes(1);
+        const [words, options] = h.toast.error.mock.calls[0] as [
+          string,
+          { id: string; description: string; action: { label: string } },
+        ];
+        expect(words).toBe(REFUSED);
+        expect(options.id).toBeTruthy();
+        expect(options.action.label).toBe("Forgot password");
+        expect(options.description).toContain("Forgot password");
+        expect(screen.getByRole("alert").textContent).toContain(REFUSED);
+      });
+    });
+
     it("tapped while it fades, with the page gone: no reset is asked for", async () => {
       const raised = await refusedSignIn();
       cleanup();

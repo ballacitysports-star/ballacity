@@ -20,6 +20,8 @@ const db = vi.hoisted(() => ({
   reads: 0,
   hold: null as Promise<void> | null,
   upserts: [] as Record<string, unknown>[],
+  /** What a save answers with: null when it is stored. */
+  upsertError: null as unknown,
 }));
 
 vi.mock("@tanstack/react-router", () => ({
@@ -56,7 +58,7 @@ vi.mock("@/integrations/supabase/client", () => ({
         },
         upsert: async (row: Record<string, unknown>) => {
           db.upserts.push(row);
-          return { error: null };
+          return { error: db.upsertError };
         },
       };
       return q;
@@ -93,6 +95,7 @@ beforeEach(() => {
   db.reads = 0;
   db.hold = null;
   db.upserts = [];
+  db.upsertError = null;
   window.localStorage.clear();
 });
 afterEach(() => {
@@ -328,6 +331,85 @@ describe("SeenAsNotice: called into view from beside the posting button", () => 
     expect(document.activeElement).not.toBe(document.body);
     await settle();
     expect(scrolled).not.toHaveBeenCalled();
+  });
+
+  // The other tap that ends with a short box replaced by the whole choice: "Try again" in "Couldn't check…".
+  describe("Try again, after a Show that got no answer and a read that failed", () => {
+    const CANNOT_TELL = "Couldn't check who can see your profile.";
+    const READ_FAILS = { data: null, error: { message: "Bad Gateway" } };
+
+    /** The member had stayed hidden, opened the choice again and pressed Show; then nothing could be read. */
+    const cannotTell = async () => {
+      window.localStorage.setItem(STAY_KEY("u1"), "1");
+      tree(0);
+      fireEvent.click(await screen.findByRole("button", { name: "Change" }));
+      const show = await screen.findByRole("button", { name: SHOW });
+      db.upsertError = { message: "Failed to fetch" };
+      db.read = READ_FAILS;
+      fireEvent.click(show);
+      await screen.findByText(CANNOT_TELL);
+      db.upsertError = null;
+      scrolled.mockReset();
+      return screen.getByRole("button", { name: "Try again" });
+    };
+
+    it("the profile is hidden after all: the choice is back, and comes into view", async () => {
+      const again = await cannotTell();
+      db.read = { data: HIDDEN, error: null };
+      again.focus();
+      fireEvent.click(again);
+      const show = await screen.findByRole("button", { name: SHOW });
+      const box = screen.getByRole("group");
+      await waitFor(() => expect(scrolled).toHaveBeenCalledTimes(1));
+      expect(scrolled).toHaveBeenLastCalledWith({ block: "nearest", behavior: "smooth" });
+      // The notice itself, with both buttons in it; and the keyboard is on it.
+      expect(scrolled.mock.contexts[0]).toBe(box);
+      expect(box.contains(show)).toBe(true);
+      expect(box.contains(screen.getByRole("button", { name: STAY }))).toBe(true);
+      expect(document.activeElement).toBe(box);
+      await settle();
+      expect(scrolled).toHaveBeenCalledTimes(1);
+    });
+
+    // A read that is retried can take half a minute.
+    it("not for a member who has gone on to something else meanwhile: nothing scrolls, the keyboard stays", async () => {
+      const again = await cannotTell();
+      db.read = { data: HIDDEN, error: null };
+      let answer = () => {};
+      db.hold = new Promise<void>((r) => (answer = r));
+      fireEvent.click(again);
+      await screen.findByRole("button", { name: "Checking…" });
+      const elsewhere = screen.getByRole("button", { name: "elsewhere" });
+      elsewhere.focus();
+      db.hold = null;
+      await act(async () => answer());
+      await screen.findByRole("button", { name: SHOW });
+      await settle();
+      expect(scrolled).not.toHaveBeenCalled();
+      expect(document.activeElement).toBe(elsewhere);
+    });
+
+    it("a read that fails again scrolls nothing", async () => {
+      const again = await cannotTell();
+      const before = db.reads;
+      fireEvent.click(again);
+      await waitFor(() => expect(db.reads).toBe(before + 1));
+      await settle();
+      expect(screen.getByText(CANNOT_TELL)).toBeTruthy();
+      expect(scrolled).not.toHaveBeenCalled();
+    });
+
+    // One sentence in place of the box: no taller than it was, so there is nothing to bring into view.
+    it("the Show was stored after all: who can see the profile is said where the box was, and nothing scrolls", async () => {
+      const again = await cannotTell();
+      db.read = { data: TO_MEMBERS, error: null };
+      again.focus();
+      fireEvent.click(again);
+      const said = await screen.findByText(MEMBERS_SEE_IT);
+      await waitFor(() => expect(document.activeElement).toBe(said.parentElement));
+      await settle();
+      expect(scrolled).not.toHaveBeenCalled();
+    });
   });
 
   it("asked for while nothing is shown (the setting is not read yet): nothing happens, and nothing breaks", async () => {
