@@ -575,8 +575,10 @@ export function useSetDefaultProfile() {
   const { user } = useAuth();
   return useMutation({
     mutationFn: (profile: AccountProfile | null) => setDefaultProfile(profile),
-    onSuccess: async (_data, profile) => {
-      const key = myProfilesKey(user?.id);
+    // Whose list this is about is settled at the tap, as for a switch (useSwitchProfile): a save that answers
+    // once another member is signed in tells their list nothing.
+    onMutate: () => ({ key: myProfilesKey(user?.id) }),
+    onSuccess: async (_data, profile, { key }) => {
       // The default is stored, so the list is told of it here, before any read. A switch tapped while the read
       // below is out cancels it, which puts the list back as it was when that read began: with this in it.
       qc.setQueryData<MyProfilesResult>(

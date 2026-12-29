@@ -957,6 +957,33 @@ describe("the default profile saved while a switch is on its way", () => {
     await waitFor(() => expect(says("default")).toBe("p-team"));
   });
 
+  // The page can stay up while the account changes under it. The save is the first member's: it is not the next
+  // member's default, and their list is neither told of it nor read for it.
+  it("answered once another member is signed in on the same page, it tells their list nothing", async () => {
+    const view = show();
+    await waitFor(() => expect(says("first")).toBe("team"));
+    tapStar();
+    await waitFor(() => expect(db.saves).toHaveLength(1));
+    // Everything that was loaded goes with the first member, and the same screens read the next member's.
+    const queries = view.qc.getQueryCache();
+    for (const query of queries.getAll()) {
+      query.reset();
+      queries.remove(query);
+    }
+    db.user = "next";
+    db.defaultId = "p-player";
+    view.showing(["first"]);
+    await waitFor(() => expect(says("default")).toBe("p-player"));
+    await settle();
+    // Reads are held from here on, so what shows is the list as the app has it.
+    db.hold = true;
+    const before = db.reads;
+    await act(async () => db.saves[0]());
+    await settle();
+    expect(says("default")).toBe("p-player");
+    expect(db.reads).toBe(before);
+  });
+
   // The other order: the star is stored first, and a profile is tapped while the read after it is still out.
   it("stored, and its own read cut short by a switch tapped then: the new default shows all the same", async () => {
     show();
