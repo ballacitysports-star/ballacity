@@ -26,6 +26,8 @@ const env = vi.hoisted(() => ({
   // What an incomplete profile lacks. A missing name is the case the sheet cannot fix.
   missing: { name: false, sportLevel: false },
   gateLoading: false,
+  // The stored profile has not answered: "incomplete profile" rests on this browser's copy alone.
+  profilePending: false,
   settingHold: null as Promise<void> | null,
   navigate: vi.fn(),
   reconfirm: vi.fn(async () => {}),
@@ -58,7 +60,9 @@ vi.mock("@/hooks/use-parent-mode", () => ({
 }));
 // The rule itself is tested in availability-gate.test.ts. Here the stand-in follows it: the sheet may open for a
 // member who may post, and for one who lacks nothing but a sport with a level.
-vi.mock("@/lib/availability-gate", () => ({
+vi.mock("@/lib/availability-gate", async (importOriginal) => ({
+  // What a tap does with the answer is the real decision, shared with Find players.
+  quickPostStep: (await importOriginal<typeof import("@/lib/availability-gate")>()).quickPostStep,
   availabilityGateMessage: (reason: string | null, missing?: { name: boolean }) =>
     reason ? `Why: ${reason}${missing?.name ? ", name" : ""}` : "",
   useAvailabilityGate: () => ({
@@ -68,6 +72,7 @@ vi.mock("@/lib/availability-gate", () => ({
     canStartQuickPost:
       !env.gateLoading &&
       (env.canPost || (env.reason === "incomplete_profile" && !env.missing.name)),
+    profilePending: env.profilePending,
     loading: env.gateLoading,
   }),
 }));
@@ -189,6 +194,7 @@ beforeEach(() => {
   env.reason = null;
   env.missing = { name: false, sportLevel: false };
   env.gateLoading = false;
+  env.profilePending = false;
   env.settingHold = null;
 });
 afterEach(() => {
@@ -305,6 +311,40 @@ describe("AvailabilityHome", () => {
     view.again();
     expect(await screen.findByRole("dialog", { name: "Post your availability" })).toBeTruthy();
     expect(env.navigate).not.toHaveBeenCalled();
+  });
+
+  it("a no that rests on this browser's copy of the profile alone waits for the stored profile", async () => {
+    // A browser the member never saved their profile in: the copy has no name, the stored profile may.
+    env.canPost = false;
+    env.reason = "incomplete_profile";
+    env.missing = { name: true, sportLevel: true };
+    env.profilePending = true;
+    const view = show();
+    const button = await screen.findByRole("button", { name: /I'm available/ });
+    fireEvent.click(button);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(button.getAttribute("aria-busy")).toBe("true");
+    // It answers: a name and a level after all.
+    env.profilePending = false;
+    env.canPost = true;
+    env.reason = null;
+    env.missing = { name: false, sportLevel: false };
+    view.again();
+    expect(await screen.findByRole("dialog", { name: "I'm available sheet" })).toBeTruthy();
+    expect(screen.queryByRole("dialog", { name: "Post your availability" })).toBeNull();
+  });
+
+  it("and explains when the stored profile answers that the name really is missing", async () => {
+    env.canPost = false;
+    env.reason = "incomplete_profile";
+    env.missing = { name: true, sportLevel: true };
+    env.profilePending = true;
+    const view = show();
+    fireEvent.click(await screen.findByRole("button", { name: /I'm available/ }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    env.profilePending = false;
+    view.again();
+    expect(await screen.findByRole("dialog", { name: "Post your availability" })).toBeTruthy();
   });
 
   it("the dialog's description is the reason, so it is read with the title", async () => {

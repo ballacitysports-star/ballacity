@@ -14,7 +14,12 @@ const env = vi.hoisted(() => ({
   authLoading: false,
   active: { kind: "player" } as { kind: string } | null,
   profilesLoading: false,
-  profile: { name: "Sam", sports: [] as { level?: { tier?: string } | null }[] },
+  profile: { name: "Sam", sports: [] as { level?: { tier?: string } | null }[] } as null | {
+    name: string;
+    sports: { level?: { tier?: string } | null }[];
+  },
+  /** The stored profile has answered. False: `profile` is this browser's copy alone. */
+  profileLoaded: true,
   posts: null as null | Promise<unknown[]>,
 }));
 vi.mock("@/hooks/use-auth", () => ({
@@ -23,7 +28,9 @@ vi.mock("@/hooks/use-auth", () => ({
 vi.mock("@/lib/account-profiles", () => ({
   useMyProfiles: () => ({ active: env.active, loading: env.profilesLoading }),
 }));
-vi.mock("@/lib/user-prefs-store", () => ({ useMyProfile: () => env.profile }));
+vi.mock("@/lib/user-prefs-store", () => ({
+  useMyProfileState: () => ({ profile: env.profile, loaded: env.profileLoaded }),
+}));
 vi.mock("@/lib/availability", () => ({
   listMyAvailabilities: () => env.posts ?? Promise.resolve([]),
 }));
@@ -41,6 +48,7 @@ beforeEach(() => {
   env.active = { kind: "player" };
   env.profilesLoading = false;
   env.profile = { name: "Sam", sports: [] };
+  env.profileLoaded = true;
   env.posts = null;
 });
 afterEach(cleanup);
@@ -105,5 +113,49 @@ describe("useAvailabilityGate", () => {
     rerender();
     expect(result.current.reason).toBe("signed_out");
     expect(result.current.canStartQuickPost).toBe(false);
+  });
+
+  describe("profilePending: a no that rests on this browser's copy of the profile alone", () => {
+    it("is said while the stored profile has not answered, and taken back when it has", () => {
+      // A browser the member never saved their profile in: no sports here, though the stored profile has a level.
+      env.profileLoaded = false;
+      const { result, rerender } = renderHook(() => useAvailabilityGate(), { wrapper });
+      expect(result.current.reason).toBe("incomplete_profile");
+      expect(result.current.profilePending).toBe(true);
+      // The sheet may open meanwhile: it looks the level up itself.
+      expect(result.current.canStartQuickPost).toBe(true);
+      env.profile = { name: "Sam", sports: [{ level: { tier: "Rec League" } }] };
+      env.profileLoaded = true;
+      rerender();
+      expect(result.current.canPost).toBe(true);
+      expect(result.current.profilePending).toBe(false);
+    });
+
+    it("a stored profile that answered and still lacks a level is a settled no", () => {
+      const { result } = renderHook(() => useAvailabilityGate(), { wrapper });
+      expect(result.current.reason).toBe("incomplete_profile");
+      expect(result.current.profilePending).toBe(false);
+    });
+
+    it("a copy that already holds a level is a yes at once, with nothing pending", () => {
+      env.profile = { name: "Sam", sports: [{ level: { tier: "Rec League" } }] };
+      env.profileLoaded = false;
+      const { result } = renderHook(() => useAvailabilityGate(), { wrapper });
+      expect(result.current.canPost).toBe(true);
+      expect(result.current.profilePending).toBe(false);
+    });
+
+    it("no other no is ever pending: they do not rest on the profile", () => {
+      env.profileLoaded = false;
+      env.active = { kind: "team" };
+      const { result, rerender } = renderHook(() => useAvailabilityGate(), { wrapper });
+      expect(result.current.reason).toBe("wrong_profile");
+      expect(result.current.profilePending).toBe(false);
+      env.user = null;
+      env.profile = null;
+      rerender();
+      expect(result.current.reason).toBe("signed_out");
+      expect(result.current.profilePending).toBe(false);
+    });
   });
 });

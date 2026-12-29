@@ -2,7 +2,7 @@ import { useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useAuth } from "@/hooks/use-auth";
 import { useMyProfiles } from "@/lib/account-profiles";
-import { useMyProfile } from "@/lib/user-prefs-store";
+import { useMyProfileState } from "@/lib/user-prefs-store";
 import { listMyAvailabilities } from "@/lib/availability";
 import { parseTimeSlots } from "@/lib/availability-timeslots";
 
@@ -25,6 +25,13 @@ export type AvailabilityGate = {
    * without a name and one sport with a level on the profile. Only where the question is asked has moved.
    */
   canStartQuickPost: boolean;
+  /**
+   * True while "incomplete profile" rests on this browser's copy of the profile alone: the stored profile has not
+   * answered yet, and may hold the level (or the name) this copy lacks, as it does in a browser the member never
+   * saved their profile in. A caller that would act on the refusal waits for it. It is false again once the stored
+   * profile has answered, whether or not it could be read.
+   */
+  profilePending: boolean;
   /** The viewer already has at least one usable open availability post. */
   hasOpenAvailability: boolean;
   loading: boolean;
@@ -39,7 +46,7 @@ export type AvailabilityGate = {
 export function useAvailabilityGate(): AvailabilityGate {
   const { user, loading: authLoading } = useAuth();
   const { active, loading: profilesLoading } = useMyProfiles();
-  const profile = useMyProfile();
+  const { profile, loaded: profileLoaded } = useMyProfileState();
 
   const availQuery = useQuery({
     queryKey: ["my-availabilities", user?.id],
@@ -82,6 +89,7 @@ export function useAvailabilityGate(): AvailabilityGate {
     missing: stableMissing,
     // The same loading as `canPost`: the posts query is not part of either answer.
     canStartQuickPost: !loading && canStartQuickPost(reason, missing),
+    profilePending: reason === "incomplete_profile" && !profileLoaded,
     hasOpenAvailability,
     loading: loading || availQuery.isLoading,
   };
@@ -115,13 +123,17 @@ export function canStartQuickPost(
 }
 
 /**
- * What a tap on "post" does for this answer: wait for the check, open the "I'm available" sheet, or explain why not.
+ * What a tap on "post" does for this answer: open the "I'm available" sheet, wait for the check, or explain why not.
+ *
+ * Whether the sheet may open is answered without the list of the member's posts, so a tap that may open it does not
+ * wait for that list. A refusal sends the member away to fix something, so it waits for all it rests on, the stored
+ * profile included.
  */
 export function quickPostStep(
-  gate: Pick<AvailabilityGate, "loading" | "canStartQuickPost">,
+  gate: Pick<AvailabilityGate, "loading" | "canStartQuickPost" | "profilePending">,
 ): "wait" | "sheet" | "refuse" {
-  if (gate.loading) return "wait";
-  return gate.canStartQuickPost ? "sheet" : "refuse";
+  if (gate.canStartQuickPost) return "sheet";
+  return gate.loading || gate.profilePending ? "wait" : "refuse";
 }
 
 export function availabilityGateMessage(

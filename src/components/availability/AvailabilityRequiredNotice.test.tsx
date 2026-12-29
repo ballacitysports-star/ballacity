@@ -34,7 +34,8 @@ vi.mock("@tanstack/react-router", () => ({
 }));
 vi.mock("@/lib/account-profiles", () => ({
   useMyProfiles: () => ({ profiles: [{ id: "p1", kind: "player", name: "Sam" }] }),
-  useSwitchProfile: () => ({ isPending: false, mutate: vi.fn() }),
+  // The notice saves through mutateAsync (see AvailabilityRequiredNotice.switch.test.tsx for why).
+  useSwitchProfile: () => ({ isPending: false, mutateAsync: vi.fn(async () => undefined) }),
 }));
 vi.mock("@/lib/auth-return", () => ({ useAuthSearchHere: () => ({ next: "/feed" }) }));
 

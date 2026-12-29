@@ -84,18 +84,21 @@ export function AvailabilityRequiredNotice({
               <button
                 type="button"
                 disabled={switcher.isPending}
-                onClick={() =>
-                  switcher.mutate(playerProfile, {
-                    onSuccess: () => {
+                onClick={() => {
+                  // The switch shows in the app at once, before it is saved, and a page may take this notice
+                  // away the moment it does. Callbacks given to mutate() are dropped with it; these are not, so
+                  // the member is still told how it ended and the page still hears of it.
+                  void switcher.mutateAsync(playerProfile).then(
+                    () => {
                       toast.success(`Switched to ${playerProfile.name}`);
                       onSwitched?.();
                     },
-                    onError: (e) =>
+                    (e: unknown) =>
                       toast.error(
                         userErrorMessage(e, "Couldn't switch profiles. Please try again."),
                       ),
-                  })
-                }
+                  );
+                }}
                 className="inline-flex min-h-11 items-center gap-1.5 rounded-full bg-lime-gradient px-4 py-2 text-sm font-bold text-primary-foreground disabled:opacity-50"
               >
                 <UserCog className="h-3.5 w-3.5" aria-hidden />

@@ -2,10 +2,12 @@
  * One sport and its level, read and saved for the "I'm available" sheet.
  *
  * Posting needs a sport with a level on the profile. The sheet asks for it where it is needed and saves it here, so
- * a member who skipped it in setup never has to leave for Edit profile. The save only ever adds: it writes the one
- * sport's level into the stored map, keeps every other sport as it is stored, and touches no other column. It is not
- * a profile save (`buildProfileRow` and `saveProfileRow` write the whole row and would blank what this sheet does not
- * know), and it changes no feed preference and no existing post.
+ * a member who skipped it in setup never has to leave for Edit profile. The save writes the one sport's level into
+ * the stored map (`sport_levels`) and keeps every other sport as it is stored. It also names the sport as the
+ * profile's main one (`sport`) when the profile has none, and writes no other column. The only tiers it ever takes
+ * off are ones the same opening of the sheet sent a moment ago. It is not a profile save (`buildProfileRow` and
+ * `saveProfileRow` write the whole row and would blank what this sheet does not know), and it changes no feed
+ * preference and no existing post.
  */
 import { useCallback, useEffect, useState } from "react";
 import { supabase } from "@/integrations/supabase/client";
@@ -150,8 +152,12 @@ export function sportsForLocalCopy(
  *
  * It reads the row afresh first and throws if that read fails, so a profile it could not see is never written over.
  * Tiers already stored for the sport are kept beside the ones picked, except those this same opening of the sheet
- * saved a moment ago (`replaces`), which the member may have taken off again. The write names `updated_at` as it was
+ * sent a moment ago (`replaces`), which the member may have taken off again. The write names `updated_at` as it was
  * read: if the profile was saved from somewhere else in between, nothing is written and the save starts over.
+ *
+ * This browser's copy of the sports is then brought up to the row as it was just read, so a sport saved from another
+ * device in the meantime shows here too. A copy that listed fewer sports than the row would hide the others in this
+ * browser, and the next whole-profile save from it would take them off the profile.
  */
 export async function saveSportLevelToProfile(input: {
   userId: string;
@@ -159,20 +165,24 @@ export async function saveSportLevelToProfile(input: {
   level: SportLevel;
   /** The sports the sheet knew, in its order, for this browser's copy. */
   known: KnownSport[];
-  /** The level this opening already saved for the sport, if any. */
-  replaces?: SportLevel | null;
+  /**
+   * The tiers this opening already sent for the sport, whether or not an answer came back: a save can reach the
+   * profile and lose its answer on the way.
+   */
+  replaces?: readonly string[];
 }): Promise<SportLevel> {
-  const { userId, sport, level, known, replaces = null } = input;
+  const { userId, sport, level, known, replaces = [] } = input;
   const { data: auth } = await supabase.auth.getSession();
   if (auth.session?.user.id !== userId) throw new Error("Sign in to save your level.");
 
   let stored: SportLevel | null = null;
+  // The row as the save that worked left it: what this browser's copy is brought up to.
+  let written: { sport: string | null; sport_levels: unknown } | null = null;
   for (let attempt = 0; attempt <= GUARDED_ATTEMPTS && !stored; attempt += 1) {
     const row = await readRow(userId);
     const raw = isPlainObject(row.sport_levels) ? row.sport_levels : {};
     const before = parseSportLevels(raw)[sport] ?? null;
-    const own = levelTiers(replaces);
-    const kept = levelTiers(before).filter((tier) => !own.includes(tier));
+    const kept = levelTiers(before).filter((tier) => !replaces.includes(tier));
     const tiers = Array.from(new Set([...levelTiers(level), ...kept]));
     const next = serializeSportLevels([
       { name: sport as Sport, level: { system: level.system, tier: level.tier, tiers } },
@@ -193,8 +203,10 @@ export async function saveSportLevelToProfile(input: {
     if (guarded) write = write.eq("updated_at", row.updated_at as string);
     const { data, error } = await write.select("id");
     if (error) throw error;
-    if (data?.length) stored = next;
-    else if (!guarded) throw new Error("The level was not saved.");
+    if (data?.length) {
+      stored = next;
+      written = { sport: patch.sport ?? row.sport, sport_levels: patch.sport_levels };
+    } else if (!guarded) throw new Error("The level was not saved.");
   }
   if (!stored) throw new Error("The level was not saved.");
 
@@ -202,9 +214,10 @@ export async function saveSportLevelToProfile(input: {
   // can be full or switched off, and the next read of the row brings the level anyway.
   try {
     const current = readOverrides(userId);
+    const everySport = mergeKnownSports(known, written ? sportsFromRow(written) : null);
     setProfileOverrides(userId, {
       ...current,
-      sports: sportsForLocalCopy(current.sports, known, sport, stored),
+      sports: sportsForLocalCopy(current.sports, everySport, sport, stored),
     });
   } catch {
     /* this browser catches up when it next reads the row */

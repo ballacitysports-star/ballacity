@@ -2,14 +2,15 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 /**
- * Two entries to posting that have no rendered test of their own (Find players is a 1,000-line page; the full form
- * needs a dozen providers). These pin, in the source, the lines that carry change 4 there:
+ * Two entries to posting whose pages have no rendered test of their own (Find players is a 1,000-line page; the full
+ * form needs a dozen providers). These pin, in the source, the lines that carry change 4 there:
  *
  * - Find players opens the "I'm available" sheet by `quickPostStep`: a member who lacks only a sport and level gets
  *   the sheet (which asks for them), not the "finish your profile" dialog, and a tap while the check is still
  *   loading waits for the answer instead of refusing.
  * - The full form explains a closed gate inline, with "Complete my profile", and says exactly what is missing. Its
- *   own save stays refused: it has no level question.
+ *   own save stays refused: it has no level question. When the notice shows is tested with the form rendered, in
+ *   PostAvailabilityDialog.notice.test.tsx; here only where it sits.
  */
 const players = readFileSync("src/routes/_tabs.players.tsx", "utf8");
 const dialog = readFileSync("src/components/availability/PostAvailabilityDialog.tsx", "utf8");
@@ -39,10 +40,13 @@ describe("Find players: Post availability", () => {
 });
 
 describe("the full availability form", () => {
-  it("explains a closed gate at the top of the form, with what is missing", () => {
-    expect(flat(dialog)).toMatch(
-      /!gate\.loading && !gate\.canPost && \( <AvailabilityRequiredNotice reason=\{gate\.reason\} missing=\{gate\.missing\}/,
+  it("explains a closed gate at the top of the form, before the first field", () => {
+    const body = flat(dialog);
+    const at = body.indexOf(
+      "{showNotice && ( <AvailabilityRequiredNotice reason={gate.reason} missing={noticeMissing}",
     );
+    expect(at).toBeGreaterThan(-1);
+    expect(at).toBeLessThan(body.indexOf('<Label className="mb-2 block">Sports</Label>'));
   });
 
   it("a new post comes back to posting; an edited post comes back to My availability", () => {

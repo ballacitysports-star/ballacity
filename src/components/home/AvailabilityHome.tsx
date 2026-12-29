@@ -12,7 +12,11 @@ import {
   listMyContactRequests,
   reconfirmAvailability,
 } from "@/lib/availability";
-import { availabilityGateMessage, useAvailabilityGate } from "@/lib/availability-gate";
+import {
+  availabilityGateMessage,
+  quickPostStep,
+  useAvailabilityGate,
+} from "@/lib/availability-gate";
 import { listMyPendingGameInvites } from "@/lib/game-invites";
 import {
   HOME_AVAILABILITY_SETTING_KEY,
@@ -155,18 +159,20 @@ function Section({
   const refresh = () => qc.invalidateQueries({ queryKey: ["my-availabilities", userId] });
 
   // The sheet opens for anyone who may post, and for a member who only lacks a sport with a level: it asks for that
-  // itself. The dialog is left for what the sheet cannot fix (the wrong profile, or no name).
+  // itself. The dialog is left for what the sheet cannot fix (the wrong profile, or no name), and waits for all it
+  // rests on. The same decision as Find players makes (quickPostStep).
+  const postStep = quickPostStep(gate);
   const post = () => {
-    if (gate.loading) setWaiting(true);
-    else if (gate.canStartQuickPost) setQuickOpen(true);
+    if (postStep === "wait") setWaiting(true);
+    else if (postStep === "sheet") setQuickOpen(true);
     else setGateOpen(true);
   };
   useEffect(() => {
-    if (!waiting || gate.loading) return;
+    if (!waiting || postStep === "wait") return;
     setWaiting(false);
-    if (gate.canStartQuickPost) setQuickOpen(true);
+    if (postStep === "sheet") setQuickOpen(true);
     else setGateOpen(true);
-  }, [waiting, gate.loading, gate.canStartQuickPost]);
+  }, [waiting, postStep]);
 
   const stillAvailable = async (p: HomePost) => {
     setBusy(true);

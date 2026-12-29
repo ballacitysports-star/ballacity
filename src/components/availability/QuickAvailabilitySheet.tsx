@@ -1,4 +1,4 @@
-import { useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -20,7 +20,11 @@ import {
   INTENT_LABEL,
   type AvailabilityIntent,
 } from "@/lib/availability-levels";
-import { availabilityGateMessage, useAvailabilityGate } from "@/lib/availability-gate";
+import {
+  availabilityGateMessage,
+  useAvailabilityGate,
+  type AvailabilityGate,
+} from "@/lib/availability-gate";
 import { TIME_PRESETS, WEEKDAY_LABELS, fromDateKey, toDateKey } from "@/lib/availability-timeslots";
 import {
   mergeKnownSports,
@@ -40,10 +44,22 @@ import {
 import { SPORTS, type Sport } from "@/lib/sample-data";
 import { orderSportsByPriority, readSportContext } from "@/lib/sport-hubs";
 import { levelTiers, scaleForSport, toggleSportTier, type SportLevel } from "@/lib/sport-levels";
-import { useMyProfile } from "@/lib/user-prefs-store";
+import { useMyProfileState, type MyProfile } from "@/lib/user-prefs-store";
 
 /** Every sport there is, the ones newcomers pick most first. */
 const ALL_SPORTS = orderSportsByPriority(SPORTS).map((s) => s.name as string);
+
+/**
+ * How long closing is held back while a post is on its way. A post normally answers within a second or two; a
+ * request that stalls without failing must not leave the member behind a sheet they cannot close.
+ */
+export const CLOSE_HELD_MS = 10_000;
+
+/**
+ * How long Post waits for the profile to answer when this browser holds no area of its own. Where the sheet stays
+ * mounted the profile has answered long before it opens; on Home it is read as the sheet opens.
+ */
+export const AREA_ANSWER_MS = 10_000;
 
 function Chip({
   selected,
@@ -92,17 +108,39 @@ export function QuickAvailabilitySheet({
   onMoreOptions,
 }: SheetProps) {
   const { user } = useAuth();
-  const [saving, setSaving] = useState(false);
+  // Read here and not in the body, which is new at every opening: where the sheet stays mounted (My availability,
+  // Find players) the profile and the posting check have answered long before the sheet opens, so the area is
+  // filled in and "More options" is there when it does.
+  const { profile, loaded: profileLoaded } = useMyProfileState();
+  const gate = useAvailabilityGate();
+  const [saving, setSavingState] = useState(false);
   // A new body for every opening and every account, so each opening starts from fresh defaults with nothing picked.
   const [opening, setOpening] = useState({ open, count: 0 });
   if (opening.open !== open) setOpening({ open, count: opening.count + (open ? 1 : 0) });
+
+  // Closing is held back while a post is on its way, but never for longer than CLOSE_HELD_MS: which post this is,
+  // and which one has been waited on long enough.
+  const [postRun, setPostRun] = useState(0);
+  const [releasedRun, setReleasedRun] = useState(0);
+  const setSaving = (next: boolean) => {
+    if (next) setPostRun((n) => n + 1);
+    setSavingState(next);
+  };
+  useEffect(() => {
+    if (!saving) return;
+    const timer = setTimeout(() => setReleasedRun(postRun), CLOSE_HELD_MS);
+    return () => clearTimeout(timer);
+  }, [saving, postRun]);
+  const closeHeld = saving && releasedRun !== postRun;
 
   return (
     <Sheet
       open={open}
       onOpenChange={(next) => {
-        // A save and a post are on their way: closing now would let a second post start beside the first.
-        if (!next && saving) return;
+        // A save and a post are on their way: closing now would hide how they end. One that stalls is not waited on
+        // for ever. `saving` stays as it is, so where the sheet stays mounted, opening it again cannot start a
+        // second post beside the first; the toast still says how the first one ended.
+        if (!next && closeHeld) return;
         onOpenChange(next);
       }}
     >
@@ -111,6 +149,9 @@ export function QuickAvailabilitySheet({
         <QuickAvailabilityBody
           key={`${user?.id ?? ""}:${opening.count}`}
           userId={user?.id ?? null}
+          profile={profile}
+          profileLoaded={profileLoaded}
+          gate={gate}
           saving={saving}
           setSaving={setSaving}
           onPosted={onPosted}
@@ -123,19 +164,24 @@ export function QuickAvailabilitySheet({
 
 function QuickAvailabilityBody({
   userId,
+  profile,
+  profileLoaded,
+  gate,
   saving,
   setSaving,
   onPosted,
   onMoreOptions,
 }: {
   userId: string | null;
+  profile: MyProfile | null;
+  /** The stored profile has answered. Until then `profile` is this browser's copy alone. */
+  profileLoaded: boolean;
+  gate: AvailabilityGate;
   saving: boolean;
   setSaving: (saving: boolean) => void;
   onPosted: () => void;
   onMoreOptions?: () => void;
 }) {
-  const profile = useMyProfile();
-  const gate = useAvailabilityGate();
   const localSports = profile?.sports ?? [];
   const localHasLevel = localSports.some((s) => !!s.level?.tier);
   // Only a member with no level in this browser's copy needs the stored profile looked at: is there really none?
@@ -149,6 +195,10 @@ function QuickAvailabilityBody({
   const [picks, setPicks] = useState<Record<string, SportLevel | null>>({});
   // Levels this opening has already saved to the profile, so trying again after a failed post never saves twice.
   const [savedLevels, setSavedLevels] = useState<Record<string, SportLevel>>({});
+  // Every tier this opening has sent to the profile, by sport, whether or not the answer came back: a save can reach
+  // the profile and lose its answer on the way, and a tier the member then takes off must not be kept as if it had
+  // been stored before.
+  const sentTiers = useRef<Record<string, string[]>>({});
   // How many times Post was refused for want of a level: 0 shows no message, and each refusal says it afresh.
   const [refusals, setRefusals] = useState(0);
   const levelMissing = refusals > 0;
@@ -156,6 +206,7 @@ function QuickAvailabilityBody({
   // Raised by "Change" beside the Post button: the notice at the end of the form comes into view.
   const [noticeAttention, setNoticeAttention] = useState(0);
   const levelRef = useRef<HTMLFieldSetElement>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
   const ids = useId();
 
   const merged = mergeKnownSports(localSports, stored.status === "ok" ? stored.sports : null);
@@ -170,15 +221,20 @@ function QuickAvailabilityBody({
   const knownNames = known.map((s) => s.name);
   const anyLevel = known.some((s) => !!s.level?.tier);
 
-  // Decided once per opening, when it is known: does the profile have a level anywhere? It stays decided, and so
-  // does the order of the sports, so neither the question nor a chip moves under the member's finger when their own
-  // answer is saved.
+  // Decided once per opening, when it is known: does the profile have a level anywhere? It stays decided, and so do
+  // the order of the sports and the one picked to begin with, so neither the question nor a chip moves under the
+  // member's finger: not when their own answer is saved, and not when the profile answers a moment after the sheet's
+  // own look at it, with the same sports in another order. A signed-in member never sees the sports before this is
+  // decided, so the sport on the screen is the sport that is posted.
   const [asking, setAsking] = useState<boolean | null>(null);
-  const [askOptions, setAskOptions] = useState<string[]>([]);
+  const [settled, setSettled] = useState<{ options: string[]; first: string | null } | null>(null);
   const decided = anyLevel ? false : stored.status === "ok" ? true : null;
   if (asking === null && decided !== null) {
     setAsking(decided);
-    if (decided) setAskOptions(quickSportOptions(knownNames, ALL_SPORTS));
+    setSettled({
+      options: quickSportOptions(knownNames, decided ? ALL_SPORTS : null),
+      first: knownNames[0] ?? null,
+    });
   }
   // The stored profile is being looked at and has not answered: neither "ask" nor "ready" would be honest yet.
   const waiting = asking === null && !!userId && !localHasLevel;
@@ -191,11 +247,40 @@ function QuickAvailabilityBody({
           ? "failed"
           : "loading";
 
-  const sportOptions = mode === "ask" ? askOptions : quickSportOptions(knownNames, null);
+  const sportOptions = settled ? settled.options : quickSportOptions(knownNames, null);
+  const firstKnown = settled ? settled.first : (knownNames[0] ?? null);
   const defaultSport =
-    known[0]?.name ?? (mode === "ask" && cameFrom ? cameFrom : sportOptions[0]) ?? "Basketball";
+    firstKnown ?? (mode === "ask" && cameFrom ? cameFrom : sportOptions[0]) ?? "Basketball";
   const sport = pickedSport ?? defaultSport;
   const city = typedCity ?? profile?.city ?? "";
+
+  // This browser holds no area and the stored profile has not answered: the area may be on its way. Post waits for
+  // it, for AREA_ANSWER_MS at most, so a quick tap cannot send a post that nobody nearby can find. Typing an area
+  // ends the wait.
+  const [areaWaitOver, setAreaWaitOver] = useState(false);
+  const areaPending = !!userId && !profileLoaded && typedCity === null && !city.trim();
+  useEffect(() => {
+    if (!areaPending) return;
+    const timer = setTimeout(() => setAreaWaitOver(true), AREA_ANSWER_MS);
+    return () => clearTimeout(timer);
+  }, [areaPending]);
+  const waitingForArea = areaPending && !areaWaitOver;
+
+  // After a refusal for want of a level: the question takes the keyboard and comes into view, once its message is
+  // drawn. A question taller than the part of the sheet that scrolls is shown from its top, where it says what it
+  // asks and what is missing ("nearest" would show its last chips instead); a shorter one moves no more than needed.
+  useEffect(() => {
+    const target = levelRef.current;
+    if (!refusals || !target) return;
+    target.focus({ preventScroll: true });
+    const room = scrollRef.current?.clientHeight ?? 0;
+    const calm = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    target.scrollIntoView?.({
+      block: room > 0 && target.offsetHeight > room ? "start" : "nearest",
+      behavior: calm ? "auto" : "smooth",
+    });
+  }, [refusals]);
+
   const choice: QuickChoice = { ...base, sport, city };
   // What the profile holds for this sport, as far as the sheet knows.
   const knownLevel = known.find((s) => s.name === sport)?.level ?? null;
@@ -208,7 +293,7 @@ function QuickAvailabilityBody({
   const todayKey = toDateKey(new Date());
 
   const post = async () => {
-    if (saving) return;
+    if (saving || waitingForArea) return;
     const refusedByGate =
       !gate.loading &&
       !gate.canPost &&
@@ -217,16 +302,13 @@ function QuickAvailabilityBody({
       toast.error(availabilityGateMessage(gate.reason, gate.missing));
       return;
     }
-    // From here on, the sport and the area are the member's: a profile that arrives late must not swap them.
-    setPickedSport(sport);
-    setTypedCity(city);
+    // From here on the area is the member's: a profile that answers late must not swap it under a second try. An
+    // area that is empty only because the profile has not answered is not one the member chose, so it stays open
+    // for the profile to fill in.
+    if (profileLoaded || typedCity !== null || city.trim()) setTypedCity(city);
     if (mode === "loading" || mode === "failed") return;
     if (mode === "ask" && !level?.tier) {
       setRefusals((n) => n + 1);
-      const target = levelRef.current;
-      target?.focus();
-      const calm = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
-      target?.scrollIntoView?.({ block: "nearest", behavior: calm ? "auto" : "smooth" });
       return;
     }
     // Checked before anything is saved: a time that has passed must not leave a level saved and no post.
@@ -243,14 +325,13 @@ function QuickAvailabilityBody({
           toast.error(availabilityGateMessage("signed_out"));
           return;
         }
+        const replaces = sentTiers.current[sport] ?? [];
+        sentTiers.current = {
+          ...sentTiers.current,
+          [sport]: Array.from(new Set([...replaces, ...levelTiers(level)])),
+        };
         try {
-          posted = await saveSportLevelToProfile({
-            userId,
-            sport,
-            level,
-            known,
-            replaces: savedLevels[sport] ?? null,
-          });
+          posted = await saveSportLevelToProfile({ userId, sport, level, known, replaces });
         } catch {
           toast.error("Couldn't save your level. Please try again.");
           return;
@@ -286,8 +367,6 @@ function QuickAvailabilityBody({
     });
 
   const toggleTier = (tier: string) => {
-    // Answering the question settles the sport as well.
-    setPickedSport(sport);
     setRefusals(0);
     setPicks((all) => ({ ...all, [sport]: toggleSportTier(sport as Sport, level, tier) }));
   };
@@ -298,13 +377,13 @@ function QuickAvailabilityBody({
 
   return (
     <>
-      <div className="min-h-0 flex-1 overflow-y-auto px-6 pb-4 pt-6">
-        <SheetHeader className="text-left">
-          <SheetTitle>I'm available</SheetTitle>
-          <SheetDescription>
-            Players and hosts near you will see when you can play.
-          </SheetDescription>
-        </SheetHeader>
+      {/* The title keeps its own row, beside Close: Close stays where it is while the form scrolls, and a row of
+          the form passing under it would take the tap meant for Close, or lose its own to it. */}
+      <SheetHeader className="shrink-0 px-6 pb-2 pr-14 pt-5 text-left">
+        <SheetTitle>I'm available</SheetTitle>
+      </SheetHeader>
+      <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto px-6 pb-4">
+        <SheetDescription>Players and hosts near you will see when you can play.</SheetDescription>
 
         <div className="mt-4 space-y-5">
           {mode === "loading" && (
@@ -362,7 +441,7 @@ function QuickAvailabilityBody({
               ref={levelRef}
               tabIndex={-1}
               aria-describedby={levelMissing ? `${missingId} ${helpId}` : helpId}
-              className="rounded-2xl outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className="scroll-mt-2 rounded-2xl outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
               <legend className="mb-1 text-sm font-bold text-foreground">{question.ask}</legend>
               {levelMissing && (
@@ -468,10 +547,16 @@ function QuickAvailabilityBody({
               placeholder="City, e.g. Buford"
               maxLength={120}
             />
-            {!city.trim() && (
-              <span className="mt-1 block text-xs text-muted-foreground">
-                Add your area so players nearby can find you.
+            {waitingForArea ? (
+              <span role="status" className="mt-1 block text-xs text-muted-foreground">
+                Getting your area from your profile…
               </span>
+            ) : (
+              !city.trim() && (
+                <span className="mt-1 block text-xs text-muted-foreground">
+                  Add your area so players nearby can find you.
+                </span>
+              )
             )}
           </label>
 
@@ -487,7 +572,7 @@ function QuickAvailabilityBody({
         <Button
           className="h-12 w-full text-base"
           onClick={post}
-          disabled={saving || mode === "loading" || mode === "failed"}
+          disabled={saving || waitingForArea || mode === "loading" || mode === "failed"}
         >
           {saving ? "Posting…" : "Post availability"}
         </Button>

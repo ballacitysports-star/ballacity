@@ -8,6 +8,8 @@ import {
   type PlayerAvailability,
 } from "@/lib/availability";
 import { useAvailabilityGate, availabilityGateMessage } from "@/lib/availability-gate";
+import { useStoredSportLevels } from "@/lib/profile-sport-level";
+import { useAuth } from "@/hooks/use-auth";
 import {
   AVAILABILITY_INTENTS,
   INTENT_BLURB,
@@ -80,9 +82,24 @@ export function PostAvailabilityDialog({
   onClose: () => void;
   onPosted: () => void;
 }) {
+  const { user } = useAuth();
   const myProfile = useMyProfile();
   const gate = useAvailabilityGate();
   const isEdit = !!initial;
+  // "No sport with a level" is said only once the stored profile has been read and holds none. The check alone may
+  // say so on this browser's copy of the profile, which a second phone does not have, or after a read that failed;
+  // a member who has a level must not be sent to Edit profile for it.
+  const levelSaidMissing =
+    !gate.loading && gate.reason === "incomplete_profile" && gate.missing.sportLevel;
+  const stored = useStoredSportLevels(user?.id, levelSaidMissing);
+  const levelMissing =
+    levelSaidMissing && stored.status === "ok" && !stored.sports.some((s) => !!s.level?.tier);
+  const noticeMissing = { name: gate.missing.name, sportLevel: levelMissing };
+  const showNotice =
+    !gate.loading &&
+    !gate.canPost &&
+    !gate.profilePending &&
+    (gate.reason !== "incomplete_profile" || noticeMissing.name || noticeMissing.sportLevel);
   const { sports: mySports } = useDefaultSports();
   // New posts start from the viewer's profile sports; edits keep their own.
   const [sports, setSports] = useState<string[]>(initial?.sports ?? []);
@@ -162,10 +179,10 @@ export function PostAvailabilityDialog({
           {/* Saving below would be refused: say why here, with the way to fix it, before anything is filled in. It
               is reached by editing a post after every level was taken off the profile; the page behind no longer
               shows this notice for that case, because new posts ask for the level in the "I'm available" sheet. */}
-          {!gate.loading && !gate.canPost && (
+          {showNotice && (
             <AvailabilityRequiredNotice
               reason={gate.reason}
-              missing={gate.missing}
+              missing={noticeMissing}
               returnTo={isEdit ? "/availability" : AVAILABILITY_POST_RETURN}
             />
           )}

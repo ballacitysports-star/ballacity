@@ -154,7 +154,7 @@ describe("saveSportLevelToProfile", () => {
     expect(writes()[0].patch.sport_levels).toEqual({ Basketball: stored });
   });
 
-  it("may take off what this same opening saved a moment ago, and nothing else", async () => {
+  it("may take off what this same opening sent a moment ago, and nothing else", async () => {
     db.row = {
       sport: "Basketball",
       sport_levels: {
@@ -166,13 +166,27 @@ describe("saveSportLevelToProfile", () => {
       },
       updated_at: "t0",
     };
-    // This opening saved Rec League; the member now picks High School instead. AAU came from elsewhere and stays.
-    const stored = await save({ level: HIGH, replaces: REC });
+    // This opening sent Rec League; the member now picks High School instead. AAU came from elsewhere and stays.
+    const stored = await save({ level: HIGH, replaces: ["Rec League"] });
     expect(stored).toEqual({
       system: "Level",
       tier: "AAU / Travel",
       tiers: ["High School", "AAU / Travel"],
     });
+  });
+
+  it("a tier that was sent, stored, and never answered for is taken off like one that was", async () => {
+    // The first save reached the profile and lost its answer on the way: the sheet was told it failed.
+    db.row = { sport: "Basketball", sport_levels: { Basketball: HIGH }, updated_at: "t0" };
+    const stored = await save({ level: REC, replaces: ["High School"] });
+    expect(stored).toEqual(REC);
+    expect(row().sport_levels).toEqual({ Basketball: REC });
+  });
+
+  it("a tier picked again is kept, though it is among those already sent", async () => {
+    db.row = { sport: "Basketball", sport_levels: { Basketball: REC }, updated_at: "t0" };
+    const stored = await save({ level: REC, replaces: ["Rec League", "High School"] });
+    expect(stored).toEqual(REC);
   });
 
   it("a profile that could not be read is never written", async () => {
@@ -234,6 +248,27 @@ describe("saveSportLevelToProfile", () => {
       sport_levels: { Soccer: { system: "Level", tier: "Rec League" }, Basketball: REC },
     });
     expect(row().sport).toBe("Soccer");
+    // And this browser's copy is brought up to that row, not to what the sheet knew when it opened: a copy without
+    // Soccer would hide it here, and the next whole-profile save from this browser would take it off the profile.
+    expect(readOverrides("me").sports).toEqual([
+      { name: "Soccer", level: { system: "Level", tier: "Rec League" } },
+      { name: "Basketball", level: REC },
+    ]);
+  });
+
+  it("this browser's copy gains a sport the stored profile holds and the sheet did not know", async () => {
+    db.row = {
+      sport: "Tennis",
+      sport_levels: { Tennis: { system: "NTRP", tier: "3.5" } },
+      updated_at: "t0",
+    };
+    setProfileOverrides("me", { sports: [{ name: "Soccer", level: null }] });
+    await save({ known: [{ name: "Soccer", level: null }] });
+    expect(readOverrides("me").sports).toEqual([
+      { name: "Soccer", level: null },
+      { name: "Tennis", level: { system: "NTRP", tier: "3.5" } },
+      { name: "Basketball", level: REC },
+    ]);
   });
 
   it("a row whose time stamp never matches still gets saved: the last try names the row alone", async () => {

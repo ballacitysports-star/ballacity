@@ -22,6 +22,8 @@ const env = vi.hoisted(() => ({
   // What an incomplete profile lacks. A missing name is the case the sheet cannot fix.
   missing: { name: false, sportLevel: false },
   gateLoading: false,
+  // The stored profile has not answered: "incomplete profile" rests on this browser's copy alone.
+  profilePending: false,
   navigate: vi.fn(),
 }));
 
@@ -54,6 +56,7 @@ vi.mock("@/lib/availability-gate", () => ({
     canStartQuickPost:
       !env.gateLoading &&
       (env.canPost || (env.reason === "incomplete_profile" && !env.missing.name)),
+    profilePending: env.profilePending,
     loading: env.gateLoading,
   }),
 }));
@@ -125,6 +128,7 @@ beforeEach(() => {
   env.reason = null;
   env.missing = { name: false, sportLevel: false };
   env.gateLoading = false;
+  env.profilePending = false;
 });
 afterEach(() => {
   cleanup();
@@ -218,6 +222,75 @@ describe("/availability", () => {
     expect(screen.getByRole("dialog", { name: "I'm available sheet" })).toBeTruthy();
     expect(screen.queryByRole("dialog", { name: "Full availability form" })).toBeNull();
     expect(env.navigate).toHaveBeenCalledWith({ search: { compose: "" }, replace: true });
+  });
+
+  describe("in a browser that holds no copy of the profile, before the stored profile answers", () => {
+    // The check says "no level" on the copy alone. From Home, everything else is already known, so the page would
+    // act on that at once.
+    beforeEach(() => {
+      env.canPost = false;
+      env.reason = "incomplete_profile";
+      env.missing = { name: false, sportLevel: true };
+      env.profilePending = true;
+    });
+    const answers = (view: ReturnType<typeof show>, over: Partial<typeof env>) => {
+      Object.assign(env, { profilePending: false }, over);
+      const Page = options.component;
+      view.rerender(
+        <QueryClientProvider client={new QueryClient()}>
+          <Page />
+        </QueryClientProvider>,
+      );
+    };
+
+    it("compose=more waits, then opens the full form: not the sheet the member has just left", () => {
+      env.search = { compose: "more" };
+      const view = show();
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(env.navigate).not.toHaveBeenCalled();
+      answers(view, { canPost: true, reason: null, missing: { name: false, sportLevel: false } });
+      expect(screen.getByRole("dialog", { name: "Full availability form" })).toBeTruthy();
+      expect(screen.queryByRole("dialog", { name: "I'm available sheet" })).toBeNull();
+      expect(env.navigate).toHaveBeenCalledTimes(1);
+      expect(env.navigate).toHaveBeenCalledWith({ search: { compose: "" }, replace: true });
+    });
+
+    it("compose=more, and the stored profile has no level either: then the sheet that asks for it", () => {
+      env.search = { compose: "more" };
+      const view = show();
+      answers(view, {});
+      expect(screen.getByRole("dialog", { name: "I'm available sheet" })).toBeTruthy();
+      expect(screen.queryByRole("dialog", { name: "Full availability form" })).toBeNull();
+    });
+
+    it("compose=quick does not wait: the sheet opens and looks the level up itself", () => {
+      env.search = { compose: "quick" };
+      show();
+      expect(screen.getByRole("dialog", { name: "I'm available sheet" })).toBeTruthy();
+      expect(env.navigate).toHaveBeenCalledWith({ search: { compose: "" }, replace: true });
+    });
+
+    it("a copy without a name: nothing is said or opened until the stored profile answers", () => {
+      env.search = { compose: "quick" };
+      env.missing = { name: true, sportLevel: true };
+      const view = show();
+      expect(screen.queryByText(/Notice:/)).toBeNull();
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(env.navigate).not.toHaveBeenCalled();
+      // It has a name and a level after all.
+      answers(view, { canPost: true, reason: null, missing: { name: false, sportLevel: false } });
+      expect(screen.getByRole("dialog", { name: "I'm available sheet" })).toBeTruthy();
+      expect(screen.queryByText(/Notice:/)).toBeNull();
+    });
+
+    it("and when it answers that the name really is missing, the notice says so", () => {
+      env.missing = { name: true, sportLevel: true };
+      const view = show();
+      expect(screen.queryByText(/Notice:/)).toBeNull();
+      answers(view, {});
+      expect(screen.getByText(/Notice: incomplete_profile/)).toBeTruthy();
+      expect(screen.getByText("Missing name: true")).toBeTruthy();
+    });
   });
 
   it("compose=more without a name: neither opens, the notice explains", () => {
@@ -335,6 +408,21 @@ describe("/availability", () => {
       compose: "",
     });
     expect(options.validateSearch.parse({})).toEqual({ compose: "" });
+  });
+
+  // The last link of the chain from the landing page's posting buttons (see index.test.tsx): the page they keep as
+  // the way on, read as the router reads an address and passed through this page's own search, opens the sheet.
+  it("the way on from the landing page and from Complete my profile is this page with the sheet open", async () => {
+    const { defaultParseSearch } =
+      await vi.importActual<typeof import("@tanstack/react-router")>("@tanstack/react-router");
+    const { AVAILABILITY_POST_RETURN } = await import("@/lib/profile-return");
+    const url = new URL(AVAILABILITY_POST_RETURN, "https://ballacity.test");
+    expect(url.pathname).toBe("/availability");
+    const search = options.validateSearch.parse(defaultParseSearch(url.search));
+    expect(search).toEqual({ compose: "quick" });
+    env.search = search;
+    show();
+    expect(screen.getByRole("dialog", { name: "I'm available sheet" })).toBeTruthy();
   });
 
   it("the old Mine tab links redirect here, and the Players page links to it", () => {

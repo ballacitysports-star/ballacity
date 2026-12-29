@@ -71,9 +71,14 @@ function AvailabilityPage() {
   // member who lacks nothing but a sport and level: it asks for them itself.
   // Never in parent mode, and not before we know whether it is parent mode: the page redirects to /feed then, and
   // clearing the flag here would race that redirect. Nor when parent mode is not known (parentUnknown).
+  // A "no" that rests on this browser's copy of the profile alone is not acted on (gate.profilePending): in a
+  // browser the member never saved their profile in, the copy lacks a level the stored profile holds, and "More
+  // options" would open the sheet they have just left instead of the full form.
   useEffect(() => {
     if (!search.compose || gate.loading || parentLoading || parentUnknown || isParentMode) return;
     const which = search.compose;
+    const allowed = which === "more" ? gate.canPost : gate.canStartQuickPost;
+    if (!allowed && gate.profilePending) return;
     void navigate({ search: { compose: "" }, replace: true });
     if (which === "more" && gate.canPost) setFormOpen(true);
     else if (gate.canStartQuickPost) setQuickOpen(true);
@@ -82,6 +87,7 @@ function AvailabilityPage() {
     gate.loading,
     gate.canPost,
     gate.canStartQuickPost,
+    gate.profilePending,
     parentLoading,
     parentUnknown,
     isParentMode,
@@ -142,8 +148,9 @@ function AvailabilityPage() {
         </p>
 
         {/* Only for what the sheet cannot fix (signed out, another profile, no name). A missing sport and level is
-            asked for in the sheet, so that member gets the button. */}
-        {!gate.loading && !gate.canStartQuickPost && (
+            asked for in the sheet, so that member gets the button. Not on the word of this browser's copy of the
+            profile alone: the stored profile is waited for. */}
+        {!gate.loading && !gate.canStartQuickPost && !gate.profilePending && (
           <AvailabilityRequiredNotice
             reason={gate.reason}
             missing={gate.missing}
