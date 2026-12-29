@@ -41,6 +41,21 @@ function isRecordable(pathname: string): boolean {
   return !SKIP_PREFIXES.some((p) => path.startsWith(p));
 }
 
+/**
+ * The address without what these pages keep themselves. Restored with it, the page's own sports would count as a link's
+ * (areLinkSports), and a link's would be back with every start of the app. The feed has its sports in its settings; the
+ * lists restore all they show (usePersistedSearch) but an open post.
+ */
+function withoutKeptState(path: string): string {
+  const u = new URL(path, window.location.origin);
+  if (u.pathname === "/feed") u.searchParams.delete("sport");
+  else if (["/players", "/teams", "/trainers"].includes(u.pathname)) {
+    const post = u.searchParams.get("post");
+    u.search = post ? `?${new URLSearchParams({ post })}` : "";
+  }
+  return `${u.pathname}${u.search}${u.hash}`;
+}
+
 export function rememberLastVisited(href: string): void {
   try {
     if (typeof window === "undefined") return;
@@ -64,7 +79,7 @@ export function readLastVisited(): string | null {
     if (!safe) return null;
     const pathOnly = safe.split(/[?#]/)[0] ?? "";
     if (!isRecordable(pathOnly)) return null;
-    return safe;
+    return withoutKeptState(safe);
   } catch {
     return null;
   }

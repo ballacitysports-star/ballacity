@@ -62,6 +62,25 @@ describe("last visited: ordinary pages", () => {
   });
 });
 
+describe("last visited: what a page keeps itself is not restored with its address", () => {
+  it.each([
+    ["/feed?sport=Tennis", "/feed"],
+    ["/feed?q=park&sport=Tennis%2CSoccer&view=map", "/feed?q=park&view=map"],
+    ["/players?q=&sport=Tennis&skill=&dist=25&view=map", "/players"],
+    ["/players?sport=Tennis&post=p1", "/players?post=p1"],
+    ["/teams?kind=team&sport=Tennis&avail=any", "/teams"],
+    ["/trainers?sport=Tennis&venue=Harbor", "/trainers"],
+    // Pages of one team or trainer keep nothing.
+    ["/trainers/t1?tab=book", "/trainers/t1?tab=book"],
+  ])("%s", (address, restored) => {
+    rememberLastVisited(address);
+    expect(readLastVisited()).toBe(restored);
+    // Also one an older version stored.
+    window.localStorage.setItem(LAST_VISITED_KEY, address);
+    expect(readLastVisited()).toBe(restored);
+  });
+});
+
 describe("last visited: the staff consoles are never remembered", () => {
   const STAFF = [
     "/superadmin",
