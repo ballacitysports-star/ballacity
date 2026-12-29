@@ -120,7 +120,8 @@ vi.mock("@/integrations/supabase/client", () => {
     select: () => query,
     is: () => query,
     eq: () => query,
-    order: () => pending(h.listReads),
+    order: () => query,
+    limit: () => pending(h.listReads),
     maybeSingle: () => pending(h.byIdReads),
   };
   // As realtime-js: the channel already in the list for a topic comes back, and a joined one takes no more bindings.

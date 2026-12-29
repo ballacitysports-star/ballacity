@@ -49,6 +49,9 @@ describe("conversation thread realtime channel", () => {
     expect(thread).toMatch(
       /const catchUp = async \(\) => \{[\s\S]*?setMsgs\(\(prev\) => upsertMessages\(prev, m\)\);[\s\S]*?await loadReactions\(/,
     );
-    expect(thread).toContain("if (cancelled || readNo < newestReactionReadApplied) return;");
+    // Per message: a read of earlier messages' reactions says nothing about the others.
+    expect(thread).toContain(
+      "part.filter((id) => readNo > (newestReactionReadApplied.get(id) ?? 0))",
+    );
   });
 });

@@ -57,7 +57,7 @@ describe("mergeFirstRead", () => {
     expect(
       mergeFirstRead(saved, sent, { ...sent, preferredSports: ["Golf"], sportsPicked: true }),
     ).toEqual({ ...picked, preferredSports: ["Golf"] });
-    // A list a link set is no pick.
+    // A list set without saying it was picked is no pick.
     expect(mergeFirstRead(saved, sent, { ...sent, preferredSports: ["Golf"] })).not.toHaveProperty(
       "sportsPicked",
     );

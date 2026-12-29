@@ -29,7 +29,8 @@
 import { guardianLinksInForce } from "@/lib/guardian-links-in-force.server";
 import { formatDatedWhen } from "@/lib/format";
 import { gameEndsAt } from "@/lib/game-time";
-import { isAllowedIn, mergeNotifPrefs, type NotifPrefs } from "@/lib/notification-prefs-core";
+import { isAllowedIn, type NotifPrefs } from "@/lib/notification-prefs-core";
+import { readNotifPrefs } from "@/lib/notification-prefs.server";
 import { deliverPush, type PushInput } from "@/lib/push.server";
 
 /** A run stops claiming reminders once it has taken this long; the rest stay due. */
@@ -283,37 +284,6 @@ async function playersWantingPush(admin: ReminderAdmin, userIds: string[]): Prom
     console.warn("[reminders] preferences unavailable; no pushes this run", e);
     return new Set();
   }
-}
-
-/**
- * Each member's notification settings (notification_preferences.prefs), merged exactly as the
- * app merges them; a member with no saved row gets the defaults. One query. Throws when the read
- * fails: no caller pushes on a guess.
- */
-async function readNotifPrefs(
-  admin: ReminderAdmin,
-  userIds: string[],
-): Promise<Map<string, NotifPrefs>> {
-  const { data, error } = await (admin
-    .from("notification_preferences")
-    .select("user_id, prefs")
-    .in("user_id", userIds) as Q<unknown>);
-  if (error) throw new Error(error.message);
-  const stored = new Map(
-    ((data ?? []) as { user_id: string; prefs?: unknown }[]).map((r) => [
-      String(r.user_id),
-      r.prefs,
-    ]),
-  );
-  return new Map(
-    userIds.map((u) => {
-      const p = stored.get(u);
-      return [
-        u,
-        mergeNotifPrefs(p && typeof p === "object" ? (p as Record<string, unknown>) : null),
-      ];
-    }),
-  );
 }
 
 /** Runs `task` over `items`, at most `limit` at a time, and waits for every one to settle. */

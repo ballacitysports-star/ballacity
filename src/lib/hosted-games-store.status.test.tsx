@@ -11,7 +11,8 @@ vi.mock("@/integrations/supabase/client", () => {
   const query = {
     select: () => query,
     is: () => query,
-    order: () => {
+    order: () => query,
+    limit: () => {
       h.fetches += 1;
       return Promise.resolve(h.result);
     },

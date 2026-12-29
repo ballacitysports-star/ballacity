@@ -42,7 +42,7 @@ describe("Profile tab realtime channels", () => {
 
   it("lets the newest join request read sent win", () => {
     expect(profile).toMatch(
-      /const readNo = \+\+requestReads\.current\.sent;[\s\S]*?if \(readNo < requestReads\.current\.newestApplied\) return;\s*requestReads\.current\.newestApplied = readNo;\s*setMyRequests\(mine\);\s*setHostRequests\(hosted\);/,
+      /const readNo = \+\+seq\.sent;[\s\S]*?if \(readNo < seq\.applied\) return;\s*seq\.applied = readNo;\s*show\(rows\);/,
     );
   });
 

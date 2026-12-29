@@ -294,7 +294,7 @@ and not once an earlier read has loaded the store.
 
 **The store's full read: its deadline and its retry (2026-12-18, branch claude/hosted-games-read-deadline;
 hosted-games-store.ts, `ensureDbHydrated`).** Each full read the store sends for its load has a 10 s deadline
-(`HOSTED_GAMES_READ_DEADLINE_MS`): unanswered by then, the store reports 'error' (the feed's Try again, and the roster
+(`HOSTED_GAMES_READ_DEADLINE_MS`; past 1,000 games the read goes in pages, and each page has its own 10 s): unanswered by then, the store reports 'error' (the feed's Try again, and the roster
 count above) but does not give the read up. A late answer is used and the store reports ready, and no retry goes beside
 a read still out. Once the newest full read fails, the store sets up one retry: while it is set up, a read of the store
 sends nothing, and the status stays 'error', also while the retry is out (no flicker back to loading). While the browser
