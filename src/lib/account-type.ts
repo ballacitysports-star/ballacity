@@ -239,13 +239,16 @@ export function useAccountType(): {
   refetch: () => void;
 } {
   const { user, loading: authLoading } = useAuth();
+  // The id, because the user record is replaced while the same person stays signed in. Reading the type again then would
+  // close the setup they are filling in.
+  const userId = user?.id;
   const [accountType, setAccountType] = useState<AccountType | null>(null);
   const [loading, setLoading] = useState(true);
   const [tick, setTick] = useState(0);
 
   useEffect(() => {
     if (authLoading) return;
-    if (!user) {
+    if (!userId) {
       setAccountType(null);
       setLoading(false);
       return;
@@ -255,7 +258,7 @@ export function useAccountType(): {
     supabase
       .from("profiles")
       .select("account_type")
-      .eq("id", user.id)
+      .eq("id", userId)
       .maybeSingle()
       .then(({ data }) => {
         if (cancelled) return;
@@ -266,7 +269,7 @@ export function useAccountType(): {
     return () => {
       cancelled = true;
     };
-  }, [user, authLoading, tick]);
+  }, [userId, authLoading, tick]);
 
   return { accountType, loading: authLoading || loading, refetch: () => setTick((n) => n + 1) };
 }
