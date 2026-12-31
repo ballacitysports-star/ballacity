@@ -1,4 +1,4 @@
-import { useRef, useState, type FormEvent } from "react";
+import { useRef, useState, type FormEvent, type RefObject } from "react";
 import { MapPin, Navigation } from "lucide-react";
 import { useServerFn } from "@tanstack/react-start";
 import { toast } from "sonner";
@@ -38,13 +38,26 @@ function lookupProblem(error: unknown): string {
 export function LocationAccessDialog({
   open,
   onOpenChange,
+  returnTo,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  /**
+   * What the focus goes back to: the button that opens the dialog, or what stands in its place once there is a place.
+   * Radix returns it to a dialog's own trigger only, and this one has none: a screen reader would start again at the
+   * top of the page.
+   */
+  returnTo: RefObject<HTMLElement | null>;
 }) {
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-md">
+      <DialogContent
+        className="max-w-md"
+        onCloseAutoFocus={(event) => {
+          event.preventDefault();
+          returnTo.current?.focus({ preventScroll: true });
+        }}
+      >
         <LocationChoices onDone={() => onOpenChange(false)} />
       </DialogContent>
     </Dialog>

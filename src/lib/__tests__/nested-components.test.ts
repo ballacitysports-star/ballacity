@@ -21,7 +21,6 @@ const NOT_YET_AUDITED = new Set([
   "src/components/child/ChildTryoutsSection.tsx: Row",
   "src/components/games/GameDayActionSheet.tsx: Step",
   "src/components/superadmin/OpsTab.tsx: Row",
-  "src/routes/games.$gameId.index.tsx: LiveSpots",
   "src/routes/teams.$teamId.events.tsx: Card",
 ]);
 

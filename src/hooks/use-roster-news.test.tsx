@@ -87,6 +87,16 @@ describe("useRosterNews", () => {
     expect(texts()).toEqual([]);
   });
 
+  it("a host who takes a spot in their own game, or gives it up, does not hear about themselves", () => {
+    const { rerender } = open(answered(["Sam"], { isHost: true }));
+    pause();
+    rerender(answered(["Sam", "me"], { isHost: true }));
+    pause();
+    rerender(answered(["Sam", "Alex"], { isHost: true }));
+    pause();
+    expect(texts()).toEqual(["Alex joined the game"]);
+  });
+
   it("puts changes that come close together into one message, with the count", () => {
     const { rerender } = open(answered(["me", "Kim"]));
     pause();

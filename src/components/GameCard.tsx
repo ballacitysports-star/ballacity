@@ -121,6 +121,8 @@ export function GameCard({
     // composition. Every consumer puts GameCard in a grid, so this belongs
     // here rather than on each of the five call sites.
     <div
+      // Home finds its place again by the games in view (use-scroll-restore.ts).
+      data-list-item={game.id}
       className="enter-up min-w-0 h-full"
       style={{ "--enter-delay": `${index * 50}ms` } as CSSProperties}
     >

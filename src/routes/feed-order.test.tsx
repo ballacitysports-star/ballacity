@@ -22,6 +22,9 @@ const world = vi.hoisted(() => ({
   gamesChanged: new Set<() => void>(),
   city: "Brooklyn",
   observers: [] as { seen: () => void; target?: Element }[],
+  /** The switches of tryouts and clinics, and of those that venues list. */
+  events: async () => true,
+  venueEvents: async () => false,
 }));
 
 vi.mock("@/hooks/use-auth", () => {
@@ -59,8 +62,8 @@ vi.mock("@/lib/games-store", () => ({
 vi.mock("@/hooks/use-parent-mode", () => ({ useParentMode: () => ({ upcomingOnMe: true }) }));
 vi.mock("@/lib/notifications", () => ({ useUnreadNotificationCount: () => 0 }));
 vi.mock("@/lib/events-read", () => ({
-  isAppSwitchOn: async () => false,
-  isEventsV2Enabled: async () => true,
+  isAppSwitchOn: () => world.venueEvents(),
+  isEventsV2Enabled: () => world.events(),
 }));
 vi.mock("@/components/DistanceSlider", () => ({ DistanceSlider: () => null }));
 vi.mock("@/components/UserAvatar", () => ({ MyAvatar: () => null }));
@@ -77,8 +80,8 @@ vi.mock("@/components/home/KidsUpcomingSection", () => ({
   KidsUpcomingSection: () => <p>[kids]</p>,
 }));
 vi.mock("@/components/home/HomeInsert", () => ({
-  HomeInsert: (p: { type: string; gamesBelow: boolean; dayPicked: boolean }) => (
-    <p>{`[tryouts, posts${p.gamesBelow ? "; games below" : ""}${p.dayPicked ? "; a day" : ""}]`}</p>
+  HomeInsert: (p: { gamesBelow: boolean; dayPicked: boolean; switchesWaiting: boolean }) => (
+    <p>{`[tryouts, posts${p.gamesBelow ? "; games below" : ""}${p.dayPicked ? "; a day" : ""}${p.switchesWaiting ? "; not known yet" : ""}]`}</p>
   ),
 }));
 vi.mock("@/components/LocationAccessDialog", () => ({
@@ -172,6 +175,8 @@ beforeEach(() => {
   world.city = "Brooklyn";
   world.games = [5, 3, 1, 2, 4].map((n) => game(n));
   world.observers = [];
+  world.events = async () => true;
+  world.venueEvents = async () => false;
   window.localStorage.clear();
   __resetViewerLocationForTests();
   window.scrollTo = (() => {}) as typeof window.scrollTo;
@@ -278,6 +283,24 @@ describe("the order of Home", () => {
     ]);
   });
 
+  // Which tryouts there are to show depends on both.
+  it("lets the tryouts wait for the switches of the events, and of the venues' events", async () => {
+    let answer = (_on: boolean) => {};
+    const asked = () => new Promise<boolean>((resolve) => (answer = resolve));
+    world.events = asked;
+    world.venueEvents = asked;
+    const waiting = () => page().includes("[tryouts, posts; games below; not known yet]");
+    await load();
+    expect(waiting()).toBe(true);
+    answer(true);
+    await settle();
+    expect(waiting()).toBe(true);
+    answer(false);
+    await settle();
+    expect(waiting()).toBe(false);
+    expect(page()).toContain("[tryouts, posts; games below]");
+  });
+
   it("is the finished games alone, with none of the blocks and no days, on their list", async () => {
     world.games = [game(1), game(-30), game(-4)];
     await load("/feed?tab=archive&day=today");
@@ -339,6 +362,13 @@ describe("where distances are measured from", () => {
     expect(page()).toContain("Games near you");
     await tap("Show map");
     expect(page()).toContain("[1 on]");
+  });
+
+  it("Nearest first goes by the place that was set, whatever city is on the profile", async () => {
+    setFeedPrefs({ ...DEFAULT_PREFS, sortBy: "nearest", sortPicked: true });
+    act(() => setManualViewerLocation({ lat: 33.75, lng: -84.39 }, "Atlanta"));
+    await load();
+    expect(games()[0]).toBe("g1");
   });
 
   it("without a place, a saved distance hides nothing and is not counted as a filter", async () => {

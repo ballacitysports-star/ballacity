@@ -183,6 +183,7 @@ function Feed() {
   /** How that place is called; the member's city also while its middle is being looked up. */
   const place = origin ? (origin.label ?? "Near you") : areaName(profile?.city ?? "") || null;
   const [locationDialogOpen, setLocationDialogOpen] = useState(false);
+  const placeButton = useRef<HTMLButtonElement>(null);
 
   const joinedSet = useMemo(() => new Set(joinedIds), [joinedIds]);
   const rosterLoad = useRosterLoadState();
@@ -560,13 +561,11 @@ function Feed() {
   const dayChips = tab !== "archive" && <FeedDayChips value={day} onChange={setDay} />;
 
   // A reload, Back and Forward find the page as it was left; a tap on Home starts at the top.
-  useScrollRestore("feed", {
+  const findingPlace = useScrollRestore("feed", {
     pages: visibleCount,
     enabled: filtered.length > 0,
-    onRestorePages: (n) => {
-      if (!Number.isFinite(n)) return;
-      setVisibleCount((cur) => Math.max(cur, Math.max(PAGE_SIZE, Math.min(n, filtered.length))));
-    },
+    // Also more than there are yet: the rest of the games can still be on their way.
+    onRestorePages: (n) => setVisibleCount((cur) => Math.max(cur, n)),
   });
 
   // Pull-to-refresh: drag from the top of the page when scrollY === 0.
@@ -743,6 +742,7 @@ function Feed() {
                 </button>
               ) : (
                 <button
+                  ref={placeButton}
                   type="button"
                   onClick={() => setLocationDialogOpen(true)}
                   className="inline-flex min-h-11 min-w-0 items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground"
@@ -776,7 +776,11 @@ function Feed() {
               </button>
             </div>
           </motion.div>
-          <LocationAccessDialog open={locationDialogOpen} onOpenChange={setLocationDialogOpen} />
+          <LocationAccessDialog
+            open={locationDialogOpen}
+            onOpenChange={setLocationDialogOpen}
+            returnTo={placeButton}
+          />
 
           {viewMode === "map" ? (
             <>
@@ -910,6 +914,7 @@ function Feed() {
           sports={prefs.preferredSports}
           dayPicked={shownDay !== null}
           gamesBelow={tail.length > 0}
+          findingPlace={findingPlace}
         />
       )}
       {tail.length > 0 && (

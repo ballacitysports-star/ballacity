@@ -556,7 +556,9 @@ button:disabled,
      (landing hero, logo, cards) so they don't pull in a JS animation
      library on the critical path. `--enter-delay` staggers lists. */
   .enter-up {
-    animation: enter-up 0.5s cubic-bezier(0.22, 1, 0.36, 1) both;
+    /* Not `both`: an animation that stays in effect after its end keeps the browser from holding the page at a game
+       card when something comes in above it (scroll anchoring). It ends as the card is anyway. */
+    animation: enter-up 0.5s cubic-bezier(0.22, 1, 0.36, 1) backwards;
     animation-delay: var(--enter-delay, 0ms);
   }
   .enter-fade {

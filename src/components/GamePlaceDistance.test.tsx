@@ -2,7 +2,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, render, screen } from "@testing-library/react";
 
-const distance = vi.hoisted(() => ({ mi: null as number | null }));
+const distance = vi.hoisted(() => ({
+  mi: null as number | null,
+  /** What the dialog gives the focus back to. */
+  returnTo: { current: null as HTMLElement | null },
+}));
 
 vi.mock("@/lib/game-distance", () => ({
   useGameDistance: () => ({
@@ -16,9 +20,14 @@ vi.mock("@/lib/game-distance", () => ({
   }),
 }));
 vi.mock("@/components/Distance", () => ({ Distance: ({ mi }: { mi: number }) => <>{mi} mi</> }));
-vi.mock("@/components/LocationAccessDialog", () => ({ LocationAccessDialog: () => null }));
+vi.mock("@/components/LocationAccessDialog", () => ({
+  LocationAccessDialog: ({ returnTo }: { returnTo: typeof distance.returnTo }) => {
+    distance.returnTo = returnTo;
+    return null;
+  },
+}));
 
-import { GamePlaceDistance } from "./GameDistance";
+import { GameDistance, GamePlaceDistance } from "./GameDistance";
 
 afterEach(() => {
   cleanup();
@@ -50,5 +59,16 @@ describe("GamePlaceDistance", () => {
   it("falls back to the location prompt when the venue is unknown", () => {
     render(<GamePlaceDistance game={{ ...(game as object), location: "TBD" } as never} />);
     expect(screen.getByRole("button", { name: /enable location/i })).toBeTruthy();
+  });
+
+  it("once there is a distance, the focus goes to it: the button that asked is gone", () => {
+    const { rerender } = render(<GameDistance game={game} />);
+    expect(distance.returnTo.current).toBe(
+      screen.getByRole("button", { name: /enable location/i }),
+    );
+    distance.mi = 3.2;
+    rerender(<GameDistance game={game} />);
+    distance.returnTo.current!.focus();
+    expect(document.activeElement!.textContent).toBe("3.2 mi");
   });
 });

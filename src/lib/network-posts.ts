@@ -15,16 +15,12 @@ export * from "@/lib/network-posts-rules";
  * Row level security decides what a viewer gets back.
  */
 
-/** Whether posts are switched on (public app_settings row). Off until the first answer, and when there is none. */
-export function useNetworkPostsEnabled(): boolean {
-  return useNetworkPostsSwitch().on;
-}
-
 /**
- * The same, and whether the first answer is still out. A later read that fails leaves the switch as it was: turned off
- * for that, the posts would go from the page, and with them what the member is writing.
+ * Whether posts are switched on (public app_settings row). Off until the first answer, and when there is none. A later
+ * read that fails leaves it as it was: turned off for that, the posts would go from the page, and with them what the
+ * member is writing.
  */
-export function useNetworkPostsSwitch(): { on: boolean; waiting: boolean } {
+export function useNetworkPostsEnabled(): boolean {
   const q = useQuery({
     queryKey: ["app-setting", NETWORK_POSTS_SETTING_KEY],
     queryFn: async () => {
@@ -37,10 +33,9 @@ export function useNetworkPostsSwitch(): { on: boolean; waiting: boolean } {
       return parseNetworkPostsFlag((data as { value: unknown } | null)?.value);
     },
     staleTime: 60_000,
-    // One more try: Home keeps the rest of its page as it is until this has answered.
     retry: 1,
   });
-  return { on: q.data === true, waiting: q.isPending };
+  return q.data === true;
 }
 
 export type FeedPost = {

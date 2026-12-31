@@ -85,9 +85,9 @@ describe("a confirmed Leave game on the game page", () => {
 
   it("runs the leave itself, not the join path (which re-derives a leave from the approval rule)", () => {
     // The dialog's action ("Leave game" / "Leave anyway") calls runLeave, never handleJoin.
-    const dialogAction = between("const action = confirmAction;", "</AlertDialogAction>");
-    expect(dialogAction).toMatch(/if \(action === "leave"\) void runLeave\(\);/);
-    expect(dialogAction).not.toMatch(/handleJoin\(/);
+    const dialog = between("<LeaveGameDialog", "/>");
+    expect(dialog).toContain("onLeave={() => void runLeave()}");
+    expect(dialog).not.toMatch(/handleJoin\(/);
     // runLeave runs leaveThisGame and nothing of the join path.
     const runLeave = between("const runLeave = async () => {", "\n  };");
     expect(runLeave).toMatch(/await leaveThisGame\(\);/);

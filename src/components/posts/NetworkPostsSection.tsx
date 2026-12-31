@@ -20,7 +20,6 @@ import {
   listFollowingPosts,
   postErrorMessage,
   useNetworkPostsEnabled,
-  useNetworkPostsSwitch,
   type FeedPost,
   type PostAudience,
 } from "@/lib/network-posts";
@@ -55,16 +54,16 @@ function useFeedPosts(view: FeedView, enabled = true) {
   });
 }
 
-/** Which first answers of what this section shows are still out. Home waits for each to make room for it (HomeInsert). */
-export function useNetworkPostsWaiting(): { posts: boolean; highlights: boolean } {
-  const { on, waiting } = useNetworkPostsSwitch();
+/** What this section has to show by now. Home makes room for each part once it has something (HomeInsert). */
+export function useNetworkPostsHere(): { section: boolean; highlights: boolean } {
   const { user } = useAuth();
-  const shown = on && !!user;
-  const posts = useFeedPosts("all", shown);
-  const highlights = useHighlights({ enabled: shown });
+  const on = useNetworkPostsEnabled() && !!user;
+  const posts = useFeedPosts("all", on);
+  const highlights = useHighlights({ enabled: on });
   return {
-    posts: waiting || (shown && posts.isPending),
-    highlights: waiting || (shown && highlights.isPending),
+    // Also with no post, or none that could be read: it says so, and has the line to share an update.
+    section: on && !posts.isPending,
+    highlights: on && !!highlights.data?.items.length,
   };
 }
 

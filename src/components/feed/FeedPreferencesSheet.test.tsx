@@ -6,11 +6,19 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
  * The distance part of Home's filters. The slider is on only when there is a place to measure from, and without one the
  * sheet asks for it: a distance that cannot be applied used to look as if it was.
  */
-const env = vi.hoisted(() => ({ answer: "yes" as "yes" | "no", change: vi.fn() }));
+const env = vi.hoisted(() => ({
+  answer: "yes" as "yes" | "no",
+  change: vi.fn(),
+  /** What the dialog gives the focus back to. */
+  returnTo: { current: null as HTMLElement | null },
+}));
 vi.mock("@/lib/location-denial-telemetry", () => ({ recordDenial: vi.fn() }));
 vi.mock("./FeedViewsRow", () => ({ FeedViewsRow: () => null }));
 vi.mock("@/components/LocationAccessDialog", () => ({
-  LocationAccessDialog: ({ open }: { open: boolean }) => (open ? <p>The dialog</p> : null),
+  LocationAccessDialog: ({ open, returnTo }: { open: boolean; returnTo: typeof env.returnTo }) => {
+    env.returnTo = returnTo;
+    return open ? <p>The dialog</p> : null;
+  },
 }));
 vi.mock("@/components/DistanceSlider", () => ({
   DistanceSlider: ({ disabled }: { disabled?: boolean }) => (
@@ -88,5 +96,36 @@ describe("Distance in Home's filters", () => {
     open();
     await tap("Enter a place");
     expect(screen.getByText("The dialog")).toBeTruthy();
+  });
+
+  // The button that was pressed goes with the question it answered.
+  it("says that it has the position, and goes on from there with the focus", async () => {
+    open();
+    const status = screen.getByRole("status");
+    const ask = screen.getByRole("button", { name: "Use my location" });
+    ask.focus();
+    await tap("Use my location");
+    expect(ask.isConnected).toBe(false);
+    expect(screen.getByRole("status")).toBe(status);
+    expect(status.textContent).toBe("Measured from where you are");
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Change" }));
+  });
+
+  it("the dialog gives the focus back to the button that stands there when it closes", async () => {
+    env.answer = "no";
+    open();
+    await tap("Use my location");
+    expect(env.returnTo.current).toBe(screen.getByRole("button", { name: "Enter a place" }));
+    act(() => setManualViewerLocation({ lat: 40.71, lng: -73.95 }, "Williamsburg"));
+    expect(env.returnTo.current).toBe(screen.getByRole("button", { name: "Change" }));
+  });
+
+  it("takes the focus from nobody when a place comes by itself", async () => {
+    env.answer = "no";
+    open();
+    await tap("Use my location");
+    act(() => setAreaOrigin({ coords: { lat: 40.68, lng: -73.94 }, label: "Brooklyn" }));
+    expect(screen.getByRole("status").textContent).toBe("Measured from Brooklyn, your city");
+    expect(document.activeElement).toBe(document.body);
   });
 });

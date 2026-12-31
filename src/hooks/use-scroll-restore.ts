@@ -2,15 +2,18 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { useRouter, type HistoryLocation } from "@tanstack/react-router";
 
 /**
- * A long list finds its place again: how far down the window was, and how many pages of the list stood there. The place
- * belongs to the history entry it was left on. A reload, Back and Forward come to that entry again, however much later;
- * a tap on the page's tab and a link make a new one, which starts at the top.
+ * A long list finds its place again: an item that was in view, where in the window it stood, and how many pages of the
+ * list there were. By an item, because what stands above it can be missing, new or still on its way. How far down the
+ * window was counts only above the list, and when the list no longer has that item.
+ *
+ * The place belongs to the history entry it was left on. A reload, Back and Forward come to that entry again, however
+ * much later; a tap on the page's tab and a link make a new one, which starts at the top.
  *
  * TanStack Router's own `scrollRestoration` goes by the entry too, but only knows how far down the window was. A list
  * that starts with its first page again is not long enough for that.
  */
 export interface UseScrollRestoreOptions {
-  /** Current visible-page count for infinite lists. Persisted alongside y. */
+  /** Current visible-page count for infinite lists. Persisted alongside the place. */
   pages?: number;
   /** Called on restore so lists can rehydrate their page count. */
   onRestorePages?: (pages: number) => void;
@@ -21,6 +24,8 @@ export interface UseScrollRestoreOptions {
 interface Place {
   /** The history entry. */
   at: string;
+  /** The item to find it by, and how far below the top of the window that started. */
+  item?: { id: string; top: number };
   y: number;
   pages?: number;
 }
@@ -28,7 +33,12 @@ interface Place {
 const PREFIX = "openrun:scroll:";
 /** For how many entries a place is kept. A page that writes its own address has a new one with each change of it. */
 const KEPT = 20;
-const RESTORE_MAX_MS = 1500;
+/** For how long the page is held at its place, or looks for it, unless the member moves on. */
+const RESTORE_MAX_MS = 3000;
+/** What only a person does. The scrolling done here fires none of these. */
+const GESTURES = ["wheel", "touchmove", "keydown"];
+/** Each item of the list carries this, with an id that is the same on the next visit. */
+const ITEM = "data-list-item";
 
 function readPlaces(key: string): Place[] {
   try {
@@ -50,30 +60,74 @@ function keepPlace(key: string, place: Place) {
 
 const entryOf = (location: HistoryLocation) => location.state.__TSR_key;
 
-export function useScrollRestore(key: string, opts: UseScrollRestoreOptions = {}) {
+const allItems = () => [...document.querySelectorAll<HTMLElement>(`[${ITEM}]`)];
+const idOf = (item: Element) => item.getAttribute(ITEM);
+
+/** How far down the page an item starts. Not where it is drawn: a card slides into its place as it appears. */
+function topOf(item: HTMLElement): number {
+  let top = 0;
+  for (let at: Element | null = item; at instanceof HTMLElement; at = at.offsetParent)
+    top += at.offsetTop;
+  return top;
+}
+
+/**
+ * The item to find the place by: the one just pressed, which is what the member comes back from, else the first in view,
+ * else the last one above. None while the list begins further down.
+ */
+function itemInView(pressed: string | null): Place["item"] {
+  const started = allItems()
+    .map((item) => ({
+      id: idOf(item)!,
+      top: topOf(item) - window.scrollY,
+      height: item.offsetHeight,
+    }))
+    .filter(({ top }) => top < window.innerHeight);
+  if (started.length === 0 || started[0].top > 0) return undefined;
+  const inView = started.filter(({ top, height }) => top + height > 0);
+  const { id, top } =
+    inView.find((item) => item.id === pressed) ?? inView[0] ?? started[started.length - 1];
+  return { id, top };
+}
+
+/**
+ * Whether the page is finding its place. For a moment it is also held there: what comes in above moves nothing in view.
+ */
+export function useScrollRestore(key: string, opts: UseScrollRestoreOptions = {}): boolean {
   const { pages, onRestorePages, enabled = true } = opts;
-  const { history } = useRouter();
+  const router = useRouter();
+  const { history } = router;
   /** Where the page was opened. Its own address, written soon after, is another entry. */
   const [opened] = useState(() => history.location);
   /** The entry the page is on now. By the time it is left, the history has the next page's. */
   const entryRef = useRef(entryOf(opened));
   const pagesRef = useRef<number | undefined>(pages);
   pagesRef.current = pages;
+  const onRestorePagesRef = useRef(onRestorePages);
+  onRestorePagesRef.current = onRestorePages;
   /** The stored place was found again, or there was none. Until then nothing is kept: the window is not there yet. */
   const restoredRef = useRef(false);
   /** The page has been left: what the window shows from then on is the next page's place. */
   const leftRef = useRef(false);
+  const pressedRef = useRef<string | null>(null);
+  const [finding, setFinding] = useState(false);
+  /** While the page finds its place: ends that, and the member goes on from where they are now. */
+  const goOnRef = useRef<(() => void) | null>(null);
 
   const keep = useCallback(() => {
     const at = entryRef.current;
-    if (at && restoredRef.current && !leftRef.current)
-      keepPlace(key, { at, y: window.scrollY, pages: pagesRef.current });
+    if (!at || !restoredRef.current || leftRef.current) return;
+    const item = itemInView(pressedRef.current);
+    keepPlace(key, { at, item, y: window.scrollY, pages: pagesRef.current });
   }, [key]);
 
   useLayoutEffect(
     () =>
-      history.subscribe(({ location }) => {
-        if (location.pathname === opened.pathname) entryRef.current = entryOf(location);
+      history.subscribe(({ location, action }) => {
+        if (location.pathname !== opened.pathname) return;
+        entryRef.current = entryOf(location);
+        // A tap on the page's own tab: from the top, also when the old place has not been found by then.
+        if (action.type === "PUSH") goOnRef.current?.();
       }),
     [history, opened],
   );
@@ -88,56 +142,60 @@ export function useScrollRestore(key: string, opts: UseScrollRestoreOptions = {}
       restoredRef.current = true;
       return;
     }
+    const until = performance.now() + RESTORE_MAX_MS;
+    let frame = 0;
+    /** Where the window was put last; null while its place is out of reach. */
+    let aim: number | null = null;
+    const isAt = (y: number) => Math.abs(window.scrollY - y) <= 1;
 
-    if (typeof place.pages === "number" && onRestorePages) {
-      onRestorePages(place.pages);
-    }
-
-    let cancelled = false;
-    let userScrolled = false;
-    const start = performance.now();
-    const targetY = place.y;
-
-    const onUserScroll = () => {
-      userScrolled = true;
-      // Their own place counts from here on, also for the next run of this effect.
+    const look = () => {
+      const late = performance.now() > until;
+      const item = place.item && allItems().find((i) => idOf(i) === place.item!.id);
+      if (!item && typeof place.pages === "number") onRestorePagesRef.current?.(place.pages);
+      const y = item ? topOf(item) - place.item!.top : place.y;
+      const reachable = document.documentElement.scrollHeight - window.innerHeight;
+      const top = Math.max(0, Math.min(y, reachable));
+      // Moved from there without a gesture: by the scroll bar, or a screen reader.
+      if (aim !== null && !isAt(aim) && !isAt(top)) return goOn();
+      aim = late || reachable >= y - 1 ? top : null;
+      if (aim !== null) {
+        if (!isAt(aim)) window.scrollTo({ top: aim, behavior: "instant" as ScrollBehavior });
+        // Without the item this is only near it: more of the list can be on its way.
+        if (item || !place.item || late) restoredRef.current = true;
+      }
+      if (late) stop();
+      else frame = requestAnimationFrame(look);
+    };
+    const goOn = () => {
       restoredRef.current = true;
+      stop();
     };
-    // Only treat a real user gesture as an abort — programmatic scrolls
-    // from our own rAF loop don't fire these events.
-    window.addEventListener("wheel", onUserScroll, { passive: true, once: true });
-    window.addEventListener("touchmove", onUserScroll, { passive: true, once: true });
-    window.addEventListener("keydown", onUserScroll, { once: true });
-
-    const tick = () => {
-      if (cancelled || userScrolled) return;
-      const doc = document.documentElement;
-      const reachable = doc.scrollHeight - window.innerHeight;
-      if (reachable >= targetY - 1) {
-        window.scrollTo({ top: targetY, behavior: "instant" as ScrollBehavior });
-        restoredRef.current = true;
-        return;
-      }
-      if (performance.now() - start > RESTORE_MAX_MS) {
-        // Best-effort: scroll as close as we can.
-        window.scrollTo({
-          top: Math.min(targetY, reachable),
-          behavior: "instant" as ScrollBehavior,
-        });
-        restoredRef.current = true;
-        return;
-      }
-      requestAnimationFrame(tick);
+    // Nothing moves under a finger any more once the window is there.
+    const onPress = () => {
+      if (aim !== null) goOn();
     };
-    requestAnimationFrame(tick);
-
-    return () => {
-      cancelled = true;
-      window.removeEventListener("wheel", onUserScroll);
-      window.removeEventListener("touchmove", onUserScroll);
-      window.removeEventListener("keydown", onUserScroll);
+    const stop = () => {
+      cancelAnimationFrame(frame);
+      document.documentElement.style.overflowAnchor = "";
+      stopRouter();
+      for (const gesture of GESTURES) window.removeEventListener(gesture, goOn);
+      window.removeEventListener("pointerdown", onPress, true);
+      goOnRef.current = null;
+      setFinding(false);
     };
-  }, [key, enabled, onRestorePages, opened]);
+    // The router moves the window too, once it has shown the page.
+    const stopRouter = router.subscribe("onRendered", () => {
+      aim = null;
+    });
+    for (const gesture of GESTURES) window.addEventListener(gesture, goOn, { passive: true });
+    window.addEventListener("pointerdown", onPress, true);
+    goOnRef.current = goOn;
+    setFinding(true);
+    // Some browsers hold the page themselves when something comes in above. Not both at once.
+    document.documentElement.style.overflowAnchor = "none";
+    frame = requestAnimationFrame(look);
+    return stop;
+  }, [key, enabled, opened, router]);
 
   // The place as the page is left. A layout effect, because its cleanup runs while this page is still there: an ordinary
   // cleanup runs after the next page took over, and where that one is shorter the browser has moved the window up by then.
@@ -168,15 +226,23 @@ export function useScrollRestore(key: string, opts: UseScrollRestoreOptions = {}
     const onVis = () => {
       if (document.visibilityState === "hidden") flush();
     };
+    const onClick = (e: MouseEvent) => {
+      const item = e.target instanceof Element ? e.target.closest(`[${ITEM}]`) : null;
+      pressedRef.current = item && idOf(item);
+    };
 
     window.addEventListener("scroll", onScroll, { passive: true });
     window.addEventListener("pagehide", onHide);
     document.addEventListener("visibilitychange", onVis);
+    document.addEventListener("click", onClick, true);
 
     return () => {
       window.removeEventListener("scroll", onScroll);
       window.removeEventListener("pagehide", onHide);
       document.removeEventListener("visibilitychange", onVis);
+      document.removeEventListener("click", onClick, true);
     };
   }, [enabled, keep]);
+
+  return finding;
 }

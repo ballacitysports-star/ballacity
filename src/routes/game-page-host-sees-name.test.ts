@@ -33,7 +33,7 @@ function flatIndexOf(text: string): number {
 /** The main button: from the two early answers to the end of its label. */
 function mainButton(): string {
   const start = page.indexOf("if (myWait?.onParent && !myWait.onHost) {", mainButtonStart());
-  const end = page.indexOf("Join Game · <LiveSpots />", start);
+  const end = page.indexOf("Join Game · {spots}", start);
   expect(start).toBeGreaterThan(-1);
   expect(end).toBeGreaterThan(start);
   return page.slice(start, end);
@@ -56,7 +56,7 @@ describe("game page: the main button's order of labels", () => {
       ") : parentAsk ? (",
       ") : requiresApproval && !isApproved ? (",
       "removedByHost ? (",
-      "Request Spot · <LiveSpots />",
+      "Request Spot · {spots}",
       ") : isPaid ? (",
     ];
     let from = 0;

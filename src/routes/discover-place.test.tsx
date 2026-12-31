@@ -10,7 +10,9 @@ import {
   createRouter,
   RouterProvider,
 } from "@tanstack/react-router";
+import { toast } from "sonner";
 import { setManualViewerLocation, __resetViewerLocationForTests } from "@/lib/geo";
+import { forgetLoadedData } from "@/lib/per-user-state";
 
 /**
  * Players, Teams and Trainers measure from the one place Home measures from: the member's position, a place they
@@ -177,6 +179,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
 describe("Find players", () => {
@@ -215,9 +218,125 @@ describe("Find players", () => {
     await setPlace(40.7282, -73.7949, "Queens");
     expect(line()).toBe("Queens · 1 player · Change");
   });
+
+  // The search goes by these itself, and then answers with nobody at all.
+  it.each([
+    ["one sport", "?sport=Tennis"],
+    ["a day", "?when=today"],
+    ["what they are available as", "?as=guest"],
+    ["a distance", "?dist=5"],
+  ])("does not say that nobody is near when %s was asked for", async (_what, filter) => {
+    world.city = "Brooklyn";
+    world.near.mockResolvedValue([]);
+    await open(`/players${filter}`);
+    expect(screen.getByText("No matches near Brooklyn")).toBeTruthy();
+    expect(screen.getByText("Try another sport, day or distance.")).toBeTruthy();
+    expect(page()).not.toMatch(/No one near|Be the first/);
+    expect(screen.getByRole("button", { name: "Post availability" })).toBeTruthy();
+  });
+
+  it("two sports are not part of the search: nobody found is nobody near", async () => {
+    world.city = "Brooklyn";
+    world.near.mockResolvedValue([]);
+    await open("/players?sport=Tennis,Soccer");
+    expect(world.near.mock.calls[0][0]).toMatchObject({ sport: null });
+    expect(screen.getByText("No one near Brooklyn yet")).toBeTruthy();
+  });
+
+  it("the newest posts, too, are asked for by sport", async () => {
+    world.newest.mockResolvedValue([]);
+    await open("/players?sport=Tennis");
+    expect(screen.getByText("No matches")).toBeTruthy();
+    expect(page()).not.toContain("Be the first");
+    cleanup();
+    window.localStorage.clear();
+    await open("/players");
+    expect(screen.getByText("No one's posted yet")).toBeTruthy();
+    expect(page()).toContain("Be the first");
+  });
+});
+
+describe("Find players, page by page", () => {
+  const many = (id: string) => Array.from({ length: 30 }, (_, i) => post(`${id}${i}`));
+  const button = (name: string) => screen.queryByRole("button", { name }) as HTMLButtonElement;
+
+  it("a page that comes after another place was set adds nobody to that place's list", async () => {
+    world.city = "Brooklyn";
+    world.near.mockResolvedValue(many("a"));
+    await open("/players");
+    let answer = (_rows: unknown[]) => {};
+    world.near.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+    await tap("Load more players");
+    expect(button("Loading…").disabled).toBe(true);
+    world.near.mockResolvedValue(many("q"));
+    await setPlace(40.7282, -73.7949, "Queens");
+    // The next page of this list is not the one that is still on its way.
+    expect(button("Load more players").disabled).toBe(false);
+    let second = (_rows: unknown[]) => {};
+    world.near.mockReturnValueOnce(new Promise((resolve) => (second = resolve)));
+    await tap("Load more players");
+    await act(async () => answer([post("late")]));
+    expect(line()).toBe("Queens · 30 players · Change");
+    expect(button("Loading…").disabled).toBe(true);
+    await act(async () => second([post("q30")]));
+    expect(line()).toBe("Queens · 31 players · Change");
+    expect(button("Show players everywhere")).toBeTruthy();
+  });
+
+  it("one that fails by then says nothing about the list on screen", async () => {
+    const said = vi.spyOn(toast, "error");
+    world.city = "Brooklyn";
+    world.near.mockResolvedValue(many("a"));
+    await open("/players");
+    let fail = (_e: Error) => {};
+    world.near.mockReturnValueOnce(new Promise((_resolve, reject) => (fail = reject)));
+    await tap("Load more players");
+    world.near.mockResolvedValue([post("q")]);
+    await setPlace(40.7282, -73.7949, "Queens");
+    await act(async () => fail(new Error("offline")));
+    expect(said).not.toHaveBeenCalled();
+    expect(line()).toBe("Queens · 1 player · Change");
+  });
 });
 
 describe("Find players, everywhere", () => {
+  // Every card leads to its player's page, and Back opens this one anew.
+  it("is still everywhere after a look at a player's page, until a place is set, be it the same", async () => {
+    world.city = "Brooklyn";
+    await open("/players?dist=10");
+    await tap("Show players everywhere");
+    cleanup();
+    world.near.mockClear();
+    await open("/players?dist=10");
+    expect(line()).toBe("Newest posts · 2 players · Change");
+    expect(world.near).not.toHaveBeenCalled();
+    await setPlace(BROOKLYN.lat, BROOKLYN.lng, "Brooklyn");
+    expect(line()).toBe("Brooklyn · 1 player · Change");
+    cleanup();
+    await open("/players?dist=10");
+    expect(line()).toBe("Brooklyn · 1 player · Change");
+  });
+
+  it("choosing a distance ends it for the next visit too", async () => {
+    world.city = "Brooklyn";
+    await open("/players");
+    await tap("Show players everywhere");
+    await tap("Slide to 10");
+    cleanup();
+    await open("/players");
+    expect(line()).toBe("Brooklyn · 1 player · Change");
+  });
+
+  it("the next member's list is near them again", async () => {
+    world.city = "Brooklyn";
+    await open("/players");
+    await tap("Show players everywhere");
+    cleanup();
+    act(() => forgetLoadedData());
+    await open("/players");
+    expect(line()).toBe("Brooklyn · 1 player · Change");
+  });
+
   // A quick post says 25 mi: comparing the filter with that hid nearly everyone "everywhere" had to show.
   it("lists players whatever distance was chosen, and says that none is on", async () => {
     world.city = "Brooklyn";
@@ -267,6 +386,17 @@ describe("Find players, everywhere", () => {
     await setPlace(40.7282, -73.7949, "Queens");
     expect(world.near).toHaveBeenCalledTimes(2);
     expect(line()).toBe("Queens · 1 player · Change");
+  });
+
+  it("nor for the next visit", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    world.city = "Brooklyn";
+    world.near.mockRejectedValueOnce(new Error("offline"));
+    await open("/players");
+    expect(line()).toBe("Newest posts · 2 players · Change");
+    cleanup();
+    await open("/players");
+    expect(line()).toBe("Brooklyn · 1 player · Change");
   });
 
   it("the map offers the next page and then everyone, as the list does", async () => {

@@ -1,32 +1,33 @@
 import { useEffect, useRef, useState, type RefObject } from "react";
 import { FeedEventsList, useFeedEvents } from "@/components/feed/FeedEvents";
-import {
-  NetworkPostsSection,
-  useNetworkPostsWaiting,
-} from "@/components/posts/NetworkPostsSection";
-import { useNetworkPostsEnabled } from "@/lib/network-posts";
+import { NetworkPostsSection, useNetworkPostsHere } from "@/components/posts/NetworkPostsSection";
 import { kindsForFeedType, type FeedType } from "@/lib/feed-events";
 
 /**
- * Whether to show a part of what stands between Home's games, given that its first answer is still out (`waiting`) and
- * whether games follow it. The games come first, so the part would push the list down under someone who is already
- * reading there. It waits for its answer, also for as long as the member is offline, and then shows as soon as that
- * moves nothing in view: at the top of the page, while its place is still below the screen, or with no game under it.
- * From then on it stays. Each part waits for its own answer only: a slow one holds back nothing else.
+ * Whether to show a part of what stands between Home's games, once it has something to show (`here`). The games come
+ * first, so the part would push the list down under someone who is already reading there. It shows as soon as that moves
+ * nothing in view: at the top of the page, while its place is still below the screen, with no game under it, or while
+ * the page is held in place anyway (`held`). From then on it stays for as long as it has something to show. Each part
+ * waits for its own answer only: a slow one holds back nothing else.
+ *
+ * `list` names the list of games around it. With another one nothing on it has been read yet, so what is at hand by then
+ * is there at once, as it is when the page opens (Back within a few minutes).
  */
 function useRoomBetweenGames(
   place: RefObject<HTMLElement | null>,
-  waiting: boolean,
-  gamesBelow: boolean,
+  here: boolean,
+  { list, gamesBelow, held }: { list: string; gamesBelow: boolean; held: boolean },
 ): boolean {
-  // With every answer at hand from the start (Back within a few minutes) it is there at once: the page is as long as it
-  // was when it was left, and its old scroll position is right.
-  const [shown, setShown] = useState(!waiting);
+  const [room, setRoom] = useState({ list, shown: here });
+  if (room.list !== list) setRoom({ list, shown: here });
+  else if (room.shown && !here) setRoom({ list, shown: false });
+  const { shown } = room;
   useEffect(() => {
-    if (shown || waiting) return;
+    if (shown || !here) return;
     const look = () => {
       const top = place.current?.getBoundingClientRect().top ?? 0;
-      if (!gamesBelow || window.scrollY <= 0 || top >= window.innerHeight) setShown(true);
+      if (held || !gamesBelow || window.scrollY <= 0 || top >= window.innerHeight)
+        setRoom({ list, shown: true });
     };
     look();
     window.addEventListener("scroll", look, { passive: true });
@@ -35,7 +36,7 @@ function useRoomBetweenGames(
       window.removeEventListener("scroll", look);
       window.removeEventListener("resize", look);
     };
-  }, [place, shown, waiting, gamesBelow]);
+  }, [place, shown, here, list, gamesBelow, held]);
   return shown;
 }
 
@@ -52,6 +53,7 @@ export function HomeInsert({
   sports,
   dayPicked,
   gamesBelow,
+  findingPlace,
 }: {
   type: FeedType;
   eventsOn: boolean;
@@ -62,32 +64,37 @@ export function HomeInsert({
   /** A day is chosen for the games. The short list goes by no day, so it steps aside. */
   dayPicked: boolean;
   gamesBelow: boolean;
+  /** Home was opened again further down and is held there until it has settled (useScrollRestore). */
+  findingPlace: boolean;
 }) {
   const all = type === "all";
-  const withGames = all || type === "pickup";
   const events = eventsOn && type !== "pickup" && !(all && dayPicked);
   const kinds = kindsForFeedType(type, venueEventsOn);
   const limit = all ? 3 : undefined;
   const upcoming = useFeedEvents(kinds, sports, limit, events);
-  const postsOn = useNetworkPostsEnabled();
-  const waiting = useNetworkPostsWaiting();
+  const posts = useNetworkPostsHere();
 
   const eventsPlace = useRef<HTMLDivElement>(null);
   const postsPlace = useRef<HTMLDivElement>(null);
+  const around = {
+    list: [type, dayPicked, ...sports].join(),
+    gamesBelow,
+    held: findingPlace,
+  };
   const eventsShown = useRoomBetweenGames(
     eventsPlace,
-    withGames && (switchesWaiting || (events && upcoming.isPending)),
-    gamesBelow,
+    all && events && !switchesWaiting && !!upcoming.data?.length,
+    around,
   );
-  const postsShown = useRoomBetweenGames(postsPlace, waiting.posts, gamesBelow);
-  const highlightsShown = useRoomBetweenGames(postsPlace, waiting.highlights, gamesBelow);
-  const divides =
-    all && ((postsShown && postsOn) || (eventsShown && events && !!upcoming.data?.length));
+  const postsShown = useRoomBetweenGames(postsPlace, posts.section, around);
+  const highlightsShown = useRoomBetweenGames(postsPlace, posts.highlights, around);
+  const divides = all && (postsShown || eventsShown);
 
   return (
     <div className={divides ? "mt-6" : ""}>
       <div ref={eventsPlace}>
-        <div hidden={!eventsShown}>
+        {/* A type's own list has no games around it: it is there from the start, and says itself that it is loading. */}
+        <div hidden={all && !eventsShown}>
           {events && (
             <FeedEventsList
               kinds={kinds}

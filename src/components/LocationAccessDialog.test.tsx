@@ -49,7 +49,8 @@ afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
 });
-const open = () => render(<LocationAccessDialog open onOpenChange={closed} />);
+const opener = { current: null };
+const open = () => render(<LocationAccessDialog open onOpenChange={closed} returnTo={opener} />);
 
 describe("LocationAccessDialog", () => {
   it("asks the device for nothing until the member taps", async () => {
@@ -218,7 +219,7 @@ describe("LocationAccessDialog", () => {
     const outer = vi.fn((e: { preventDefault: () => void }) => e.preventDefault());
     render(
       <form onSubmit={outer}>
-        <LocationAccessDialog open onOpenChange={closed} />
+        <LocationAccessDialog open onOpenChange={closed} returnTo={opener} />
       </form>,
     );
     type("Brooklyn");
@@ -237,5 +238,23 @@ describe("PlaceButton", () => {
     expect(button("Change location").textContent).toBe("Change");
     fireEvent.click(button("Change location"));
     expect(screen.getByText("Distances are measured from Brooklyn.")).toBeTruthy();
+  });
+
+  // Safari does not focus a button that is tapped, and neither does fireEvent.click.
+  it("has the focus again once the dialog is closed, with a place or without", async () => {
+    render(<PlaceButton />);
+    fireEvent.click(button("Set location"));
+    await settle();
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    await settle(20);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.activeElement).toBe(button("Set location"));
+    (document.activeElement as HTMLElement).blur();
+    fireEvent.click(button("Set location"));
+    type("Brooklyn");
+    fireEvent.click(button("Use this place"));
+    await settle(20);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.activeElement).toBe(button("Change location"));
   });
 });

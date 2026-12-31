@@ -61,7 +61,13 @@ describe("game page: the summary block", () => {
     expect(flat).toContain(
       "toPay: !isHost && !paymentCleared && !paymentSent && !resolved.terminal,",
     );
-    expect(flat).toContain("removed: removedByHost, parentAnswers, paymentSent, })");
+    expect(flat).toContain("removed: removedByHost, parentAnswers, paymentSent, } : null;");
+    expect(flat).toContain("joining: joining && joiningWords(joining),");
+  });
+
+  it("and the policy card tells the same way in as the block", () => {
+    const card = between("<GamePolicySummary", "/>");
+    expect(card).toContain("joining={joiningInPolicy(joining, hostRequiresApproval)}");
   });
 
   it("and the roster strip lists the viewer by its answer", () => {
@@ -137,8 +143,7 @@ describe("game page: the bar at the bottom", () => {
       bar.indexOf("className=", bar.indexOf("<motion.button")),
     );
     expect(button).not.toContain("aria-live");
-    // The spots inside the label count on their own (LiveSpots).
-    expect(bar.match(/aria-live=/g)).toHaveLength(2);
+    expect(bar.match(/aria-live=/g)).toHaveLength(1);
   });
 
   it("a player on the roster whose request is still open is asked first, and never sent to the join path", () => {
@@ -157,13 +162,14 @@ describe("game page: the bar at the bottom", () => {
 describe("game page: leaving", () => {
   it("is offered in the block to everyone with a place, whatever state the game is in, and asks first", () => {
     expect(flat).toContain('onLeave={spot ? () => setConfirmAction("leave") : null}');
-    const dialog = between(
-      "<AlertDialogTitle>Leave this game?</AlertDialogTitle>",
-      "</AlertDialog>",
+    const dialog = between("<LeaveGameDialog", "/>");
+    expect(dialog).toContain('open={confirmAction === "leave"}');
+    expect(dialog).toContain("onClose={() => setConfirmAction(null)}");
+    expect(dialog).toContain("spot={spot}");
+    expect(dialog).toContain("onCloseAutoFocus={returnFocus}");
+    expect(dialog.replace(/\s+/g, " ")).toContain(
+      'late={leaveIsLate({ late: isLateCancel(game.date, game.cancelCutoffMin), spot, approval: requiresApproval || myReq?.status === "approved", })}',
     );
-    expect(dialog).toContain("{leaveWords(spot).gives}");
-    expect(dialog).toContain("<AlertDialogCancel>{leaveWords(spot).stay}</AlertDialogCancel>");
-    expect(flat).toContain("<AlertDialogContent onCloseAutoFocus={returnFocus}>");
   });
 });
 

@@ -17,7 +17,7 @@ import { trackEvent, trackTaskError } from "@/lib/analytics";
 import { recordFirstSuccess } from "@/lib/install-offer-store";
 import { getPublicGameSeo } from "@/lib/city-pages.functions";
 import { gamePageHead, loadGameSeoWithin } from "@/lib/game-head";
-import { motion, AnimatePresence } from "framer-motion";
+import { motion } from "framer-motion";
 import {
   Share2,
   Clock,
@@ -77,8 +77,9 @@ import { formatGameWhenRange } from "@/lib/game-when-range";
 import {
   SPOT_LABEL,
   hasPlace,
+  joiningInPolicy,
   joiningWords,
-  leaveWords,
+  leaveIsLate,
   placeInFull,
   playingWords,
   priceWords,
@@ -87,6 +88,7 @@ import {
   type GameFacts,
 } from "@/lib/game-summary";
 import { GameSummary, GameSummaryLines } from "@/components/game-detail/GameSummary";
+import { LeaveGameDialog } from "@/components/game-detail/LeaveGameDialog";
 import { useReturnFocus } from "@/hooks/use-return-focus";
 import { useRosterNews } from "@/hooks/use-roster-news";
 import { AddToCalendarButton } from "@/components/datetime/AddToCalendarButton";
@@ -166,7 +168,6 @@ import {
   CANCEL_CUTOFF_PRESETS,
   cancelPolicyNote,
   isLateCancel,
-  lateCancelWarning,
   normalizeCutoff,
 } from "@/lib/cancel-window";
 import { PaymentRequiredBanner } from "@/components/PaymentRequiredBanner";
@@ -1177,24 +1178,25 @@ function GameDetail() {
   const parentAnswers =
     (parentStep !== null && parentStep !== "cleared") ||
     (!isHost && requiresApproval && hasGuardian && !myReq?.guardian_approved_at);
+  const joining = view.joining
+    ? {
+        isHost,
+        isPaid,
+        policyPending: isHost ? !joinPolicy.known : joinPolicyPending,
+        requiresApproval,
+        isApproved,
+        removed: removedByHost,
+        parentAnswers,
+        paymentSent,
+      }
+    : null;
   const facts: GameFacts = {
     when: formatGameWhenRange(game),
     place: placeInFull(game),
     price: priceWords(fee, {
       toPay: !isHost && !paymentCleared && !paymentSent && !resolved.terminal,
     }),
-    joining: view.joining
-      ? joiningWords({
-          isHost,
-          isPaid,
-          policyPending: isHost ? !joinPolicy.known : joinPolicyPending,
-          requiresApproval,
-          isApproved,
-          removed: removedByHost,
-          parentAnswers,
-          paymentSent,
-        })
-      : null,
+    joining: joining && joiningWords(joining),
     playing: playingWords({
       joined: effectiveJoined,
       maxPlayers: game.maxPlayers,
@@ -2429,6 +2431,7 @@ function GameDetail() {
             policy={viewerPolicy}
             paymentTerms={termsView}
             heading={ownSpot ? "Game policies" : undefined}
+            joining={joiningInPolicy(joining, hostRequiresApproval)}
           />
         )}
         <HostTrustPanel trust={hostTrust} hostName={game.host.name} />
@@ -3444,27 +3447,9 @@ function GameDetail() {
                       : latestSub?.status === "rejected"
                         ? "Payment rejected · Pay again"
                         : `Pay Host · $${fee.toFixed(2)}`;
-                  const LiveSpots = () => (
-                    <span
-                      className="inline-flex items-baseline"
-                      aria-live="polite"
-                      aria-atomic="true"
-                      aria-label={`${spotsLeft} spot${spotsLeft === 1 ? "" : "s"} left`}
-                    >
-                      <AnimatePresence mode="popLayout" initial={false}>
-                        <motion.span
-                          key={spotsLeft}
-                          initial={{ y: -6, opacity: 0 }}
-                          animate={{ y: 0, opacity: 1 }}
-                          exit={{ y: 6, opacity: 0 }}
-                          transition={{ duration: 0.18 }}
-                          className="tabular-nums"
-                        >
-                          {spotsLeft}
-                        </motion.span>
-                      </AnimatePresence>
-                      <span className="ml-1">spot{spotsLeft === 1 ? "" : "s"} left</span>
-                    </span>
+                  // One text, not a component: it is read aloud when the number changes, and only then.
+                  const spots = (
+                    <span className="tabular-nums">{`${pluralize(spotsLeft, "spot")} left`}</span>
                   );
                   if (myWait?.onParent && !myWait.onHost) {
                     return (
@@ -3618,24 +3603,20 @@ function GameDetail() {
                       ) : parentAsk ? (
                         <>
                           {parentStep === "declined" ? ASK_PARENT_AGAIN_LABEL : ASK_PARENT_LABEL} ·{" "}
-                          <LiveSpots />
+                          {spots}
                         </>
                       ) : requiresApproval && !isApproved ? (
                         removedByHost ? (
                           <>{REMOVED_ASK_LABEL}</>
                         ) : (
-                          <>
-                            Request Spot · <LiveSpots />
-                          </>
+                          <>Request Spot · {spots}</>
                         )
                       ) : isPaid ? (
                         <>
                           <Wallet className="h-4 w-4" /> Pay Host · ${fee.toFixed(2)}
                         </>
                       ) : (
-                        <>
-                          Join Game · <LiveSpots />
-                        </>
+                        <>Join Game · {spots}</>
                       )}
                     </motion.button>
                   );
@@ -3679,43 +3660,21 @@ function GameDetail() {
         />
       )}
 
-      <AlertDialog
-        open={confirmAction !== null}
-        onOpenChange={(open) => {
-          if (!open) setConfirmAction(null);
-        }}
-      >
-        <AlertDialogContent onCloseAutoFocus={returnFocus}>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Leave this game?</AlertDialogTitle>
-            <AlertDialogDescription>{leaveWords(spot).gives}</AlertDialogDescription>
-          </AlertDialogHeader>
-          {isLateCancel(game.date, game.cancelCutoffMin) && (
-            <p
-              role="alert"
-              className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs font-medium text-amber-500"
-            >
-              {lateCancelWarning(game.cancelCutoffMin)}
-            </p>
-          )}
-          <AlertDialogFooter>
-            <AlertDialogCancel>{leaveWords(spot).stay}</AlertDialogCancel>
-            <AlertDialogAction
-              disabled={processing}
-              onClick={(e) => {
-                e.preventDefault();
-                const action = confirmAction;
-                setConfirmAction(null);
-                // A confirmed leave leaves (leaveThisGame), whatever the join rules say right now.
-                if (action === "leave") void runLeave();
-              }}
-              className="bg-destructive-strong text-destructive-foreground hover:bg-destructive-strong/90"
-            >
-              {isLateCancel(game.date, game.cancelCutoffMin) ? "Leave anyway" : "Leave game"}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      {/* A confirmed leave leaves (leaveThisGame), whatever the join rules say right now. */}
+      <LeaveGameDialog
+        open={confirmAction === "leave"}
+        onClose={() => setConfirmAction(null)}
+        onLeave={() => void runLeave()}
+        spot={spot}
+        late={leaveIsLate({
+          late: isLateCancel(game.date, game.cancelCutoffMin),
+          spot,
+          approval: requiresApproval || myReq?.status === "approved",
+        })}
+        cutoffMin={game.cancelCutoffMin}
+        busy={processing}
+        onCloseAutoFocus={returnFocus}
+      />
 
       <AlertDialog
         open={removeTarget !== null}

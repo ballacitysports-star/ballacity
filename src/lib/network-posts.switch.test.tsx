@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 /**
- * Whether posts are switched on. Home leaves the place for the posts closed until the first answer; a later read that
- * fails must not take the posts away again, and with them what the member is writing.
+ * Whether posts are switched on. A later read that fails must not take the posts from the page again, and with them
+ * what the member is writing.
  */
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -17,7 +17,7 @@ vi.mock("@/integrations/supabase/client", () => {
   return { supabase: { from: () => query } };
 });
 
-import { useNetworkPostsSwitch } from "@/lib/network-posts";
+import { useNetworkPostsEnabled } from "@/lib/network-posts";
 
 const ON = { data: { value: { enabled: true } }, error: null };
 const NO_ROW = { data: null, error: null };
@@ -29,7 +29,7 @@ function open() {
   const wrapper = ({ children }: { children: ReactNode }) => (
     <QueryClientProvider client={client}>{children}</QueryClientProvider>
   );
-  return renderHook(() => useNetworkPostsSwitch(), { wrapper }).result;
+  return renderHook(() => useNetworkPostsEnabled(), { wrapper }).result;
 }
 beforeEach(() => {
   env.row = () => ON;
@@ -37,31 +37,33 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe("whether posts are switched on", () => {
-  it("is off and awaited until the first answer, then what it says", async () => {
+  const read = () => client.getQueryCache().getAll()[0]!.state;
+
+  it("is off until the first answer, then what it says", async () => {
     const now = open();
-    expect(now.current).toEqual({ on: false, waiting: true });
-    await waitFor(() => expect(now.current).toEqual({ on: true, waiting: false }));
+    expect(now.current).toBe(false);
+    await waitFor(() => expect(now.current).toBe(true));
   });
 
   it.each([
     ["there is no such setting", () => NO_ROW],
     ["it cannot be read", () => FAILED],
-  ])("is off, and no longer awaited, when %s", async (_why, row) => {
+  ])("is off when %s", async (_why, row) => {
     env.row = row;
     const now = open();
-    await waitFor(() => expect(now.current).toEqual({ on: false, waiting: false }));
+    await waitFor(() => expect(read().status).not.toBe("pending"));
+    expect(now.current).toBe(false);
   });
 
   it("stays as it was when a later read fails, and goes off when that says so", async () => {
     const now = open();
-    await waitFor(() => expect(now.current.on).toBe(true));
+    await waitFor(() => expect(now.current).toBe(true));
     env.row = () => FAILED;
     await act(() => client.invalidateQueries());
-    const read = client.getQueryCache().getAll()[0]!;
-    await waitFor(() => expect(read.state.status).toBe("error"));
-    expect(now.current).toEqual({ on: true, waiting: false });
+    await waitFor(() => expect(read().status).toBe("error"));
+    expect(now.current).toBe(true);
     env.row = () => NO_ROW;
     await act(() => client.invalidateQueries());
-    await waitFor(() => expect(now.current).toEqual({ on: false, waiting: false }));
+    await waitFor(() => expect(now.current).toBe(false));
   });
 });

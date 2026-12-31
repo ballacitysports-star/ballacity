@@ -162,6 +162,13 @@ const NEARBY_PAGE_SIZE = 30;
 /** Radius when the distance filter is off, in miles: the quick post's default travel radius. */
 const NEARBY_DEFAULT_RADIUS_MI = 25;
 
+/**
+ * The place the member asked for players everywhere from ("Show players everywhere"), for as long as the tab is open: a
+ * look at somebody's profile leaves this page, and Back must not bring the list near that place again. It is the place
+ * itself, not its numbers: setting a place, be it the same one, searches from it.
+ */
+let everywhereFrom: LatLng | null = null;
+
 /** The sentence createAvailability throws itself when the session is gone (src/lib/availability.ts). */
 const SIGN_IN_TO_POST = "Sign in to post availability.";
 
@@ -469,16 +476,23 @@ function PlayersPage() {
   const from = origin?.coords ?? null;
   /**
    * The place no search is made from: the viewer asked for players everywhere, or the search failed there (an older
-   * database, a network error). The newest posts are listed instead, until another place or a distance is chosen.
+   * database, a network error; that one is tried again on the next visit). The newest posts are listed instead, until a
+   * place or a distance is chosen.
    */
-  const [notFrom, setNotFrom] = useState<LatLng | null>(null);
+  const [notFrom, setNotFrom] = useState(everywhereFrom);
   const serverSearch = !!from && from !== notFrom;
+  const showEverywhere = (place: LatLng | null) => {
+    everywhereFrom = place;
+    setNotFrom(place);
+  };
   const setMaxDistance = (v: number) => {
-    setNotFrom(null);
+    showEverywhere(null);
     updateSearch({ dist: v });
   };
   const [hasMore, setHasMore] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
+  /** Counts the searches: a next page that comes once another search is on screen belongs to none of its players. */
+  const searches = useRef(0);
   const nearQuery = (offset: number): NearbyAvailabilityQuery => {
     const time = availabilityWindowFor(when);
     return {
@@ -498,18 +512,22 @@ function PlayersPage() {
   };
   const loadMore = async () => {
     if (!serverSearch || loadingMore || !list) return;
+    const search = searches.current;
+    const onScreen = () => search === searches.current;
     setLoadingMore(true);
     try {
       const next = await listAvailabilityNear(nearQuery(list.length));
+      if (!onScreen()) return;
       setList((cur) => {
         const seen = new Set((cur ?? []).map((a) => a.id));
         return [...(cur ?? []), ...next.filter((a) => !seen.has(a.id))];
       });
       setHasMore(next.length === NEARBY_PAGE_SIZE);
     } catch (e) {
-      toast.error(userErrorMessage(e, "Couldn't load more players. Please try again."));
+      if (onScreen())
+        toast.error(userErrorMessage(e, "Couldn't load more players. Please try again."));
     } finally {
-      setLoadingMore(false);
+      if (onScreen()) setLoadingMore(false);
     }
   };
 
@@ -518,8 +536,10 @@ function PlayersPage() {
     // uses the user's sports rather than the empty defaults.
     if (!hydrated) return;
     let cancelled = false;
+    searches.current++;
     setList(null);
     setHasMore(false);
+    setLoadingMore(false);
     (serverSearch
       ? listAvailabilityNear(nearQuery(0)).then(
           (rows) => {
@@ -691,6 +711,24 @@ function PlayersPage() {
     });
     return out;
   }, [filtered, sortBy, from, serverSearch]);
+
+  // What an empty list says. "No one yet" is said only when no filter can have hidden anyone, and the search goes by
+  // some of them itself: then it answers with nobody at all.
+  const searchedByFilter = serverSearch
+    ? sports.length === 1 || when !== "any" || !!availableAs || maxDistance > 0
+    : sports.length > 0;
+  const near = serverSearch ? ` near ${origin?.label ?? "you"}` : "";
+  const nobody = list?.length
+    ? { title: "No matches", body: "Try a different search or sport." }
+    : searchedByFilter
+      ? {
+          title: `No matches${near}`,
+          body: serverSearch ? "Try another sport, day or distance." : "Try another sport.",
+        }
+      : {
+          title: near ? `No one${near} yet` : "No one's posted yet",
+          body: "Be the first — share when you're free and where you'll travel.",
+        };
 
   // Search results: warm the first screenful eagerly, the rest speculatively,
   // then let the viewport observer promote rows as they approach the screen.
@@ -887,18 +925,8 @@ function PlayersPage() {
         <LoadingRows />
       ) : sorted.length === 0 ? (
         <EmptyState
-          title={
-            list && list.length > 0
-              ? "No matches"
-              : serverSearch
-                ? `No one near ${origin?.label ?? "you"} yet`
-                : "No one's posted yet"
-          }
-          body={
-            list && list.length > 0
-              ? "Try a different search or sport."
-              : "Be the first — share when you're free and where you'll travel."
-          }
+          title={nobody.title}
+          body={nobody.body}
           cta={
             isParentMode ? undefined : user ? (
               <Button
@@ -966,7 +994,7 @@ function PlayersPage() {
           ) : (
             <Button
               variant="ghost"
-              onClick={() => setNotFrom(from)}
+              onClick={() => showEverywhere(from)}
               className="h-11 w-full text-muted-foreground"
             >
               Show players everywhere

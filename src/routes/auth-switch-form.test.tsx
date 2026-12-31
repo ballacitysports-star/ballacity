@@ -504,7 +504,8 @@ describe("/auth: the switch between Sign in and Create account", () => {
       expect(h.signUp).toHaveBeenCalledTimes(1);
       expect(pressed.isConnected).toBe(false);
       expect(heading()).toBe("Confirm your email");
-      expect(document.activeElement).toBe(h1());
+      // The focus follows in an effect, which on a busy machine runs a moment after the panel can be found.
+      await waitFor(() => expect(document.activeElement).toBe(h1()));
       // The address is there to be read next.
       expect(screen.getByText("dana@example.com")).toBeTruthy();
     });
@@ -543,7 +544,8 @@ describe("/auth: the switch between Sign in and Create account", () => {
       await inboxPanel();
       expect(again.isConnected).toBe(false);
       expect(heading()).toBe("Confirm your email");
-      expect(document.activeElement).toBe(h1());
+      // The focus follows in an effect, which on a busy machine runs a moment after the panel can be found.
+      await waitFor(() => expect(document.activeElement).toBe(h1()));
     });
   });
 

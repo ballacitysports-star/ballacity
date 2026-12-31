@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Bookmark, BookmarkPlus, Check, Navigation, Trash2, X } from "lucide-react";
 import { FilterSection } from "@/components/FilterSheet";
 import { SortSection } from "@/components/filters/SortSection";
@@ -206,6 +206,14 @@ export function FeedPreferencesBody({
   const { prefs, change: patch } = shown;
   const { origin, status, request } = useUserLocation();
   const [placeOpen, setPlaceOpen] = useState(false);
+  /** The button that opens the dialog: "Enter a place", then "Change". */
+  const placeButton = useRef<HTMLButtonElement>(null);
+  /** "Use my location" goes as soon as there is a place, and the focus with it: "Change" takes it over. */
+  const askedDevice = useRef(false);
+  useEffect(() => {
+    if (origin && askedDevice.current) placeButton.current?.focus({ preventScroll: true });
+    askedDevice.current = false;
+  }, [origin]);
   const unit = useDistanceUnit();
   const sections = prefs.sections;
 
@@ -276,50 +284,58 @@ export function FeedPreferencesBody({
           </span>
         }
       >
-        {origin ? (
-          <p className="text-[13px] text-muted-foreground">
-            Measured from {origin.label ?? "where you are"}
-            {origin.kind === "city" ? ", your city" : ""} ·{" "}
-            <button
-              type="button"
-              onClick={() => setPlaceOpen(true)}
-              className="-my-3 py-3 font-semibold text-lime"
-            >
-              Change
-            </button>
-          </p>
-        ) : (
-          <>
-            <p className="text-[13px] text-muted-foreground">
-              {prefs.maxDistanceMi == null
+        <p className="text-[13px] text-muted-foreground">
+          {/* The same element before and after: a screen reader says what changes in it. */}
+          <span role="status">
+            {origin
+              ? `Measured from ${origin.label ?? "where you are"}${origin.kind === "city" ? ", your city" : ""}`
+              : prefs.maxDistanceMi == null
                 ? "Where should distances be measured from?"
                 : "Applies once we know where you are."}
-            </p>
-            <div className="flex flex-wrap gap-2">
+          </span>
+          {origin && (
+            <>
+              {" · "}
               <button
-                type="button"
-                disabled={status === "prompting"}
-                onClick={async () => {
-                  const { coords, status: now } = await request();
-                  // The dialog says why the browser gave no position, and takes a place instead.
-                  if (!coords || now !== "granted") setPlaceOpen(true);
-                }}
-                className="inline-flex min-h-11 items-center gap-1.5 rounded-full border border-lime bg-lime/10 px-4 text-xs font-bold text-lime disabled:opacity-60"
-              >
-                <Navigation className="h-3.5 w-3.5" aria-hidden />
-                {status === "prompting" ? "Locating…" : "Use my location"}
-              </button>
-              <button
+                ref={placeButton}
                 type="button"
                 onClick={() => setPlaceOpen(true)}
-                className="min-h-11 rounded-full border border-border bg-surface px-4 text-xs font-bold"
+                className="-my-3 py-3 font-semibold text-lime"
               >
-                Enter a place
+                Change
               </button>
-            </div>
-          </>
+            </>
+          )}
+        </p>
+        {!origin && (
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              disabled={status === "prompting"}
+              onClick={async () => {
+                askedDevice.current = true;
+                const { coords, status: now } = await request();
+                if (coords && now === "granted") return;
+                // The dialog says why the browser gave no position, and takes a place instead.
+                askedDevice.current = false;
+                setPlaceOpen(true);
+              }}
+              className="inline-flex min-h-11 items-center gap-1.5 rounded-full border border-lime bg-lime/10 px-4 text-xs font-bold text-lime disabled:opacity-60"
+            >
+              <Navigation className="h-3.5 w-3.5" aria-hidden />
+              {status === "prompting" ? "Locating…" : "Use my location"}
+            </button>
+            <button
+              ref={placeButton}
+              type="button"
+              onClick={() => setPlaceOpen(true)}
+              className="min-h-11 rounded-full border border-border bg-surface px-4 text-xs font-bold"
+            >
+              Enter a place
+            </button>
+          </div>
         )}
-        <LocationAccessDialog open={placeOpen} onOpenChange={setPlaceOpen} />
+        <LocationAccessDialog open={placeOpen} onOpenChange={setPlaceOpen} returnTo={placeButton} />
         <DistanceSlider
           valueMi={prefs.maxDistanceMi}
           onChange={(mi) => patch({ maxDistanceMi: mi })}

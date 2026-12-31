@@ -20,21 +20,25 @@ export type ProfileLocationValue = {
 
 /**
  * Where a member plays: their city, and how far away games may be. Rendered by both setup and Edit profile (which has
- * its city among the basics) so the two can never drift.
+ * its city among the basics) so the two can never drift. Saving a distance picked here sets Home's own filter as well.
  */
 export function ProfileLocationFields({
   value,
   onChange,
   showCity = true,
+  travels,
 }: {
   value: ProfileLocationValue;
   onChange: (patch: Partial<ProfileLocationValue>) => void;
   showCity?: boolean;
+  /** The distance is one the profile had already. Home's filter can be another by now, so it is not said to be that. */
+  travels: boolean;
 }) {
   const unit = useDistanceUnit();
   const { maxDistanceMi } = useFeedPrefs();
   const { origin } = useUserLocation();
   const chosenMi = chosenDistanceMi(value.searchRadiusMi);
+  const saysTravel = travels && chosenMi != null;
 
   return (
     <>
@@ -61,15 +65,17 @@ export function ProfileLocationFields({
           valueMi={chosenMi ?? maxDistanceMi}
           onChange={(mi) => onChange({ searchRadiusMi: distanceToSave(mi) })}
           unit={unit}
-          within="Show games within"
-          any="Show games at any distance"
+          within={saysTravel ? "You'll travel up to" : "Show games within"}
+          any={saysTravel ? "You'll travel any distance" : "Show games at any distance"}
         />
         <p className="mt-2 text-[13px] text-muted-foreground">
           {chosenMi == null
             ? "Pick a distance, and your profile and posts show it as how far you'll travel."
             : distanceLimitMi(chosenMi) == null
               ? `Your profile says you'll travel any distance. New posts say up to ${formatDistance(POST_TRAVEL_MI, unit)}.`
-              : "Your profile and your posts show it as how far you'll travel."}
+              : saysTravel
+                ? "Your profile and your posts show it. Changing it here changes the distance on Home too."
+                : "Your profile and your posts show it as how far you'll travel."}
         </p>
       </Field>
     </>

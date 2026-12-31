@@ -35,16 +35,21 @@ const getCurrentPosition = vi.fn((ok: PositionCallback, no: PositionErrorCallbac
   }
 });
 
+/** The wizard has been told to wait for a city. */
+const asked = vi.fn();
 function Setup({ city = "", adult = true }: { city?: string; adult?: boolean }) {
   const [value, setValue] = useState<ProfileLocationValue>({ city, searchRadiusMi: 10 });
   return (
     <SetupLocationStep
       value={value}
       onChange={(patch) => setValue((v) => ({ ...v, ...patch }))}
+      travels={false}
       findCity={
         adult
-          ? async (at) => {
-              const found = await cityAt(at);
+          ? async (position) => {
+              asked();
+              const at = await position;
+              const found = at && (await cityAt(at));
               if (found) setValue((v) => (v.city ? v : { ...v, city: found }));
             }
           : undefined
@@ -118,6 +123,22 @@ describe("setup: where do you play?", () => {
     expect(screen.getByRole("status").textContent).toBe("Location shared");
     expect(button("Update")).toHaveProperty("disabled", false);
     expect(city()).toBe("Brooklyn, New York");
+  });
+
+  it("tells the wizard with the press itself, before the device has answered", async () => {
+    let here!: PositionCallback;
+    getCurrentPosition.mockImplementationOnce((ok) => void (here = ok));
+    render(<Setup />);
+    await share();
+    expect(asked).toHaveBeenCalledTimes(1);
+    expect(button("Locating…")).toHaveProperty("disabled", true);
+    // Not yet: there is no position to find a city for.
+    expect(screen.queryByText("Finding your city…")).toBeNull();
+    await act(async () =>
+      here({ coords: { latitude: 40.71, longitude: -73.95 } } as GeolocationPosition),
+    );
+    expect(city()).toBe("Brooklyn, New York");
+    expect(button("Update")).toHaveProperty("disabled", false);
   });
 
   it("leaves a city that was typed, and looks none up", async () => {

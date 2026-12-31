@@ -438,6 +438,7 @@ function EditProfileForm({
       <Section title="Location preference">
         <ProfileLocationFields
           showCity={false}
+          travels
           value={{ city, searchRadiusMi }}
           onChange={(patch) => {
             if ("city" in patch) setCity(patch.city!);

@@ -2,9 +2,10 @@
 /**
  * A long list keeps its place for as long as its history entry lives: a reload, Back and Forward find it again, and a
  * tap on its tab starts at the top. The page that comes next is often shorter, and the browser then moves the window up
- * before React has cleaned up the page that was left.
+ * before React has cleaned up the page that was left. On the way back what stood above a game can be missing, and come
+ * later: the place is the game's.
  */
-import { StrictMode, useLayoutEffect, useReducer, useState } from "react";
+import { Fragment, StrictMode, useLayoutEffect, useReducer, useState } from "react";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import {
   createBrowserHistory,
@@ -24,13 +25,26 @@ const ROW = 200;
 const WINDOW = 800;
 const KEY = "openrun:scroll:feed";
 
-const world = { games: 40 };
+const NOW = {
+  games: 40,
+  /** Games that are not in the list. */
+  gone: [] as number[],
+  /** How much stands above the list, and between its third game and the fourth. */
+  above: 0,
+  between: 0,
+};
+const world = { ...NOW };
 let y = 0;
+/** What the page says of itself: whether it is still finding its place. */
+let finding = false;
 
-const rows = () => document.querySelectorAll("li").length;
+const heightOf = (el: Element) => Number((el as HTMLElement).dataset.height ?? ROW);
+const boxes = () => [...document.querySelectorAll("li")];
+const rows = () => document.querySelectorAll("[data-list-item]").length;
+const pageHeight = () => boxes().reduce((sum, box) => sum + heightOf(box), 0);
 /** The window at a place, as far down as the page goes, as the browser does it. */
 function windowAt(to: number) {
-  const at = Math.max(0, Math.min(to, rows() * ROW - WINDOW));
+  const at = Math.max(0, Math.min(to, pageHeight() - WINDOW));
   if (at === y) return;
   y = at;
   document.dispatchEvent(new Event("scroll", { bubbles: true }));
@@ -41,9 +55,12 @@ function List() {
   const navigate = useNavigate();
   const [shown, setShown] = useState(PAGE);
   const [, again] = useReducer((n: number) => n + 1, 0);
-  useScrollRestore("feed", {
+  const games = Array.from({ length: world.games }, (_, i) => i).filter(
+    (i) => !world.gone.includes(i),
+  );
+  finding = useScrollRestore("feed", {
     pages: shown,
-    enabled: world.games > 0,
+    enabled: games.length > 0,
     onRestorePages: (n) => setShown((now) => Math.max(now, n)),
   });
   const own = { search: { day: "today" } as never, replace: true, resetScroll: false };
@@ -51,10 +68,16 @@ function List() {
     <>
       <button onClick={() => setShown((n) => n + PAGE)}>More</button>
       <button onClick={() => void navigate(own as never)}>Today</button>
-      <button onClick={again}>The games are here</button>
+      <button onClick={again}>Something new is here</button>
       <ul>
-        {Array.from({ length: Math.min(shown, world.games) }, (_, i) => (
-          <li key={i} />
+        <li data-height={world.above} />
+        {games.slice(0, shown).map((i) => (
+          <Fragment key={i}>
+            {i === 3 && <li data-height={world.between} />}
+            <li data-list-item={`g${i}`}>
+              <Link to={"/game" as never}>{`Game ${i}`}</Link>
+            </li>
+          </Fragment>
         ))}
       </ul>
     </>
@@ -65,11 +88,7 @@ function Game() {
   useLayoutEffect(() => windowAt(y), []);
   return (
     <ul>
-      <li />
-      <li />
-      <li />
-      <li />
-      <li />
+      <li data-height={1000} />
     </ul>
   );
 }
@@ -91,12 +110,13 @@ const routeTree = root.addChildren([
 ]);
 
 let history: ReturnType<typeof createBrowserHistory>;
+let router: ReturnType<typeof createRouter>;
 const settle = async () => {
   for (let i = 0; i < 8; i++) await act(() => new Promise((resolve) => setTimeout(resolve, 6)));
 };
 async function open(strict = false) {
   history = createBrowserHistory();
-  const router = createRouter({ routeTree, history, scrollRestoration: true });
+  router = createRouter({ routeTree, history, scrollRestoration: true }) as never;
   const app = <RouterProvider router={router as never} />;
   render(strict ? <StrictMode>{app}</StrictMode> : app);
   await settle();
@@ -123,20 +143,56 @@ const scroll = async (to: number) => {
   act(() => windowAt(to));
   await settle();
 };
+/** What is on the page changes without the member doing anything. */
+const arrives = async (what: Partial<typeof world>) => {
+  Object.assign(world, what);
+  // Not a press: the page only renders again.
+  act(() => screen.getByText("Something new is here").click());
+  await settle();
+};
 /** Where the member is: how far down, and how many games are there. */
 const here = () => ({ y, games: rows() });
+/** Where in the window a game starts. */
+const at = (game: number) => {
+  const all = boxes();
+  const row = all.findIndex((box) => box.getAttribute("data-list-item") === `g${game}`);
+  return row < 0 ? null : all.slice(0, row).reduce((sum, box) => sum + heightOf(box), 0) - y;
+};
+/** Time goes on: the page is held at its place for a moment only. */
+const later = async (ms = 4000) => {
+  const now = performance.now.bind(performance);
+  vi.spyOn(performance, "now").mockImplementation(() => now() + ms);
+  await settle();
+};
 const TOP = { y: 0, games: PAGE };
 
 beforeEach(async () => {
-  Object.assign(world, { games: 40 });
+  Object.assign(world, NOW);
   y = 0;
   Object.defineProperty(window, "scrollY", { configurable: true, get: () => y });
   Object.defineProperty(window, "scrollX", { configurable: true, value: 0 });
   Object.defineProperty(window, "innerHeight", { configurable: true, value: WINDOW });
   Object.defineProperty(document.documentElement, "scrollHeight", {
     configurable: true,
-    get: () => rows() * ROW,
+    get: pageHeight,
   });
+  const box = (get: (el: HTMLElement) => number) => ({
+    configurable: true,
+    get(this: HTMLElement) {
+      return get(this);
+    },
+  });
+  Object.defineProperty(HTMLElement.prototype, "offsetHeight", box(heightOf));
+  Object.defineProperty(
+    HTMLElement.prototype,
+    "offsetTop",
+    box((el) => {
+      const all = boxes();
+      return all
+        .slice(0, all.indexOf(el as HTMLLIElement))
+        .reduce((sum, b) => sum + heightOf(b), 0);
+    }),
+  );
   vi.stubGlobal("scrollTo", ({ top = 0 }: ScrollToOptions) => windowAt(top));
   window.sessionStorage.clear();
   window.history.pushState(null, "", "/feed");
@@ -191,6 +247,183 @@ describe("Back", () => {
   });
 });
 
+describe("the place", () => {
+  it("is the game that was pressed, whatever is above it by then", async () => {
+    world.between = 700;
+    await arrives({ above: 300 });
+    await scroll(5400);
+    expect([at(22), at(24)]).toEqual([0, 400]);
+    await tap("Game 24");
+    Object.assign(world, { above: 0, between: 0, gone: [1, 23] });
+    await back();
+    expect(at(24)).toBe(400);
+  });
+
+  it("is the first game in view when none was pressed", async () => {
+    await scroll(5030);
+    expect([at(24), at(25)]).toEqual([-230, -30]);
+    Object.assign(world, { above: 500 });
+    await reload();
+    expect(at(25)).toBe(-30);
+  });
+
+  it("goes by the first game in view too when the one that was pressed is out of view by then", async () => {
+    // On its button: the page does not change.
+    fireEvent.click(screen.getByText("Game 30"), { ctrlKey: true });
+    await scroll(3010);
+    Object.assign(world, { above: 500 });
+    await reload();
+    expect(at(15)).toBe(-10);
+  });
+
+  it("is by the last game above where something longer than the screen stands between them", async () => {
+    await arrives({ between: 1500 });
+    await scroll(1000);
+    expect([at(2), at(3)]).toEqual([-600, 1100]);
+    Object.assign(world, { above: 150 });
+    await reload();
+    expect(at(2)).toBe(-600);
+  });
+
+  it("is how far down the page it was, while the list had not begun", async () => {
+    await arrives({ above: 700 });
+    await scroll(500);
+    await tap("Game 1");
+    Object.assign(world, { above: 100 });
+    await back();
+    expect(y).toBe(500);
+  });
+
+  it("is how far down it was, once the game is not in the list any more", async () => {
+    await tap("Game 31");
+    Object.assign(world, { gone: [31] });
+    await back();
+    expect(here()).toEqual({ y: 6000, games: 36 });
+    await later();
+    expect(y).toBe(6000);
+    expect(finding).toBe(false);
+  });
+
+  it("is looked for as the rest of the list arrives, near it meanwhile", async () => {
+    await tap("Game 31");
+    Object.assign(world, { games: 34, above: 400, gone: [31] });
+    await back();
+    expect(at(30)).toBe(400);
+    Object.assign(world, { gone: [] });
+    await arrives({ games: 40 });
+    expect(at(31)).toBe(200);
+  });
+});
+
+describe("on the way back", () => {
+  beforeEach(async () => {
+    await tap("Game 31");
+    await back();
+    expect([y, finding]).toEqual([6000, true]);
+  });
+
+  it("the game stays where it is as something comes in above it, for a moment", async () => {
+    // Held here, and not by the browser as well.
+    const anchor = () => document.documentElement.style.overflowAnchor;
+    expect(anchor()).toBe("none");
+    await arrives({ above: 300 });
+    expect(at(31)).toBe(200);
+    await arrives({ between: 700 });
+    expect(at(31)).toBe(200);
+    await later();
+    expect([finding, anchor()]).toEqual([false, ""]);
+    await arrives({ above: 0 });
+    expect(at(31)).toBe(-100);
+  });
+
+  it.each(["wheel", "touchmove", "keydown"])(
+    "a member who moves on (%s) is let go",
+    async (type) => {
+      act(() => void window.dispatchEvent(new Event(type)));
+      expect(finding).toBe(false);
+      await scroll(5000);
+      await arrives({ above: 300 });
+      expect(y).toBe(5000);
+    },
+  );
+
+  it("one who moves on without a gesture, by the scroll bar, is let go", async () => {
+    await scroll(5000);
+    expect([y, finding]).toEqual([5000, false]);
+    await arrives({ above: 300 });
+    expect(y).toBe(5000);
+  });
+
+  it("nothing moves under a finger", async () => {
+    fireEvent.pointerDown(screen.getByText("Game 31"));
+    await arrives({ above: 300 });
+    expect(y).toBe(6000);
+  });
+
+  it("the router moving the window once more is not the member", async () => {
+    await arrives({ above: 300 });
+    // As it does when it has shown the page: to how far down the page was.
+    act(() => {
+      windowAt(6000);
+      router.emit({ type: "onRendered" } as never);
+    });
+    await settle();
+    expect(at(31)).toBe(200);
+  });
+
+  it("a tap on Home goes to the top, and stays there", async () => {
+    // Home's address is its own by then: the link makes a new entry.
+    await tap("Today");
+    await tap("Home");
+    expect([y, finding]).toEqual([0, false]);
+    await arrives({ above: 300 });
+    expect(y).toBe(0);
+  });
+});
+
+describe("before the place is found", () => {
+  /** As far down as the first games go: there the router puts the window. */
+  const END = 10 * ROW - WINDOW;
+  beforeEach(async () => {
+    world.games = 10;
+    await reload();
+    expect([y, finding]).toEqual([END, true]);
+  });
+
+  it("a member who scrolls stays where they are, and that is their place from then on", async () => {
+    window.dispatchEvent(new Event("wheel"));
+    await scroll(120);
+    await arrives({ games: 40 });
+    expect(y).toBe(120);
+    await tap("A game");
+    await back();
+    expect(y).toBe(120);
+  });
+
+  it("a tap does not end the search", async () => {
+    fireEvent.pointerDown(document.body);
+    await arrives({ games: 40 });
+    expect(y).toBe(6000);
+  });
+
+  it("a tap on Home does: the list stays at the top as the games arrive", async () => {
+    await tap("Today");
+    await tap("Home");
+    await arrives({ games: 40 });
+    expect(y).toBe(0);
+  });
+
+  it("the search ends in time, as far down as the list goes, and that is the place from then on", async () => {
+    await later();
+    expect([y, finding]).toEqual([END, false]);
+    await arrives({ games: 40 });
+    expect(y).toBe(END);
+    await tap("A game");
+    await back();
+    expect(y).toBe(END);
+  });
+});
+
 describe("a tap on Home", () => {
   it.each(["navigate", "reload"])(
     "starts at the top, at once and later, in a tab opened by a %s",
@@ -223,7 +456,7 @@ describe("a reload", () => {
     expect(here()).toEqual({ y: 0, games: 0 });
     await tap("Today");
     world.games = 40;
-    await tap("The games are here");
+    await tap("Something new is here");
     expect(here()).toEqual({ y: 6000, games: 36 });
   });
 
@@ -234,19 +467,6 @@ describe("a reload", () => {
     world.games = 40;
     await back();
     expect(here()).toEqual({ y: 6000, games: 36 });
-  });
-
-  it("leaves a member who scrolls meanwhile where they are", async () => {
-    world.games = 10;
-    await reload();
-    window.dispatchEvent(new Event("wheel"));
-    await scroll(120);
-    world.games = 40;
-    await tap("More");
-    expect(y).toBe(120);
-    await tap("A game");
-    await back();
-    expect(y).toBe(120);
   });
 
   it("starts at the top with what an older version stored, which was no place of this visit", async () => {

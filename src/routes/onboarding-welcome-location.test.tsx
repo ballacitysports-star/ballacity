@@ -17,6 +17,11 @@ const env = vi.hoisted(() => ({
   sent: [] as { city?: string }[],
   /** Answers the lookup of the city's name. */
   cityIs: null as null | ((city: string | null) => void),
+  type: "player",
+  /** The device takes its time to say where it is. */
+  slow: false,
+  /** Saving fails. */
+  failing: false,
 }));
 
 vi.mock("@tanstack/react-router", () => ({
@@ -34,7 +39,7 @@ vi.mock("@/components/child/GuardianProfileCard", () => ({
   useIsGuardianAccount: () => ({ isGuardian: false, loading: false }),
 }));
 vi.mock("@/lib/account-type", () => ({
-  useAccountType: () => ({ accountType: "player", loading: false, refetch: vi.fn() }),
+  useAccountType: () => ({ accountType: env.type, loading: false, refetch: vi.fn() }),
 }));
 vi.mock("@/lib/user-prefs-store", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/user-prefs-store")>()),
@@ -44,6 +49,7 @@ vi.mock("@/lib/user-prefs-store", async (importOriginal) => ({
 vi.mock("@/lib/profile-payload", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/profile-payload")>()),
   saveProfileChanges: async (_client: unknown, _row: unknown, columns: object) => {
+    if (env.failing) throw new Error("down");
     env.sent.push(columns);
   },
 }));
@@ -73,9 +79,14 @@ const press = (name: string) => act(async () => void fireEvent.click(button(name
 const city = () => screen.getByRole("textbox", { name: "City" }) as HTMLInputElement;
 const wait = (ms: number) => act(async () => void (await vi.advanceTimersByTimeAsync(ms)));
 const cityIs = (name: string | null) => act(async () => env.cityIs!(name));
+/** What a slow device says in the end. */
+let device: { ok: PositionCallback; no: PositionErrorCallback };
+const HERE = { coords: { latitude: 40.68, longitude: -73.94 } } as GeolocationPosition;
+/** Nothing in it can be used: jsdom only has the attribute. */
+const locked = (el: Element) => !!el.closest("[inert]");
 
 /** Opens setup and goes to its last step. */
-async function openLocationStep() {
+async function openLocationStep(title = "Where do you play?") {
   const { unmount } = render(
     <QueryClientProvider client={new QueryClient()}>
       <OnboardingWelcome />
@@ -83,14 +94,13 @@ async function openLocationStep() {
   );
   await press("Continue");
   await press("Continue");
-  screen.getByRole("heading", { name: "Where do you play?" });
+  screen.getByRole("heading", { name: title });
   return unmount;
 }
 
 beforeEach(() => {
   vi.useFakeTimers();
-  env.sent = [];
-  env.cityIs = null;
+  Object.assign(env, { sent: [], cityIs: null, type: "player", slow: false, failing: false });
   env.profile = {
     name: "Sam",
     username: "sam",
@@ -117,8 +127,10 @@ beforeEach(() => {
     languages: ["en-US"],
     onLine: true,
     geolocation: {
-      getCurrentPosition: (ok: PositionCallback) =>
-        ok({ coords: { latitude: 40.68, longitude: -73.94 } } as GeolocationPosition),
+      getCurrentPosition: (ok: PositionCallback, no: PositionErrorCallback) => {
+        device = { ok, no };
+        if (!env.slow) ok(HERE);
+      },
       watchPosition: () => 1,
       clearWatch: () => {},
     },
@@ -145,6 +157,59 @@ describe("setup: going on while the city is being looked up", () => {
     await cityIs("Brooklyn, New York");
     expect(env.sent).toEqual([{ city: "Brooklyn, New York", search_radius_mi: 10 }]);
     expect(env.navigate).toHaveBeenCalledTimes(1);
+  });
+
+  it("waits for the device too, when it has not said yet where it is", async () => {
+    env.slow = true;
+    await openLocationStep();
+    await press("Use my location");
+    screen.getByText("Locating…");
+    await press("Continue to feed");
+    await wait(1_000);
+    await act(async () => device.ok(HERE));
+    expect(env.navigate).not.toHaveBeenCalled();
+    await cityIs("Brooklyn, New York");
+    expect(env.sent.at(-1)).toMatchObject({ city: "Brooklyn, New York" });
+    expect(env.navigate).toHaveBeenCalledTimes(1);
+  });
+
+  it("goes on at once when the device will not say", async () => {
+    env.slow = true;
+    await openLocationStep();
+    await press("Use my location");
+    await press("Continue to feed");
+    expect(env.navigate).not.toHaveBeenCalled();
+    await act(async () => device.no({ code: 1 } as GeolocationPositionError));
+    expect(env.cityIs).toBeNull();
+    expect(env.sent).toEqual([{ search_radius_mi: 10 }]);
+    expect(env.navigate).toHaveBeenCalledTimes(1);
+  });
+
+  it("nothing on the step can be changed while it waits: that would not be what is saved", async () => {
+    await openLocationStep();
+    await press("Use my location");
+    expect(locked(city())).toBe(false);
+    await press("Continue to feed");
+    expect([city(), screen.getByRole("slider")].map(locked)).toEqual([true, true]);
+    expect(locked(button("Working…"))).toBe(false);
+    env.failing = true;
+    await cityIs("Brooklyn, New York");
+    // The save failed, so they are still here, with everything they can change.
+    expect(env.navigate).not.toHaveBeenCalled();
+    expect([city(), screen.getByRole("slider")].map(locked)).toEqual([false, false]);
+  });
+
+  it("one that comes after the wait is still saved, where setup has another step", async () => {
+    env.type = "team";
+    await openLocationStep("Where are you based?");
+    await press("Use my location");
+    await press("Continue");
+    await wait(3_100);
+    expect(screen.queryByRole("textbox", { name: "City" })).toBeNull();
+    expect(env.sent).toEqual([{ search_radius_mi: 10 }]);
+    await cityIs("Brooklyn, New York");
+    await wait(1_000);
+    expect(env.sent.at(-1)).toMatchObject({ city: "Brooklyn, New York" });
   });
 
   it("goes on without it after three seconds", async () => {
@@ -204,6 +269,16 @@ describe("setup: going on while the city is being looked up", () => {
 });
 
 describe("setup: a member who comes back", () => {
+  it("is told how far they travel, not that Home goes by it: that can have another distance by now", async () => {
+    env.profile = { ...env.profile, city: "Queens", searchRadiusMi: 20 };
+    setFeedPrefsFor("me", { ...DEFAULT_PREFS, maxDistanceMi: 50 });
+    await openLocationStep();
+    screen.getByText("You'll travel up to 20 mi");
+    await press("Continue to feed");
+    expect(env.sent).toEqual([]);
+    expect(getFeedPrefsSnapshot()).toMatchObject({ maxDistanceMi: 50 });
+  });
+
   it("keeps the distance that setup used to save for everybody, and Home's filter with it", async () => {
     env.profile = { ...env.profile, city: "Queens", searchRadiusMi: 9 };
     await openLocationStep();

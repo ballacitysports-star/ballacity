@@ -9,7 +9,8 @@ const state = vi.hoisted(() => ({
   user: { id: "me" } as { id: string } | null,
   age: 30 as number | null,
   ageLoading: false,
-  highlightsOut: false,
+  /** How many highlights there are; null while that is still being read. */
+  highlights: 0 as number | null,
   teams: [] as Array<{ teamId: string; name: string }>,
   create: vi.fn(),
 }));
@@ -22,7 +23,9 @@ vi.mock("@tanstack/react-start", () => ({ useServerFn: () => state.create }));
 vi.mock("@/lib/network-posts.functions", () => ({ createNetworkPost: vi.fn() }));
 vi.mock("@/components/reels/HighlightsStrip", () => ({
   HighlightsStrip: ({ heading }: { heading: string }) => <p>{heading}</p>,
-  useHighlights: ({ enabled = true }) => ({ isPending: !enabled || state.highlightsOut }),
+  useHighlights: ({ enabled = true }) => ({
+    data: enabled && state.highlights !== null ? { items: Array(state.highlights) } : undefined,
+  }),
 }));
 vi.mock("sonner", () => ({ toast: { error: vi.fn(), success: vi.fn(), message: vi.fn() } }));
 const report = vi.hoisted(() => ({ post: vi.fn(), submit: vi.fn() }));
@@ -40,14 +43,13 @@ vi.mock("@/lib/network-posts", async () => {
     ...rules,
     FEED_PAGE_SIZE: 20,
     useNetworkPostsEnabled: () => state.enabled,
-    useNetworkPostsSwitch: () => ({ on: state.enabled, waiting: false }),
     listFeedPosts: vi.fn().mockResolvedValue([]),
     listFollowingPosts: vi.fn().mockResolvedValue([]),
     deletePost: vi.fn(),
   };
 });
 
-import { NetworkPostsSection, canReportPost, useNetworkPostsWaiting } from "./NetworkPostsSection";
+import { NetworkPostsSection, canReportPost, useNetworkPostsHere } from "./NetworkPostsSection";
 import { forgetLoadedData } from "@/lib/per-user-state";
 import type { FeedPost } from "@/lib/network-posts";
 
@@ -73,7 +75,7 @@ beforeEach(() => {
   state.user = { id: "me" };
   state.age = 30;
   state.ageLoading = false;
-  state.highlightsOut = false;
+  state.highlights = 0;
   state.teams = [];
   state.create.mockReset().mockResolvedValue({ id: "new" });
   report.post.mockReset().mockResolvedValue({ reportId: "report-1", filed: true });
@@ -170,41 +172,54 @@ describe("NetworkPostsSection", () => {
   });
 });
 
-describe("useNetworkPostsWaiting", () => {
-  function Waiting() {
-    const { posts, highlights } = useNetworkPostsWaiting();
-    return <p>{[posts && "posts", highlights && "highlights"].filter(Boolean).join() || "none"}</p>;
+describe("useNetworkPostsHere", () => {
+  function Here() {
+    const { section, highlights } = useNetworkPostsHere();
+    return (
+      <p>{[section && "section", highlights && "highlights"].filter(Boolean).join() || "none"}</p>
+    );
   }
 
-  it("names each first answer that is still out", async () => {
-    state.highlightsOut = true;
-    const { again } = wrap(<Waiting />);
-    expect(screen.getByText("posts,highlights")).toBeTruthy();
-    expect(await screen.findByText("highlights")).toBeTruthy();
-    state.highlightsOut = false;
-    again();
+  it("names the posts once they have answered, also with none, and highlights once there are some", async () => {
+    state.highlights = null;
+    const { again } = wrap(<Here />);
     expect(screen.getByText("none")).toBeTruthy();
+    expect(await screen.findByText("section")).toBeTruthy();
+    state.highlights = 0;
+    again();
+    expect(screen.getByText("section")).toBeTruthy();
+    state.highlights = 2;
+    again();
+    expect(screen.getByText("section,highlights")).toBeTruthy();
   });
 
-  it("still waits for the posts while there is no connection to send for them", async () => {
+  it("names the posts too when they could not be read: the section says so", async () => {
+    const mod = await import("@/lib/network-posts");
+    vi.mocked(mod.listFeedPosts).mockRejectedValueOnce(new Error("down"));
+    wrap(<Here />);
+    expect(await screen.findByText("section")).toBeTruthy();
+  });
+
+  it("names no posts while there is no connection to send for them", async () => {
     act(() => onlineManager.setOnline(false));
-    wrap(<Waiting />);
+    wrap(<Here />);
     await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
-    expect(screen.getByText("posts")).toBeTruthy();
+    expect(screen.getByText("none")).toBeTruthy();
     act(() => onlineManager.setOnline(true));
-    expect(await screen.findByText("none")).toBeTruthy();
+    expect(await screen.findByText("section")).toBeTruthy();
   });
 
-  it("waits for no posts while they are switched off or nobody is signed in", async () => {
+  it("names nothing, and reads no posts, while they are switched off or nobody is signed in", async () => {
     const mod = await import("@/lib/network-posts");
     vi.mocked(mod.listFeedPosts).mockClear();
+    state.highlights = 2;
     state.enabled = false;
-    wrap(<Waiting />);
+    wrap(<Here />);
     expect(screen.getByText("none")).toBeTruthy();
     cleanup();
     state.enabled = true;
     state.user = null;
-    wrap(<Waiting />);
+    wrap(<Here />);
     expect(screen.getByText("none")).toBeTruthy();
     expect(mod.listFeedPosts).not.toHaveBeenCalled();
   });

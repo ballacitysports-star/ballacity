@@ -74,7 +74,8 @@ the sport chips it goes by; the finished games have none of the blocks.
   and an address without one leaves it alone.
 - **How far a member travels** is on their profile and their posts once they chose a distance, in setup or in Edit
   profile: a post says 25 miles while they chose none, or any. The 9 miles that setup used to save for everybody who did
-  not touch its slider count as none (`src/lib/distance.ts`).
+  not touch its slider count as none (`src/lib/distance.ts`). Changing it on the profile changes the distance on Home too,
+  and never the other way round, so Edit profile speaks of travelling and not of the games Home shows.
 - **The heading** says "Games near you" only when that is true of the first games shown: each is in the member's city, or
   within the distance they set (their filter, else how far they travel, else 25 miles; 50 at most). Otherwise it says
   "Upcoming games" (`src/lib/feed-heading.ts`).
@@ -89,9 +90,12 @@ the sport chips it goes by; the finished games have none of the blocks.
 - **The page keeps its place** when a sport, a day or a search changes. A tap on Home, and the switch to or from the
   finished games, start at the top (`src/hooks/use-feed-address.ts`). Back, Forward and a reload find it as it was left,
   with as many games loaded, however long ago that was: the place belongs to that visit in the browser's history
-  (`src/hooks/use-scroll-restore.ts`).
-- **Step 4 never pushes the games down under someone reading them.** Each of its parts waits for its own first answer,
-  for as long as that takes, and then shows at the top of the page, or while its place is still below the screen.
+  (`src/hooks/use-scroll-restore.ts`). It is a game, not a number of pixels: the one that was opened, else the first in
+  view. The page holds that game where it was for up to three seconds while the rest of Home answers, unless the member
+  scrolls, taps or types first.
+- **Step 4 never pushes the games down under someone reading them.** Each of its parts comes in once it has something to
+  show, however long that takes, and only where it moves nothing in view: at the top of the page, while its place is still
+  below the screen, or while the page is being held at its place. A part that has nothing to show takes no room.
 - **Posts say nothing about having none.** A failed read says so on one line, with "Try again". "Share an update" is not
   there for an account that may not post; its form opens in place with the choice of who sees the post, and closing it
   keeps what was typed until the member leaves Home.

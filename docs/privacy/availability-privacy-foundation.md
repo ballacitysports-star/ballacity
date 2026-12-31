@@ -263,9 +263,9 @@ No database change; it uses WP 1.3's `players_available_near`.
 - Later change (one place for every distance, `src/lib/geo.ts`): without a position the search runs from the middle of the
   city on the viewer's profile, and the cards then say "about N mi away". The line under the title names the place the
   list is measured from, with "Change", or says "Newest posts" with "Set location". At the end of a list measured from a
-  place, "Show players everywhere" lists the newest posts instead, until a distance or another place is set. The viewer's
-  place is kept in the browser alone (`src/lib/stored-location.ts`): it goes out with a search, no table holds it, and
-  signing out forgets it.
+  place, "Show players everywhere" lists the newest posts instead, until a distance or a place is set or the app is loaded
+  anew. The viewer's place is kept in the browser alone (`src/lib/stored-location.ts`): it goes out with a search, no table
+  holds it, and signing out forgets it.
 
 ## WP 1.2: expiry and "Still available?" reminders
 

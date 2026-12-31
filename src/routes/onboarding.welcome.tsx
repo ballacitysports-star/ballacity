@@ -26,7 +26,7 @@ import {
   saveProfileForm,
   type SavedProfile,
 } from "@/lib/profile-form-save";
-import { distanceLimitMi } from "@/lib/distance";
+import { chosenDistanceMi, distanceLimitMi } from "@/lib/distance";
 import { validateBirthday } from "@/components/profile/ProfileFormPrimitives";
 import { birthdayRequiresParentalConsent } from "@/lib/age-policy";
 import { cohortFromBirthday } from "@/lib/child-policy";
@@ -281,6 +281,8 @@ function OnboardingWizard({ type }: { type: AccountType }) {
   // How far away games may be, in miles. Null until the member chose it: with the slider, or by going on from Location
   // with what is offered there. It hides games on Home, so it is never saved on the way to something else.
   const [distanceMi, setDistanceMi] = useState<number | null>(null);
+  /** The profile had a distance when setup was opened. */
+  const [hadDistance, setHadDistance] = useState(false);
 
   // "Use my location" looks up the city as well, and Continue takes it along if it comes soon.
   const cityComing = useRef<Promise<string | null> | null>(null);
@@ -292,8 +294,9 @@ function OnboardingWizard({ type }: { type: AccountType }) {
       leftRef.current = true;
     };
   }, []);
-  const findCity = async (at: LatLng) => {
-    const lookup = cityAt(at);
+  const findCity = async (position: Promise<LatLng | null>) => {
+    // From the press on: the device can take longer to answer than the member to go on.
+    const lookup = position.then((at) => (at && !leftRef.current ? cityAt(at) : null));
     cityComing.current = lookup;
     const city = await lookup;
     if (cityComing.current === lookup) cityComing.current = null;
@@ -328,6 +331,7 @@ function OnboardingWizard({ type }: { type: AccountType }) {
     setLinks(profile.links ?? []);
     if ((profile.links ?? []).length > 0) setLinksOpen(true);
     setDistanceMi(profile.searchRadiusMi ?? null);
+    setHadDistance(chosenDistanceMi(profile.searchRadiusMi) != null);
 
     setPrefilled(true);
   }, [user, profile, saved, prefilled]);
@@ -608,20 +612,24 @@ function OnboardingWizard({ type }: { type: AccountType }) {
           )}
 
           {step === locationStep && (
-            <SetupLocationStep
-              value={{ city: basics.city, searchRadiusMi: distanceMi ?? OFFERED_DISTANCE_MI }}
-              onChange={({ city, searchRadiusMi }) => {
-                if (city !== undefined) setBasics((b) => ({ ...b, city }));
-                if (searchRadiusMi != null) setDistanceMi(searchRadiusMi);
-              }}
-              // The city is on their profile. A younger member, or one we do not know the age of, puts it there
-              // themselves or not at all.
-              findCity={
-                cohortFromBirthday(basics.birthday) === "adult" && !isManagedUser(user)
-                  ? findCity
-                  : undefined
-              }
-            />
+            // While Continue waits for the city, what it is about to save stays as it is.
+            <div inert={waitingForCity} className="inert:opacity-60">
+              <SetupLocationStep
+                value={{ city: basics.city, searchRadiusMi: distanceMi ?? OFFERED_DISTANCE_MI }}
+                onChange={({ city, searchRadiusMi }) => {
+                  if (city !== undefined) setBasics((b) => ({ ...b, city }));
+                  if (searchRadiusMi != null) setDistanceMi(searchRadiusMi);
+                }}
+                travels={hadDistance}
+                // The city is on their profile. A younger member, or one we do not know the age of, puts it there
+                // themselves or not at all.
+                findCity={
+                  cohortFromBirthday(basics.birthday) === "adult" && !isManagedUser(user)
+                    ? findCity
+                    : undefined
+                }
+              />
+            </div>
           )}
 
           {step === 3 && nextCfg && (

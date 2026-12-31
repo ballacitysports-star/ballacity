@@ -69,6 +69,8 @@ describe("feedAddressDiffers", () => {
 
   it("sees a choice that is new, changed or gone", () => {
     expect(feedAddressDiffers(address(), { day: "today" })).toBe(true);
+    // The router fills in no default for this one: the address does not have the key at all.
+    expect(feedAddressDiffers(address(), { urgent: false })).toBe(true);
     expect(feedAddressDiffers(address({ day: "today" }), { day: "weekend" })).toBe(true);
     expect(feedAddressDiffers(address({ day: "today" }), {})).toBe(true);
     expect(feedAddressDiffers(address({ dist: 25 }), {})).toBe(true);

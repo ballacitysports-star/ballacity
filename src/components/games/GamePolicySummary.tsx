@@ -19,6 +19,7 @@ export function GamePolicySummary({
   defaultOpen = false,
   heading = "Before you join",
   paymentTerms = null,
+  joining = null,
 }: {
   policy: GamePolicy;
   className?: string;
@@ -27,9 +28,11 @@ export function GamePolicySummary({
   heading?: string;
   /** The deadline and accepted apps a viewer who cannot read the host's settings may know (payTermsView). */
   paymentTerms?: { deadline: string | null; methodNames: string[] } | null;
+  /** This viewer's own way to a spot, where the policy's general rule is not it (joiningInPolicy). */
+  joining?: { short: string | null; line: string } | null;
 }) {
   const [open, setOpen] = useState(defaultOpen);
-  const lines = gamePolicyLines(policy, paymentTerms);
+  const lines = gamePolicyLines(policy, paymentTerms, joining?.line);
   const critical = lines.filter((l) => l.critical);
   const rest = lines.filter((l) => !l.critical);
 
@@ -43,7 +46,9 @@ export function GamePolicySummary({
           <h3 className="flex items-center gap-2 text-sm font-semibold">
             <ShieldQuestion className="h-4 w-4 text-lime" aria-hidden /> {heading}
           </h3>
-          <p className="mt-0.5 text-[11px] text-muted-foreground">{gamePolicyTeaser(policy)}</p>
+          <p className="mt-0.5 text-[11px] text-muted-foreground">
+            {gamePolicyTeaser(policy, joining?.short)}
+          </p>
         </div>
       </div>
 

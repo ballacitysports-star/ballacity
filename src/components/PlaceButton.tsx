@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { LocationAccessDialog } from "@/components/LocationAccessDialog";
 import { useUserLocation } from "@/lib/geo";
 
@@ -6,10 +6,12 @@ import { useUserLocation } from "@/lib/geo";
 export function PlaceButton() {
   const { origin } = useUserLocation();
   const [open, setOpen] = useState(false);
+  const button = useRef<HTMLButtonElement>(null);
   return (
     <>
       {/* 44 px to tap, in a line that stays as high as its text. */}
       <button
+        ref={button}
         type="button"
         onClick={() => setOpen(true)}
         aria-label={origin ? "Change location" : undefined}
@@ -17,7 +19,7 @@ export function PlaceButton() {
       >
         {origin ? "Change" : "Set location"}
       </button>
-      <LocationAccessDialog open={open} onOpenChange={setOpen} />
+      <LocationAccessDialog open={open} onOpenChange={setOpen} returnTo={button} />
     </>
   );
 }

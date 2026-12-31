@@ -14,12 +14,18 @@ import { cn } from "@/lib/utils";
 export function SetupLocationStep({
   value,
   onChange,
+  travels,
   findCity,
 }: {
   value: ProfileLocationValue;
   onChange: (patch: Partial<ProfileLocationValue>) => void;
-  /** Looks up the city the device is in, and fills it in. Left out where nothing may be filled in for the member. */
-  findCity?: (at: LatLng) => Promise<unknown>;
+  /** See ProfileLocationFields. */
+  travels: boolean;
+  /**
+   * Looks up the city the device is in, and fills it in. Called with the press itself, so that the wizard can wait for
+   * both answers. Left out where nothing may be filled in for the member.
+   */
+  findCity?: (position: Promise<LatLng | null>) => Promise<unknown>;
 }) {
   const { coords, status, error, label, request } = useUserLocation();
   const [asked, setAsked] = useState(false);
@@ -29,11 +35,11 @@ export function SetupLocationStep({
 
   const share = async () => {
     setAsked(true);
-    const now = await request();
-    if (!findCity || value.city.trim() || !now.coords || now.status !== "granted") return;
+    const position = request().then((now) => (now.status === "granted" ? now.coords : null));
+    if (!findCity || value.city.trim()) return;
     // Without a name for the place the city is there to type; distances do not need it.
     setFinding(true);
-    await findCity(now.coords);
+    await findCity(position);
     setFinding(false);
   };
 
@@ -54,7 +60,7 @@ export function SetupLocationStep({
           {coords && (
             <>
               <Check className="h-4 w-4 shrink-0 text-lime" aria-hidden />
-              {finding
+              {finding && !locating
                 ? "Finding your city…"
                 : label
                   ? `Measuring from ${label}`
@@ -84,7 +90,7 @@ export function SetupLocationStep({
       )}
 
       <div className="mt-5">
-        <ProfileLocationFields value={value} onChange={onChange} />
+        <ProfileLocationFields value={value} onChange={onChange} travels={travels} />
       </div>
     </>
   );

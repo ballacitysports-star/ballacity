@@ -85,11 +85,8 @@ export function priceWords(fee: number, input: { toPay: boolean }): string {
   return `$${formatMoney(fee)} ${input.toPay ? "to the host" : "per player"}`;
 }
 
-/**
- * How this viewer gets a spot, in a few words. The same facts the main button is built from, so a removed player, a
- * child with a linked parent or a player outside the age range reads their own way in, not the game's general rule.
- */
-export function joiningWords(v: {
+/** What the way to a spot depends on. */
+type JoiningInput = {
   isHost: boolean;
   isPaid: boolean;
   /** The host's setting is still being read, and the answer depends on it. */
@@ -104,7 +101,13 @@ export function joiningWords(v: {
   parentAnswers: boolean;
   /** The viewer's payment is with the host, who has not answered it: nothing more to pay. */
   paymentSent: boolean;
-}): string {
+};
+
+/**
+ * How this viewer gets a spot, in a few words. The same facts the main button is built from, so a removed player, a
+ * child with a linked parent or a player outside the age range reads their own way in, not the game's general rule.
+ */
+export function joiningWords(v: JoiningInput): string {
   if (v.policyPending) return "Checking how joining works…";
   if (v.isHost) {
     if (v.requiresApproval) return "You approve each player";
@@ -124,6 +127,35 @@ export function joiningWords(v: {
   return v.isPaid ? "You get your spot when the host confirms your payment" : "Joins instantly";
 }
 
+/**
+ * The same for the policy card further down the page ("Before you join"). The card knows the game's general rule alone,
+ * and its "Instant join" and "no approval needed" contradicted the block on every paid game, and for a child, a removed
+ * player and a player outside the age range. Null where the card's own words are this viewer's way in.
+ */
+export function joiningInPolicy(
+  /** What the block's words go by; null where it has none, because the viewer is in or cannot join now. */
+  own: JoiningInput | null,
+  /** The general rule: the host approves each request. */
+  asksHost: boolean,
+): { short: string | null; line: string } | null {
+  const rule = asksHost
+    ? "The host approves each request before a spot is confirmed."
+    : "Spots are first come, first served.";
+  if (!own) return { short: null, line: rule };
+  const words = joiningWords(own);
+  if (own.policyPending) return { short: words, line: words };
+  const general = joiningWords({
+    ...own,
+    requiresApproval: asksHost,
+    isApproved: false,
+    removed: false,
+    parentAnswers: false,
+    paymentSent: false,
+  });
+  if (words === general && (asksHost || !own.isPaid)) return null;
+  return { short: words, line: asksHost ? `${words}.` : `${words}. ${rule}` };
+}
+
 /** What the leave dialog says leaving gives up, and its safe answer. Not everybody who can leave has a spot to keep. */
 export function leaveWords(spot: ViewerSpot | null): { gives: string; stay: string } {
   if (spot === "approved_off_roster")
@@ -131,15 +163,30 @@ export function leaveWords(spot: ViewerSpot | null): { gives: string; stay: stri
       gives: "You're not on the roster. Leaving gives up the host's approval.",
       stay: "Go back",
     };
+  // Nothing they hold on an open game goes with the leave, so the host is not always told, and no refund is recorded.
   if (spot === "paid_off_roster")
     return {
-      gives: "You're not on the roster. The host will hear that you're out.",
+      gives: "You're not on the roster. Message the host about your payment.",
       stay: "Go back",
     };
   return {
     gives: "Your spot will open up for someone else. You can rejoin if there's still space.",
     stay: "Keep my spot",
   };
+}
+
+/**
+ * Whether leaving now is recorded as a late cancellation, as the dialog then warns. The database records it when a place
+ * on the roster or an approval goes; a player who has only paid holds neither.
+ */
+export function leaveIsLate(v: {
+  /** Inside the host's cut-off (isLateCancel). */
+  late: boolean;
+  spot: ViewerSpot | null;
+  /** The host has approved this viewer, or the game goes by approval. */
+  approval: boolean;
+}): boolean {
+  return v.late && (v.spot !== "paid_off_roster" || v.approval);
 }
 
 /**

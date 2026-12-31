@@ -11,11 +11,12 @@ import { ProfileLocationFields } from "./ProfileLocationFields";
 import { DEFAULT_PREFS, setFeedPrefsFor } from "@/lib/user-prefs-store";
 
 const changed = vi.fn();
-function Form({ saved }: { saved: number | null }) {
+function Form({ saved, travels = false }: { saved: number | null; travels?: boolean }) {
   const [searchRadiusMi, setSearchRadiusMi] = useState(saved);
   return (
     <ProfileLocationFields
       showCity={false}
+      travels={travels}
       value={{ city: "", searchRadiusMi }}
       onChange={(patch) => {
         changed(patch);
@@ -82,6 +83,29 @@ describe("the distance on a profile", () => {
     expect(changed).toHaveBeenCalledWith({ searchRadiusMi: 12_500 });
     screen.getByText("Show games at any distance");
     screen.getByText("Your profile says you'll travel any distance. New posts say up to 25 mi.");
+  });
+
+  it("one the profile had already is not said to be Home's, which can have another by now", () => {
+    homeFilter(50);
+    render(<Form saved={10} travels />);
+    screen.getByText("You'll travel up to 10 mi");
+    screen.getByText(
+      "Your profile and your posts show it. Changing it here changes the distance on Home too.",
+    );
+    move("ArrowRight");
+    screen.getByText("You'll travel up to 15 mi");
+    move("End");
+    screen.getByText("You'll travel any distance");
+    expect(document.body.textContent).not.toContain("Show games");
+  });
+
+  it("with none on the profile it is Home's, until one is picked", () => {
+    homeFilter(50);
+    render(<Form saved={9} travels />);
+    screen.getByText("Show games within 50 mi");
+    screen.getByText(PICK_ONE);
+    move("ArrowLeft");
+    screen.getByText("You'll travel up to 40 mi");
   });
 
   it("15 km is a choice like any other", () => {

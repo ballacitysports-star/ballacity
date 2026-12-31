@@ -359,6 +359,19 @@ describe("the order of the games in an address", () => {
     expect(getFeedPrefsSnapshot()).toMatchObject({ sortBy: "nearest", sortPicked: true });
   });
 
+  it("is picked by a link once: on the way back to it, the one picked since holds", async () => {
+    // Nothing to write there: the address says all that is shown, and still has to be marked as read.
+    account([], true);
+    const history = await load("/feed?sort=nearest");
+    await settle(100);
+    expect(getFeedPrefsSnapshot().sortBy).toBe("nearest");
+    await tap("A game");
+    act(() => setFeedPrefs({ ...getFeedPrefsSnapshot(), sortBy: "soonest" }));
+    await back(history);
+    expect(getFeedPrefsSnapshot().sortBy).toBe("soonest");
+    expect(inAddress(history, "sort")).toBe("");
+  });
+
   it("is no pick in the feed's own address: on the way back, the one picked since holds", async () => {
     account([], true, { sortBy: "nearest", sortPicked: true });
     const history = await load("/feed");

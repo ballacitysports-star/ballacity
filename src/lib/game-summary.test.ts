@@ -2,7 +2,9 @@ import { describe, expect, it } from "vitest";
 import {
   SPOT_LABEL,
   hasPlace,
+  joiningInPolicy,
   joiningWords,
+  leaveIsLate,
   leaveWords,
   placeInFull,
   playingWords,
@@ -10,6 +12,7 @@ import {
   summaryView,
   viewerSpot,
 } from "./game-summary";
+import { gamePolicyLines, gamePolicyTeaser, normalizeGamePolicy } from "./game-policy";
 import { resolveGameStatus, type GameStatusInput } from "./game-status";
 import { viewerJoinFlags } from "./host-removal";
 
@@ -334,6 +337,132 @@ describe("leaveWords", () => {
       expect(words.gives, spot).toMatch(/^You're not on the roster\./);
       expect(Object.values(words).join(" "), spot).not.toMatch(/your spot|my spot/i);
     }
+  });
+
+  // On an open game nothing of theirs is deleted: close to the start nobody tells the host, and nothing is refunded.
+  it("promises a player who has only paid nothing the leave does not do", () => {
+    const { gives } = leaveWords("paid_off_roster");
+    expect(gives).toBe("You're not on the roster. Message the host about your payment.");
+    expect(gives).not.toMatch(/will hear|refund/i);
+  });
+});
+
+describe("leaveIsLate", () => {
+  it("warns of a late cancellation exactly when there is something to cancel late", () => {
+    for (const spot of ["in", "approved", "approved_off_roster", "paid"] as const) {
+      expect(leaveIsLate({ late: true, spot, approval: false }), spot).toBe(true);
+      expect(leaveIsLate({ late: false, spot, approval: true }), spot).toBe(false);
+    }
+    expect(leaveIsLate({ late: true, spot: "paid_off_roster", approval: false })).toBe(false);
+    expect(leaveIsLate({ late: true, spot: "paid_off_roster", approval: true })).toBe(true);
+    expect(leaveIsLate({ late: false, spot: "paid_off_roster", approval: true })).toBe(false);
+  });
+});
+
+describe("joiningInPolicy", () => {
+  const open = {
+    isHost: false,
+    isPaid: false,
+    policyPending: false,
+    requiresApproval: false,
+    isApproved: false,
+    removed: false,
+    parentAnswers: false,
+    paymentSent: false,
+  };
+  const card = (own: Partial<typeof open> | null, asksHost: boolean) => {
+    const words = joiningInPolicy(own && { ...open, ...own }, asksHost);
+    const policy = normalizeGamePolicy({
+      entryFee: own?.isPaid ? 12 : 0,
+      requiresApproval: asksHost,
+    });
+    return {
+      short: gamePolicyTeaser(policy, words?.short).split(" · ").slice(0, -1).join(" · "),
+      line: gamePolicyLines(policy, null, words?.line).find((l) => l.id === "approval")!,
+    };
+  };
+
+  it("leaves the card its own words where the game's rule is this viewer's way in", () => {
+    expect(joiningInPolicy(open, false)).toBeNull();
+    expect(joiningInPolicy({ ...open, requiresApproval: true }, true)).toBeNull();
+    expect(joiningInPolicy({ ...open, requiresApproval: true, isPaid: true }, true)).toBeNull();
+    expect(card({}, false)).toMatchObject({
+      short: "Free · Instant join",
+      line: { value: "Spots are first come, first served — no approval needed." },
+    });
+  });
+
+  it.each([
+    ["a child", { parentAnswers: true }, false, "Your parent approves first"],
+    [
+      "a child, where the host approves too",
+      { parentAnswers: true, requiresApproval: true },
+      true,
+      "The host and your parent approve first",
+    ],
+    ["a player outside the age range", { requiresApproval: true }, false, "Host approves first"],
+    [
+      "a player the host removed",
+      { removed: true, requiresApproval: true },
+      false,
+      "The host has to let you back in",
+    ],
+    ["everyone, on a paid game", { isPaid: true }, false, "Pay to get your spot"],
+    [
+      "an approved player who has still to pay",
+      { isPaid: true, requiresApproval: true, isApproved: true },
+      true,
+      "Pay to get your spot",
+    ],
+  ])("tells %s the block's way in", (_who, own, asksHost, words) => {
+    const { short, line } = card(own, asksHost);
+    expect(joiningWords({ ...open, ...own })).toBe(words);
+    expect(short).toBe(`${"isPaid" in own ? "$12 entry" : "Free"} · ${words}`);
+    expect(line.value).toBe(
+      asksHost ? `${words}.` : `${words}. Spots are first come, first served.`,
+    );
+    // It is one of the lines that are never folded away.
+    expect(line.critical).toBe(true);
+  });
+
+  it("does not guess while the host's setting is being read", () => {
+    const { short, line } = card({ policyPending: true, requiresApproval: true }, true);
+    expect(short).toBe("Free · Checking how joining works…");
+    expect(line.value).toBe("Checking how joining works…");
+  });
+
+  it("offers no way in to a viewer who is in or cannot join, and still states the rule", () => {
+    expect(card(null, false)).toMatchObject({
+      short: "Free",
+      line: { value: "Spots are first come, first served." },
+    });
+    expect(card(null, true)).toMatchObject({
+      short: "Free",
+      line: { value: "The host approves each request before a spot is confirmed." },
+    });
+  });
+
+  it("never says instant or no approval to a viewer whom the block tells otherwise", () => {
+    const flags = [true, false];
+    for (const isPaid of flags)
+      for (const requiresApproval of flags)
+        for (const isApproved of flags)
+          for (const removed of flags)
+            for (const parentAnswers of flags)
+              for (const policyPending of flags)
+                for (const asksHost of flags) {
+                  const own = {
+                    ...open,
+                    ...{ isPaid, requiresApproval, isApproved, removed, parentAnswers },
+                    policyPending,
+                  };
+                  const { short, line } = card(own, asksHost);
+                  if (/instantly/.test(joiningWords(own))) continue;
+                  expect(
+                    `${short} ${line.value}`,
+                    JSON.stringify({ ...own, asksHost }),
+                  ).not.toMatch(/instant|no approval/i);
+                }
   });
 });
 
