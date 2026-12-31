@@ -12,10 +12,23 @@ import {
 import { Button } from "@/components/ui/button";
 import { LocationAutocomplete } from "@/components/LocationAutocomplete";
 import { areaName, knownAreaPoint } from "@/lib/area-point";
-import { locationProblem, useUserLocation, type LatLng } from "@/lib/geo";
+import { locationProblem, sameViewer, useUserLocation, type LatLng } from "@/lib/geo";
 import { geocodeAddress } from "@/lib/geocode.functions";
+import { errorText, userErrorMessage } from "@/lib/user-error";
 
-const NOT_FOUND = "Couldn't find that place. Check the spelling, or try another.";
+const NOT_ANSWERED =
+  "Couldn't look that place up right now. Try again, or use your current location.";
+
+/** Only an answer of "No location found" (geocodeAddress) is about the words that were typed. */
+function lookupProblem(error: unknown): string {
+  const text = errorText(error) ?? "";
+  if (text === "No location found")
+    return "Couldn't find that place. Check the spelling, or try another.";
+  // A visitor: only members can have a place looked up.
+  if (/^Unauthorized: No authorization header/.test(text))
+    return "Sign in to use that place, or use your current location.";
+  return userErrorMessage(error, NOT_ANSWERED);
+}
 
 /**
  * Where distances are measured from, and the one place to change it: this device's position, or a place typed or
@@ -43,11 +56,13 @@ function LocationChoices({ onDone }: { onDone: () => void }) {
   const geocode = useServerFn(geocodeAddress);
   const [text, setText] = useState("");
   const [finding, setFinding] = useState(false);
-  /** The short name of the suggestion being looked up, "Brooklyn" for "Brooklyn, NY, USA". */
-  const picked = useRef("");
+  /** The suggestion being looked up: its short name, "Brooklyn" for "Brooklyn, NY, USA", and who picked it. */
+  const picked = useRef<{ name: string; stillHere: () => boolean } | null>(null);
 
   const fromDevice = async () => {
+    const stillHere = sameViewer();
     const snap = await request();
+    if (!stillHere()) return;
     if (snap.coords && snap.status === "granted") {
       toast.success("Measuring distances from where you are");
       onDone();
@@ -70,13 +85,12 @@ function LocationChoices({ onDone }: { onDone: () => void }) {
     const place = text.trim();
     if (place.length < 2 || finding) return;
     setFinding(true);
+    const stillHere = sameViewer();
     try {
-      fromPlace(
-        knownAreaPoint(place) ?? (await geocode({ data: { address: place } })),
-        areaName(place),
-      );
-    } catch {
-      toast.error(NOT_FOUND);
+      const at = knownAreaPoint(place) ?? (await geocode({ data: { address: place } }));
+      if (stillHere()) fromPlace(at, areaName(place));
+    } catch (error) {
+      if (stillHere()) toast.error(lookupProblem(error));
     } finally {
       setFinding(false);
     }
@@ -115,10 +129,11 @@ function LocationChoices({ onDone }: { onDone: () => void }) {
           ariaLabel="City, neighborhood or venue"
           placeholder="City or neighborhood, e.g. Brooklyn"
           onPick={(v, _placeId, geo) => {
-            if (geo) fromPlace(geo, picked.current || areaName(v));
-            else picked.current = areaName(v);
+            if (!geo) picked.current = { name: areaName(v), stillHere: sameViewer() };
+            else if (picked.current?.stillHere() ?? true)
+              fromPlace(geo, picked.current?.name || areaName(v));
           }}
-          onPickFailed={() => toast.error(NOT_FOUND)}
+          onPickFailed={() => toast.error(NOT_ANSWERED)}
         />
         <Button
           type="submit"

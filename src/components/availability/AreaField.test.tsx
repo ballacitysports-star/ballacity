@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 
@@ -28,15 +28,27 @@ vi.mock("@/lib/area-point", () => ({
     }),
 }));
 
+vi.mock("@tanstack/react-router", () => ({
+  Link: ({ to, children }: { to: string; children: ReactNode }) => <a href={to}>{children}</a>,
+}));
+
 import { AreaField } from "./AreaField";
 
-function Form({ start = "", ...props }: { start?: string; becomesCity?: boolean }) {
+function Form({
+  start = "",
+  ...props
+}: {
+  start?: string;
+  becomesCity?: boolean;
+  cityOnly?: boolean;
+}) {
   const [value, setValue] = useState(start);
   return (
     <AreaField
       value={value}
       onChange={setValue}
       hidden={false}
+      cityOnly={props.cityOnly}
       required
       becomesCity={props.becomesCity ?? false}
       refusals={0}
@@ -104,6 +116,22 @@ describe("AreaField", () => {
     expect(env.release).toBeNull();
     expect(area().value).toBe("");
     expect(screen.getByRole("alert")).toBeTruthy();
+  });
+
+  it("a location set to City only: hosts can't find the post by distance, and it says so", () => {
+    render(<Form cityOnly />);
+    const says = "Your location is set to city only, so hosts can't find your post by distance.";
+    const setting = () => screen.getByRole("link", { name: "Privacy settings" });
+    screen.getByText("Add your area so players know where you play.");
+    expect(setting().getAttribute("href")).toBe("/account/privacy");
+    expect(setting().parentElement!.textContent).toBe(`${says} Privacy settings`);
+    // It holds with an area too.
+    fireEvent.change(area(), { target: { value: "Brooklyn" } });
+    expect(setting().parentElement!.textContent).toBe(`${says} Privacy settings`);
+    cleanup();
+    render(<Form />);
+    screen.getByText("Add your area so players nearby can find you.");
+    expect(screen.queryByRole("link")).toBeNull();
   });
 
   it("a place without a name for its city: asks to type it", async () => {

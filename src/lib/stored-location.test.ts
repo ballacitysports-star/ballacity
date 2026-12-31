@@ -208,6 +208,36 @@ describe("from one person to the next", () => {
     expect(kept()).toBeNull();
   });
 
+  it.each([
+    ["a sign-out", () => forgetLoadedData(), BEN],
+    ["a switch into a child's profile", () => void resetPerUserClientState(), CHILD],
+  ])("an answer the device gives after %s is nobody's", async (_what, gone, next) => {
+    const answers: { ok: PositionCallback; no: PositionErrorCallback }[] = [];
+    vi.stubGlobal("navigator", {
+      language: "en-US",
+      geolocation: {
+        getCurrentPosition: (ok: PositionCallback, no: PositionErrorCallback) =>
+          answers.push({ ok, no }),
+      },
+    });
+    arrives(ANA);
+    for (const answer of [
+      () => answers[0].ok({ coords: { latitude: 1, longitude: 2 } } as GeolocationPosition),
+      () => answers[1].no({ code: 1 } as GeolocationPositionError),
+    ]) {
+      const asked = requestViewerLocation();
+      act(gone);
+      arrives(next);
+      await act(async () => {
+        answer();
+        await asked;
+      });
+      expect(getViewerLocation()).toMatchObject({ origin: null, status: "idle", error: null });
+      expect(kept()).toBeNull();
+      arrives(ANA);
+    }
+  });
+
   it("the same member again, as with every refreshed token, changes nothing", async () => {
     arrives(ANA);
     await share();

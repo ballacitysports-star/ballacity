@@ -62,8 +62,8 @@ One order for everyone, top to bottom (`src/routes/_tabs.feed.tsx`):
 5. "More games": the rest of them, more as the end comes near.
 
 What the member asked for stays in one piece, with step 4 after it: the results of a search, the games they host or
-joined, and the map. Pickup shows the games alone; Tryouts, Clinics and the like show their own list and no games; the
-finished games have none of the blocks.
+joined, and the map. Pickup shows the games alone; Tryouts, Clinics and the like show their own list and no games, under
+the sport chips it goes by; the finished games have none of the blocks.
 
 - **One place for every distance** (`src/lib/geo.ts`): this browser's position, or a place the member typed, else the
   middle of the city on their profile (`src/hooks/use-area-origin.ts`). The line above the search names it, with
@@ -72,6 +72,9 @@ finished games have none of the blocks.
   The place is kept per person in this browser: signing out forgets it, and nobody who signs in after them sees it.
 - **The distance** a member sets stays set (it is saved with the filters). Setup asks for it once, "Show games within",
   and an address without one leaves it alone.
+- **How far a member travels** is on their profile and their posts once they chose a distance, in setup or in Edit
+  profile: a post says 25 miles while they chose none, or any. The 9 miles that setup used to save for everybody who did
+  not touch its slider count as none (`src/lib/distance.ts`).
 - **The heading** says "Games near you" only when that is true of the first games shown: each is in the member's city, or
   within the distance they set (their filter, else how far they travel, else 25 miles; 50 at most). Otherwise it says
   "Upcoming games" (`src/lib/feed-heading.ts`).
@@ -84,9 +87,11 @@ finished games have none of the blocks.
   (`?day=`) and never among the saved filters, and it counts as a filter, so "Clear all" ends it. The short list of
   tryouts and clinics goes by no day, so it steps aside while one is chosen.
 - **The page keeps its place** when a sport, a day or a search changes. A tap on Home, and the switch to or from the
-  finished games, start at the top (`src/hooks/use-feed-address.ts`).
-- **Step 4 never pushes the games down under someone reading them.** It waits for its first answers and then shows at the
-  top of the page, or while its place is still below the screen.
+  finished games, start at the top (`src/hooks/use-feed-address.ts`). Back, Forward and a reload find it as it was left,
+  with as many games loaded, however long ago that was: the place belongs to that visit in the browser's history
+  (`src/hooks/use-scroll-restore.ts`).
+- **Step 4 never pushes the games down under someone reading them.** Each of its parts waits for its own first answer,
+  for as long as that takes, and then shows at the top of the page, or while its place is still below the screen.
 - **Posts say nothing about having none.** A failed read says so on one line, with "Try again". "Share an update" is not
   there for an account that may not post; its form opens in place with the choice of who sees the post, and closing it
   keeps what was typed until the member leaves Home.

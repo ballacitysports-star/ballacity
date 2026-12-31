@@ -2,20 +2,17 @@ import { useEffect, useRef, useState, type RefObject } from "react";
 import { FeedEventsList, useFeedEvents } from "@/components/feed/FeedEvents";
 import {
   NetworkPostsSection,
-  useNetworkPostsLoading,
+  useNetworkPostsWaiting,
 } from "@/components/posts/NetworkPostsSection";
 import { useNetworkPostsEnabled } from "@/lib/network-posts";
-import { useWaitedTooLong } from "@/hooks/use-waited-too-long";
 import { kindsForFeedType, type FeedType } from "@/lib/feed-events";
 
-/** Past this the page stops waiting for a read, and makes room for what there is. */
-const LONGEST_WAIT_MS = 8_000;
-
 /**
- * Whether to show a block that stands between Home's games, given its first reads (`waiting`) and whether games follow
- * it. The games come first, so the block would push the list down under someone who is already reading there. It waits
- * for its reads to answer, and then shows as soon as that moves nothing in view: at the top of the page, while its place
- * is still below the screen, or with no game under it. From then on it stays.
+ * Whether to show a part of what stands between Home's games, given that its first answer is still out (`waiting`) and
+ * whether games follow it. The games come first, so the part would push the list down under someone who is already
+ * reading there. It waits for its answer, also for as long as the member is offline, and then shows as soon as that
+ * moves nothing in view: at the top of the page, while its place is still below the screen, or with no game under it.
+ * From then on it stays. Each part waits for its own answer only: a slow one holds back nothing else.
  */
 function useRoomBetweenGames(
   place: RefObject<HTMLElement | null>,
@@ -25,10 +22,8 @@ function useRoomBetweenGames(
   // With every answer at hand from the start (Back within a few minutes) it is there at once: the page is as long as it
   // was when it was left, and its old scroll position is right.
   const [shown, setShown] = useState(!waiting);
-  const overdue = useWaitedTooLong(waiting, LONGEST_WAIT_MS);
-  const ready = !waiting || overdue;
   useEffect(() => {
-    if (shown || !ready) return;
+    if (shown || waiting) return;
     const look = () => {
       const top = place.current?.getBoundingClientRect().top ?? 0;
       if (!gamesBelow || window.scrollY <= 0 || top >= window.innerHeight) setShown(true);
@@ -40,7 +35,7 @@ function useRoomBetweenGames(
       window.removeEventListener("scroll", look);
       window.removeEventListener("resize", look);
     };
-  }, [place, shown, ready, gamesBelow]);
+  }, [place, shown, waiting, gamesBelow]);
   return shown;
 }
 
@@ -53,7 +48,7 @@ export function HomeInsert({
   type,
   eventsOn,
   venueEventsOn,
-  switchesLoading,
+  switchesWaiting,
   sports,
   dayPicked,
   gamesBelow,
@@ -61,8 +56,8 @@ export function HomeInsert({
   type: FeedType;
   eventsOn: boolean;
   venueEventsOn: boolean;
-  /** `eventsOn` and `venueEventsOn` are still being read. */
-  switchesLoading: boolean;
+  /** The first answers of `eventsOn` and `venueEventsOn` are still out. */
+  switchesWaiting: boolean;
   sports: string[];
   /** A day is chosen for the games. The short list goes by no day, so it steps aside. */
   dayPicked: boolean;
@@ -75,33 +70,42 @@ export function HomeInsert({
   const limit = all ? 3 : undefined;
   const upcoming = useFeedEvents(kinds, sports, limit, events);
   const postsOn = useNetworkPostsEnabled();
-  const postsLoading = useNetworkPostsLoading();
-  const divides = all && (postsOn || (events && !!upcoming.data?.length));
+  const waiting = useNetworkPostsWaiting();
 
-  const place = useRef<HTMLDivElement>(null);
-  const waiting = withGames && (switchesLoading || upcoming.isLoading || postsLoading);
-  const shown = useRoomBetweenGames(place, waiting, gamesBelow);
+  const eventsPlace = useRef<HTMLDivElement>(null);
+  const postsPlace = useRef<HTMLDivElement>(null);
+  const eventsShown = useRoomBetweenGames(
+    eventsPlace,
+    withGames && (switchesWaiting || (events && upcoming.isPending)),
+    gamesBelow,
+  );
+  const postsShown = useRoomBetweenGames(postsPlace, waiting.posts, gamesBelow);
+  const highlightsShown = useRoomBetweenGames(postsPlace, waiting.highlights, gamesBelow);
+  const divides =
+    all && ((postsShown && postsOn) || (eventsShown && events && !!upcoming.data?.length));
 
   return (
-    <div ref={place}>
-      <div hidden={!shown} className={divides ? "mt-6" : ""}>
-        {events && (
-          <FeedEventsList
-            kinds={kinds}
-            sports={sports}
-            limit={limit}
-            heading={all ? (venueEventsOn ? "Coming up" : "Tryouts & clinics") : undefined}
-          />
-        )}
-        {/* Posts (network_posts switch) belong to All. Hidden for the other types, not taken away: a post half
-            written is still there afterwards. */}
-        <div hidden={!all}>
-          <NetworkPostsSection />
+    <div className={divides ? "mt-6" : ""}>
+      <div ref={eventsPlace}>
+        <div hidden={!eventsShown}>
+          {events && (
+            <FeedEventsList
+              kinds={kinds}
+              sports={sports}
+              limit={limit}
+              heading={all ? (venueEventsOn ? "Coming up" : "Tryouts & clinics") : undefined}
+            />
+          )}
         </div>
-        {divides && gamesBelow && (
-          <h2 className="mt-6 font-display text-lg font-bold">More games</h2>
-        )}
       </div>
+      {/* Posts (network_posts switch) belong to All. Hidden for the other types, not taken away: a post half written is
+          still there afterwards. */}
+      <div ref={postsPlace}>
+        <div hidden={!postsShown || !all}>
+          <NetworkPostsSection highlights={highlightsShown} />
+        </div>
+      </div>
+      {divides && gamesBelow && <h2 className="mt-6 font-display text-lg font-bold">More games</h2>}
     </div>
   );
 }

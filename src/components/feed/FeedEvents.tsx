@@ -159,6 +159,8 @@ export function FeedEventsList({
 }) {
   const q = useFeedEvents(kinds, sports, limit);
   const items = q.data ?? [];
+  const noun = kinds.length === 1 ? EMPTY_NOUN[kinds[0]] : null;
+  const none = sports.length === 1 ? `No upcoming ${sports[0]} ${noun}` : `No upcoming ${noun}`;
   if (limit && (q.isLoading || q.isError || items.length === 0)) return null; // the All strip stays quiet
   return (
     <section className="mb-4" aria-label={heading ?? "Events"}>
@@ -171,7 +173,7 @@ export function FeedEventsList({
         <EmptyState
           icon={<CalendarClock className="h-6 w-6" aria-hidden />}
           title={
-            kinds.length === 1 ? `No upcoming ${EMPTY_NOUN[kinds[0]]}` : "Nothing coming up yet"
+            !noun ? "Nothing coming up yet" : sports.length > 1 ? `${none} for these sports` : none
           }
           description="Follow teams and venues to hear about new ones first."
         />

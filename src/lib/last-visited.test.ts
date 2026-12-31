@@ -67,6 +67,7 @@ describe("last visited: what a page keeps itself is not restored with its addres
     ["/feed?sport=Tennis", "/feed"],
     ["/feed?q=park&sport=Tennis%2CSoccer&view=map", "/feed?q=park&view=map"],
     ["/feed?sort=nearest&day=today&dist=25&view=map", "/feed?view=map"],
+    ["/feed?urgent=false&foryou=true&type=tryouts", "/feed?type=tryouts"],
     ["/players?q=&sport=Tennis&skill=&dist=25&view=map", "/players"],
     ["/players?sport=Tennis&post=p1", "/players?post=p1"],
     ["/teams?kind=team&sport=Tennis&avail=any", "/teams"],

@@ -1,14 +1,20 @@
 import { LocationAutocomplete } from "@/components/LocationAutocomplete";
 import { Field } from "@/components/profile/ProfileFormPrimitives";
-import { useDistanceUnit } from "@/lib/user-prefs-store";
+import { useDistanceUnit, useFeedPrefs } from "@/lib/user-prefs-store";
 import { useUserLocation } from "@/lib/geo";
 import { DistanceSlider } from "@/components/DistanceSlider";
-import { MAX_DISTANCE_MI, clampDistanceMi } from "@/lib/distance";
+import {
+  POST_TRAVEL_MI,
+  chosenDistanceMi,
+  distanceLimitMi,
+  distanceToSave,
+  formatDistance,
+} from "@/lib/distance";
 
 export type ProfileLocationValue = {
   /** City name, same field as the basics city. */
   city: string;
-  /** How far away games may be, in miles: MAX_DISTANCE_MI for any distance, null when it was never set. */
+  /** How far away games may be, in miles, as it is on the profile: MAX_DISTANCE_MI for any distance, null for none. */
   searchRadiusMi: number | null;
 };
 
@@ -26,7 +32,9 @@ export function ProfileLocationFields({
   showCity?: boolean;
 }) {
   const unit = useDistanceUnit();
+  const { maxDistanceMi } = useFeedPrefs();
   const { origin } = useUserLocation();
+  const chosenMi = chosenDistanceMi(value.searchRadiusMi);
 
   return (
     <>
@@ -49,18 +57,19 @@ export function ProfileLocationFields({
 
       <Field label="Distance">
         <DistanceSlider
-          valueMi={value.searchRadiusMi}
-          onChange={(mi) =>
-            onChange({
-              searchRadiusMi: mi == null ? MAX_DISTANCE_MI : clampDistanceMi(Math.round(mi)),
-            })
-          }
+          // Until the member chooses one, it stands where Home's own filter does.
+          valueMi={chosenMi ?? maxDistanceMi}
+          onChange={(mi) => onChange({ searchRadiusMi: distanceToSave(mi) })}
           unit={unit}
           within="Show games within"
           any="Show games at any distance"
         />
         <p className="mt-2 text-[13px] text-muted-foreground">
-          Your profile and your posts show it as how far you&apos;ll travel.
+          {chosenMi == null
+            ? "Pick a distance, and your profile and posts show it as how far you'll travel."
+            : distanceLimitMi(chosenMi) == null
+              ? `Your profile says you'll travel any distance. New posts say up to ${formatDistance(POST_TRAVEL_MI, unit)}.`
+              : "Your profile and your posts show it as how far you'll travel."}
         </p>
       </Field>
     </>

@@ -638,6 +638,7 @@ function QuickAvailabilityBody({
             value={city}
             onChange={setTypedCity}
             hidden={area.hidden}
+            cityOnly={area.cityOnly}
             required={area.required}
             becomesCity={area.becomesCity(city)}
             reading={waitingForArea}

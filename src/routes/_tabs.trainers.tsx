@@ -468,7 +468,8 @@ function TrainersPage() {
             (specialty ? 1 : 0) +
             (venue ? 1 : 0) +
             (orgId ? 1 : 0) +
-            (radius > 0 ? 1 : 0) +
+            // Without a place to measure from it does nothing yet.
+            (radius > 0 && origin ? 1 : 0) +
             (maxRate > 0 ? 1 : 0) +
             (ageGroup ? 1 : 0) +
             (avail !== "any" ? 1 : 0) +
@@ -501,7 +502,7 @@ function TrainersPage() {
                   sort: "nearest",
                 })
               }
-              resetDisabled={activeFilterCount === 0}
+              resetDisabled={activeFilterCount === 0 && radius === 0}
               sheet={
                 <>
                   <FilterSection label="Sports">

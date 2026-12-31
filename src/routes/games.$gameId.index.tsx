@@ -78,6 +78,7 @@ import {
   SPOT_LABEL,
   hasPlace,
   joiningWords,
+  leaveWords,
   placeInFull,
   playingWords,
   priceWords,
@@ -1150,9 +1151,8 @@ function GameDetail() {
   // The block at the top, "when, where, am I in?": the join dialogs repeat its facts, and the bar at the bottom its
   // answer. The words are in src/lib/game-summary.ts.
   const resolved = resolveGameStatus(game, { now });
-  const spot = viewerSpot({
+  const ownSpot = viewerSpot({
     isHost,
-    isParentMode,
     waitingOnParent: !!myWait?.onParent && !myWait.onHost,
     isPaid,
     joined,
@@ -1164,9 +1164,12 @@ function GameDetail() {
         ? flowOnRoster
         : null,
   });
+  const spot = isParentMode ? null : ownSpot;
+  const paymentSent = latestSub?.status === "pending";
   const view = summaryView({
     status: resolved,
-    spot,
+    spot: ownSpot,
+    isParentMode,
     underWay: !isHost && (joined || isPending || isConfirmed || isApproved),
     closedToNewcomers: viewerGate.locked || (!isHost && !participationDecision.allowed),
   });
@@ -1177,7 +1180,9 @@ function GameDetail() {
   const facts: GameFacts = {
     when: formatGameWhenRange(game),
     place: placeInFull(game),
-    price: priceWords(fee, { toPay: !isHost && !paymentCleared && !resolved.terminal }),
+    price: priceWords(fee, {
+      toPay: !isHost && !paymentCleared && !paymentSent && !resolved.terminal,
+    }),
     joining: view.joining
       ? joiningWords({
           isHost,
@@ -1187,6 +1192,7 @@ function GameDetail() {
           isApproved,
           removed: removedByHost,
           parentAnswers,
+          paymentSent,
         })
       : null,
     playing: playingWords({
@@ -1925,7 +1931,9 @@ function GameDetail() {
         submitting={processing}
         onConfirm={() => void confirmFreeJoin()}
         onCloseAutoFocus={returnFocus}
-      />
+      >
+        {asksHostForSpot && <HostSeesNameNotice />}
+      </JoinGameDialog>
 
       {shareOpen && !game.isPrivate && (
         <ShareSheet
@@ -2420,7 +2428,7 @@ function GameDetail() {
           <GamePolicySummary
             policy={viewerPolicy}
             paymentTerms={termsView}
-            heading={spot ? "Game policies" : undefined}
+            heading={ownSpot ? "Game policies" : undefined}
           />
         )}
         <HostTrustPanel trust={hostTrust} hostName={game.host.name} />
@@ -3680,9 +3688,7 @@ function GameDetail() {
         <AlertDialogContent onCloseAutoFocus={returnFocus}>
           <AlertDialogHeader>
             <AlertDialogTitle>Leave this game?</AlertDialogTitle>
-            <AlertDialogDescription>
-              Your spot will open up for someone else. You can rejoin if there's still space.
-            </AlertDialogDescription>
+            <AlertDialogDescription>{leaveWords(spot).gives}</AlertDialogDescription>
           </AlertDialogHeader>
           {isLateCancel(game.date, game.cancelCutoffMin) && (
             <p
@@ -3693,7 +3699,7 @@ function GameDetail() {
             </p>
           )}
           <AlertDialogFooter>
-            <AlertDialogCancel>Keep my spot</AlertDialogCancel>
+            <AlertDialogCancel>{leaveWords(spot).stay}</AlertDialogCancel>
             <AlertDialogAction
               disabled={processing}
               onClick={(e) => {

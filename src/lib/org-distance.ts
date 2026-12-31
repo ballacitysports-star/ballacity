@@ -5,7 +5,7 @@
 // hides the chip instead of showing an invented number.
 import type { Org } from "@/lib/sample-data";
 import { haversineKm, MI_PER_KM, type LatLng } from "@/lib/geo";
-import { cityForText } from "@/lib/launch-cities";
+import { cityPoint } from "@/lib/area-point";
 
 export type OrgDistance = {
   mi: number;
@@ -39,7 +39,7 @@ export function orgDistance(
   }
   if (minKm != null) return { mi: minKm * MI_PER_KM, approx: false };
 
-  const city = cityForText(org.city);
+  const city = cityPoint(org.city ?? "");
   if (city) return { mi: haversineKm(viewer, city) * MI_PER_KM, approx: true };
   return null;
 }

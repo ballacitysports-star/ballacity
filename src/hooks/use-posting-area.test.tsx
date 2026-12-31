@@ -92,8 +92,18 @@ describe("usePostingArea", () => {
 
   it("a hidden location: no area is needed, and none is kept", () => {
     env.precision = "hidden";
-    expect(area()).toMatchObject({ hidden: true, required: false });
+    expect(area()).toMatchObject({ hidden: true, cityOnly: false, required: false });
     expect(kept()).toBe(false);
+  });
+
+  it("City only: an area is needed and kept, though a post is not found by distance", () => {
+    expect(area().cityOnly).toBe(false);
+    env.precision = "city";
+    expect(area()).toMatchObject({ hidden: false, cityOnly: true, required: true });
+    expect(kept()).toBe(true);
+    // No post of anybody but an adult is found by distance, whatever they set, and nothing more is said to them.
+    env.status = { cohort: "teen", ageReviewRequired: false };
+    expect(area()).toMatchObject({ cityOnly: false, required: false });
   });
 
   it("while the setting has not been read an area is needed, but not kept", () => {

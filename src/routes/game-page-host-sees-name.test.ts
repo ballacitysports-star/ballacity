@@ -118,21 +118,25 @@ describe("game page: telling a hidden member the host will see their name", () =
     expect(opened).toBeGreaterThan(closed);
   });
 
-  it("says it again inside Before you join, where the request is confirmed", () => {
-    const open = page.indexOf("<RiskAcknowledgmentDialog");
-    const close = page.indexOf("</RiskAcknowledgmentDialog>", open);
+  // "Join this game?" too: it turns into a request while it is open, when the player turns out to have been removed.
+  it.each([
+    ["RiskAcknowledgmentDialog", "open={riskAckOpen}"],
+    ["JoinGameDialog", "open={joinDialog !== null}"],
+  ])("says it again inside the %s, where the request is confirmed", (name, opened) => {
+    const open = page.indexOf(`<${name}`);
+    const close = page.indexOf(`</${name}>`, open);
     expect(open).toBeGreaterThan(-1);
     expect(close).toBeGreaterThan(open);
     // The page has one such dialog.
-    expect(page.indexOf("<RiskAcknowledgmentDialog", open + 1)).toBe(-1);
+    expect(page.indexOf(`<${name}`, open + 1)).toBe(-1);
     const dialog = flat(page.slice(open, close));
-    expect(dialog).toContain("open={riskAckOpen}");
+    expect(dialog).toContain(opened);
     expect(dialog.endsWith("> {asksHostForSpot && <HostSeesNameNotice />} ")).toBe(true);
   });
 
-  it("never shows the line on its own condition: both places use the one flag", () => {
+  it("never shows the line on its own condition: all three places use the one flag", () => {
     const uses = page.match(/<HostSeesNameNotice\b/g) ?? [];
-    expect(uses).toHaveLength(2);
-    expect(page.match(/asksHostForSpot && <HostSeesNameNotice\b/g) ?? []).toHaveLength(2);
+    expect(uses).toHaveLength(3);
+    expect(page.match(/asksHostForSpot && <HostSeesNameNotice\b/g) ?? []).toHaveLength(3);
   });
 });

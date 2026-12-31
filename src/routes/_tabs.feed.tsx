@@ -58,7 +58,7 @@ import { distanceLimitMi } from "@/lib/distance";
 import { useUserLocation } from "@/lib/geo";
 import { gameDistanceMi } from "@/lib/game-distance";
 
-import { clearScrollRestore, useScrollRestore } from "@/hooks/use-scroll-restore";
+import { useScrollRestore } from "@/hooks/use-scroll-restore";
 import { motion } from "framer-motion";
 import { zodValidator } from "@tanstack/zod-adapter";
 import { feedAddress } from "@/lib/feed-url";
@@ -199,15 +199,16 @@ function Feed() {
   useEffect(() => {
     setHydrated(true);
     const patch: Partial<FeedPrefs> = {};
-    // An address the feed wrote itself only says what was set at that time. The settings may have changed since, on
-    // another device, so an order and a distance are taken from a link's address alone. Most addresses name neither:
-    // that is no wish for the defaults, and what the member set stays.
-    const ownAddress = !!router.state.location.state.ownSports;
-    if (!ownAddress && (search.sort === "nearest" || search.sort === "soonest")) {
+    // An address the feed wrote itself only says what was set at that time. The settings may have changed since, here or
+    // on another device, so they are taken from a link's address alone. Most addresses name none: that is no wish for the
+    // defaults, and what the member set stays.
+    const { ownSports, ownSettings } = router.state.location.state;
+    if (ownSports || ownSettings) return;
+    if (search.sort === "nearest" || search.sort === "soonest") {
       patch.sortBy = search.sort;
       patch.sortPicked = true;
     }
-    if (!ownAddress && search.dist != null) patch.maxDistanceMi = distanceLimitMi(search.dist);
+    if (search.dist != null) patch.maxDistanceMi = distanceLimitMi(search.dist);
     const sec = { ...prefs.sections };
     let secTouched = false;
     for (const [k, v] of [
@@ -368,7 +369,8 @@ function Feed() {
   // In state, so the observer below follows it: it stands after all the games or after the rest of them, and is gone
   // while the map shows.
   const [sentinel, setSentinel] = useState<HTMLDivElement | null>(null);
-  const filterKey = `${tab}|${q}|${shownDay}|${JSON.stringify(prefs)}|${hosted.length}`;
+  // Not the games themselves: someone else's new game must not take the list back to its first page.
+  const filterKey = `${tab}|${q}|${shownDay}|${JSON.stringify(prefs)}`;
   // Locks: prevent overlapping refresh and pagination so the same cards
   // never get appended twice when the user pulls while a fetch is mid-flight
   // (or the IO sentinel fires multiple times during a single scroll).
@@ -557,8 +559,7 @@ function Feed() {
 
   const dayChips = tab !== "archive" && <FeedDayChips value={day} onChange={setDay} />;
 
-  // Persist + restore scroll position and pagination depth across refresh /
-  // back-forward so the user lands right back where they left off.
+  // A reload, Back and Forward find the page as it was left; a tap on Home starts at the top.
   useScrollRestore("feed", {
     pages: visibleCount,
     enabled: filtered.length > 0,
@@ -579,7 +580,6 @@ function Feed() {
     refreshingRef.current = true;
     setRefreshing(true);
     setVisibleCount(PAGE_SIZE);
-    clearScrollRestore("feed");
     try {
       await router.invalidate();
       await new Promise((r) => setTimeout(r, 450));
@@ -894,13 +894,19 @@ function Feed() {
           )}
         </>
       )}
+      {/* A type with a list of its own goes by the sports too, so they are shown there and can be changed. */}
+      {!showGames && (
+        <div className="mb-4">
+          <SportChips multi selected={chipSelected} onSelect={setChipSport} prioritize={mySports} />
+        </div>
+      )}
       {/* One place in the page whatever the games around it do, so nothing in it starts over. */}
       {tab !== "archive" && (
         <HomeInsert
           type={feedType}
           eventsOn={eventsOn}
           venueEventsOn={venueEventsOn}
-          switchesLoading={eventsSwitch.isLoading || venueEventsSwitch.isLoading}
+          switchesWaiting={eventsSwitch.isPending || (eventsOn && venueEventsSwitch.isPending)}
           sports={prefs.preferredSports}
           dayPicked={shownDay !== null}
           gamesBelow={tail.length > 0}

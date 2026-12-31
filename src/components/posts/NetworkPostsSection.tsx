@@ -55,27 +55,32 @@ function useFeedPosts(view: FeedView, enabled = true) {
   });
 }
 
-/** Whether the first answers of what this section shows are still out. Home waits for them to make room for it. */
-export function useNetworkPostsLoading(): boolean {
-  const { on, loading } = useNetworkPostsSwitch();
+/** Which first answers of what this section shows are still out. Home waits for each to make room for it (HomeInsert). */
+export function useNetworkPostsWaiting(): { posts: boolean; highlights: boolean } {
+  const { on, waiting } = useNetworkPostsSwitch();
   const { user } = useAuth();
   const shown = on && !!user;
   const posts = useFeedPosts("all", shown);
   const highlights = useHighlights({ enabled: shown });
-  return loading || posts.isLoading || highlights.isLoading;
+  return {
+    posts: waiting || (shown && posts.isPending),
+    highlights: waiting || (shown && highlights.isPending),
+  };
 }
 
 /**
  * Posts on Home (P1-2). Renders nothing unless the network_posts flag is on and someone
  * is signed in. The composer offers only the audiences this account may use; the
  * database enforces the same rules and decides who reads each post.
+ *
+ * `highlights`: whether there is room for the latest highlights yet.
  */
-export function NetworkPostsSection() {
+export function NetworkPostsSection({ highlights }: { highlights: boolean }) {
   const enabled = useNetworkPostsEnabled();
   const { user } = useAuth();
   if (!enabled || !user) return null;
   // By account, so a half-written post never meets the next person who signs in here.
-  return <Posts key={user.id} viewerId={user.id} />;
+  return <Posts key={user.id} viewerId={user.id} highlights={highlights} />;
 }
 
 const FIRST_POSTS = 3;
@@ -85,7 +90,7 @@ const FIRST_POSTS = 3;
  * posts" opens the tabs in its place. With no post to show it says nothing about that, and opens Following, which also
  * has the announcements of the member's teams.
  */
-function Posts({ viewerId }: { viewerId: string }) {
+function Posts({ viewerId, highlights }: { viewerId: string; highlights: boolean }) {
   const all = useFeedPosts("all");
   const [tab, setTab] = useState<FeedView | null>(null);
   const none = all.data?.pages.every((page) => page.length === 0) ?? false;
@@ -110,7 +115,7 @@ function Posts({ viewerId }: { viewerId: string }) {
       ) : (
         <>
           <PostList viewerId={viewerId} view="all" first={FIRST_POSTS} />
-          <HighlightsStrip heading="Latest highlights" />
+          {highlights && <HighlightsStrip heading="Latest highlights" />}
         </>
       )}
     </section>
@@ -208,6 +213,8 @@ function PostComposer({
       onClose();
     },
     onError: (e) => toast.error(postErrorMessage(e instanceof Error ? e.message : String(e))),
+    // Offline it fails at once. By default it would wait, and go out later, long after the member gave up on it.
+    networkMode: "always",
   });
 
   return (
@@ -226,6 +233,8 @@ function PostComposer({
       <textarea
         id="new-post-body"
         value={body}
+        // What is on its way can't be changed or called back any more; the form is empty once it is out.
+        readOnly={post.isPending}
         onChange={(e) => setBody(e.target.value)}
         maxLength={2000}
         rows={3}
@@ -271,7 +280,8 @@ function PostComposer({
           <button
             type="button"
             onClick={onClose}
-            className="min-h-11 rounded-full px-3 text-sm font-semibold text-muted-foreground hover:text-foreground"
+            disabled={post.isPending}
+            className="min-h-11 rounded-full px-3 text-sm font-semibold text-muted-foreground hover:text-foreground disabled:opacity-60"
           >
             Cancel
           </button>

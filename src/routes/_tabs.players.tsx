@@ -107,7 +107,6 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Label } from "@/components/ui/label";
-import { kmToMi, miToKm, maxDistanceInUnit } from "@/lib/distance";
 import { useMyProfile } from "@/lib/user-prefs-store";
 import { FilterBar } from "@/components/FilterBar";
 import { usePersistedSearch } from "@/hooks/use-persisted-search";
@@ -383,7 +382,6 @@ function PlayersPage() {
     updateSearch({ skill: serializeSportSkillMap(safe, sports) }, { push: true });
   };
 
-  const setMaxDistance = (v: number) => updateSearch({ dist: v });
   const setAgeMin = (v: number | "") => updateSearch({ ageMin: v === "" ? undefined : v });
   const setAgeMax = (v: number | "") => updateSearch({ ageMax: v === "" ? undefined : v });
   const setIncludeUnknownAge = (v: boolean) => updateSearch({ unknownAge: v });
@@ -465,16 +463,20 @@ function PlayersPage() {
 
   // With a place to measure from (the viewer's location, else the city on their profile), Find Players asks the
   // database (players_available_near, migration 20261114120000): real distance within both radii, the "When" window in
-  // each post's timezone, intent, and paging. Without one, or when asked for everyone, the newest posts are listed.
+  // each post's timezone, intent, and paging. Without one the newest posts are listed, wherever they are.
   const { origin } = useUserLocation();
   useAreaOrigin(profile?.city);
   const from = origin?.coords ?? null;
-  /** The place the viewer asked to look beyond: everyone is listed until they set another one. */
-  const [everyoneFrom, setEveryoneFrom] = useState<LatLng | null>(null);
-  // If the search is unavailable (an older database, a network error), fall back to the newest-posts list for this
-  // visit rather than showing an empty page.
-  const [serverSearchFailed, setServerSearchFailed] = useState(false);
-  const serverSearch = !!from && from !== everyoneFrom && !serverSearchFailed;
+  /**
+   * The place no search is made from: the viewer asked for players everywhere, or the search failed there (an older
+   * database, a network error). The newest posts are listed instead, until another place or a distance is chosen.
+   */
+  const [notFrom, setNotFrom] = useState<LatLng | null>(null);
+  const serverSearch = !!from && from !== notFrom;
+  const setMaxDistance = (v: number) => {
+    setNotFrom(null);
+    updateSearch({ dist: v });
+  };
   const [hasMore, setHasMore] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const nearQuery = (offset: number): NearbyAvailabilityQuery => {
@@ -526,7 +528,7 @@ function PlayersPage() {
           },
           (e) => {
             console.warn("players_available_near failed; listing newest posts instead", e);
-            if (!cancelled) setServerSearchFailed(true);
+            if (!cancelled) setNotFrom(from);
             return listOpenAvailabilities({ sports });
           },
         )
@@ -552,7 +554,7 @@ function PlayersPage() {
     serverSearch,
     from?.lat,
     from?.lng,
-    // Without a location these are filtered in the browser; refetching on them is harmless.
+    // Without a location these are filtered in the browser, or, for the distance, not at all; refetching is harmless.
     maxDistance,
     when,
     availableAs,
@@ -563,7 +565,8 @@ function PlayersPage() {
   const activeFilterCount =
     (sports.length ? 1 : 0) +
     countSkillSelections(skills) +
-    (maxDistance > 0 ? 1 : 0) +
+    // Only a search from a place measures how far away a player is.
+    (serverSearch && maxDistance > 0 ? 1 : 0) +
     (ageActive ? 1 : 0) +
     (availableAs ? 1 : 0);
 
@@ -613,9 +616,7 @@ function PlayersPage() {
         return false;
       if (availableAs && !parseIntents(a.looking_for).includes(availableAs)) return false;
 
-      // The server search already measured distance and the time window.
-      if (!serverSearch && maxDistance > 0 && kmToMi(a.travel_radius_km) > maxDistance)
-        return false;
+      // The server search has applied the time window.
       if (!serverSearch && when !== "any") {
         if (when === "today") {
           if (!hits(a, todayISO, todayISO)) return false;
@@ -658,7 +659,6 @@ function PlayersPage() {
     q,
     sportsKey,
     search.skill,
-    maxDistance,
     ageMin,
     ageMax,
     includeUnknownAge,
@@ -780,7 +780,8 @@ function PlayersPage() {
         onReset={() => {
           markSportChoice("players");
           setSports([]);
-          setMaxDistance(0);
+          // Not setMaxDistance: someone who asked for players everywhere keeps them.
+          updateSearch({ dist: 0 });
           setAgeMin("");
           setAgeMax("");
           setIncludeUnknownAge(true);
@@ -802,8 +803,10 @@ function PlayersPage() {
             }}
             skills={skills}
             setSkills={setSkills}
-            maxDistance={maxDistance}
+            // Players everywhere: no distance is on, and choosing one searches from the place again.
+            maxDistance={from && !serverSearch ? 0 : maxDistance}
             setMaxDistance={setMaxDistance}
+            distanceWaits={!from}
             usualDistance={serverSearch ? NEARBY_DEFAULT_RADIUS_MI : null}
             ageMin={ageMin}
             setAgeMin={setAgeMin}
@@ -945,27 +948,31 @@ function PlayersPage() {
               />
             ))}
           </ul>
-          {serverSearch && hasMore && (
+        </>
+      )}
+      {/* Under the list and the map alike: a search answers page by page, and reaches only so far from the viewer's
+          place. At its end, the way to everyone else. */}
+      {serverSearch && sorted && (
+        <div className={viewMode === "map" ? "my-4" : "mb-6"}>
+          {hasMore ? (
             <button
               type="button"
               onClick={loadMore}
               disabled={loadingMore}
-              className="mb-6 flex min-h-11 w-full items-center justify-center rounded-full border border-border bg-surface text-sm font-bold"
+              className="flex min-h-11 w-full items-center justify-center rounded-full border border-border bg-surface text-sm font-bold"
             >
               {loadingMore ? "Loading…" : "Load more players"}
             </button>
+          ) : (
+            <Button
+              variant="ghost"
+              onClick={() => setNotFrom(from)}
+              className="h-11 w-full text-muted-foreground"
+            >
+              Show players everywhere
+            </Button>
           )}
-        </>
-      )}
-      {/* The list reaches only so far from the viewer's place: at its end, the way to everyone else. */}
-      {serverSearch && sorted && !hasMore && viewMode !== "map" && (
-        <Button
-          variant="ghost"
-          onClick={() => setEveryoneFrom(from)}
-          className="mb-6 h-11 w-full text-muted-foreground"
-        >
-          Show players everywhere
-        </Button>
+        </div>
       )}
 
       {/* A tap that waits for the posting check, in words for a screen reader: a turning icon says nothing there. */}

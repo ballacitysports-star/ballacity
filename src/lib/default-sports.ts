@@ -73,6 +73,8 @@ declare module "@tanstack/react-router" {
   interface HistoryState {
     /** See OWN_SPORTS. */
     ownSports?: true;
+    /** See OWN_SETTINGS. */
+    ownSettings?: true;
   }
 }
 
@@ -81,6 +83,12 @@ declare module "@tanstack/react-router" {
  * with this then, which a reload and Back keep. Sports in an entry without the mark are a link's.
  */
 export const OWN_SPORTS = { ownSports: true } as const;
+
+/**
+ * The feed's mark for a visit that shows a link's sports: they stay the link's, but the order, the distance and the
+ * sections in the address are the feed's own by now, and are not taken from it again.
+ */
+export const OWN_SETTINGS = { ownSettings: true } as const;
 
 /** The history state for a list's change of its own address: other sports are its own, any other change keeps the mark. */
 export const listState = (patch: object) => ("sport" in patch ? OWN_SPORTS : true);

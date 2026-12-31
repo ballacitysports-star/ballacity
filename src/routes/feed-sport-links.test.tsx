@@ -412,6 +412,46 @@ describe("the distance in an address", () => {
   });
 });
 
+describe("a section turned off in an address", () => {
+  const on = () => getFeedPrefsSnapshot().sections.showUrgent;
+  const turn = (showUrgent: boolean) =>
+    act(() => {
+      const prefs = getFeedPrefsSnapshot();
+      setFeedPrefs({ ...prefs, sections: { ...prefs.sections, showUrgent } });
+    });
+
+  it("is a link's to turn off", async () => {
+    await load("/feed?urgent=false");
+    await settle(100);
+    expect(on()).toBe(false);
+  });
+
+  it.each(["Home", "Find tennis games"])(
+    "stays on once it is back on: not on the way back to an older visit (%s), nor when the app is opened again",
+    async (visit) => {
+      const history = await load("/game");
+      await tap(visit);
+      turn(false);
+      await settle();
+      expect(inAddress(history, "urgent")).toBe("false");
+      await tap("A game");
+      turn(true);
+      await back(history);
+      expect(on()).toBe(true);
+      expect(inAddress(history, "urgent")).toBe("");
+
+      turn(false);
+      await settle();
+      await tap("A game");
+      turn(true);
+      rememberLastVisited("/feed?urgent=false");
+      await load("/");
+      await tap("Start");
+      expect(on()).toBe(true);
+    },
+  );
+});
+
 it("a visitor who is not signed in keeps the link's sport through the sign-in", async () => {
   world.user = null;
   await load("/feed?sport=Tennis");

@@ -19,6 +19,7 @@ import {
 
 const world = vi.hoisted(() => ({
   games: [] as Record<string, unknown>[],
+  gamesChanged: new Set<() => void>(),
   city: "Brooklyn",
   observers: [] as { seen: () => void; target?: Element }[],
 }));
@@ -35,14 +36,21 @@ vi.mock("@/lib/user-prefs-store", async (importOriginal) => ({
   useMyProfileState: () => ({ profile: { sports: [] }, loaded: true }),
   useMyProfile: () => ({ city: world.city, sports: [] }),
 }));
-vi.mock("@/lib/hosted-games-store", () => ({
-  HOSTED_GAMES_READ_DEADLINE_MS: 10_000,
-  fetchMyHiddenGames: async () => [],
-  retryHostedGames: () => {},
-  useHostedGames: () => world.games,
-  useHostedGamesPagesSent: () => 0,
-  useHostedGamesStatus: () => "ready",
-}));
+vi.mock("@/lib/hosted-games-store", async () => {
+  const { useSyncExternalStore } = await import("react");
+  const subscribe = (changed: () => void) => {
+    world.gamesChanged.add(changed);
+    return () => world.gamesChanged.delete(changed);
+  };
+  return {
+    HOSTED_GAMES_READ_DEADLINE_MS: 10_000,
+    fetchMyHiddenGames: async () => [],
+    retryHostedGames: () => {},
+    useHostedGames: () => useSyncExternalStore(subscribe, () => world.games),
+    useHostedGamesPagesSent: () => 0,
+    useHostedGamesStatus: () => "ready",
+  };
+});
 vi.mock("@/lib/games-store", () => ({
   retryRosterLoad: () => {},
   useJoinedGameIds: () => ["g2"],
@@ -96,7 +104,8 @@ vi.mock("@/components/PlayMapView", () => ({
 vi.mock("@/components/public/SignedOutPreview", () => ({ SignedOutPreview: () => null }));
 
 const { Route: FeedRoute } = await import("@/routes/_tabs.feed");
-const { DEFAULT_PREFS, setFeedPrefs } = await import("@/lib/user-prefs-store");
+const { DEFAULT_PREFS, getFeedPrefsSnapshot, setFeedPrefs } =
+  await import("@/lib/user-prefs-store");
 const { __resetViewerLocationForTests, setManualViewerLocation } = await import("@/lib/geo");
 
 const root = createRootRoute();
@@ -243,13 +252,18 @@ describe("the order of Home", () => {
     ]);
   });
 
-  it("is one list for pickup games alone, and no games for the other types", async () => {
+  it("is one list for pickup games alone, and no games for the other types, which go by the sports as well", async () => {
     await load("/feed?type=pickup");
     expect(games()).toHaveLength(5);
     expect(page().at(-1)).toBe("[tryouts, posts]");
     cleanup();
     await load("/feed?type=tryouts");
-    expect(page().slice(4)).toEqual(["What to show", "[tryouts, posts]"]);
+    expect(page().slice(4)).toEqual(["What to show", "Filter by sport", "[tryouts, posts]"]);
+    fireEvent.click(screen.getByRole("button", { name: /Tennis/ }));
+    expect(getFeedPrefsSnapshot()).toMatchObject({
+      preferredSports: ["Tennis"],
+      sportsPicked: true,
+    });
   });
 
   it("puts the map in the place of the games, with the days and the filters that are on", async () => {
@@ -403,5 +417,22 @@ describe("the rest of the games", () => {
     expect(world.observers.map((o) => o.target?.isConnected)).toEqual([true]);
     await more();
     expect(games()).toHaveLength(24);
+  });
+
+  it("stay when someone lists a game or takes one off, wherever the member is in the list", async () => {
+    world.games = Array.from({ length: 40 }, (_, i) => game(i + 1));
+    await load();
+    await more();
+    await more();
+    expect(games()).toHaveLength(36);
+    const first = game(41, { date: new Date(NOW + HOUR / 2).toISOString() });
+    for (const now of [[...world.games, first], world.games.slice(1)]) {
+      act(() => {
+        world.games = now;
+        world.gamesChanged.forEach((changed) => changed());
+      });
+      await settle();
+      expect(games()).toHaveLength(36);
+    }
   });
 });

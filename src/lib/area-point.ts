@@ -74,12 +74,15 @@ function forget() {
 onPersonGone(forget);
 onPerUserReset(forget);
 
-/** The middle of a city where that is known without asking, or null. */
-export function knownAreaPoint(city: string): LatLng | null {
+/** The middle of a city that is known by heart, the same for everyone, or null. */
+export function cityPoint(city: string): LatLng | null {
   const launch = cityForText(city);
-  return (
-    newYorkPoint(city) ?? (launch ? { lat: launch.lat, lng: launch.lng } : null) ?? keptPoint(city)
-  );
+  return newYorkPoint(city) ?? (launch ? { lat: launch.lat, lng: launch.lng } : null);
+}
+
+/** The middle of the viewer's city where that is known without asking, or null. */
+export function knownAreaPoint(city: string): LatLng | null {
+  return cityPoint(city) ?? keptPoint(city);
 }
 
 /** The city at a position, as a profile has it ("Brooklyn, New York"), or null where it cannot be told. */

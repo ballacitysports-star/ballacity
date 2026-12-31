@@ -17,6 +17,8 @@ describe("nearYouMi", () => {
     expect(nearYouMi(10, 30)).toBe(10);
     expect(nearYouMi(null, 30)).toBe(30);
     expect(nearYouMi(null, undefined)).toBe(25);
+    // What setup used to save for everybody who did not touch its slider.
+    expect(nearYouMi(null, 9)).toBe(25);
   });
   it("is never more than 50 miles", () => {
     expect(nearYouMi(200, 10)).toBe(50);

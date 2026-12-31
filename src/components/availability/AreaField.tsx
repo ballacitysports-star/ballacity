@@ -10,6 +10,7 @@ export function AreaField({
   value,
   onChange,
   hidden,
+  cityOnly = false,
   required,
   becomesCity,
   reading = false,
@@ -21,6 +22,8 @@ export function AreaField({
   onChange: (area: string) => void;
   /** Their location is set to Hidden: a post of theirs has no area. */
   hidden: boolean;
+  /** It is set to City only: a post of theirs shows its area, but is not found by distance. */
+  cityOnly?: boolean;
   /** Whether a post waits for it. Where it does not, nothing here urges a member to say where they are. */
   required: boolean;
   /** This area will be saved as the city on their profile. */
@@ -46,19 +49,22 @@ export function AreaField({
     input.current.scrollIntoView?.({ block: "center", behavior: calm ? "auto" : "smooth" });
   }, [refusals]);
 
+  const privacySettings = (
+    <Link
+      to="/account/privacy"
+      className="font-semibold text-foreground underline underline-offset-2"
+    >
+      Privacy settings
+    </Link>
+  );
+
   if (hidden) {
     return (
       <div>
         <p className={labelClassName}>Where can you play?</p>
         <p className="text-[13px] text-muted-foreground">
           Your location is hidden, so your post has no area and hosts can&apos;t find it by
-          distance.{" "}
-          <Link
-            to="/account/privacy"
-            className="font-semibold text-foreground underline underline-offset-2"
-          >
-            Privacy settings
-          </Link>
+          distance. {privacySettings}
         </p>
       </div>
     );
@@ -87,7 +93,8 @@ export function AreaField({
     if (value.trim()) return becomesCity ? "We'll save this as the city on your profile." : null;
     const why = unread ? "Couldn't get your area from your profile. " : "";
     if (!required) return `${why}Optional. It is shown on your post.`;
-    return `${why}Add ${unread ? "it here" : "your area"} so players nearby can find you.`;
+    const goal = cityOnly ? "players know where you play" : "players nearby can find you";
+    return `${why}Add ${unread ? "it here" : "your area"} so ${goal}.`;
   };
 
   return (
@@ -137,6 +144,12 @@ export function AreaField({
           <p role={reading ? "status" : undefined}>{note()}</p>
         )}
       </div>
+      {cityOnly && (
+        <p className="mt-1 text-[13px] text-muted-foreground">
+          Your location is set to city only, so hosts can&apos;t find your post by distance.{" "}
+          {privacySettings}
+        </p>
+      )}
     </div>
   );
 }

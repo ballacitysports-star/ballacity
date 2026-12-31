@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { onlineManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cloneElement, type ReactElement } from "react";
 
 const state = vi.hoisted(() => ({
@@ -9,6 +9,7 @@ const state = vi.hoisted(() => ({
   user: { id: "me" } as { id: string } | null,
   age: 30 as number | null,
   ageLoading: false,
+  highlightsOut: false,
   teams: [] as Array<{ teamId: string; name: string }>,
   create: vi.fn(),
 }));
@@ -21,7 +22,7 @@ vi.mock("@tanstack/react-start", () => ({ useServerFn: () => state.create }));
 vi.mock("@/lib/network-posts.functions", () => ({ createNetworkPost: vi.fn() }));
 vi.mock("@/components/reels/HighlightsStrip", () => ({
   HighlightsStrip: ({ heading }: { heading: string }) => <p>{heading}</p>,
-  useHighlights: () => ({ isLoading: false }),
+  useHighlights: ({ enabled = true }) => ({ isPending: !enabled || state.highlightsOut }),
 }));
 vi.mock("sonner", () => ({ toast: { error: vi.fn(), success: vi.fn(), message: vi.fn() } }));
 const report = vi.hoisted(() => ({ post: vi.fn(), submit: vi.fn() }));
@@ -39,14 +40,14 @@ vi.mock("@/lib/network-posts", async () => {
     ...rules,
     FEED_PAGE_SIZE: 20,
     useNetworkPostsEnabled: () => state.enabled,
-    useNetworkPostsSwitch: () => ({ on: state.enabled, loading: false }),
+    useNetworkPostsSwitch: () => ({ on: state.enabled, waiting: false }),
     listFeedPosts: vi.fn().mockResolvedValue([]),
     listFollowingPosts: vi.fn().mockResolvedValue([]),
     deletePost: vi.fn(),
   };
 });
 
-import { NetworkPostsSection, canReportPost, useNetworkPostsLoading } from "./NetworkPostsSection";
+import { NetworkPostsSection, canReportPost, useNetworkPostsWaiting } from "./NetworkPostsSection";
 import { forgetLoadedData } from "@/lib/per-user-state";
 import type { FeedPost } from "@/lib/network-posts";
 
@@ -72,6 +73,7 @@ beforeEach(() => {
   state.user = { id: "me" };
   state.age = 30;
   state.ageLoading = false;
+  state.highlightsOut = false;
   state.teams = [];
   state.create.mockReset().mockResolvedValue({ id: "new" });
   report.post.mockReset().mockResolvedValue({ reportId: "report-1", filed: true });
@@ -96,7 +98,7 @@ const feedPost = (over: Partial<FeedPost>): FeedPost => ({
 async function showFeed(posts: FeedPost[]) {
   const mod = await import("@/lib/network-posts");
   vi.mocked(mod.listFeedPosts).mockResolvedValueOnce(posts);
-  wrap(<NetworkPostsSection />);
+  wrap(<NetworkPostsSection highlights />);
   await screen.findByText(posts[0].body);
 }
 afterEach(cleanup);
@@ -104,12 +106,12 @@ afterEach(cleanup);
 describe("NetworkPostsSection", () => {
   it("renders nothing while the flag is off", () => {
     state.enabled = false;
-    expect(wrap(<NetworkPostsSection />).container.textContent).toBe("");
+    expect(wrap(<NetworkPostsSection highlights />).container.textContent).toBe("");
   });
 
   it("renders nothing for a signed-out visitor", () => {
     state.user = null;
-    expect(wrap(<NetworkPostsSection />).container.textContent).toBe("");
+    expect(wrap(<NetworkPostsSection highlights />).container.textContent).toBe("");
   });
 
   it("is short between Home's games: one line to share, the newest three posts, the highlights", async () => {
@@ -141,7 +143,7 @@ describe("NetworkPostsSection", () => {
 
   it("says nothing about having no posts, and opens Following then, which has more than posts", async () => {
     const mod = await import("@/lib/network-posts");
-    wrap(<NetworkPostsSection />);
+    wrap(<NetworkPostsSection highlights />);
     fireEvent.click(await screen.findByRole("button", { name: "Following" }));
     expect(screen.queryByText(/No posts/)).toBeNull();
     expect(
@@ -158,7 +160,7 @@ describe("NetworkPostsSection", () => {
   it("says on one line that the posts couldn't load, and reads them again", async () => {
     const mod = await import("@/lib/network-posts");
     vi.mocked(mod.listFeedPosts).mockRejectedValueOnce(new Error("down"));
-    wrap(<NetworkPostsSection />);
+    wrap(<NetworkPostsSection highlights />);
     expect(await screen.findByText("Posts couldn't load.")).toBeTruthy();
     // Nothing is known of the posts, so the way to all of them stays.
     expect(screen.getByRole("button", { name: "See all posts" })).toBeTruthy();
@@ -168,28 +170,42 @@ describe("NetworkPostsSection", () => {
   });
 });
 
-describe("useNetworkPostsLoading", () => {
-  function Loading() {
-    return <p>{useNetworkPostsLoading() ? "loading" : "settled"}</p>;
+describe("useNetworkPostsWaiting", () => {
+  function Waiting() {
+    const { posts, highlights } = useNetworkPostsWaiting();
+    return <p>{[posts && "posts", highlights && "highlights"].filter(Boolean).join() || "none"}</p>;
   }
 
-  it("is true until the first posts have answered", async () => {
-    wrap(<Loading />);
-    expect(screen.getByText("loading")).toBeTruthy();
-    expect(await screen.findByText("settled")).toBeTruthy();
+  it("names each first answer that is still out", async () => {
+    state.highlightsOut = true;
+    const { again } = wrap(<Waiting />);
+    expect(screen.getByText("posts,highlights")).toBeTruthy();
+    expect(await screen.findByText("highlights")).toBeTruthy();
+    state.highlightsOut = false;
+    again();
+    expect(screen.getByText("none")).toBeTruthy();
+  });
+
+  it("still waits for the posts while there is no connection to send for them", async () => {
+    act(() => onlineManager.setOnline(false));
+    wrap(<Waiting />);
+    await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
+    expect(screen.getByText("posts")).toBeTruthy();
+    act(() => onlineManager.setOnline(true));
+    expect(await screen.findByText("none")).toBeTruthy();
   });
 
   it("waits for no posts while they are switched off or nobody is signed in", async () => {
     const mod = await import("@/lib/network-posts");
     vi.mocked(mod.listFeedPosts).mockClear();
     state.enabled = false;
-    wrap(<Loading />);
-    expect(screen.getByText("settled")).toBeTruthy();
+    wrap(<Waiting />);
+    expect(screen.getByText("none")).toBeTruthy();
     cleanup();
     state.enabled = true;
     state.user = null;
-    wrap(<Loading />);
-    expect(screen.getByText("settled")).toBeTruthy();
+    wrap(<Waiting />);
+    expect(screen.getByText("none")).toBeTruthy();
     expect(mod.listFeedPosts).not.toHaveBeenCalled();
   });
 });
@@ -199,14 +215,14 @@ describe('"Share an update"', () => {
   const open = () => fireEvent.click(share()!);
 
   it("opens the form in its place, ready to type in", () => {
-    wrap(<NetworkPostsSection />);
+    wrap(<NetworkPostsSection highlights />);
     open();
     expect(document.activeElement).toBe(box());
     expect(share()).toBeNull();
   });
 
   it("keeps what was typed when it is closed, and gives the focus back", () => {
-    wrap(<NetworkPostsSection />);
+    wrap(<NetworkPostsSection highlights />);
     open();
     fireEvent.change(box(), { target: { value: "Anyone for Sunday?" } });
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
@@ -217,7 +233,7 @@ describe('"Share an update"', () => {
   });
 
   it("closes, empty, once the post is out", async () => {
-    wrap(<NetworkPostsSection />);
+    wrap(<NetworkPostsSection highlights />);
     open();
     fireEvent.change(box(), { target: { value: " Anyone for Sunday? " } });
     fireEvent.click(screen.getByRole("button", { name: "Post" }));
@@ -233,7 +249,7 @@ describe('"Share an update"', () => {
     state.create.mockRejectedValue(new Error("down"));
     const { toast } = await import("sonner");
     vi.mocked(toast.error).mockClear();
-    wrap(<NetworkPostsSection />);
+    wrap(<NetworkPostsSection highlights />);
     open();
     fireEvent.change(box(), { target: { value: "Anyone for Sunday?" } });
     fireEvent.click(screen.getByRole("button", { name: "Post" }));
@@ -241,12 +257,46 @@ describe('"Share an update"', () => {
     expect(box().value).toBe("Anyone for Sunday?");
   });
 
+  it("can't be cancelled or changed while the post is on its way: it goes out as it was", async () => {
+    let sent = (_: unknown) => {};
+    state.create.mockReturnValue(new Promise((resolve) => (sent = resolve)));
+    wrap(<NetworkPostsSection highlights />);
+    open();
+    fireEvent.change(box(), { target: { value: "Anyone for Sunday?" } });
+    const cancel = screen.getByRole("button", { name: "Cancel" }) as HTMLButtonElement;
+    expect([cancel.disabled, box().readOnly]).toEqual([false, false]);
+    fireEvent.click(screen.getByRole("button", { name: "Post" }));
+    await waitFor(() => expect(cancel.disabled).toBe(true));
+    expect(box().readOnly).toBe(true);
+    await act(async () => sent({ id: "new" }));
+    await waitFor(() => expect(share()).toBeTruthy());
+  });
+
+  it("tells at once that a post can't go out offline, instead of sending it later", async () => {
+    state.create.mockRejectedValue(new TypeError("Failed to fetch"));
+    const { toast } = await import("sonner");
+    vi.mocked(toast.error).mockClear();
+    act(() => onlineManager.setOnline(false));
+    wrap(<NetworkPostsSection highlights />);
+    open();
+    fireEvent.change(box(), { target: { value: "Anyone for Sunday?" } });
+    fireEvent.click(screen.getByRole("button", { name: "Post" }));
+    await waitFor(() => expect(toast.error).toHaveBeenCalled());
+    expect(vi.mocked(toast.error).mock.calls[0][0]).toMatch(/couldn't connect/);
+    expect((screen.getByRole("button", { name: "Cancel" }) as HTMLButtonElement).disabled).toBe(
+      false,
+    );
+    expect(box().value).toBe("Anyone for Sunday?");
+    act(() => onlineManager.setOnline(true));
+    expect(state.create).toHaveBeenCalledTimes(1);
+  });
+
   it("leaves the focus with someone who went on to another part of the page", async () => {
     let sent = (_: unknown) => {};
     state.create.mockReturnValue(new Promise((resolve) => (sent = resolve)));
     wrap(
       <>
-        <NetworkPostsSection />
+        <NetworkPostsSection highlights />
         <input aria-label="Search" />
       </>,
     );
@@ -261,7 +311,7 @@ describe('"Share an update"', () => {
   });
 
   it("starts empty for the next person who signs in here", () => {
-    const view = wrap(<NetworkPostsSection />);
+    const view = wrap(<NetworkPostsSection highlights />);
     open();
     fireEvent.change(box(), { target: { value: "Anyone for Sunday?" } });
     state.user = { id: "next" };
@@ -272,31 +322,31 @@ describe('"Share an update"', () => {
   });
 
   it("offers an adult everyone, followers and family, and team only with a team", () => {
-    wrap(<NetworkPostsSection />);
+    wrap(<NetworkPostsSection highlights />);
     expect(options()).toEqual(["Everyone", "Followers", "Family"]);
     cleanup();
     state.teams = [{ teamId: "t1", name: "Harbor FC" }];
-    wrap(<NetworkPostsSection />);
+    wrap(<NetworkPostsSection highlights />);
     expect(options()).toEqual(["Everyone", "Followers", "My team", "Family"]);
   });
 
   it("offers a 16-17 year old no public audience", () => {
     state.age = 17;
-    wrap(<NetworkPostsSection />);
+    wrap(<NetworkPostsSection highlights />);
     expect(options()).toEqual(["Followers", "Family"]);
   });
 
   it("offers a 13-15 year old team and family only", () => {
     state.age = 14;
     state.teams = [{ teamId: "t1", name: "Harbor FC" }];
-    wrap(<NetworkPostsSection />);
+    wrap(<NetworkPostsSection highlights />);
     expect(options()).toEqual(["My team", "Family"]);
   });
 
   it("is not there under 13 or without a date of birth, and no form either", () => {
     for (const age of [11, null]) {
       state.age = age;
-      const { container } = wrap(<NetworkPostsSection />);
+      const { container } = wrap(<NetworkPostsSection highlights />);
       expect(share()).toBeNull();
       expect(container.querySelector("form")).toBeNull();
       cleanup();
@@ -308,7 +358,7 @@ describe('"Share an update"', () => {
     const reading = () => {
       cleanup();
       state.ageLoading = true;
-      wrap(<NetworkPostsSection />);
+      wrap(<NetworkPostsSection highlights />);
       expect(share()).toBeNull();
       return room();
     };
@@ -316,7 +366,7 @@ describe('"Share an update"', () => {
     cleanup();
     state.ageLoading = false;
     state.age = 11;
-    wrap(<NetworkPostsSection />);
+    wrap(<NetworkPostsSection highlights />);
     expect(reading()).toBeNull();
     // Nothing is remembered of someone who is gone.
     forgetLoadedData();
@@ -395,7 +445,7 @@ describe("Reporting a post (20261205100000)", () => {
 
   it("is not there for a signed-out visitor, who sees no feed", () => {
     state.user = null;
-    wrap(<NetworkPostsSection />);
+    wrap(<NetworkPostsSection highlights />);
     expect(screen.queryByRole("button", { name: /^Report post/ })).toBeNull();
   });
 });

@@ -37,6 +37,7 @@ export function PlayersFilterBody({
   maxDistance,
   setMaxDistance,
   usualDistance = null,
+  distanceWaits = false,
   ageMin,
   setAgeMin,
   ageMax,
@@ -60,6 +61,8 @@ export function PlayersFilterBody({
   setMaxDistance: (v: number) => void;
   /** How far the list reaches, in miles, while no distance is chosen; null when it has no limit. */
   usualDistance?: number | null;
+  /** There is no place to measure from yet. */
+  distanceWaits?: boolean;
   ageMin: number | "";
   setAgeMin: (v: number | "") => void;
   ageMax: number | "";
@@ -119,6 +122,11 @@ export function PlayersFilterBody({
           }
           label="Max travel distance"
         />
+        {distanceWaits && maxDistance > 0 && (
+          <p className="mt-2 text-[13px] text-muted-foreground">
+            Applies once we know where you are.
+          </p>
+        )}
       </FilterSection>
 
       <FilterSection label="Age range">

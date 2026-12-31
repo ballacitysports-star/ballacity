@@ -47,9 +47,21 @@ describe("game page: the summary block", () => {
 
   it("is built from the same rules as the main button", () => {
     expect(flat).toContain(
-      "const spot = viewerSpot({ isHost, isParentMode, waitingOnParent: !!myWait?.onParent && !myWait.onHost, isPaid, joined, isConfirmed, isPending,",
+      "const ownSpot = viewerSpot({ isHost, waitingOnParent: !!myWait?.onParent && !myWait.onHost, isPaid, joined, isConfirmed, isPending,",
     );
+    // A parent who plays reads neither their own spot nor how to get it, and no "Before you join" over the policies.
+    expect(flat).toContain("const spot = isParentMode ? null : ownSpot;");
+    expect(flat).toContain("spot: ownSpot, isParentMode,");
+    expect(flat).toContain('heading={ownSpot ? "Game policies" : undefined}');
     expect(flat).toContain("closedToNewcomers: viewerGate.locked ||");
+  });
+
+  it("asks for no payment that is already with the host", () => {
+    expect(flat).toContain('const paymentSent = latestSub?.status === "pending";');
+    expect(flat).toContain(
+      "toPay: !isHost && !paymentCleared && !paymentSent && !resolved.terminal,",
+    );
+    expect(flat).toContain("removed: removedByHost, parentAnswers, paymentSent, })");
   });
 
   it("and the roster strip lists the viewer by its answer", () => {
@@ -84,7 +96,7 @@ describe("game page: the join dialogs", () => {
   it("both repeat the facts, name what their button sends and hand the focus back", () => {
     for (const [from, to] of [
       ["<RiskAcknowledgmentDialog", "</RiskAcknowledgmentDialog>"],
-      ["<JoinGameDialog", "/>\n      <"],
+      ["<JoinGameDialog", "</JoinGameDialog>"],
     ] as const) {
       const dialog = between(from, to);
       expect(dialog).toContain("outcome={outcome}");
@@ -149,7 +161,8 @@ describe("game page: leaving", () => {
       "<AlertDialogTitle>Leave this game?</AlertDialogTitle>",
       "</AlertDialog>",
     );
-    expect(dialog).toContain("<AlertDialogCancel>Keep my spot</AlertDialogCancel>");
+    expect(dialog).toContain("{leaveWords(spot).gives}");
+    expect(dialog).toContain("<AlertDialogCancel>{leaveWords(spot).stay}</AlertDialogCancel>");
     expect(flat).toContain("<AlertDialogContent onCloseAutoFocus={returnFocus}>");
   });
 });

@@ -4,8 +4,7 @@ import {
   ProfileLocationFields,
   type ProfileLocationValue,
 } from "@/components/profile/ProfileLocationFields";
-import { cityAt } from "@/lib/area-point";
-import { locationProblem, useUserLocation } from "@/lib/geo";
+import { locationProblem, useUserLocation, type LatLng } from "@/lib/geo";
 import { cn } from "@/lib/utils";
 
 /**
@@ -15,25 +14,27 @@ import { cn } from "@/lib/utils";
 export function SetupLocationStep({
   value,
   onChange,
-  onCityFound,
+  findCity,
 }: {
   value: ProfileLocationValue;
   onChange: (patch: Partial<ProfileLocationValue>) => void;
-  /** Takes the name of the city the device is in. Left out where nothing may be filled in for the member. */
-  onCityFound?: (city: string) => void;
+  /** Looks up the city the device is in, and fills it in. Left out where nothing may be filled in for the member. */
+  findCity?: (at: LatLng) => Promise<unknown>;
 }) {
   const { coords, status, error, label, request } = useUserLocation();
   const [asked, setAsked] = useState(false);
+  const [finding, setFinding] = useState(false);
   const locating = status === "prompting";
   const problem = asked && !locating ? locationProblem(error, "add your city below") : null;
 
   const share = async () => {
     setAsked(true);
     const now = await request();
-    if (!onCityFound || !now.coords || now.status !== "granted") return;
+    if (!findCity || value.city.trim() || !now.coords || now.status !== "granted") return;
     // Without a name for the place the city is there to type; distances do not need it.
-    const city = await cityAt(now.coords);
-    if (city) onCityFound(city);
+    setFinding(true);
+    await findCity(now.coords);
+    setFinding(false);
   };
 
   return (
@@ -53,14 +54,18 @@ export function SetupLocationStep({
           {coords && (
             <>
               <Check className="h-4 w-4 shrink-0 text-lime" aria-hidden />
-              {label ? `Measuring from ${label}` : "Location shared"}
+              {finding
+                ? "Finding your city…"
+                : label
+                  ? `Measuring from ${label}`
+                  : "Location shared"}
             </>
           )}
         </p>
         <button
           type="button"
           onClick={share}
-          disabled={locating}
+          disabled={locating || finding}
           className={cn(
             "inline-flex min-h-11 items-center justify-center gap-2 disabled:opacity-60",
             coords

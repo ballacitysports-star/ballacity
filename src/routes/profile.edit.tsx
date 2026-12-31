@@ -187,10 +187,8 @@ function EditProfileForm({
     profile.graduatingClass != null ? String(profile.graduatingClass) : "",
   );
   const [birthdayError, setBirthdayError] = useState<string | null>(null);
-  // How far away games may be, in miles: null while it was never set, on the profile or in Home's filters.
-  const [searchRadiusMi, setSearchRadiusMi] = useState<number | null>(
-    profile.searchRadiusMi ?? prefs.maxDistanceMi,
-  );
+  // How far away games may be, in miles: null while the profile has none.
+  const [searchRadiusMi, setSearchRadiusMi] = useState(profile.searchRadiusMi ?? null);
   const [sports, setSports] = useState(profile.sports);
   const [links, setLinks] = useState<ProfileLink[]>(profile.links);
   const syncToastShownRef = useRef(false);

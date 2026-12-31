@@ -1,4 +1,4 @@
-import { distanceLimitMi } from "@/lib/distance";
+import { chosenDistanceMi, distanceLimitMi } from "@/lib/distance";
 import type { FeedMineFilter } from "@/lib/user-prefs-store";
 
 /** How far away a game can be and still be called near, whatever distance a member set, and for one who set none. */
@@ -9,8 +9,8 @@ type Miles = number | null | undefined;
 
 /** The distance "near you" means for a member: their distance filter, else how far they travel (Me, Location). */
 export function nearYouMi(filterMi: Miles, travelMi: Miles): number {
-  const mi = distanceLimitMi(filterMi) ?? distanceLimitMi(travelMi) ?? NEAR_BY_DEFAULT_MI;
-  return Math.min(mi, NEAR_AT_MOST_MI);
+  const travels = distanceLimitMi(chosenDistanceMi(travelMi));
+  return Math.min(distanceLimitMi(filterMi) ?? travels ?? NEAR_BY_DEFAULT_MI, NEAR_AT_MOST_MI);
 }
 
 /**

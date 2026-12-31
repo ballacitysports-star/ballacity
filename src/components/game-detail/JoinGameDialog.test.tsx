@@ -129,11 +129,16 @@ describe("JoinGameDialog (free game, one dialog)", () => {
         outcome="request"
         needsAck
         onConfirm={onConfirm}
-      />,
+      >
+        <p>The host will see your name</p>
+      </JoinGameDialog>,
     );
     const dialog = screen.getByRole("dialog", { name: "Request a spot?" });
     expect(dialog.textContent).not.toContain("You'll be added to the roster");
-    fireEvent.click(screen.getByRole("button", { name: "Agree & request spot" }));
+    // What the page adds for a request reads before the button that sends it.
+    const ask = screen.getByRole("button", { name: "Agree & request spot" });
+    expect(following(screen.getByText("The host will see your name"), ask)).toBe(true);
+    fireEvent.click(ask);
     expect(screen.getByRole("alert").textContent).toBe("Tick the box to request a spot");
     expect(onConfirm).not.toHaveBeenCalled();
   });

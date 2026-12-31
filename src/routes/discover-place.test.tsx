@@ -70,12 +70,29 @@ vi.mock("@/components/LocationAccessDialog", () => ({
 vi.mock("@/components/NearbyPlayersPanel", () => ({ NearbyPlayersPanel: () => null }));
 vi.mock("@/components/UserAvatar", () => ({ MyAvatar: () => null, UserAvatar: () => null }));
 vi.mock("@/components/ui/slider", () => ({
+  // Its tenth position is 10 mi on Trainers and a stop of 40 mi on Find players.
   Slider: ({ onValueChange }: { onValueChange: (v: number[]) => void }) => (
     <button onClick={() => onValueChange([10])}>Slide to 10</button>
   ),
 }));
 vi.mock("@/components/FilterBar", () => ({
-  FilterBar: ({ sheet }: { sheet: ReactNode }) => <>{sheet}</>,
+  FilterBar: (props: {
+    sheet: ReactNode;
+    activeFilterCount: number;
+    onReset: () => void;
+    resetDisabled?: boolean;
+  }) => (
+    <>
+      <p data-testid="filters-on">{props.activeFilterCount}</p>
+      <button onClick={props.onReset} disabled={props.resetDisabled}>
+        Clear all
+      </button>
+      {props.sheet}
+    </>
+  ),
+}));
+vi.mock("@/components/PlayersMapView", () => ({
+  PlayersMapView: ({ players }: { players: unknown[] }) => <p>{players.length} on the map</p>,
 }));
 
 const root = createRootRoute();
@@ -133,6 +150,8 @@ const post = (id: string) => ({
   created_at: "2026-12-01T00:00:00Z",
 });
 const BROOKLYN = { lat: 40.6782, lng: -73.9442 };
+const filtersOn = () => Number(screen.getByTestId("filters-on").textContent);
+const page = () => document.body.textContent!;
 
 beforeEach(() => {
   world.city = "";
@@ -198,6 +217,81 @@ describe("Find players", () => {
   });
 });
 
+describe("Find players, everywhere", () => {
+  // A quick post says 25 mi: comparing the filter with that hid nearly everyone "everywhere" had to show.
+  it("lists players whatever distance was chosen, and says that none is on", async () => {
+    world.city = "Brooklyn";
+    await open("/players?dist=10");
+    expect(world.near.mock.calls[0][0]).toMatchObject({ radiusMi: 10 });
+    expect(filtersOn()).toBe(1);
+    await tap("Show players everywhere");
+    expect(line()).toBe("Newest posts · 2 players · Change");
+    expect(filtersOn()).toBe(0);
+    expect(page()).toContain("Any distance");
+    expect(page()).not.toContain("Within 10 mi");
+  });
+
+  it("choosing a distance searches from the place again; clearing the filters does not", async () => {
+    world.city = "Brooklyn";
+    await open("/players?dist=5");
+    await tap("Show players everywhere");
+    world.near.mockClear();
+    await tap("Clear all");
+    expect(line()).toBe("Newest posts · 2 players · Change");
+    expect(world.near).not.toHaveBeenCalled();
+    await tap("Slide to 10");
+    expect(world.near.mock.calls.at(-1)![0]).toMatchObject({ ...BROOKLYN, radiusMi: 40 });
+    expect(line()).toBe("Brooklyn · 1 player · Change");
+    expect(filtersOn()).toBe(1);
+  });
+
+  it("without a place a distance neither hides anyone nor counts, and says when it will", async () => {
+    await open("/players?dist=10");
+    expect(line()).toBe("Newest posts · 2 players · Set location");
+    expect(filtersOn()).toBe(0);
+    expect(page()).toContain("Within 10 mi");
+    expect(page()).toContain("Applies once we know where you are.");
+    await setPlace(40.7282, -73.7949, "Queens");
+    expect(world.near.mock.calls.at(-1)![0]).toMatchObject({ radiusMi: 10 });
+    expect(filtersOn()).toBe(1);
+    expect(page()).not.toContain("Applies once");
+  });
+
+  it("a search that failed is tried again from the next place, not given up for the visit", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    world.city = "Brooklyn";
+    world.near.mockRejectedValueOnce(new Error("offline"));
+    await open("/players");
+    expect(line()).toBe("Newest posts · 2 players · Change");
+    expect(world.near).toHaveBeenCalledTimes(1);
+    await setPlace(40.7282, -73.7949, "Queens");
+    expect(world.near).toHaveBeenCalledTimes(2);
+    expect(line()).toBe("Queens · 1 player · Change");
+  });
+
+  it("the map offers the next page and then everyone, as the list does", async () => {
+    world.city = "Brooklyn";
+    world.near.mockResolvedValue(Array.from({ length: 30 }, (_, i) => post(`a${i}`)));
+    await open("/players?view=map");
+    expect(screen.getByText("30 on the map")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Show players everywhere" })).toBeNull();
+    world.near.mockResolvedValue([post("b1")]);
+    await tap("Load more players");
+    expect(world.near.mock.calls.at(-1)![0]).toMatchObject({ offset: 30 });
+    expect(screen.getByText("31 on the map")).toBeTruthy();
+    await tap("Show players everywhere");
+    expect(screen.getByText("2 on the map")).toBeTruthy();
+  });
+
+  it("a page whose players are all filtered out still leads to the next", async () => {
+    world.city = "Brooklyn";
+    world.near.mockResolvedValue(Array.from({ length: 30 }, (_, i) => post(`a${i}`)));
+    await open("/players?as=tryout");
+    expect(screen.getByText("No matches")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Load more players" })).toBeTruthy();
+  });
+});
+
 describe.each(["/teams", "/trainers"])("%s", (path) => {
   it("names the place the nearest are measured from, or offers to set one", async () => {
     world.city = "Brooklyn";
@@ -226,5 +320,12 @@ describe("the distance filter on Trainers", () => {
     await tap("Slide to 10");
     expect(world.askDevice).toHaveBeenCalled();
     expect(screen.getByText("Share your location to filter by distance.")).toBeTruthy();
+    // It filters nothing yet, so it is not counted, and can still be cleared.
+    expect(filtersOn()).toBe(0);
+    await tap("Clear all");
+    expect(screen.queryByText("Share your location to filter by distance.")).toBeNull();
+    expect((screen.getByRole("button", { name: "Clear all" }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
   });
 });

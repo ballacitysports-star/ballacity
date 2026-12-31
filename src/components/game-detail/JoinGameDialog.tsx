@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { ShieldAlert } from "lucide-react";
 import { JoinDialogShell, type JoinDialogProps } from "@/components/safety/JoinDialogShell";
 import { JOIN_DIALOG_TITLE } from "@/lib/join-dialog";
@@ -18,16 +19,20 @@ import { RISK_ACKNOWLEDGMENT } from "@/lib/safety";
 export function JoinGameDialog({
   rosterNote,
   needsAck,
+  children,
   ...props
 }: JoinDialogProps & {
   /** "You'll be added to the roster." plus the cancellation note. */
   rosterNote: string;
   needsAck: boolean;
+  /** Above the buttons, as in RiskAcknowledgmentDialog: the game may turn into one to ask for while this is open. */
+  children?: ReactNode;
 }) {
   return (
     <JoinDialogShell
       {...props}
       title={JOIN_DIALOG_TITLE[props.outcome]}
+      footnote={children}
       needsAck={needsAck}
       ackHeading={
         <h3

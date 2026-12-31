@@ -75,6 +75,16 @@ describe("what one profile save changes on an open post", () => {
       travel_radius_km: 16,
     });
   });
+
+  it("any distance: widens a post to what a new one says, and never narrows it", () => {
+    const patch = (travel_radius_km: number) =>
+      availabilityPatchFromProfile({ ...(post as object), travel_radius_km } as never, {
+        searchRadiusMi: 12_500,
+      });
+    expect(patch(16)).toEqual({ travel_radius_km: 40 });
+    expect(patch(40)).toBeNull();
+    expect(patch(80)).toBeNull();
+  });
 });
 
 describe("the member's open posts", () => {

@@ -73,6 +73,15 @@ describe("which day a game is on", () => {
     expect(days(event, "2026-12-21T17:00:00Z")).toEqual([]);
   });
 
+  it("counts a timed event of whole days on the day it ends too, whatever the clock says", () => {
+    // From Friday 6 PM to Saturday 6 PM, and to Sunday 6 PM.
+    const oneDay = timed("2026-12-18T23:00:00Z", "1 day", { endsAt: "2026-12-19T23:00:00Z" });
+    expect(days(oneDay, "2026-12-18T17:00:00Z")).toEqual(["today", "tomorrow", "weekend"]);
+    const twoDays = timed("2026-12-18T23:00:00Z", "2 days", { endsAt: "2026-12-20T23:00:00Z" });
+    expect(days(twoDays, SATURDAY_NOON)).toEqual(["today", "tomorrow", "weekend"]);
+    expect(days(twoDays, SUNDAY_NOON)).toEqual(["today", "weekend"]);
+  });
+
   it("counts a timed event of several days on each of them too", () => {
     // Friday 10 AM to Sunday 2 PM.
     const event = timed("2026-12-18T15:00:00Z", "2 days", { endsAt: "2026-12-20T19:00:00Z" });

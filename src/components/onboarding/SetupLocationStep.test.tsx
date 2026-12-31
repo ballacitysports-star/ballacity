@@ -16,6 +16,7 @@ const env = vi.hoisted(() => ({
 vi.mock("@/lib/geocode.functions", () => ({ reverseGeocode: env.cityOf, geocodeAddress: vi.fn() }));
 vi.mock("@/lib/location-denial-telemetry", () => ({ recordDenial: vi.fn() }));
 
+import { cityAt } from "@/lib/area-point";
 import { SetupLocationStep } from "./SetupLocationStep";
 import type { ProfileLocationValue } from "@/components/profile/ProfileLocationFields";
 import {
@@ -40,8 +41,13 @@ function Setup({ city = "", adult = true }: { city?: string; adult?: boolean }) 
     <SetupLocationStep
       value={value}
       onChange={(patch) => setValue((v) => ({ ...v, ...patch }))}
-      onCityFound={
-        adult ? (found) => setValue((v) => (v.city ? v : { ...v, city: found })) : undefined
+      findCity={
+        adult
+          ? async (at) => {
+              const found = await cityAt(at);
+              if (found) setValue((v) => (v.city ? v : { ...v, city: found }));
+            }
+          : undefined
       }
     />
   );
@@ -101,10 +107,24 @@ describe("setup: where do you play?", () => {
     expect(document.activeElement).toBe(pressed);
   });
 
-  it("leaves a city that was typed", async () => {
+  it("says that the city is on its way, until it is known", async () => {
+    let answer!: (found: { city: string }) => void;
+    env.cityOf.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+    render(<Setup />);
+    await share();
+    expect(screen.getByRole("status").textContent).toBe("Finding your city…");
+    expect(button("Update")).toHaveProperty("disabled", true);
+    await act(async () => answer({ city: "Brooklyn, New York" }));
+    expect(screen.getByRole("status").textContent).toBe("Location shared");
+    expect(button("Update")).toHaveProperty("disabled", false);
+    expect(city()).toBe("Brooklyn, New York");
+  });
+
+  it("leaves a city that was typed, and looks none up", async () => {
     render(<Setup city="Queens" />);
     await share();
     expect(city()).toBe("Queens");
+    expect(env.cityOf).not.toHaveBeenCalled();
   });
 
   it("looks up no city for a member it may not fill one in for", async () => {

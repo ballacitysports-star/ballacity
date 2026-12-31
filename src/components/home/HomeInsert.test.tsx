@@ -4,8 +4,10 @@ import { act, cleanup, render, screen } from "@testing-library/react";
 import type { ComponentProps } from "react";
 
 const reads = vi.hoisted(() => ({
+  /** Whose first answer is still out. */
   events: false,
   posts: false,
+  highlights: false,
   askedEvents: false,
   /** How many tryouts and clinics there are, and whether posts are switched on. */
   found: 2,
@@ -15,16 +17,22 @@ vi.mock("@/lib/network-posts", () => ({ useNetworkPostsEnabled: () => reads.post
 vi.mock("@/components/feed/FeedEvents", () => ({
   useFeedEvents: (_kinds: string[], _sports: string[], _limit?: number, enabled = true) => {
     reads.askedEvents = enabled;
-    const isLoading = enabled && reads.events;
-    return { isLoading, data: enabled && !isLoading ? Array(reads.found).fill({}) : undefined };
+    // As React Query says it, also of a read that is not sent.
+    const isPending = !enabled || reads.events;
+    return { isPending, data: isPending ? undefined : Array(reads.found).fill({}) };
   },
   FeedEventsList: (p: { kinds: string[]; limit?: number; heading?: string }) => (
     <p>{`events ${p.kinds.join()} ${p.limit ?? "every"} ${p.heading ?? "no heading"}`}</p>
   ),
 }));
 vi.mock("@/components/posts/NetworkPostsSection", () => ({
-  useNetworkPostsLoading: () => reads.posts,
-  NetworkPostsSection: () => <p>posts</p>,
+  useNetworkPostsWaiting: () => ({ posts: reads.posts, highlights: reads.highlights }),
+  NetworkPostsSection: ({ highlights }: { highlights: boolean }) => (
+    <>
+      <p>posts</p>
+      {highlights && <p>highlights</p>}
+    </>
+  ),
 }));
 
 import { HomeInsert } from "./HomeInsert";
@@ -36,7 +44,7 @@ const show = (props: Partial<ComponentProps<typeof HomeInsert>> = {}) => {
       type="all"
       eventsOn
       venueEventsOn={false}
-      switchesLoading={false}
+      switchesWaiting={false}
       sports={[]}
       dayPicked={false}
       gamesBelow
@@ -59,6 +67,7 @@ beforeEach(() => {
   Object.assign(reads, {
     events: false,
     posts: false,
+    highlights: false,
     askedEvents: false,
     found: 2,
     postsOn: true,
@@ -77,9 +86,9 @@ afterEach(() => {
 });
 
 describe("what stands between the games", () => {
-  it("is the short list of tryouts and clinics, then posts", () => {
+  it("is the short list of tryouts and clinics, then posts and highlights", () => {
     const { container } = show({ gamesBelow: false });
-    expect(container.textContent).toBe("events tryout,clinic 3 Tryouts & clinicsposts");
+    expect(container.textContent).toBe("events tryout,clinic 3 Tryouts & clinicspostshighlights");
     cleanup();
     show({ venueEventsOn: true });
     expect(seen(/^events tryout,clinic,camp,tournament,open_gym 3 Coming up$/)).toBe(true);
@@ -118,7 +127,7 @@ describe("the heading that takes up the games again", () => {
 
   it("follows the posts, when games follow", () => {
     const { container, again } = show();
-    expect(container.textContent).toMatch(/postsMore games$/);
+    expect(container.textContent).toMatch(/postshighlightsMore games$/);
     again({ gamesBelow: false });
     expect(more()).toBe(false);
   });
@@ -137,13 +146,16 @@ describe("the heading that takes up the games again", () => {
     expect(more()).toBe(false);
   });
 
-  it("comes with what it follows, never before it", () => {
-    reads.posts = true;
-    const { again } = show();
-    expect(more()).toBe(false);
-    reads.posts = false;
-    again();
-    expect(more()).toBe(true);
+  it("comes with the first thing it follows, never before it", () => {
+    for (const first of ["events", "posts"] as const) {
+      reads.events = reads.posts = true;
+      const { again } = show();
+      expect(more()).toBe(false);
+      reads[first] = false;
+      again();
+      expect(more()).toBe(true);
+      cleanup();
+    }
   });
 });
 
@@ -154,13 +166,38 @@ describe("when it makes room for itself", () => {
     expect(seen("posts")).toBe(true);
   });
 
-  it.each(["switchesLoading", "events", "posts"] as const)("waits for the %s", (read) => {
-    if (read !== "switchesLoading") reads[read] = true;
-    const { again } = show({ switchesLoading: read === "switchesLoading" });
-    expect(seen("posts")).toBe(false);
-    if (read !== "switchesLoading") reads[read] = false;
-    again({ switchesLoading: false });
+  it("waits for the first answer of each part, however long that takes, and holds nothing else back", () => {
+    vi.useFakeTimers();
+    const parts = () => [/^events/, "posts", "highlights"].map(seen);
+    reads.events = reads.posts = reads.highlights = true;
+    const { again } = show({ switchesWaiting: true });
+    // Longer than anyone waits, as when the page is opened offline.
+    act(() => void vi.advanceTimersByTime(60 * 60_000));
+    expect(parts()).toEqual([false, false, false]);
+    reads.posts = false;
+    again();
+    expect(parts()).toEqual([false, true, false]);
+    reads.events = false;
+    again();
+    // Whether there are events at all is not known before the switches answer.
+    expect(parts()).toEqual([false, true, false]);
+    again({ switchesWaiting: false });
+    expect(parts()).toEqual([true, true, false]);
+    reads.highlights = false;
+    again({ switchesWaiting: false });
+    expect(parts()).toEqual([true, true, true]);
+  });
+
+  it("shows no part that comes late to someone who is past it", () => {
+    reads.highlights = true;
+    const { again } = show();
     expect(seen("posts")).toBe(true);
+    scrollTo(1200, -300);
+    reads.highlights = false;
+    again();
+    expect(seen("highlights")).toBe(false);
+    scrollTo(0, 500);
+    expect(seen("highlights")).toBe(true);
   });
 
   it("does not push the list down under someone reading there: it waits until its place is off the screen", () => {
@@ -203,15 +240,5 @@ describe("when it makes room for itself", () => {
     reads.events = true;
     show({ type: "tryouts", gamesBelow: false });
     expect(seen("events tryout every no heading")).toBe(true);
-  });
-
-  it("stops waiting for a read that does not come", () => {
-    vi.useFakeTimers();
-    reads.posts = true;
-    show();
-    act(() => void vi.advanceTimersByTime(7_900));
-    expect(seen("posts")).toBe(false);
-    act(() => void vi.advanceTimersByTime(200));
-    expect(seen("posts")).toBe(true);
   });
 });

@@ -73,6 +73,14 @@ const EMPTY: LocationSnapshot = {
 let snapshot: LocationSnapshot = EMPTY;
 const listeners = new Set<() => void>();
 let hydrated = false;
+/** Counts the people this tab has had. */
+let person = 0;
+
+/** For an answer that takes a while: whether whoever asked is still the one who is here. */
+export function sameViewer(): () => boolean {
+  const asker = person;
+  return () => asker === person;
+}
 
 function emit() {
   for (const l of [...listeners]) l();
@@ -121,8 +129,10 @@ function hydrateOnce() {
 
 // Another person took over, or the one whose place it is turned out to be here.
 onStoredLocationChange((gone) => {
-  if (gone) setSnapshot(EMPTY);
-  else if (hydrated && !snapshot.coords) load();
+  if (gone) {
+    person++;
+    setSnapshot(EMPTY);
+  } else if (hydrated && !snapshot.coords) load();
 });
 
 /** The single viewer location every distance in the app is derived from. */
@@ -161,7 +171,8 @@ export function setAreaOrigin(area: LocationState["area"]): void {
  * cleared the block, and keeps the remembered fix visible meanwhile.
  *
  * Resolves with the resulting snapshot so callers can react (e.g. offer manual
- * entry) instead of leaving a tap with no visible effect.
+ * entry) instead of leaving a tap with no visible effect. An answer that comes
+ * after somebody else took over the browser is dropped: it was not theirs to give.
  */
 export function requestViewerLocation(): Promise<LocationSnapshot> {
   if (typeof navigator === "undefined" || !navigator.geolocation) {
@@ -170,6 +181,7 @@ export function requestViewerLocation(): Promise<LocationSnapshot> {
     return Promise.resolve(snapshot);
   }
   setSnapshot({ ...snapshot, status: "prompting", error: null });
+  const stillHere = sameViewer();
   return new Promise<LocationSnapshot>((resolve) => {
     let settled = false;
     const finish = () => {
@@ -181,6 +193,7 @@ export function requestViewerLocation(): Promise<LocationSnapshot> {
     // blocks the request outright); don't leave the UI stuck on "Locating…".
     const watchdog = setTimeout(() => {
       if (settled) return;
+      if (!stillHere()) return finish();
       setSnapshot({
         ...snapshot,
         status: "denied",
@@ -193,6 +206,7 @@ export function requestViewerLocation(): Promise<LocationSnapshot> {
     navigator.geolocation.getCurrentPosition(
       (pos) => {
         clearTimeout(watchdog);
+        if (!stillHere()) return finish();
         const coords = { lat: pos.coords.latitude, lng: pos.coords.longitude };
         writeStoredLocation({ at: Date.now(), coords });
         setSnapshot({
@@ -209,6 +223,7 @@ export function requestViewerLocation(): Promise<LocationSnapshot> {
       },
       (err) => {
         clearTimeout(watchdog);
+        if (!stillHere()) return finish();
         // Keep the remembered coordinates: a denial shouldn't blank out distances
         // the viewer already saw.
         const code = err?.code;

@@ -1,4 +1,4 @@
-import { allDayLastDay } from "@/lib/all-day";
+import { allDayLastDay, timedLastDay } from "@/lib/all-day";
 import { feedGamesFor, passesMineFilter, type FeedViewer } from "@/lib/feed-mine";
 import { dayNumber } from "@/lib/format";
 import { gameEndsAt, storedEndsAt, type GameTiming } from "@/lib/game-time";
@@ -51,7 +51,8 @@ export function onFeedDay(
   return (game) => {
     const start = new Date(game.date).getTime();
     if (!Number.isFinite(start) || dayNumber(start) > to) return false;
-    if (allDayLastDay(start, storedEndsAt(game), dayNumber) >= from) return true;
+    const lastDay = game.allDay ? allDayLastDay : timedLastDay;
+    if (lastDay(start, storedEndsAt(game), dayNumber) >= from) return true;
     return from === today && gameEndsAt(game) > now;
   };
 }

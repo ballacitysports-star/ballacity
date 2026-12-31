@@ -3,6 +3,7 @@ import {
   SPOT_LABEL,
   hasPlace,
   joiningWords,
+  leaveWords,
   placeInFull,
   playingWords,
   priceWords,
@@ -15,7 +16,6 @@ import { viewerJoinFlags } from "./host-removal";
 describe("viewerSpot", () => {
   const nobody = {
     isHost: false,
-    isParentMode: false,
     waitingOnParent: false,
     isPaid: false,
     joined: false,
@@ -60,11 +60,10 @@ describe("viewerSpot", () => {
     expect(viewerSpot({ ...nobody, joined: true, isPending: true })).toBeNull();
   });
 
-  it("while a parent has to answer, in parent mode and for the host: never", () => {
+  it("while a parent has to answer, and for the host: never", () => {
     const placed = { ...nobody, joined: true, isConfirmed: true, onRoster: true };
     expect(viewerSpot(placed)).toBe("in");
     expect(viewerSpot({ ...placed, waitingOnParent: true })).toBeNull();
-    expect(viewerSpot({ ...placed, isParentMode: true })).toBeNull();
     expect(viewerSpot({ ...placed, isHost: true })).toBeNull();
   });
 
@@ -114,9 +113,9 @@ describe("summaryView", () => {
   const playing = status({ date: inHours(-0.5) });
   const ended = status({ date: inHours(-5) });
   const cancelled = status({ status: "cancelled" });
-  const visitor = { spot: null, underWay: false, closedToNewcomers: false };
+  const visitor = { spot: null, isParentMode: false, underWay: false, closedToNewcomers: false };
   const locked = { ...visitor, closedToNewcomers: true };
-  const inIt = { spot: "in" as const, underWay: true, closedToNewcomers: false };
+  const inIt = { ...visitor, spot: "in" as const, underWay: true };
 
   it("an open game: how to get a spot, and how many are left", () => {
     expect(summaryView({ ...visitor, status: open })).toEqual({
@@ -158,6 +157,17 @@ describe("summaryView", () => {
     expect(summaryView({ ...inIt, status: closed })).toMatchObject({ state: null, spot: "in" });
   });
 
+  it("in parent mode a spot of the parent's own is not named, nor how to get the one they have", () => {
+    expect(summaryView({ ...inIt, isParentMode: true, status: open })).toEqual({
+      state: null,
+      spot: null,
+      joining: false,
+      spots: true,
+    });
+    // Without one, the page still says how the game is joined.
+    expect(summaryView({ ...visitor, isParentMode: true, status: open }).joining).toBe(true);
+  });
+
   it("a game under way is named beside the player's spot, and nobody is told how to join", () => {
     expect(summaryView({ ...inIt, status: playing })).toMatchObject({ state: playing, spot: "in" });
     for (const v of [visitor, { ...visitor, underWay: true }]) {
@@ -192,6 +202,7 @@ describe("joiningWords", () => {
     isApproved: false,
     removed: false,
     parentAnswers: false,
+    paymentSent: false,
   };
 
   it.each([
@@ -204,6 +215,31 @@ describe("joiningWords", () => {
       "paid, approved",
       { isPaid: true, requiresApproval: true, isApproved: true },
       "Pay to get your spot",
+    ],
+    [
+      "paid, open, the payment is with the host",
+      { isPaid: true, paymentSent: true },
+      "You get your spot when the host confirms your payment",
+    ],
+    [
+      "paid, approved, the payment is with the host",
+      { isPaid: true, requiresApproval: true, isApproved: true, paymentSent: true },
+      "You get your spot when the host confirms your payment",
+    ],
+    [
+      "paid, approval turned on after the payment was sent",
+      { isPaid: true, requiresApproval: true, paymentSent: true },
+      "Host approves first",
+    ],
+    [
+      "child, paid, the payment is with the host",
+      { parentAnswers: true, isPaid: true, paymentSent: true },
+      "Your parent approves first",
+    ],
+    [
+      "removed, with a payment still with the host",
+      { removed: true, requiresApproval: true, isPaid: true, paymentSent: true },
+      "The host has to let you back in",
     ],
     ["child, free, open", { parentAnswers: true }, "Your parent approves first"],
     [
@@ -265,7 +301,14 @@ describe("joiningWords", () => {
           for (const removed of flags)
             for (const parentAnswers of flags)
               for (const policyPending of flags) {
-                const v = { isPaid, requiresApproval, isApproved, removed, parentAnswers };
+                const v = {
+                  isPaid,
+                  requiresApproval,
+                  isApproved,
+                  removed,
+                  parentAnswers,
+                  paymentSent: isPaid,
+                };
                 const instant =
                   !isPaid &&
                   !(requiresApproval && !isApproved) &&
@@ -277,6 +320,20 @@ describe("joiningWords", () => {
                   JSON.stringify({ ...v, policyPending }),
                 ).toBe(instant);
               }
+  });
+});
+
+describe("leaveWords", () => {
+  it("speaks of a spot to give up only to a player who has one", () => {
+    expect(leaveWords("in")).toEqual({
+      gives: "Your spot will open up for someone else. You can rejoin if there's still space.",
+      stay: "Keep my spot",
+    });
+    for (const spot of ["approved_off_roster", "paid_off_roster"] as const) {
+      const words = leaveWords(spot);
+      expect(words.gives, spot).toMatch(/^You're not on the roster\./);
+      expect(Object.values(words).join(" "), spot).not.toMatch(/your spot|my spot/i);
+    }
   });
 });
 

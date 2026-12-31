@@ -24,6 +24,7 @@ vi.mock("sonner", () => ({ toast: env.toast }));
 import { LocationAccessDialog } from "./LocationAccessDialog";
 import { PlaceButton } from "./PlaceButton";
 import { __resetViewerLocationForTests, getViewerLocation, setAreaOrigin } from "@/lib/geo";
+import { forgetLoadedData } from "@/lib/per-user-state";
 
 const getCurrentPosition = vi.fn();
 const watchPosition = vi.fn(() => 1);
@@ -104,7 +105,7 @@ describe("LocationAccessDialog", () => {
     window.localStorage.clear();
     __resetViewerLocationForTests();
     closed.mockClear();
-    env.geocode.mockRejectedValueOnce(new Error("ZERO_RESULTS"));
+    env.geocode.mockRejectedValueOnce(new Error("No location found"));
     open();
     type("Asdfgh");
     fireEvent.click(button("Use this place"));
@@ -113,6 +114,25 @@ describe("LocationAccessDialog", () => {
       "Couldn't find that place. Check the spelling, or try another.",
     );
     expect(origin()).toBeNull();
+    expect(closed).not.toHaveBeenCalled();
+  });
+
+  // Nothing is wrong with the words they typed.
+  it.each([
+    ["Geocode failed: 500", /^Couldn't look that place up right now\./],
+    ["Maps credentials missing", /^Couldn't look that place up right now\./],
+    ["Failed to fetch", /Check your internet connection/],
+    ["Unauthorized: Invalid token", /^Your session has ended\./],
+    ["Unauthorized: No authorization header provided", /^Sign in to use that place, or/],
+  ])("does not blame the spelling when the lookup answers %j", async (answer, words) => {
+    env.geocode.mockRejectedValueOnce(new Error(answer));
+    open();
+    type("Hoboken, NJ");
+    fireEvent.click(button("Use this place"));
+    await settle();
+    expect(env.toast.error).toHaveBeenCalledTimes(1);
+    expect(env.toast.error.mock.calls[0][0]).toMatch(words);
+    expect(env.toast.error.mock.calls[0][0]).not.toMatch(/spelling/);
     expect(closed).not.toHaveBeenCalled();
   });
 
@@ -151,7 +171,47 @@ describe("LocationAccessDialog", () => {
     await settle();
     expect(origin()).toBeNull();
     expect(env.toast.error).toHaveBeenCalledTimes(1);
+    expect(env.toast.error.mock.calls[0][0]).toMatch(/^Couldn't look that place up right now\./);
     expect(closed).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [
+      "a typed place",
+      async () => {
+        type("Hoboken, NJ");
+        fireEvent.submit(field().closest("form")!);
+      },
+    ],
+    [
+      "a suggestion",
+      async () => {
+        type("Willi");
+        await settle(300);
+        fireEvent.mouseDown(screen.getByText("Williamsburg"));
+      },
+    ],
+    ["the position", async () => void fireEvent.click(button("Use my current location"))],
+  ])("%s that is found after the member signed out is not the next one's", async (_what, ask) => {
+    let found = (_at: object) => {};
+    const later = new Promise<object>((resolve) => (found = resolve));
+    env.suggest.mockResolvedValue({
+      suggestions: [{ id: "p1", primary: "Williamsburg", secondary: "Brooklyn, NY, USA" }],
+    });
+    env.geocode.mockReturnValue(later);
+    env.details.mockReturnValue(later);
+    getCurrentPosition.mockImplementation(
+      (ok: PositionCallback) =>
+        void later.then(() => ok({ coords: { latitude: 1, longitude: 2 } } as GeolocationPosition)),
+    );
+    open();
+    await ask();
+    act(() => forgetLoadedData());
+    found({ lat: 40.71, lng: -73.95, formattedAddress: "Williamsburg, Brooklyn, NY, USA" });
+    await settle();
+    expect(origin()).toBeNull();
+    expect(env.toast.success).not.toHaveBeenCalled();
+    expect(env.toast.error).not.toHaveBeenCalled();
   });
 
   it("does not submit the form it was opened from", async () => {

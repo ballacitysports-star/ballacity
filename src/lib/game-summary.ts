@@ -28,8 +28,6 @@ export const SPOT_LABEL: Record<ViewerSpot, string> = {
  */
 export function viewerSpot(v: {
   isHost: boolean;
-  /** In parent mode the page speaks to the parent; the button is not shown either. */
-  isParentMode: boolean;
   /** The host said yes, or need not, and a parent has not: the button reads "Waiting for your parent". */
   waitingOnParent: boolean;
   isPaid: boolean;
@@ -39,7 +37,7 @@ export function viewerSpot(v: {
   /** Whether the answer that saw the approval or the payment found the viewer on the roster; null when not known. */
   onRoster: boolean | null;
 }): ViewerSpot | null {
-  if (v.isHost || v.isParentMode || v.waitingOnParent) return null;
+  if (v.isHost || v.waitingOnParent) return null;
   if (!v.isConfirmed && !(v.joined && !v.isPaid && !v.isPending)) return null;
   if (v.onRoster === true || (v.joined && !v.isPaid)) return "in";
   if (v.isPaid) return v.onRoster === false ? "paid_off_roster" : "paid";
@@ -54,6 +52,8 @@ export function summaryView(v: {
   /** The game's own state (resolveGameStatus, without the roster count). */
   status: ResolvedGameStatus;
   spot: ViewerSpot | null;
+  /** In parent mode the page speaks to the parent: it names no spot of their own, and does not say how to get one. */
+  isParentMode: boolean;
   /** The viewer is on the roster, or has a request or a payment with the host, or an approval. */
   underWay: boolean;
   /** Nobody new can join now, a full roster included, or this account may not. */
@@ -68,12 +68,12 @@ export function summaryView(v: {
   /** Whether spots can still be taken. */
   spots: boolean;
 } {
-  const { status, spot, underWay, closedToNewcomers } = v;
+  const { status, spot, isParentMode, underWay, closedToNewcomers } = v;
   const started = status.terminal || status.status === "in_progress";
   const closed = status.status === "closed";
   return {
     state: started || (closed && !underWay) ? status : null,
-    spot: status.terminal ? null : spot,
+    spot: status.terminal || isParentMode ? null : spot,
     joining: !started && !spot && (underWay || !closedToNewcomers),
     spots: !started && !closed,
   };
@@ -102,6 +102,8 @@ export function joiningWords(v: {
   removed: boolean;
   /** A parent still has to say yes to this game. */
   parentAnswers: boolean;
+  /** The viewer's payment is with the host, who has not answered it: nothing more to pay. */
+  paymentSent: boolean;
 }): string {
   if (v.policyPending) return "Checking how joining works…";
   if (v.isHost) {
@@ -112,12 +114,32 @@ export function joiningWords(v: {
   }
   if (v.removed) return "The host has to let you back in";
   const hostAnswers = v.requiresApproval && !v.isApproved;
+  const pays = v.isPaid && !v.paymentSent;
   if (v.parentAnswers) {
     const who = hostAnswers ? "The host and your parent approve" : "Your parent approves";
-    return v.isPaid ? `${who}, then you pay` : `${who} first`;
+    return pays ? `${who}, then you pay` : `${who} first`;
   }
-  if (hostAnswers) return v.isPaid ? "Host approves, then you pay" : "Host approves first";
-  return v.isPaid ? "Pay to get your spot" : "Joins instantly";
+  if (hostAnswers) return pays ? "Host approves, then you pay" : "Host approves first";
+  if (pays) return "Pay to get your spot";
+  return v.isPaid ? "You get your spot when the host confirms your payment" : "Joins instantly";
+}
+
+/** What the leave dialog says leaving gives up, and its safe answer. Not everybody who can leave has a spot to keep. */
+export function leaveWords(spot: ViewerSpot | null): { gives: string; stay: string } {
+  if (spot === "approved_off_roster")
+    return {
+      gives: "You're not on the roster. Leaving gives up the host's approval.",
+      stay: "Go back",
+    };
+  if (spot === "paid_off_roster")
+    return {
+      gives: "You're not on the roster. The host will hear that you're out.",
+      stay: "Go back",
+    };
+  return {
+    gives: "Your spot will open up for someone else. You can rejoin if there's still space.",
+    stay: "Keep my spot",
+  };
 }
 
 /**

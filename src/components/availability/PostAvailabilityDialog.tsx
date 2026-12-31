@@ -11,7 +11,6 @@ import { useAvailabilityGate, availabilityGateMessage } from "@/lib/availability
 import { useStoredSportLevels } from "@/lib/profile-sport-level";
 import { useAuth } from "@/hooks/use-auth";
 import { usePostingArea } from "@/hooks/use-posting-area";
-import { postTravelKm } from "@/lib/quick-availability";
 import {
   AVAILABILITY_INTENTS,
   INTENT_BLURB,
@@ -39,7 +38,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { Label } from "@/components/ui/label";
-import { kmToMi, miToKm, maxDistanceInUnit } from "@/lib/distance";
+import { kmToMi, miToKm, maxDistanceInUnit, postTravelKm } from "@/lib/distance";
 import { useDistanceUnit, useMyProfileState } from "@/lib/user-prefs-store";
 import { DistanceSlider } from "@/components/DistanceSlider";
 import { levelTiers, scaleForSport } from "@/lib/sport-levels";
@@ -295,6 +294,7 @@ export function PostAvailabilityDialog({
             value={city}
             onChange={setCity}
             hidden={area.hidden}
+            cityOnly={area.cityOnly}
             required={area.required}
             becomesCity={area.becomesCity(city)}
             reading={typedCity === null && !city && !loaded && !failed}

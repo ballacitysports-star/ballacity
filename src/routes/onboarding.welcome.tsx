@@ -16,6 +16,8 @@ import {
   type ProfileLink,
   type ProfileOverrides,
 } from "@/lib/user-prefs-store";
+import { cityAt } from "@/lib/area-point";
+import type { LatLng } from "@/lib/geo";
 import { validateProfileSafety } from "@/lib/profile-payload";
 import {
   graduatingYear,
@@ -196,6 +198,8 @@ function OnboardingWelcomePage() {
 
 /** How far away games may be, as setup offers it: a stop of the slider, near enough to go to after work. */
 const OFFERED_DISTANCE_MI = 10;
+/** How long Continue waits for the name of the city that "Use my location" is looking up. */
+const CITY_ANSWER_MS = 3_000;
 
 /** The Basics fields for a stored profile; what it does not have is empty. */
 function basicsOf(profile: ProfileOverrides): ProfileBasicsValue {
@@ -278,6 +282,25 @@ function OnboardingWizard({ type }: { type: AccountType }) {
   // with what is offered there. It hides games on Home, so it is never saved on the way to something else.
   const [distanceMi, setDistanceMi] = useState<number | null>(null);
 
+  // "Use my location" looks up the city as well, and Continue takes it along if it comes soon.
+  const cityComing = useRef<Promise<string | null> | null>(null);
+  const [waitingForCity, setWaitingForCity] = useState(false);
+  const leftRef = useRef(false);
+  useEffect(() => {
+    leftRef.current = false;
+    return () => {
+      leftRef.current = true;
+    };
+  }, []);
+  const findCity = async (at: LatLng) => {
+    const lookup = cityAt(at);
+    cityComing.current = lookup;
+    const city = await lookup;
+    if (cityComing.current === lookup) cityComing.current = null;
+    // One they typed meanwhile stays.
+    if (city) setBasics((b) => (b.city.trim() ? b : { ...b, city }));
+  };
+
   // One save at a time, and each sends only what differs from what the server holds.
   const inFlightRef = useRef<Promise<boolean> | null>(null);
   const savedProfile = useRef<SavedProfile | null>(null);
@@ -309,7 +332,7 @@ function OnboardingWizard({ type }: { type: AccountType }) {
     setPrefilled(true);
   }, [user, profile, saved, prefilled]);
 
-  const runSave = async (chosenMi: number | null) => {
+  const runSave = async (chosenMi: number | null, foundCity: string | null) => {
     if (!user || !savedProfile.current) {
       toast.error("Sign in to save");
       return false;
@@ -331,7 +354,13 @@ function OnboardingWizard({ type }: { type: AccountType }) {
       setStep(0);
       return false;
     }
-    const row = profileRowFromForm(user.id, { ...basics, searchRadiusMi: chosenMi, sports, links });
+    const row = profileRowFromForm(user.id, {
+      ...basics,
+      city: foundCity ?? basics.city,
+      searchRadiusMi: chosenMi,
+      sports,
+      links,
+    });
     const safetyErr = validateProfileSafety({
       username: basics.username,
       name: row.display_name,
@@ -402,9 +431,9 @@ function OnboardingWizard({ type }: { type: AccountType }) {
 
   // Collapses concurrent submissions (double taps, retry while pending) into a
   // single in-flight save.
-  const save = (chosenMi = distanceMi) => {
+  const save = (chosenMi = distanceMi, foundCity: string | null = null) => {
     if (inFlightRef.current) return inFlightRef.current;
-    const p = runSave(chosenMi).finally(() => {
+    const p = runSave(chosenMi, foundCity).finally(() => {
       inFlightRef.current = null;
     });
     inFlightRef.current = p;
@@ -432,16 +461,26 @@ function OnboardingWizard({ type }: { type: AccountType }) {
   });
 
   const isLast = step === headings.length - 1;
+  const busy = saving || waitingForCity;
 
   const onNext = async () => {
     // Save once the profile steps are complete (before location/next-steps handoff).
     if (step === locationStep) {
-      // Going on takes the distance that is shown.
+      // Going on takes the distance that is offered. One that was already saved stays as it is.
       const chosenMi = distanceMi ?? OFFERED_DISTANCE_MI;
       setDistanceMi(chosenMi);
+      let foundCity: string | null = null;
+      if (cityComing.current && !basics.city.trim()) {
+        setWaitingForCity(true);
+        const tooLong = new Promise<null>((r) => setTimeout(() => r(null), CITY_ANSWER_MS));
+        foundCity = await Promise.race([cityComing.current, tooLong]);
+        setWaitingForCity(false);
+        // They left instead, and what the form held was saved as they did (use-autosave.ts).
+        if (leftRef.current) return;
+      }
       // A save that is still out may have sent less than this.
       while (inFlightRef.current) await inFlightRef.current;
-      const ok = await save(chosenMi);
+      const ok = await save(chosenMi, foundCity);
       if (!ok) return;
     }
 
@@ -577,9 +616,9 @@ function OnboardingWizard({ type }: { type: AccountType }) {
               }}
               // The city is on their profile. A younger member, or one we do not know the age of, puts it there
               // themselves or not at all.
-              onCityFound={
+              findCity={
                 cohortFromBirthday(basics.birthday) === "adult" && !isManagedUser(user)
-                  ? (city) => setBasics((b) => (b.city.trim() ? b : { ...b, city }))
+                  ? findCity
                   : undefined
               }
             />
@@ -605,7 +644,7 @@ function OnboardingWizard({ type }: { type: AccountType }) {
           )}
 
           <div className="mt-6 space-y-2">
-            <PrimaryCTA type="button" onClick={onNext} loading={saving}>
+            <PrimaryCTA type="button" onClick={onNext} loading={busy}>
               {isLast ? (nextCfg ? nextCfg.cta : "Continue to feed") : "Continue"}
             </PrimaryCTA>
             {/* The first step is where setup starts: the role was chosen before it. */}
@@ -613,7 +652,7 @@ function OnboardingWizard({ type }: { type: AccountType }) {
               <button
                 type="button"
                 onClick={() => setStep((s) => Math.max(0, s - 1))}
-                disabled={saving}
+                disabled={busy}
                 className="w-full rounded-full border border-border bg-surface px-4 py-2.5 text-sm font-semibold disabled:opacity-40"
               >
                 Back
