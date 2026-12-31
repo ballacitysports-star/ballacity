@@ -226,19 +226,14 @@ function TeamsPage() {
       <motion.div initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} className="mb-4">
         <h1 className="page-title">Teams & clubs.</h1>
         <p className="text-muted-foreground text-sm flex flex-wrap items-center gap-x-1">
-          {origin && sortBy === "nearest" && (
+          {origin && (
             <>
-              <MapPin className="h-3.5 w-3.5 text-lime" aria-hidden /> Nearest to{" "}
-              {origin.label ?? "you"} ·{" "}
+              <MapPin className="h-3.5 w-3.5 text-lime" aria-hidden />{" "}
+              {sortBy === "nearest" ? "Nearest to" : "Distances from"} {origin.label ?? "you"}{" "}
+              ·{" "}
             </>
           )}
-          {list.length} {list.length === 1 ? "result" : "results"}
-          {(!origin || sortBy === "nearest") && (
-            <>
-              {" "}
-              · <PlaceButton />
-            </>
-          )}
+          {list.length} {list.length === 1 ? "result" : "results"} · <PlaceButton />
         </p>
       </motion.div>
 

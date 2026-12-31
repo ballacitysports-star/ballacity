@@ -16,7 +16,7 @@ import {
 
 import { Distance } from "@/components/Distance";
 import { geocodeAddress } from "@/lib/geocode.functions";
-import { haversineKm, useUserLocation, type LatLng } from "@/lib/geo";
+import { haversineKm, KM_PER_MI, useUserLocation, type LatLng } from "@/lib/geo";
 import { SPORTS } from "@/lib/sample-data";
 import { resolvePlayerLevel, formatSportLevel } from "@/lib/sport-levels";
 
@@ -49,11 +49,14 @@ export function NearbyPlayersPanel({
   players,
   mySports,
   currentUserId,
+  withinMi,
   limit = 12,
 }: {
   players: AvailabilityWithAuthor[] | null;
   mySports?: string[];
   currentUserId?: string | null;
+  /** How far "near you" goes. The players can be from anywhere: the newest posts are, and one without a place may be. */
+  withinMi: number;
   limit?: number;
 }) {
   const geocode = useServerFn(geocodeAddress);
@@ -122,6 +125,8 @@ export function NearbyPlayersPanel({
       .slice(0, limit);
   }, [candidates, cityCoords, origin, relation, mine, limit]);
 
+  const near = ranked.filter((r) => r.km <= withinMi * KM_PER_MI).length;
+
   const resolving = !!origin && cityQueries.some((q) => q.isLoading) && ranked.length === 0;
 
   // Nearest players render first, so their photos get the urgent tier.
@@ -149,7 +154,7 @@ export function NearbyPlayersPanel({
             </p>
           </div>
           <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-lime px-3 py-1.5 text-xs font-semibold text-primary-foreground">
-            {ranked.length > 0 ? `${ranked.length} near you` : "Explore"}
+            {near > 0 ? `${near} near you` : "Explore"}
             <ChevronUp className="h-3.5 w-3.5" />
           </span>
         </button>

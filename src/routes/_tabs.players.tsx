@@ -104,6 +104,7 @@ import {
   DialogFooter,
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
+import { ErrorState } from "@/components/ui/error-state";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Label } from "@/components/ui/label";
@@ -489,6 +490,8 @@ function PlayersPage() {
     showEverywhere(null);
     updateSearch({ dist: v });
   };
+  /** Neither the search nor the newest posts could be read. */
+  const [failed, setFailed] = useState(false);
   const [hasMore, setHasMore] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   /** Counts the searches: a next page that comes once another search is on screen belongs to none of its players. */
@@ -536,7 +539,8 @@ function PlayersPage() {
     // uses the user's sports rather than the empty defaults.
     if (!hydrated) return;
     let cancelled = false;
-    searches.current++;
+    searches.current += 1;
+    setFailed(false);
     setList(null);
     setHasMore(false);
     setLoadingMore(false);
@@ -557,14 +561,15 @@ function PlayersPage() {
       .then((rows) => {
         if (!cancelled) setList(rows);
       })
-      .catch((e) => {
-        if (!cancelled) {
-          setList([]);
-          toast.error(userErrorMessage(e, "Couldn't load available players. Please try again."));
-        }
+      .catch(() => {
+        if (cancelled) return;
+        setList([]);
+        setFailed(true);
       });
     return () => {
       cancelled = true;
+      // Also as the member leaves the page: nothing is said there of a page of players that fails by then.
+      searches.current += 1;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
@@ -725,10 +730,16 @@ function PlayersPage() {
           title: `No matches${near}`,
           body: serverSearch ? "Try another sport, day or distance." : "Try another sport.",
         }
-      : {
-          title: near ? `No one${near} yet` : "No one's posted yet",
-          body: "Be the first — share when you're free and where you'll travel.",
-        };
+      : near
+        ? // A search leaves the member's own posts out, so they may have one already.
+          {
+            title: `No one else${near} yet`,
+            body: "Share when you're free and where you'll travel, so players near you can find you.",
+          }
+        : {
+            title: "No one's posted yet",
+            body: "Be the first — share when you're free and where you'll travel.",
+          };
 
   // Search results: warm the first screenful eagerly, the rest speculatively,
   // then let the viewport observer promote rows as they approach the screen.
@@ -770,7 +781,8 @@ function PlayersPage() {
           ) : (
             "Newest posts"
           )}{" "}
-          · {pluralize(filtered?.length ?? 0, "player")} · <PlaceButton />
+          · {failed ? null : `${pluralize(filtered?.length ?? 0, "player")} · `}
+          <PlaceButton />
         </p>
       </motion.div>
 
@@ -788,6 +800,7 @@ function PlayersPage() {
         players={list}
         mySports={profile?.sports?.map((s) => s.name)}
         currentUserId={user?.id ?? null}
+        withinMi={maxDistance > 0 ? maxDistance : NEARBY_DEFAULT_RADIUS_MI}
       />
 
       {/* The layout switch (grid / compact / map) lives in the filter sheet, so the
@@ -915,7 +928,16 @@ function PlayersPage() {
         </div>
       </div>
 
-      {viewMode === "map" ? (
+      {failed ? (
+        <ErrorState
+          title="Couldn't load players"
+          onRetry={() => {
+            // The search near the place comes first again: since it failed, only the newest posts were asked for.
+            setNotFrom(everywhereFrom);
+            setReloadTick((t) => t + 1);
+          }}
+        />
+      ) : viewMode === "map" ? (
         <>
           {/* The layout switch is in the filter sheet; give the map its own way back. */}
           <PlayersMapHeader onShowList={() => switchView("list")} />

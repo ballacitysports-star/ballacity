@@ -161,13 +161,13 @@ export function FeedEventsList({
   const items = q.data ?? [];
   const noun = kinds.length === 1 ? EMPTY_NOUN[kinds[0]] : null;
   const none = sports.length === 1 ? `No upcoming ${sports[0]} ${noun}` : `No upcoming ${noun}`;
-  if (limit && (q.isLoading || q.isError || items.length === 0)) return null; // the All strip stays quiet
+  if (limit && items.length === 0) return null; // the All strip stays quiet
   return (
     <section className="mb-4" aria-label={heading ?? "Events"}>
       {heading && <h2 className="section-eyebrow mb-2 text-muted-foreground">{heading}</h2>}
       {q.isLoading ? (
         <p className="text-sm text-muted-foreground">Loading…</p>
-      ) : q.isError ? (
+      ) : q.isLoadingError ? (
         <p className="text-sm text-muted-foreground">Couldn't load events. Try again soon.</p>
       ) : items.length === 0 ? (
         <EmptyState

@@ -3666,10 +3666,12 @@ function GameDetail() {
         onClose={() => setConfirmAction(null)}
         onLeave={() => void runLeave()}
         spot={spot}
+        approved={isApproved}
         late={leaveIsLate({
           late: isLateCancel(game.date, game.cancelCutoffMin),
           spot,
-          approval: requiresApproval || myReq?.status === "approved",
+          approved: isApproved,
+          over: resolved.terminal,
         })}
         cutoffMin={game.cancelCutoffMin}
         busy={processing}

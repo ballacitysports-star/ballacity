@@ -92,10 +92,11 @@ the sport chips it goes by; the finished games have none of the blocks.
   with as many games loaded, however long ago that was: the place belongs to that visit in the browser's history
   (`src/hooks/use-scroll-restore.ts`). It is a game, not a number of pixels: the one that was opened, else the first in
   view. The page holds that game where it was for up to three seconds while the rest of Home answers, unless the member
-  scrolls, taps or types first.
+  scrolls, types, or taps on something first.
 - **Step 4 never pushes the games down under someone reading them.** Each of its parts comes in once it has something to
   show, however long that takes, and only where it moves nothing in view: at the top of the page, while its place is still
-  below the screen, or while the page is being held at its place. A part that has nothing to show takes no room.
+  below the screen, or while the page is being held at its place. A part that has nothing to show takes no room, and one
+  that is there stays while it is read again, also when that fails.
 - **Posts say nothing about having none.** A failed read says so on one line, with "Try again". "Share an update" is not
   there for an account that may not post; its form opens in place with the choice of who sees the post, and closing it
   keeps what was typed until the member leaves Home.

@@ -21,6 +21,7 @@ function ask(props: Partial<Props> = {}) {
       onClose={onClose}
       onLeave={onLeave}
       spot="in"
+      approved={false}
       late={false}
       cutoffMin={120}
       busy={false}
@@ -69,9 +70,9 @@ describe("LeaveGameDialog", () => {
   // The page drops the player's place in the same moment.
   it("keeps its words while it closes, and leaves once", () => {
     holdDialogExitAnimation();
-    const { onLeave, now } = ask({ spot: "approved_off_roster", late: true });
+    const { onLeave, now } = ask({ spot: "paid_off_roster", approved: true, late: true });
     const said = text();
-    now({ open: false, spot: null, late: false });
+    now({ open: false, spot: null, approved: false, late: false });
     expect(text()).toBe(said);
     fireEvent.click(button("Leave anyway"));
     expect(onLeave).not.toHaveBeenCalled();

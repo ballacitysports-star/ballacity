@@ -63,6 +63,9 @@ export function GameCard({
   const myRange = useMySkillRange(game.sport);
   const fit = myRange ? levelFit(game.sport, game.skill, myRange) : "open";
   const [opening, setOpening] = useState(false);
+  // One after the other, but not for long: a card is out of sight until its turn, and on the way back to the thirtieth
+  // game all thirty come at once.
+  const enterDelay = Math.min(index, 5) * 50;
   const hostUserId = (game as { hostUserId?: string }).hostUserId;
   // A game hosted as a team or an official gym event is hosted by that profile; its organizer stays the contact.
   const hostTeam = useGameHost(game);
@@ -124,7 +127,7 @@ export function GameCard({
       // Home finds its place again by the games in view (use-scroll-restore.ts).
       data-list-item={game.id}
       className="enter-up min-w-0 h-full"
-      style={{ "--enter-delay": `${index * 50}ms` } as CSSProperties}
+      style={{ "--enter-delay": `${enterDelay}ms` } as CSSProperties}
     >
       {/* flex column + h-full: in grid mode a row of cards carries different
           amounts of status pills and blocked-reason copy, so without this the
@@ -396,7 +399,7 @@ export function GameCard({
               style={
                 {
                   width: `${fillPct}%`,
-                  "--enter-delay": `${100 + index * 50}ms`,
+                  "--enter-delay": `${100 + enterDelay}ms`,
                 } as CSSProperties
               }
             />

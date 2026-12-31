@@ -114,3 +114,13 @@ describe("GameCard on a full game with a waitlist", () => {
     expect(screen.queryByRole("status")).toBeNull();
   });
 });
+
+describe("the card in a long list", () => {
+  it("is in sight soon, however far down it stands", () => {
+    const { container } = render(<GameCard game={game} index={40} />);
+    const card = container.querySelector<HTMLElement>(".enter-up")!;
+    expect(parseInt(card.style.getPropertyValue("--enter-delay"))).toBeLessThanOrEqual(250);
+    // Home finds its place again by it (use-scroll-restore.ts).
+    expect(card.dataset.listItem).toBe("g1");
+  });
+});

@@ -18,6 +18,8 @@ export function LeaveGameDialog(props: {
   onClose: () => void;
   onLeave: () => void;
   spot: ViewerSpot | null;
+  /** Their request is approved. */
+  approved: boolean;
   /** Leaving now is recorded as a late cancellation (leaveIsLate). */
   late: boolean;
   cutoffMin: number | null | undefined;
@@ -31,8 +33,8 @@ export function LeaveGameDialog(props: {
   // keeps the words it had, or it would speak of another place than theirs as it fades.
   const lastOpen = useRef(props);
   if (open) lastOpen.current = props;
-  const { spot, late, cutoffMin } = lastOpen.current;
-  const { gives, stay } = leaveWords(spot);
+  const { spot, approved, late, cutoffMin } = lastOpen.current;
+  const { gives, stay } = leaveWords(spot, approved);
 
   return (
     <AlertDialog
@@ -49,7 +51,7 @@ export function LeaveGameDialog(props: {
         {late && (
           <p
             role="alert"
-            className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs font-medium text-amber-500"
+            className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-[13px] font-medium text-amber-500"
           >
             {lateCancelWarning(cutoffMin)}
           </p>

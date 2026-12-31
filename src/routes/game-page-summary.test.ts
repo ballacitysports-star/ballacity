@@ -168,7 +168,7 @@ describe("game page: leaving", () => {
     expect(dialog).toContain("spot={spot}");
     expect(dialog).toContain("onCloseAutoFocus={returnFocus}");
     expect(dialog.replace(/\s+/g, " ")).toContain(
-      'late={leaveIsLate({ late: isLateCancel(game.date, game.cancelCutoffMin), spot, approval: requiresApproval || myReq?.status === "approved", })}',
+      "approved={isApproved} late={leaveIsLate({ late: isLateCancel(game.date, game.cancelCutoffMin), spot, approved: isApproved, over: resolved.terminal, })}",
     );
   });
 });

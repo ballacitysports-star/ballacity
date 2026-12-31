@@ -21,6 +21,10 @@ vi.mock("@/lib/use-my-age", () => ({
 vi.mock("@/lib/team-roster", () => ({ useMyTeamMemberships: () => ({ data: state.teams }) }));
 vi.mock("@tanstack/react-start", () => ({ useServerFn: () => state.create }));
 vi.mock("@/lib/network-posts.functions", () => ({ createNetworkPost: vi.fn() }));
+vi.mock("@/components/feed/FeedEvents", () => ({
+  FeedEventsList: () => null,
+  useFeedEvents: () => ({ data: [] }),
+}));
 vi.mock("@/components/reels/HighlightsStrip", () => ({
   HighlightsStrip: ({ heading }: { heading: string }) => <p>{heading}</p>,
   useHighlights: ({ enabled = true }) => ({
@@ -50,6 +54,7 @@ vi.mock("@/lib/network-posts", async () => {
 });
 
 import { NetworkPostsSection, canReportPost, useNetworkPostsHere } from "./NetworkPostsSection";
+import { HomeInsert } from "@/components/home/HomeInsert";
 import { forgetLoadedData } from "@/lib/per-user-state";
 import type { FeedPost } from "@/lib/network-posts";
 
@@ -103,7 +108,10 @@ async function showFeed(posts: FeedPost[]) {
   wrap(<NetworkPostsSection highlights />);
   await screen.findByText(posts[0].body);
 }
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
 
 describe("NetworkPostsSection", () => {
   it("renders nothing while the flag is off", () => {
@@ -198,6 +206,37 @@ describe("useNetworkPostsHere", () => {
     vi.mocked(mod.listFeedPosts).mockRejectedValueOnce(new Error("down"));
     wrap(<Here />);
     expect(await screen.findByText("section")).toBeTruthy();
+  });
+
+  // Home takes a part away that has nothing to show, and lets it in again only where it pushes nothing down.
+  it("keeps them, and a post half written, on a page read further down while a failed read is sent again", async () => {
+    const mod = await import("@/lib/network-posts");
+    vi.mocked(mod.listFeedPosts).mockRejectedValueOnce(new Error("down"));
+    wrap(
+      <HomeInsert
+        type="all"
+        eventsOn={false}
+        venueEventsOn={false}
+        switchesWaiting={false}
+        sports={[]}
+        dayPicked={false}
+        gamesBelow
+        findingPlace={false}
+      />,
+    );
+    await screen.findByText("Posts couldn't load.");
+    vi.spyOn(window, "scrollY", "get").mockReturnValue(600);
+    fireEvent.click(share()!);
+    const box = screen.getByRole("textbox", { name: "Write a post" });
+    fireEvent.change(box, { target: { value: "Anyone for Sunday?" } });
+    let answer = (_posts: FeedPost[]) => {};
+    vi.mocked(mod.listFeedPosts).mockReturnValueOnce(new Promise((sent) => (answer = sent)));
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(screen.queryByText("Posts couldn't load.")).toBeNull());
+    expect(box.closest("[hidden]")).toBeNull();
+    answer([feedPost({ body: "Here it is" })]);
+    expect((await screen.findByText("Here it is")).closest("[hidden]")).toBeNull();
+    expect((box as HTMLTextAreaElement).value).toBe("Anyone for Sunday?");
   });
 
   it("names no posts while there is no connection to send for them", async () => {

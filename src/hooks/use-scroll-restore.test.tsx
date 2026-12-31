@@ -406,6 +406,15 @@ describe("before the place is found", () => {
     expect(y).toBe(6000);
   });
 
+  it("a tap on a filter does: it changes the list, and the member goes on from there", async () => {
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Today" }));
+    await tap("Today");
+    await scroll(300);
+    await arrives({ games: 40 });
+    await later();
+    expect([y, finding]).toEqual([300, false]);
+  });
+
   it("a tap on Home does: the list stays at the top as the games arrive", async () => {
     await tap("Today");
     await tap("Home");

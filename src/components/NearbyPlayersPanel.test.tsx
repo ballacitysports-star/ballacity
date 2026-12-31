@@ -44,7 +44,12 @@ const players = [player("far", "Los Angeles"), player("near", "Queens")] as neve
 const open = () => {
   render(
     <QueryClientProvider client={new QueryClient()}>
-      <NearbyPlayersPanel players={players} mySports={["Tennis"]} currentUserId="me" />
+      <NearbyPlayersPanel
+        players={players}
+        mySports={["Tennis"]}
+        currentUserId="me"
+        withinMi={25}
+      />
     </QueryClientProvider>,
   );
 };
@@ -69,6 +74,19 @@ it("says which place it is closest to, and ranks from there", async () => {
     "Los Angeles",
     "Queens",
   ]);
+});
+
+it("calls only those near who are", async () => {
+  setAreaOrigin({ coords: { lat: 40.6782, lng: -73.9442 }, label: "Brooklyn" });
+  open();
+  expect(await screen.findByText("1 near you")).toBeTruthy();
+  cleanup();
+  __resetViewerLocationForTests();
+  setAreaOrigin({ coords: { lat: 41.8781, lng: -87.6298 }, label: "Chicago" });
+  open();
+  await vi.waitFor(() => expect(screen.getAllByText(/^Player /)).toHaveLength(2));
+  expect(screen.getByText("Explore")).toBeTruthy();
+  expect(screen.queryByText(/near you$/)).toBeNull();
 });
 
 it("without a place it names none", () => {

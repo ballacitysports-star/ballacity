@@ -61,8 +61,9 @@ export function useNetworkPostsHere(): { section: boolean; highlights: boolean }
   const posts = useFeedPosts("all", on);
   const highlights = useHighlights({ enabled: on });
   return {
-    // Also with no post, or none that could be read: it says so, and has the line to share an update.
-    section: on && !posts.isPending,
+    // Also with no post, or none that could be read: it says so, and has the line to share an update. From the first
+    // answer on: a read that failed is pending again as soon as it is sent once more.
+    section: on && posts.isFetched,
     highlights: on && !!highlights.data?.items.length,
   };
 }

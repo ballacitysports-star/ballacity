@@ -21,7 +21,7 @@ export function useHighlights({ following = false, limit = 6, enabled = true } =
  * It reuses the public highlight feed, so every rule stays in one place: the age-cohort
  * and audience gate in SQL, quarantined media never signed, links to a game only when
  * the game is public. `following` keeps the reels by people the viewer follows.
- * Renders nothing while loading, on error or when there is nothing to show.
+ * Renders nothing while there is nothing to show; a later read that fails leaves what is shown.
  */
 export function HighlightsStrip({
   following = false,
@@ -34,7 +34,7 @@ export function HighlightsStrip({
 }) {
   const q = useHighlights({ following, limit });
   const items: HighlightFeedItem[] = q.data?.items ?? [];
-  if (q.isLoading || q.isError || items.length === 0) return null;
+  if (items.length === 0) return null;
 
   return (
     <section aria-label={heading} className="space-y-2">

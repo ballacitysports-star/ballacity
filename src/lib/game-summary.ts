@@ -157,16 +157,23 @@ export function joiningInPolicy(
 }
 
 /** What the leave dialog says leaving gives up, and its safe answer. Not everybody who can leave has a spot to keep. */
-export function leaveWords(spot: ViewerSpot | null): { gives: string; stay: string } {
+export function leaveWords(
+  spot: ViewerSpot | null,
+  /** An approved request of theirs goes with the leave. */
+  approved: boolean,
+): { gives: string; stay: string } {
   if (spot === "approved_off_roster")
     return {
       gives: "You're not on the roster. Leaving gives up the host's approval.",
       stay: "Go back",
     };
-  // Nothing they hold on an open game goes with the leave, so the host is not always told, and no refund is recorded.
+  // The payment is settled when a place on the roster or an approval goes (settle_on_player_leave). Without either the
+  // leave settles nothing, and the host is not always told of it.
   if (spot === "paid_off_roster")
     return {
-      gives: "You're not on the roster. Message the host about your payment.",
+      gives: approved
+        ? "You're not on the roster. Leaving gives up your approval, and the host's refund policy then applies to your payment."
+        : "You're not on the roster. Message the host about your payment.",
       stay: "Go back",
     };
   return {
@@ -177,16 +184,18 @@ export function leaveWords(spot: ViewerSpot | null): { gives: string; stay: stri
 
 /**
  * Whether leaving now is recorded as a late cancellation, as the dialog then warns. The database records it when a place
- * on the roster or an approval goes; a player who has only paid holds neither.
+ * on the roster or an approval goes, on a game that is still on (track_late_game_cancel). A player who has only paid
+ * holds neither.
  */
 export function leaveIsLate(v: {
   /** Inside the host's cut-off (isLateCancel). */
   late: boolean;
   spot: ViewerSpot | null;
-  /** The host has approved this viewer, or the game goes by approval. */
-  approval: boolean;
+  approved: boolean;
+  /** The game is cancelled or has ended. */
+  over: boolean;
 }): boolean {
-  return v.late && (v.spot !== "paid_off_roster" || v.approval);
+  return v.late && !v.over && (v.spot !== "paid_off_roster" || v.approved);
 }
 
 /**

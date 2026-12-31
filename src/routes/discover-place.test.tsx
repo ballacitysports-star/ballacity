@@ -69,7 +69,11 @@ vi.mock("@/lib/trainer-directory-data", () => ({
 vi.mock("@/components/LocationAccessDialog", () => ({
   LocationAccessDialog: ({ open }: { open: boolean }) => (open ? <p>The dialog</p> : null),
 }));
-vi.mock("@/components/NearbyPlayersPanel", () => ({ NearbyPlayersPanel: () => null }));
+vi.mock("@/components/NearbyPlayersPanel", () => ({
+  NearbyPlayersPanel: ({ withinMi }: { withinMi: number }) => (
+    <p>{`Near you is ${withinMi} mi here`}</p>
+  ),
+}));
 vi.mock("@/components/UserAvatar", () => ({ MyAvatar: () => null, UserAvatar: () => null }));
 vi.mock("@/components/ui/slider", () => ({
   // Its tenth position is 10 mi on Trainers and a stop of 40 mi on Find players.
@@ -210,13 +214,44 @@ describe("Find players", () => {
     world.city = "Brooklyn";
     world.near.mockResolvedValue([]);
     await open("/players");
-    expect(screen.getByText("No one near Brooklyn yet")).toBeTruthy();
+    expect(screen.getByText("No one else near Brooklyn yet")).toBeTruthy();
+    // The search leaves out the member's own posts: they may have just written the first one.
+    expect(page()).not.toContain("Be the first");
     await tap("Show players everywhere");
     expect(line()).toBe("Newest posts · 2 players · Change");
     expect(screen.queryByRole("button", { name: "Show players everywhere" })).toBeNull();
     world.near.mockResolvedValue([post("1")]);
     await setPlace(40.7282, -73.7949, "Queens");
     expect(line()).toBe("Queens · 1 player · Change");
+  });
+
+  it("calls near what the search does: 25 miles, or the distance that was chosen", async () => {
+    world.city = "Brooklyn";
+    await open("/players");
+    expect(page()).toContain("Near you is 25 mi here");
+    cleanup();
+    await open("/players?dist=5");
+    expect(page()).toContain("Near you is 5 mi here");
+  });
+
+  it("does not take a failed read for an empty list, and tries the search near the place again", async () => {
+    world.city = "Brooklyn";
+    world.near.mockRejectedValue(new Error("offline"));
+    world.newest.mockRejectedValue(new Error("offline"));
+    await open("/players");
+    expect(screen.getByRole("alert").textContent).toContain("Couldn't load players");
+    expect(line()).toBe("Newest posts · Change");
+    expect(page()).not.toMatch(/No one|No matches|Be the first/);
+    world.near.mockReset().mockResolvedValue([post("1")]);
+    await tap("Try again");
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(line()).toBe("Brooklyn · 1 player · Change");
+  });
+
+  it("says so in place of the map as well", async () => {
+    world.newest.mockRejectedValue(new Error("offline"));
+    await open("/players?view=map");
+    expect(screen.getByRole("alert").textContent).toContain("Couldn't load players");
   });
 
   // The search goes by these itself, and then answers with nobody at all.
@@ -231,7 +266,7 @@ describe("Find players", () => {
     await open(`/players${filter}`);
     expect(screen.getByText("No matches near Brooklyn")).toBeTruthy();
     expect(screen.getByText("Try another sport, day or distance.")).toBeTruthy();
-    expect(page()).not.toMatch(/No one near|Be the first/);
+    expect(page()).not.toMatch(/No one|Be the first/);
     expect(screen.getByRole("button", { name: "Post availability" })).toBeTruthy();
   });
 
@@ -240,7 +275,7 @@ describe("Find players", () => {
     world.near.mockResolvedValue([]);
     await open("/players?sport=Tennis,Soccer");
     expect(world.near.mock.calls[0][0]).toMatchObject({ sport: null });
-    expect(screen.getByText("No one near Brooklyn yet")).toBeTruthy();
+    expect(screen.getByText("No one else near Brooklyn yet")).toBeTruthy();
   });
 
   it("the newest posts, too, are asked for by sport", async () => {
@@ -296,6 +331,19 @@ describe("Find players, page by page", () => {
     await act(async () => fail(new Error("offline")));
     expect(said).not.toHaveBeenCalled();
     expect(line()).toBe("Queens · 1 player · Change");
+  });
+
+  it("nor does it speak up on the page the member has gone on to", async () => {
+    const said = vi.spyOn(toast, "error");
+    world.city = "Brooklyn";
+    world.near.mockResolvedValue(many("a"));
+    await open("/players");
+    let fail = (_e: Error) => {};
+    world.near.mockReturnValueOnce(new Promise((_resolve, reject) => (fail = reject)));
+    await tap("Load more players");
+    cleanup();
+    await act(async () => fail(new Error("offline")));
+    expect(said).not.toHaveBeenCalled();
   });
 });
 
@@ -432,6 +480,17 @@ describe.each(["/teams", "/trainers"])("%s", (path) => {
     world.city = "";
     await open(`${path}?sort=nearest`);
     expect(line()).toBe("0 results · Set location");
+  });
+
+  // The cards show distances in every order.
+  it("does so in another order too, and the button stays where it is once there is a place", async () => {
+    await open(`${path}?sort=followers`);
+    expect(line()).toBe("0 results · Set location");
+    const button = screen.getByRole("button", { name: "Set location" });
+    await setPlace(BROOKLYN.lat, BROOKLYN.lng, "Brooklyn");
+    expect(line()).toBe("Distances from Brooklyn · 0 results · Change");
+    // The focus returns to it when the dialog closes (PlaceButton).
+    expect(button.isConnected).toBe(true);
   });
 });
 

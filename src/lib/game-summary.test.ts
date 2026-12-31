@@ -328,34 +328,46 @@ describe("joiningWords", () => {
 
 describe("leaveWords", () => {
   it("speaks of a spot to give up only to a player who has one", () => {
-    expect(leaveWords("in")).toEqual({
+    expect(leaveWords("in", true)).toEqual({
       gives: "Your spot will open up for someone else. You can rejoin if there's still space.",
       stay: "Keep my spot",
     });
     for (const spot of ["approved_off_roster", "paid_off_roster"] as const) {
-      const words = leaveWords(spot);
-      expect(words.gives, spot).toMatch(/^You're not on the roster\./);
-      expect(Object.values(words).join(" "), spot).not.toMatch(/your spot|my spot/i);
+      for (const approved of [true, false]) {
+        const words = leaveWords(spot, approved);
+        expect(words.gives, spot).toMatch(/^You're not on the roster\./);
+        expect(Object.values(words).join(" "), spot).not.toMatch(/your spot|my spot/i);
+      }
     }
   });
 
-  // On an open game nothing of theirs is deleted: close to the start nobody tells the host, and nothing is refunded.
-  it("promises a player who has only paid nothing the leave does not do", () => {
-    const { gives } = leaveWords("paid_off_roster");
+  // settle_on_player_leave runs for a place on the roster or an approved request, and this player has no place.
+  it("tells a player who has paid for no place that leaving settles the payment only if it does", () => {
+    expect(leaveWords("paid_off_roster", true).gives).toBe(
+      "You're not on the roster. Leaving gives up your approval, and the host's refund policy then applies to your payment.",
+    );
+    const { gives } = leaveWords("paid_off_roster", false);
     expect(gives).toBe("You're not on the roster. Message the host about your payment.");
     expect(gives).not.toMatch(/will hear|refund/i);
   });
 });
 
 describe("leaveIsLate", () => {
+  // As track_late_game_cancel records it.
   it("warns of a late cancellation exactly when there is something to cancel late", () => {
+    const late = { late: true, approved: true, over: false };
     for (const spot of ["in", "approved", "approved_off_roster", "paid"] as const) {
-      expect(leaveIsLate({ late: true, spot, approval: false }), spot).toBe(true);
-      expect(leaveIsLate({ late: false, spot, approval: true }), spot).toBe(false);
+      expect(leaveIsLate({ ...late, spot, approved: false }), spot).toBe(true);
+      expect(leaveIsLate({ ...late, spot, late: false }), spot).toBe(false);
     }
-    expect(leaveIsLate({ late: true, spot: "paid_off_roster", approval: false })).toBe(false);
-    expect(leaveIsLate({ late: true, spot: "paid_off_roster", approval: true })).toBe(true);
-    expect(leaveIsLate({ late: false, spot: "paid_off_roster", approval: true })).toBe(false);
+    expect(leaveIsLate({ ...late, spot: "paid_off_roster" })).toBe(true);
+    expect(leaveIsLate({ ...late, spot: "paid_off_roster", approved: false })).toBe(false);
+    expect(leaveIsLate({ ...late, spot: "paid_off_roster", late: false })).toBe(false);
+  });
+
+  it("does not blame a player for leaving a game that is off", () => {
+    for (const spot of ["in", "approved_off_roster", "paid_off_roster"] as const)
+      expect(leaveIsLate({ late: true, approved: true, over: true, spot }), spot).toBe(false);
   });
 });
 

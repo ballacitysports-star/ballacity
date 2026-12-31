@@ -11,7 +11,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
 const env = vi.hoisted(() => ({
   navigate: vi.fn(),
-  user: { id: "me", app_metadata: {} },
+  user: { id: "me", app_metadata: {} as { managed?: boolean } },
   profile: {} as Record<string, unknown>,
   /** What each save sent. */
   sent: [] as { city?: string }[],
@@ -101,6 +101,7 @@ async function openLocationStep(title = "Where do you play?") {
 beforeEach(() => {
   vi.useFakeTimers();
   Object.assign(env, { sent: [], cityIs: null, type: "player", slow: false, failing: false });
+  env.user = { id: "me", app_metadata: {} };
   env.profile = {
     name: "Sam",
     username: "sam",
@@ -265,6 +266,35 @@ describe("setup: going on while the city is being looked up", () => {
     expect(env.navigate).not.toHaveBeenCalled();
     // The distance they had confirmed was saved as they left.
     expect(env.sent).toEqual([{ search_radius_mi: 10 }]);
+  });
+});
+
+describe("setup: whose city is looked up", () => {
+  // It is on their profile for others to read, and the lookup sends where they are.
+  it.each([
+    ["a minor", { birthday: `${new Date().getFullYear() - 15}-01-01` }, {}],
+    ["a member who gave no birthday", { birthday: "" }, {}],
+    ["a managed child", {}, { managed: true }],
+  ])("not that of %s, who writes it themselves or not at all", async (_who, own, app_metadata) => {
+    Object.assign(env.profile, own);
+    env.user = { id: "me", app_metadata };
+    await openLocationStep();
+    await press("Use my location");
+    screen.getByText("Location shared");
+    expect(env.cityIs).toBeNull();
+    await press("Continue to feed");
+    expect(env.sent).toEqual([{ search_radius_mi: 10 }]);
+    expect(env.navigate).toHaveBeenCalledTimes(1);
+    expect(city().value).toBe("");
+  });
+
+  it("nor that of a member who has left by the time the device answers", async () => {
+    env.slow = true;
+    const leave = await openLocationStep();
+    await press("Use my location");
+    leave();
+    await act(async () => device.ok(HERE));
+    expect(env.cityIs).toBeNull();
   });
 });
 

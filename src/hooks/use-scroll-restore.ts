@@ -37,6 +37,7 @@ const KEPT = 20;
 const RESTORE_MAX_MS = 3000;
 /** What only a person does. The scrolling done here fires none of these. */
 const GESTURES = ["wheel", "touchmove", "keydown"];
+const CONTROL = "button, a, input, [role=radio]";
 /** Each item of the list carries this, with an id that is the same on the next visit. */
 const ITEM = "data-list-item";
 
@@ -170,9 +171,10 @@ export function useScrollRestore(key: string, opts: UseScrollRestoreOptions = {}
       restoredRef.current = true;
       stop();
     };
-    // Nothing moves under a finger any more once the window is there.
-    const onPress = () => {
-      if (aim !== null) goOn();
+    // Nothing moves under a finger any more once the window is there. A press on a control ends the search before that as
+    // well: a filter changes the very list that is looked through.
+    const onPress = (e: Event) => {
+      if (aim !== null || (e.target instanceof Element && e.target.closest(CONTROL))) goOn();
     };
     const stop = () => {
       cancelAnimationFrame(frame);
