@@ -1,7 +1,7 @@
 /**
  * Saving the profile row: a username another member has is refused by the database, which only names the rule that was
  * broken. The member is told that the username is taken, in words every screen shows as they are; any other refusal is
- * handed on as it came.
+ * handed on as it came. A photo that is not shown to everyone is removed by a write of its own, and by nothing else.
  */
 import { describe, expect, it } from "vitest";
 import { saveProfileChanges, saveProfileRow } from "@/lib/profile-payload";
@@ -14,16 +14,25 @@ const TAKEN = {
 };
 const ROW = { id: "me", display_name: "Sam", username: "sam", birthday: "1990-01-02" };
 
-/** A client that answers an update and an upsert of the row as given, and records what else is asked of it. */
-function clientAnswering(answers: { update?: unknown; upsert?: unknown }) {
+/**
+ * A client that answers an update and an upsert of the row as given, and records what else is asked of it. The write
+ * that removes a photo for good is told apart from the update before it, and has an answer of its own.
+ */
+function clientAnswering(answers: { update?: unknown; upsert?: unknown; removal?: unknown }) {
   const calls: string[] = [];
   const client = {
     from: () => ({
-      update: () => ({
+      update: (patch: Record<string, unknown>) => ({
         eq: () => ({
           select: async () => {
-            calls.push("update");
-            return answers.update ?? { data: [{ avatar_visibility: "public" }], error: null };
+            const removal = patch.avatar_url === "";
+            calls.push(removal ? "remove photo" : "update");
+            return (
+              (removal ? answers.removal : answers.update) ?? {
+                data: [{ avatar_visibility: "public" }],
+                error: null,
+              }
+            );
           },
         }),
       }),
@@ -95,5 +104,40 @@ describe("any other refusal of the row", () => {
     const { client, calls } = clientAnswering({});
     await saveProfileChanges(client, ROW, { username: "sam", birthday: ROW.birthday });
     expect(calls).toEqual(["update", "set_my_birthday"]);
+  });
+});
+
+describe("a photo that is not shown to everyone", () => {
+  const HIDDEN = { data: [{ avatar_visibility: "members" }], error: null };
+  const NOT_ALLOWED = { code: "42501", message: "new row violates row-level security policy" };
+
+  it("is left as it is by a save of something else", async () => {
+    const { client, calls } = clientAnswering({ update: HIDDEN });
+    await saveProfileChanges(client, ROW, { bio: "Edited" });
+    expect(calls).toEqual(["update"]);
+  });
+
+  it("is removed for good when the member removes it, before the birthday is stored", async () => {
+    const { client, calls } = clientAnswering({ update: HIDDEN });
+    await saveProfileChanges(client, ROW, { avatar_url: null, birthday: ROW.birthday });
+    expect(calls).toEqual(["update", "remove photo", "set_my_birthday"]);
+  });
+
+  it("is not counted as removed when that write is refused, and the refusal is handed on", async () => {
+    const { client, calls } = clientAnswering({
+      update: HIDDEN,
+      removal: { data: null, error: NOT_ALLOWED },
+    });
+    const error = await caught(
+      saveProfileChanges(client, ROW, { avatar_url: null, birthday: ROW.birthday }),
+    );
+    expect(error).toBe(NOT_ALLOWED);
+    expect(calls).toEqual(["update", "remove photo"]);
+  });
+
+  it("one that everyone sees is removed by the update alone", async () => {
+    const { client, calls } = clientAnswering({});
+    await saveProfileChanges(client, ROW, { avatar_url: null });
+    expect(calls).toEqual(["update"]);
   });
 });
