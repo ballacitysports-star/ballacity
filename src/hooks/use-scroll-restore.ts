@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useLayoutEffect, useRef } from "react";
 
 /**
  * Persist window scroll position (and optionally an infinite-list "pages"
@@ -83,6 +83,8 @@ export function useScrollRestore(key: string, opts: UseScrollRestoreOptions = {}
   const pagesRef = useRef<number | undefined>(pages);
   pagesRef.current = pages;
   const restoredRef = useRef(false);
+  /** The page has been left: what the window shows from then on is the next page's place. */
+  const leftRef = useRef(false);
 
   // Restore on mount.
   useEffect(() => {
@@ -107,6 +109,8 @@ export function useScrollRestore(key: string, opts: UseScrollRestoreOptions = {}
 
     const onUserScroll = () => {
       userScrolled = true;
+      // Their own place counts from here on, also for the next run of this effect.
+      restoredRef.current = true;
     };
     // Only treat a real user gesture as an abort — programmatic scrolls
     // from our own rAF loop don't fire these events.
@@ -144,6 +148,20 @@ export function useScrollRestore(key: string, opts: UseScrollRestoreOptions = {}
     };
   }, [key, enabled, onRestorePages]);
 
+  // The place as the page is left. A layout effect, because its cleanup runs while this page is still there: an ordinary
+  // cleanup runs after the next page took over, and where that one is shorter the browser has moved the window up by then.
+  // Left before the stored place was found again: the stored one stays.
+  useLayoutEffect(() => {
+    if (!enabled) return;
+    leftRef.current = false;
+    return () => {
+      if (restoredRef.current) {
+        writeEntry(key, { y: window.scrollY, pages: pagesRef.current, ts: Date.now() });
+      }
+      leftRef.current = true;
+    };
+  }, [key, enabled]);
+
   // Persist scroll (rAF-coalesced) + flush on hide/pagehide.
   useEffect(() => {
     if (!enabled) return;
@@ -152,6 +170,7 @@ export function useScrollRestore(key: string, opts: UseScrollRestoreOptions = {}
     let rafPending = false;
     const flush = () => {
       rafPending = false;
+      if (leftRef.current) return;
       writeEntry(key, {
         y: window.scrollY,
         pages: pagesRef.current,
@@ -176,7 +195,6 @@ export function useScrollRestore(key: string, opts: UseScrollRestoreOptions = {}
       window.removeEventListener("scroll", onScroll);
       window.removeEventListener("pagehide", onHide);
       document.removeEventListener("visibilitychange", onVis);
-      flush();
     };
   }, [key, enabled]);
 }
