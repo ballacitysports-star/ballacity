@@ -239,6 +239,22 @@ describe("when it makes room for itself", () => {
     expect(seen("posts")).toBe(true);
   });
 
+  it("goes, with its heading, once it has nothing to show any more, and waits again before it comes back", () => {
+    Object.assign(reads, { posts: false, highlights: false });
+    const { again } = show();
+    const parts = () => [events(), seen("More games")];
+    expect(parts()).toEqual([true, true]);
+    readOn();
+    reads.events = 0;
+    again();
+    expect(parts()).toEqual([false, false]);
+    reads.events = 1;
+    again();
+    expect(parts()).toEqual([false, false]);
+    scrollTo(0, 500);
+    expect(parts()).toEqual([true, true]);
+  });
+
   it("waits in the same way for posts that could be read only later", () => {
     Object.assign(reads, { posts: false, highlights: false });
     const { again } = show();

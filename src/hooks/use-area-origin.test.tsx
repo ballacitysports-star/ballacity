@@ -21,8 +21,7 @@ import {
 } from "@/lib/geo";
 
 function Page({ city }: { city: string | null | undefined }) {
-  useAreaOrigin(city);
-  return null;
+  return useAreaOrigin(city) ? <p>cannot be found</p> : null;
 }
 let client: QueryClient;
 let view: ReturnType<typeof render>;
@@ -74,11 +73,16 @@ describe("useAreaOrigin", () => {
     expect(env.geocode).toHaveBeenCalledTimes(1);
   });
 
-  it("a city that cannot be looked up gives nothing to measure from", async () => {
+  it("a city that cannot be looked up gives nothing to measure from, and the page is told", async () => {
+    const lost = () => view.queryAllByText("cannot be found").length;
     env.geocode.mockRejectedValue(new Error("Maps credentials missing"));
     client = new QueryClient({ defaultOptions: { queries: { retryDelay: 0 } } });
-    await open("Nowhere");
-    expect(origin()).toBeNull();
+    view = render(tree("Nowhere"));
+    expect(lost()).toBe(0);
+    await settle();
+    expect([origin(), lost()]).toEqual([null, 2]);
+    await becomes("Brooklyn");
+    expect([origin()?.label, lost()]).toEqual(["Brooklyn", 0]);
   });
 
   it("follows the profile: another city, and none", async () => {

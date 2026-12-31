@@ -178,10 +178,11 @@ function Feed() {
   // What the distance filter, "Nearest first" and the distances on the cards are measured from: this browser's
   // position, else the member's own city.
   const { origin, status: geoStatus } = useUserLocation();
-  useAreaOrigin(profile?.city);
+  const cityNotFound = useAreaOrigin(profile?.city);
   const from = origin?.coords ?? null;
   /** How that place is called; the member's city also while its middle is being looked up. */
-  const place = origin ? (origin.label ?? "Near you") : areaName(profile?.city ?? "") || null;
+  const myCity = cityNotFound ? null : areaName(profile?.city ?? "") || null;
+  const place = origin ? (origin.label ?? "Near you") : myCity;
   const [locationDialogOpen, setLocationDialogOpen] = useState(false);
   const placeButton = useRef<HTMLButtonElement>(null);
 

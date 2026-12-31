@@ -796,12 +796,14 @@ function PlayersPage() {
         </Link>
       )}
 
-      <NearbyPlayersPanel
-        players={list}
-        mySports={profile?.sports?.map((s) => s.name)}
-        currentUserId={user?.id ?? null}
-        withinMi={maxDistance > 0 ? maxDistance : NEARBY_DEFAULT_RADIUS_MI}
-      />
+      {!failed && (
+        <NearbyPlayersPanel
+          players={list}
+          mySports={profile?.sports?.map((s) => s.name)}
+          currentUserId={user?.id ?? null}
+          withinMi={maxDistance > 0 ? maxDistance : NEARBY_DEFAULT_RADIUS_MI}
+        />
+      )}
 
       {/* The layout switch (grid / compact / map) lives in the filter sheet, so the
               results start higher on a phone. Its URL keys (view, density) are unchanged. */}

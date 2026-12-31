@@ -36,9 +36,11 @@ import { AreaField } from "./AreaField";
 
 function Form({
   start = "",
+  required = true,
   ...props
 }: {
   start?: string;
+  required?: boolean;
   becomesCity?: boolean;
   cityOnly?: boolean;
 }) {
@@ -49,7 +51,7 @@ function Form({
       onChange={setValue}
       hidden={false}
       cityOnly={props.cityOnly}
-      required
+      required={required}
       becomesCity={props.becomesCity ?? false}
       refusals={0}
       labelClassName=""
@@ -132,6 +134,17 @@ describe("AreaField", () => {
     render(<Form />);
     screen.getByText("Add your area so players nearby can find you.");
     expect(screen.queryByRole("link")).toBeNull();
+  });
+
+  it("whoever need not give one is told that it is shown, also when it is filled in", () => {
+    const says = "Optional. It is shown on your post.";
+    render(<Form required={false} start="Brooklyn" />);
+    screen.getByText(says);
+    fireEvent.change(area(), { target: { value: "" } });
+    screen.getByText(says);
+    cleanup();
+    render(<Form start="Brooklyn" />);
+    expect(screen.queryByText(says)).toBeNull();
   });
 
   it("a place without a name for its city: asks to type it", async () => {

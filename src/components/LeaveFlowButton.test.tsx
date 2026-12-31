@@ -1,9 +1,13 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 const h = vi.hoisted(() => ({
   status: "requested" as string,
+  onRoster: false,
+  approved: false,
+  /** The game's row, as the dialog reads it. */
+  game: null as Record<string, unknown> | null,
   cancel: vi.fn(async (_id: string) => undefined),
   withdraw: vi.fn(async (_id: string) => undefined),
   clearSubs: vi.fn(async (_id: string) => undefined),
@@ -16,7 +20,12 @@ const h = vi.hoisted(() => ({
 vi.mock("@tanstack/react-router", () => ({ useNavigate: () => vi.fn() }));
 vi.mock("sonner", () => ({ toast: h.toast }));
 vi.mock("@/lib/game-flow-status", () => ({
-  useMyFlowStatus: () => ({ status: h.status }),
+  useMyFlowStatus: () => ({
+    status: h.status,
+    // "confirmed" is said only of someone on the roster, or approved.
+    onRoster: h.onRoster || h.status === "confirmed",
+    approved: h.approved,
+  }),
   isGameId: () => true,
 }));
 vi.mock("@/lib/payments", () => ({
@@ -30,7 +39,9 @@ vi.mock("@/lib/leave-game", () => ({
 }));
 vi.mock("@/integrations/supabase/client", () => ({
   supabase: {
-    from: () => ({ select: () => ({ eq: () => ({ maybeSingle: async () => ({ data: null }) }) }) }),
+    from: () => ({
+      select: () => ({ eq: () => ({ maybeSingle: async () => ({ data: h.game }) }) }),
+    }),
   },
 }));
 
@@ -38,6 +49,9 @@ import { LeaveFlowButton } from "./LeaveFlowButton";
 
 beforeEach(() => {
   h.status = "requested";
+  h.onRoster = false;
+  h.approved = false;
+  h.game = null;
   h.cancel.mockClear();
   h.withdraw.mockClear();
   h.clearSubs.mockClear();
@@ -75,15 +89,40 @@ describe("LeaveFlowButton on a request that is waiting for the host", () => {
   });
 
   it("still offers to keep the spot to someone who holds one", () => {
-    for (const status of ["approved", "payment_submitted", "confirmed", "payment_verified"]) {
+    // A place on the roster, or the host's approval with a payment on its way.
+    for (const status of [
+      "payment_submitted",
+      "payment_rejected",
+      "confirmed",
+      "payment_verified",
+    ]) {
       h.status = status;
+      h.onRoster = status === "confirmed" || status === "payment_verified";
+      h.approved = !h.onRoster;
       const view = render(<LeaveFlowButton gameId="g1" gameTitle="Paid run" variant="danger" />);
       fireEvent.click(screen.getByRole("button", { name: /withdraw from game|leave game/i }));
       expect(screen.getByRole("button", { name: "Keep my spot" }), status).toBeTruthy();
       expect(screen.queryByRole("button", { name: "Keep my request" }), status).toBeNull();
+      expect(screen.getByRole("alertdialog").textContent).toContain("Your spot will be released");
       view.unmount();
     }
   });
+
+  it.each(["payment_submitted", "payment_rejected", "payment_verified"])(
+    "speaks of no spot to someone who has only paid (%s), as on an open game",
+    async (status) => {
+      h.status = status;
+      h.leave.mockRejectedValue({ message: "canceling statement", code: "57014" });
+      render(<LeaveFlowButton gameId="g1" gameTitle="Paid run" variant="danger" />);
+      fireEvent.click(screen.getByRole("button", { name: /withdraw from game|leave game/i }));
+      expect(screen.getByRole("button", { name: "Go back" })).toBeTruthy();
+      expect(screen.getByRole("alertdialog").textContent).not.toMatch(/spot/i);
+      expect(screen.getByRole("alertdialog").textContent).toMatch(/contact the host about refunds/);
+      fireEvent.click(screen.getByRole("button", { name: /^(withdraw|leave game)$/i }));
+      await waitFor(() => expect(h.toast.error).toHaveBeenCalled());
+      expect(h.toast.error.mock.calls[0][0]).not.toMatch(/spot/i);
+    },
+  );
 
   it("shows nothing when the player has no request or spot", () => {
     h.status = "none";
@@ -91,6 +130,55 @@ describe("LeaveFlowButton on a request that is waiting for the host", () => {
       <LeaveFlowButton gameId="g1" gameTitle="Paid run" variant="danger" />,
     );
     expect(container.innerHTML).toBe("");
+  });
+});
+
+// The database records a late cancellation when a place on the roster or an approved request is deleted, on a game that
+// is neither cancelled nor finished. The warning says that one will be recorded, so it is there exactly then.
+describe("LeaveFlowButton close to the start", () => {
+  const HOUR = 60 * 60_000;
+  const soon = () => ({ date: new Date(Date.now() + HOUR).toISOString(), cancel_cutoff_min: 120 });
+  const warning = async () => {
+    render(<LeaveFlowButton gameId="g1" gameTitle="Run" variant="danger" />);
+    fireEvent.click(screen.getByRole("button", { name: /leave|withdraw|cancel/i }));
+    await act(async () => {});
+    return screen.queryByRole("alert");
+  };
+
+  it.each([
+    ["confirmed", { onRoster: true }],
+    ["payment_verified", { onRoster: true }],
+    ["payment_submitted", { approved: true }],
+    ["payment_verified", { approved: true }],
+  ])("warns whoever gives up a place or an approval (%s, %o)", async (status, place) => {
+    Object.assign(h, { status, game: soon() }, place);
+    const says = await warning();
+    expect(says?.textContent).toMatch(/^It's less than 2 hours before start.*It's recorded/);
+    // It decides whether they leave: no smaller than 13 px.
+    expect(says?.className).toContain("text-[13px]");
+  });
+
+  it.each(["payment_submitted", "payment_rejected", "payment_verified"])(
+    "warns nobody who has only paid (%s): nothing is recorded",
+    async (status) => {
+      Object.assign(h, { status, game: soon() });
+      expect(await warning()).toBeNull();
+    },
+  );
+
+  it.each(["cancelled_at", "completed_at"])("warns nobody once the game has %s", async (over) => {
+    Object.assign(h, { status: "confirmed", onRoster: true });
+    h.game = { ...soon(), [over]: new Date().toISOString() };
+    expect(await warning()).toBeNull();
+  });
+
+  it("warns nobody who takes back a request, or leaves in time", async () => {
+    Object.assign(h, { status: "requested", game: soon() });
+    expect(await warning()).toBeNull();
+    cleanup();
+    const later = new Date(Date.now() + 5 * HOUR).toISOString();
+    Object.assign(h, { status: "confirmed", onRoster: true, game: { ...soon(), date: later } });
+    expect(await warning()).toBeNull();
   });
 });
 

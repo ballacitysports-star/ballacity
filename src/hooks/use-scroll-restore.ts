@@ -106,8 +106,12 @@ export function useScrollRestore(key: string, opts: UseScrollRestoreOptions = {}
   pagesRef.current = pages;
   const onRestorePagesRef = useRef(onRestorePages);
   onRestorePagesRef.current = onRestorePages;
-  /** The stored place was found again, or there was none. Until then nothing is kept: the window is not there yet. */
-  const restoredRef = useRef(false);
+  /**
+   * "there": the stored place was found again, or there was none. Until then nothing is kept: the window is not there yet.
+   * "let go": the member did something before it was found, and the page moves no more. That can be leaving, so what is
+   * stored stays, until they go on here: a scroll, another address of the page, a tap on an item.
+   */
+  const stateRef = useRef<"looking" | "let go" | "there">("looking");
   /** The page has been left: what the window shows from then on is the next page's place. */
   const leftRef = useRef(false);
   const pressedRef = useRef<string | null>(null);
@@ -117,10 +121,14 @@ export function useScrollRestore(key: string, opts: UseScrollRestoreOptions = {}
 
   const keep = useCallback(() => {
     const at = entryRef.current;
-    if (!at || !restoredRef.current || leftRef.current) return;
+    if (!at || stateRef.current !== "there" || leftRef.current) return;
     const item = itemInView(pressedRef.current);
     keepPlace(key, { at, item, y: window.scrollY, pages: pagesRef.current });
   }, [key]);
+
+  const goesOnHere = useCallback(() => {
+    if (stateRef.current === "let go") stateRef.current = "there";
+  }, []);
 
   useLayoutEffect(
     () =>
@@ -129,18 +137,19 @@ export function useScrollRestore(key: string, opts: UseScrollRestoreOptions = {}
         entryRef.current = entryOf(location);
         // A tap on the page's own tab: from the top, also when the old place has not been found by then.
         if (action.type === "PUSH") goOnRef.current?.();
+        goesOnHere();
       }),
-    [history, opened],
+    [history, opened, goesOnHere],
   );
 
   // Restore on mount.
   useEffect(() => {
     if (!enabled) return;
-    if (restoredRef.current) return;
+    if (stateRef.current !== "looking") return;
 
     const place = readPlaces(key).find((p) => p.at === entryOf(opened));
     if (!place) {
-      restoredRef.current = true;
+      stateRef.current = "there";
       return;
     }
     const until = performance.now() + RESTORE_MAX_MS;
@@ -162,25 +171,29 @@ export function useScrollRestore(key: string, opts: UseScrollRestoreOptions = {}
       if (aim !== null) {
         if (!isAt(aim)) window.scrollTo({ top: aim, behavior: "instant" as ScrollBehavior });
         // Without the item this is only near it: more of the list can be on its way.
-        if (item || !place.item || late) restoredRef.current = true;
+        if (item || !place.item || late) stateRef.current = "there";
       }
       if (late) stop();
       else frame = requestAnimationFrame(look);
     };
     const goOn = () => {
-      restoredRef.current = true;
+      stateRef.current = "there";
       stop();
     };
-    // Nothing moves under a finger any more once the window is there. A press on a control ends the search before that as
-    // well: a filter changes the very list that is looked through.
+    const letGo = () => {
+      stateRef.current = aim === null && stateRef.current === "looking" ? "let go" : "there";
+      stop();
+    };
+    // Nothing moves under a finger any more once the window is there. Before that a press on a control ends the search:
+    // what they press must stay where it is, and a filter changes the very list that is looked through.
     const onPress = (e: Event) => {
-      if (aim !== null || (e.target instanceof Element && e.target.closest(CONTROL))) goOn();
+      if (aim !== null || (e.target instanceof Element && e.target.closest(CONTROL))) letGo();
     };
     const stop = () => {
       cancelAnimationFrame(frame);
       document.documentElement.style.overflowAnchor = "";
       stopRouter();
-      for (const gesture of GESTURES) window.removeEventListener(gesture, goOn);
+      for (const gesture of GESTURES) window.removeEventListener(gesture, letGo);
       window.removeEventListener("pointerdown", onPress, true);
       goOnRef.current = null;
       setFinding(false);
@@ -189,7 +202,7 @@ export function useScrollRestore(key: string, opts: UseScrollRestoreOptions = {}
     const stopRouter = router.subscribe("onRendered", () => {
       aim = null;
     });
-    for (const gesture of GESTURES) window.addEventListener(gesture, goOn, { passive: true });
+    for (const gesture of GESTURES) window.addEventListener(gesture, letGo, { passive: true });
     window.addEventListener("pointerdown", onPress, true);
     goOnRef.current = goOn;
     setFinding(true);
@@ -220,6 +233,7 @@ export function useScrollRestore(key: string, opts: UseScrollRestoreOptions = {}
       keep();
     };
     const onScroll = () => {
+      goesOnHere();
       if (rafPending) return;
       rafPending = true;
       requestAnimationFrame(flush);
@@ -231,6 +245,7 @@ export function useScrollRestore(key: string, opts: UseScrollRestoreOptions = {}
     const onClick = (e: MouseEvent) => {
       const item = e.target instanceof Element ? e.target.closest(`[${ITEM}]`) : null;
       pressedRef.current = item && idOf(item);
+      if (item) goesOnHere();
     };
 
     window.addEventListener("scroll", onScroll, { passive: true });
@@ -244,7 +259,7 @@ export function useScrollRestore(key: string, opts: UseScrollRestoreOptions = {}
       document.removeEventListener("visibilitychange", onVis);
       document.removeEventListener("click", onClick, true);
     };
-  }, [enabled, keep]);
+  }, [enabled, keep, goesOnHere]);
 
   return finding;
 }

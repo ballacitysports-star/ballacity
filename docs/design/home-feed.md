@@ -92,7 +92,8 @@ the sport chips it goes by; the finished games have none of the blocks.
   with as many games loaded, however long ago that was: the place belongs to that visit in the browser's history
   (`src/hooks/use-scroll-restore.ts`). It is a game, not a number of pixels: the one that was opened, else the first in
   view. The page holds that game where it was for up to three seconds while the rest of Home answers, unless the member
-  scrolls, types, or taps on something first.
+  scrolls, types, or taps on something first. If that takes them away before the game was found, the place is still there
+  the next time they come back.
 - **Step 4 never pushes the games down under someone reading them.** Each of its parts comes in once it has something to
   show, however long that takes, and only where it moves nothing in view: at the top of the page, while its place is still
   below the screen, or while the page is being held at its place. A part that has nothing to show takes no room, and one

@@ -2,6 +2,7 @@
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "./dialog";
+import { ErrorState } from "./error-state";
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "./sheet";
 import { Switch } from "./switch";
 import { AddToCalendarButton } from "@/components/datetime/AddToCalendarButton";
@@ -71,6 +72,11 @@ describe("44px tap targets", () => {
     );
     fireEvent.click(sw);
     expect(sw.getAttribute("aria-checked")).toBe("true");
+  });
+
+  it("Try again, where something could not be loaded, is 44px high", () => {
+    render(<ErrorState onRetry={() => {}} />);
+    expect(classesOf(screen.getByRole("button", { name: "Try again" }))).toContain("min-h-11");
   });
 
   it("Add to calendar and each of its choices are 44px high", () => {

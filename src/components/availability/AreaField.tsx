@@ -90,9 +90,13 @@ export function AreaField({
   const missing = required && refusals > 0 && !value.trim();
   const note = () => {
     if (reading) return "Getting your area from your profile…";
-    if (value.trim()) return becomesCity ? "We'll save this as the city on your profile." : null;
+    const optional = "Optional. It is shown on your post.";
+    if (value.trim()) {
+      if (!required) return optional;
+      return becomesCity ? "We'll save this as the city on your profile." : null;
+    }
     const why = unread ? "Couldn't get your area from your profile. " : "";
-    if (!required) return `${why}Optional. It is shown on your post.`;
+    if (!required) return why + optional;
     const goal = cityOnly ? "players know where you play" : "players nearby can find you";
     return `${why}Add ${unread ? "it here" : "your area"} so ${goal}.`;
   };

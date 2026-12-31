@@ -368,10 +368,16 @@ describe("the full availability form: where can you play?", () => {
     expect(env.update).not.toHaveBeenCalled();
   });
 
-  it("a member who may be a minor posts with or without one, and is not urged to give it", async () => {
+  it("a member who may be a minor posts without one unless they type it, and is not urged to", async () => {
     env.required = false;
-    env.profile.city = "";
-    form();
+    env.loaded = false;
+    const view = form();
+    expect(screen.getByText("Optional. It is shown on your post.")).toBeTruthy();
+    env.loaded = true;
+    view.rerender(<PostAvailabilityDialog onClose={() => {}} onPosted={() => {}} />);
+    // The profile has one: it does not go on the post by itself.
+    expect(env.profile.city).not.toBe("");
+    expect(area().value).toBe("");
     expect(screen.getByText("Optional. It is shown on your post.")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Use my location" })).toBeNull();
     pickBasketball();

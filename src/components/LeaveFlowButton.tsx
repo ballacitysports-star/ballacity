@@ -46,7 +46,8 @@ const COPY: Record<
   {
     button: string;
     title: string;
-    description: (t: string) => string;
+    /** `holdsSpot`: they are on the roster, or the host has approved them. Someone who has only paid holds none. */
+    description: (t: string, holdsSpot: boolean) => string;
     confirm: string;
     /** The way out of the dialog. Someone who only asked for a spot has a request to keep, not a spot. */
     keep: string;
@@ -66,8 +67,8 @@ const COPY: Record<
   withdraw: {
     button: "Withdraw from game",
     title: "Withdraw from this game?",
-    description: (t) =>
-      `Withdraw from ${t}? Your spot will be released and any pending payment submission will be cleared. If you already paid, contact the host about refunds.`,
+    description: (t, holdsSpot) =>
+      `Withdraw from ${t}? ${holdsSpot ? "Your spot will be released and any" : "Any"} pending payment submission will be cleared. If you already paid, contact the host about refunds.`,
     confirm: "Withdraw",
     keep: "Keep my spot",
     success: "You withdrew from the game.",
@@ -76,8 +77,8 @@ const COPY: Record<
   leave: {
     button: "Leave game",
     title: "Leave this game?",
-    description: (t) =>
-      `Leave ${t}? Your spot will be released. If you paid, contact the host about refunds.`,
+    description: (t, holdsSpot) =>
+      `Leave ${t}? ${holdsSpot ? "Your spot will be released. " : ""}If you paid, contact the host about refunds.`,
     confirm: "Leave game",
     keep: "Keep my spot",
     success: "You left the game.",
@@ -86,7 +87,7 @@ const COPY: Record<
 };
 
 // The game page's own sentence for a leave whose roster-row delete has no answer: it may have gone through, so this
-// does not say the spot is kept.
+// does not say the spot is kept. Someone who had none reads it too.
 const LEAVE_OUTCOME_UNKNOWN = "Couldn't leave this game. Please try again.";
 
 /**
@@ -115,10 +116,13 @@ export function LeaveFlowButton({
   className?: string;
 }) {
   const navigate = useNavigate();
-  const { status } = useMyFlowStatus(isGameId(gameId) ? gameId : undefined);
+  const { status, onRoster, approved } = useMyFlowStatus(isGameId(gameId) ? gameId : undefined);
+  const holdsSpot = !!onRoster || !!approved;
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [timing, setTiming] = useState<{ date: string; cutoff: number | null } | null>(null);
+  const [timing, setTiming] = useState<{ date: string; cutoff: number; over: boolean } | null>(
+    null,
+  );
 
   // Start time and cutoff, read when the dialog opens so the late-cancel
   // warning is current without every caller passing game details in.
@@ -127,12 +131,13 @@ export function LeaveFlowButton({
     let alive = true;
     void supabase
       .from("hosted_games")
-      .select("*")
+      .select("date, cancel_cutoff_min, cancelled_at, completed_at")
       .eq("id", gameId)
       .maybeSingle()
-      .then(({ data }) => {
-        const g = data as { date?: string; cancel_cutoff_min?: number | null } | null;
-        if (alive && g?.date) setTiming({ date: g.date, cutoff: g.cancel_cutoff_min ?? null });
+      .then(({ data: g }) => {
+        if (!alive || !g?.date) return;
+        const over = !!g.cancelled_at || !!g.completed_at;
+        setTiming({ date: g.date, cutoff: g.cancel_cutoff_min, over });
       });
     return () => {
       alive = false;
@@ -142,6 +147,11 @@ export function LeaveFlowButton({
   const action = actionFor(status);
   if (!action) return null;
   const copy = COPY[action];
+  // The database records a late cancellation when a place on the roster or an approval goes, on a game that is still on
+  // (track_late_game_cancel; for the game page's own dialog: leaveIsLate).
+  const recorded = action !== "cancel" && holdsSpot && timing && !timing.over;
+  const lateWarning =
+    recorded && isLateCancel(timing.date, timing.cutoff) ? lateCancelWarning(timing.cutoff) : null;
 
   const run = async () => {
     setBusy(true);
@@ -178,7 +188,8 @@ export function LeaveFlowButton({
         void navigate({ to: navigateTo });
       }
     } catch (e: any) {
-      toast.error(userErrorMessage(e, outcomeUnknown ? LEAVE_OUTCOME_UNKNOWN : copy.error));
+      const spotUnsure = outcomeUnknown || (action === "leave" && !holdsSpot);
+      toast.error(userErrorMessage(e, spotUnsure ? LEAVE_OUTCOME_UNKNOWN : copy.error));
     } finally {
       setBusy(false);
     }
@@ -210,20 +221,22 @@ export function LeaveFlowButton({
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>{copy.title}</AlertDialogTitle>
-            <AlertDialogDescription>{copy.description(gameTitle)}</AlertDialogDescription>
+            <AlertDialogDescription>
+              {copy.description(gameTitle, holdsSpot)}
+            </AlertDialogDescription>
           </AlertDialogHeader>
-          {/* Only an approved/confirmed spot can be a late cancellation; a
-              pending request isn't holding one. */}
-          {action !== "cancel" && timing && isLateCancel(timing.date, timing.cutoff) && (
+          {lateWarning && (
             <p
               role="alert"
-              className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs font-medium text-amber-500"
+              className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-[13px] font-medium text-amber-500"
             >
-              {lateCancelWarning(timing.cutoff)}
+              {lateWarning}
             </p>
           )}
           <AlertDialogFooter>
-            <AlertDialogCancel disabled={busy}>{copy.keep}</AlertDialogCancel>
+            <AlertDialogCancel disabled={busy}>
+              {action === "cancel" || holdsSpot ? copy.keep : "Go back"}
+            </AlertDialogCancel>
             <AlertDialogAction
               disabled={busy}
               onClick={(e) => {

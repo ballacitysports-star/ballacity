@@ -104,7 +104,9 @@ No database change; it uses WP 1.1's pause and reconfirm.
     "Where can you play?", start from the area and the travel distance on the profile, and stop at the field when it is
     empty, because no host near the player finds a post without an area.
     - Only a confirmed adult who decides about their own account has to answer. For a minor, a managed child and an age
-      that is not known or under review the area stays optional, as before: the database keeps no position for them.
+      that is not known or under review the area stays optional, as before: the database keeps no position for them. The
+      full form does not fill it in for them, and in both forms the field tells them that it is optional and shown on
+      the post.
     - A member whose location is set to Hidden is not asked. The field gives way to a line that says why their post has no
       area, and none is sent.
     - "Use my location" (adults only) fills in the name of the city and nothing finer. The device's position is never part

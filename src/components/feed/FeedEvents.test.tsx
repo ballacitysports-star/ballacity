@@ -52,7 +52,11 @@ describe("a later read that fails", () => {
     );
     expect(await screen.findByText("Spring tryout")).toBeTruthy();
     read.mockRejectedValue(new Error("down"));
-    await act(() => client.refetchQueries());
+    await act(async () => {
+      await client.refetchQueries();
+      // The list hears of it a moment later.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
     expect(read).toHaveBeenCalledTimes(2);
     expect(screen.getByText("Spring tryout")).toBeTruthy();
     expect(screen.queryByText(/Couldn't load/)).toBeNull();

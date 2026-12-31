@@ -242,9 +242,12 @@ describe("Find players", () => {
     expect(screen.getByRole("alert").textContent).toContain("Couldn't load players");
     expect(line()).toBe("Newest posts · Change");
     expect(page()).not.toMatch(/No one|No matches|Be the first/);
+    // The panel of players near them would say there are none.
+    expect(page()).not.toContain("Near you is");
     world.near.mockReset().mockResolvedValue([post("1")]);
     await tap("Try again");
     expect(screen.queryByRole("alert")).toBeNull();
+    expect(page()).toContain("Near you is");
     expect(line()).toBe("Brooklyn · 1 player · Change");
   });
 

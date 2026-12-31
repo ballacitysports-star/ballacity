@@ -2,7 +2,6 @@ import { useCallback, useEffect, useSyncExternalStore } from "react";
 import { recordDenial } from "@/lib/location-denial-telemetry";
 import {
   __resetStoredLocationForTests,
-  forgetStoredLocation,
   onStoredLocationChange,
   readStoredLocation,
   writeStoredLocation,
@@ -96,11 +95,6 @@ function originOf({ coords, source, label, remembered, area }: LocationState): O
 function setSnapshot(next: LocationState) {
   snapshot = { ...next, origin: originOf(next) };
   emit();
-}
-
-/** Forget the remembered fix (used by "reset location" affordances). */
-export function clearRememberedLocation() {
-  forgetStoredLocation();
 }
 
 function load() {
@@ -291,7 +285,6 @@ export function useUserLocation() {
   }, []);
 
   const request = useCallback(() => requestViewerLocation(), []);
-  const forget = useCallback(() => clearRememberedLocation(), []);
   const setManual = useCallback(
     (coords: LatLng, label?: string) => setManualViewerLocation(coords, label),
     [],
@@ -309,7 +302,6 @@ export function useUserLocation() {
     origin: snap.origin,
     explanation: locationStatusExplanation(snap.status, snap.remembered),
     request,
-    forget,
     setManual,
   };
 }

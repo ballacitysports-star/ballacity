@@ -61,8 +61,7 @@ export function gameDistanceState(
 
 /** Hook form: distance for one game against the viewer's current location. */
 export function useGameDistance(game: Pick<Game, "lat" | "lng" | "pseudoGeo" | "distanceMi">) {
-  const { origin, status, remembered, fixedAt, request, forget, error, source, label } =
-    useUserLocation();
+  const { origin, status, remembered, fixedAt, request, error, source, label } = useUserLocation();
   const coords = origin?.coords ?? null;
   const lat = game.lat ?? null;
   const lng = game.lng ?? null;
@@ -89,7 +88,6 @@ export function useGameDistance(game: Pick<Game, "lat" | "lng" | "pseudoGeo" | "
         ? null
         : distanceUnavailableExplanation(state.reason, status, remembered),
     requestLocation: request,
-    forgetLocation: forget,
   };
 }
 

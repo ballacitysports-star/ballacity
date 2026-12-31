@@ -1350,6 +1350,26 @@ describe("useMyFlowStatus's roster place", () => {
     expect(result.current.meta).toBe(FLOW_META.payment_verified);
   });
 
+  it("comes with whether the request is approved: null before an answer, kept through a failed read", async () => {
+    reads.rows = () => paidVerified(offRoster);
+    const { result } = renderHook(() => useMyFlowStatus(GAME));
+    expect(result.current.approved).toBeNull();
+    await wait();
+    expect(result.current.approved).toBe(true);
+    reads.failing = () => true;
+    await refresh();
+    expect(result.current).toMatchObject({ readFailed: true, approved: true });
+    reads.failing = () => false;
+    // Paid on an open game: a request to the parent is not the host's approval.
+    reads.rows = () => ({
+      ...paidVerified(offRoster),
+      settings: paidOpen,
+      request: waitingOnParent,
+    });
+    await refresh();
+    expect(result.current).toMatchObject({ status: "payment_verified", approved: false });
+  });
+
   // The place can land after the verify (the server places the player once the payment is in), and a host can remove a
   // paid player: only the game_participants change tells the hook to read again. These play that change and nothing
   // else (no refreshMyFlowStatus, no SUBSCRIBED), so they fail if the listener is gone or the change is ignored.

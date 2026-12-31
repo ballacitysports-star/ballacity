@@ -350,11 +350,15 @@ function nextViewer(prev: Viewer, id: string | null | undefined, failed: boolean
  */
 type FlowRead = {
   key: string;
-  /** `onRoster`: the same answer's roster read found the viewer's game_participants row. */
+  /**
+   * `onRoster`: the same answer's roster read found the viewer's game_participants row. `approved`: their request is
+   * approved.
+   */
   answer: {
     status: PlayerFlowStatus;
     settings: GamePaymentSettings | null;
     onRoster: boolean;
+    approved: boolean;
   } | null;
   failed: boolean;
 };
@@ -392,6 +396,8 @@ type FlowRead = {
  * viewer (then `status` is "none"): a failed roster read is never taken as "not on the roster". `meta` is
  * flowMeta(status, onRoster): a verified payment says "You're In!" only for a player on the roster. Wording only:
  * nothing else follows it.
+ *
+ * `approved` is whether the same answer found their join request approved; null as `onRoster` is.
  */
 export function useMyFlowStatus(gameId: string | undefined): {
   status: PlayerFlowStatus;
@@ -400,6 +406,7 @@ export function useMyFlowStatus(gameId: string | undefined): {
   settings: GamePaymentSettings | null;
   readFailed: boolean;
   onRoster: boolean | null;
+  approved: boolean | null;
 } {
   const [viewer, setViewer] = useState<Viewer>({ id: undefined, failed: false, epoch: 0 });
   const [read, setRead] = useState<FlowRead | null>(null);
@@ -529,6 +536,7 @@ export function useMyFlowStatus(gameId: string | undefined): {
           status: computePlayerFlowStatus(inputs),
           settings: inputs.settings,
           onRoster: inputs.isJoined,
+          approved: inputs.joinRequest?.status === "approved",
         },
         failed: failureOutstanding(),
       });
@@ -650,5 +658,6 @@ export function useMyFlowStatus(gameId: string | undefined): {
     settings: current?.answer?.settings ?? null,
     readFailed: settled ? false : userId === undefined ? viewer.failed : !!current?.failed,
     onRoster,
+    approved: current?.answer ? current.answer.approved : null,
   };
 }

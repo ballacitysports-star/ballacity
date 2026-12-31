@@ -131,10 +131,20 @@ async function reload(strict = false) {
   y = 0;
   await open(strict);
 }
-const tap = async (name: string) => {
+/** A click and nothing before it, as a screen reader makes one. */
+const click = async (name: string) => {
   fireEvent.click(screen.getByText(name));
   await settle();
 };
+const tap = async (name: string) => {
+  fireEvent.pointerDown(screen.getByText(name));
+  await click(name);
+};
+/** The two ways to take a link. */
+const WAYS = [
+  ["tap", tap],
+  ["click without a press", click],
+] as const;
 const back = async () => {
   act(() => history.back());
   await settle();
@@ -371,10 +381,11 @@ describe("on the way back", () => {
     expect(at(31)).toBe(200);
   });
 
-  it("a tap on Home goes to the top, and stays there", async () => {
+  it.each(WAYS)("a %s on Home goes to the top, and stays there", async (_, press) => {
     // Home's address is its own by then: the link makes a new entry.
-    await tap("Today");
-    await tap("Home");
+    await click("Today");
+    expect(finding).toBe(true);
+    await press("Home");
     expect([y, finding]).toEqual([0, false]);
     await arrives({ above: 300 });
     expect(y).toBe(0);
@@ -407,20 +418,55 @@ describe("before the place is found", () => {
   });
 
   it("a tap on a filter does: it changes the list, and the member goes on from there", async () => {
-    fireEvent.pointerDown(screen.getByRole("button", { name: "Today" }));
     await tap("Today");
-    await scroll(300);
     await arrives({ games: 40 });
-    await later();
-    expect([y, finding]).toEqual([300, false]);
+    expect([y, finding]).toEqual([END, false]);
+    await tap("A game");
+    await back();
+    expect(y).toBe(END);
   });
 
-  it("a tap on Home does: the list stays at the top as the games arrive", async () => {
-    await tap("Today");
-    await tap("Home");
-    await arrives({ games: 40 });
-    expect(y).toBe(0);
+  it.each(["pointerdown", "keydown"])(
+    "one who leaves (%s on a link) finds the place on the next way back, as nothing moves until then",
+    async (type) => {
+      const link = screen.getByText("A game");
+      act(() => void link.dispatchEvent(new Event(type, { bubbles: true })));
+      await arrives({ games: 40 });
+      expect([y, finding]).toEqual([END, false]);
+      fireEvent.click(link);
+      await settle();
+      await back();
+      expect(here()).toEqual({ y: 6000, games: 36 });
+    },
+  );
+
+  it("one who opens a game from there comes back to that game", async () => {
+    expect(at(8)).toBe(400);
+    await tap("Game 8");
+    Object.assign(world, { games: 40, above: 300 });
+    await back();
+    expect(at(8)).toBe(400);
   });
+
+  it("one who presses something, and scrolls on, has their place there", async () => {
+    fireEvent.pointerDown(screen.getByText("More"));
+    await scroll(300);
+    await arrives({ games: 40 });
+    await tap("A game");
+    await back();
+    expect(y).toBe(300);
+  });
+
+  it.each(WAYS)(
+    "a %s on Home does: the list stays at the top as the games arrive",
+    async (_, press) => {
+      await click("Today");
+      expect(finding).toBe(true);
+      await press("Home");
+      await arrives({ games: 40 });
+      expect(y).toBe(0);
+    },
+  );
 
   it("the search ends in time, as far down as the list goes, and that is the place from then on", async () => {
     await later();

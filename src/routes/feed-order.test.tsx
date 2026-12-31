@@ -21,6 +21,8 @@ const world = vi.hoisted(() => ({
   games: [] as Record<string, unknown>[],
   gamesChanged: new Set<() => void>(),
   city: "Brooklyn",
+  /** Where a city is that the app does not know by itself. */
+  geocode: vi.fn(),
   observers: [] as { seen: () => void; target?: Element }[],
   /** The switches of tryouts and clinics, and of those that venues list. */
   events: async () => true,
@@ -32,6 +34,7 @@ vi.mock("@/hooks/use-auth", () => {
   return { useAuth: () => ({ user, session: { access_token: "A", user }, loading: false }) };
 });
 vi.mock("@/lib/feed-prefs.functions", () => ({}));
+vi.mock("@/lib/geocode.functions", () => ({ geocodeAddress: world.geocode }));
 vi.mock("@/integrations/supabase/client", () => ({ supabase: {} }));
 vi.mock("@/hooks/use-feed-prefs-sync", () => ({ useFeedPrefsSync: () => true }));
 vi.mock("@/lib/user-prefs-store", async (importOriginal) => ({
@@ -80,8 +83,10 @@ vi.mock("@/components/home/KidsUpcomingSection", () => ({
   KidsUpcomingSection: () => <p>[kids]</p>,
 }));
 vi.mock("@/components/home/HomeInsert", () => ({
-  HomeInsert: (p: { gamesBelow: boolean; dayPicked: boolean; switchesWaiting: boolean }) => (
-    <p>{`[tryouts, posts${p.gamesBelow ? "; games below" : ""}${p.dayPicked ? "; a day" : ""}${p.switchesWaiting ? "; not known yet" : ""}]`}</p>
+  HomeInsert: (
+    p: Record<"gamesBelow" | "dayPicked" | "switchesWaiting" | "findingPlace", boolean>,
+  ) => (
+    <p>{`[tryouts, posts${p.gamesBelow ? "; games below" : ""}${p.dayPicked ? "; a day" : ""}${p.switchesWaiting ? "; not known yet" : ""}${p.findingPlace ? "; held in place" : ""}]`}</p>
   ),
 }));
 vi.mock("@/components/LocationAccessDialog", () => ({
@@ -122,17 +127,23 @@ const create = createRoute({ getParentRoute: () => root, path: "/create" });
 const settle = async () => {
   for (let i = 0; i < 6; i++) await act(() => new Promise((resolve) => setTimeout(resolve, 5)));
 };
-async function load(at = "/feed") {
-  const router = createRouter({
-    routeTree: root.addChildren([feed, create]),
-    history: createMemoryHistory({ initialEntries: [at] }),
-  });
+async function load(at = "/feed", { leftAt }: { leftAt?: number } = {}) {
+  const history = createMemoryHistory({ initialEntries: [at] });
+  // As after a reload: the page was left further down on this very entry (use-scroll-restore.ts).
+  if (leftAt !== undefined)
+    window.sessionStorage.setItem(
+      "openrun:scroll:feed",
+      JSON.stringify([{ at: history.location.state.__TSR_key, y: leftAt }]),
+    );
+  const router = createRouter({ routeTree: root.addChildren([feed, create]), history });
+  const client = new QueryClient({ defaultOptions: { queries: { retryDelay: 0 } } });
   render(
-    <QueryClientProvider client={new QueryClient()}>
+    <QueryClientProvider client={client}>
       <RouterProvider router={router as never} />
     </QueryClientProvider>,
   );
   await settle();
+  return history;
 }
 const tap = async (name: string | RegExp) => {
   fireEvent.click(screen.getByRole("button", { name }));
@@ -178,6 +189,7 @@ beforeEach(() => {
   world.events = async () => true;
   world.venueEvents = async () => false;
   window.localStorage.clear();
+  window.sessionStorage.clear();
   __resetViewerLocationForTests();
   window.scrollTo = (() => {}) as typeof window.scrollTo;
   Element.prototype.scrollIntoView = vi.fn();
@@ -301,6 +313,15 @@ describe("the order of Home", () => {
     expect(page()).toContain("[tryouts, posts; games below]");
   });
 
+  it("tells what stands between the games when the page is held where it was left", async () => {
+    // Home writes its whole address, and a reload starts from that.
+    const { location } = await load();
+    expect(page()).toContain("[tryouts, posts; games below]");
+    cleanup();
+    await load(location.href, { leftAt: 900 });
+    expect(page()).toContain("[tryouts, posts; games below; held in place]");
+  });
+
   it("is the finished games alone, with none of the blocks and no days, on their list", async () => {
     world.games = [game(1), game(-30), game(-4)];
     await load("/feed?tab=archive&day=today");
@@ -352,6 +373,19 @@ describe("where distances are measured from", () => {
     cleanup();
     await load();
     expect(page()).toContain("Upcoming games");
+  });
+
+  it("is their city while that is looked up, and not once it cannot be found", async () => {
+    let answer = () => {};
+    const asked = new Promise<void>((resolve) => (answer = resolve));
+    world.geocode.mockImplementation(() => asked.then(() => Promise.reject(new Error("none"))));
+    world.city = "Sprngfield";
+    await load();
+    expect(place()).toBe("Sprngfield · 4 games · Change");
+    answer();
+    await settle();
+    // Nothing is measured from it: the filters ask for a place too.
+    expect(place()).toBe("Set location · 4 games");
   });
 
   it("the distance filter and Nearest first work from the city alone", async () => {

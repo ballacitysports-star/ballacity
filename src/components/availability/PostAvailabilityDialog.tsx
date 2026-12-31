@@ -121,11 +121,13 @@ export function PostAvailabilityDialog({
     initial ? parseTimeSlots(initial.time_slots ?? []) : [],
   );
   const { data: busy = [] } = useMyBusyBlocks();
-  // A new post starts from the profile's area and distance, until the member touches them; an edit from its own.
-  const [typedCity, setCity] = useState<string | null>(initial ? (initial.city ?? "") : null);
-  const city = typedCity ?? myProfile?.city ?? "";
-  const [areaRefusals, setAreaRefusals] = useState(0);
+  // A new post starts from the profile's area and distance, until the member touches them; an edit from its own. The
+  // area only where a post waits for one: whoever need not say where they are is not made to by a field filled in.
   const area = usePostingArea(rowRead ? (myProfile?.city ?? "").trim() : null);
+  const [typedCity, setCity] = useState<string | null>(initial ? (initial.city ?? "") : null);
+  const city = typedCity ?? (area.required ? (myProfile?.city ?? "") : "");
+  const areaComes = area.required && typedCity === null && !city;
+  const [areaRefusals, setAreaRefusals] = useState(0);
   const unit = useDistanceUnit();
   const startKm = initial?.travel_radius_km ?? postTravelKm(myProfile?.searchRadiusMi);
   const [pickedRadius, setRadius] = useState<number | null>(null);
@@ -297,8 +299,8 @@ export function PostAvailabilityDialog({
             cityOnly={area.cityOnly}
             required={area.required}
             becomesCity={area.becomesCity(city)}
-            reading={typedCity === null && !city && !loaded && !failed}
-            unread={typedCity === null && !city && failed}
+            reading={areaComes && !loaded && !failed}
+            unread={areaComes && failed}
             refusals={areaRefusals}
             labelClassName="mb-2 text-sm font-medium leading-none"
           />

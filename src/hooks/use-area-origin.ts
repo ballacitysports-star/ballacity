@@ -14,15 +14,17 @@ const DAY_MS = 24 * 60 * 60 * 1000;
  * A page that shows distances calls this once with the city it has; every distance on it then reads the one origin in
  * src/lib/geo.ts, so a list never asks once for each card. Nothing waits for it: without an answer there is no origin,
  * as before. A lookup that failed is not repeated by the next page.
+ *
+ * Whether it failed: then nothing is measured from the city, and a page must not name it as the place it measures from.
  */
-export function useAreaOrigin(city: string | null | undefined): void {
+export function useAreaOrigin(city: string | null | undefined): boolean {
   const { user } = useAuth();
   const { coords } = useUserLocation();
   const geocode = useServerFn(geocodeAddress);
   const text = (city ?? "").trim();
   const userId = user?.id;
   const known = useMemo(() => (text.length > 1 ? knownAreaPoint(text) : null), [text]);
-  const { data } = useQuery({
+  const { data, isError } = useQuery({
     // The key other screens look a city up with: one answer for all.
     queryKey: ["geocode-city", text.toLowerCase()],
     queryFn: () => geocode({ data: { address: text } }),
@@ -43,4 +45,6 @@ export function useAreaOrigin(city: string | null | undefined): void {
     if (!known) keepAreaPoint(text, { lat, lng });
     setAreaOrigin({ coords: { lat, lng }, label: areaName(text) });
   }, [userId, city, text, known, lat, lng]);
+
+  return isError;
 }
