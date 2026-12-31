@@ -1,21 +1,28 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import type { ReactNode } from "react";
+import { cloneElement, type ReactElement } from "react";
 
-const state = {
+const state = vi.hoisted(() => ({
   enabled: true,
   user: { id: "me" } as { id: string } | null,
   age: 30 as number | null,
+  ageLoading: false,
   teams: [] as Array<{ teamId: string; name: string }>,
-};
+  create: vi.fn(),
+}));
 vi.mock("@/hooks/use-auth", () => ({ useAuth: () => ({ user: state.user }) }));
-vi.mock("@/lib/use-my-age", () => ({ useMyAge: () => ({ age: state.age, loading: false }) }));
+vi.mock("@/lib/use-my-age", () => ({
+  useMyAge: () => ({ age: state.ageLoading ? null : state.age, loading: state.ageLoading }),
+}));
 vi.mock("@/lib/team-roster", () => ({ useMyTeamMemberships: () => ({ data: state.teams }) }));
-vi.mock("@tanstack/react-start", () => ({ useServerFn: () => vi.fn() }));
+vi.mock("@tanstack/react-start", () => ({ useServerFn: () => state.create }));
 vi.mock("@/lib/network-posts.functions", () => ({ createNetworkPost: vi.fn() }));
-vi.mock("@/components/reels/HighlightsStrip", () => ({ HighlightsStrip: () => null }));
+vi.mock("@/components/reels/HighlightsStrip", () => ({
+  HighlightsStrip: ({ heading }: { heading: string }) => <p>{heading}</p>,
+  useHighlights: () => ({ isLoading: false }),
+}));
 vi.mock("sonner", () => ({ toast: { error: vi.fn(), success: vi.fn(), message: vi.fn() } }));
 const report = vi.hoisted(() => ({ post: vi.fn(), submit: vi.fn() }));
 vi.mock("@/integrations/supabase/client", () => ({ supabase: {} }));
@@ -32,29 +39,41 @@ vi.mock("@/lib/network-posts", async () => {
     ...rules,
     FEED_PAGE_SIZE: 20,
     useNetworkPostsEnabled: () => state.enabled,
+    useNetworkPostsSwitch: () => ({ on: state.enabled, loading: false }),
     listFeedPosts: vi.fn().mockResolvedValue([]),
     listFollowingPosts: vi.fn().mockResolvedValue([]),
     deletePost: vi.fn(),
   };
 });
 
-import { NetworkPostsSection, PostComposer, canReportPost } from "./NetworkPostsSection";
+import { NetworkPostsSection, canReportPost, useNetworkPostsLoading } from "./NetworkPostsSection";
+import { forgetLoadedData } from "@/lib/per-user-state";
 import type { FeedPost } from "@/lib/network-posts";
 
-function wrap(node: ReactNode) {
+function wrap(node: ReactElement) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  return render(<QueryClientProvider client={qc}>{node}</QueryClientProvider>);
+  // A copy each time: the same element would not render again.
+  const tree = () => <QueryClientProvider client={qc}>{cloneElement(node)}</QueryClientProvider>;
+  const view = render(tree());
+  return { ...view, again: () => view.rerender(tree()) };
 }
-const options = () =>
-  Array.from((screen.getByLabelText("Who sees it") as HTMLSelectElement).options).map(
-    (o) => o.textContent,
-  );
+const share = () => screen.queryByRole("button", { name: "Share an update" });
+/** Opens the form, and reads who the post can be for. */
+const options = () => {
+  fireEvent.click(share()!);
+  return Array.from(
+    (screen.getByRole("combobox", { name: "Who sees it" }) as HTMLSelectElement).options,
+  ).map((o) => o.textContent);
+};
 
 beforeEach(() => {
+  forgetLoadedData();
   state.enabled = true;
   state.user = { id: "me" };
   state.age = 30;
+  state.ageLoading = false;
   state.teams = [];
+  state.create.mockReset().mockResolvedValue({ id: "new" });
   report.post.mockReset().mockResolvedValue({ reportId: "report-1", filed: true });
   report.submit.mockReset();
 });
@@ -93,19 +112,38 @@ describe("NetworkPostsSection", () => {
     expect(wrap(<NetworkPostsSection />).container.textContent).toBe("");
   });
 
-  it("shows the composer and the list when on", async () => {
-    wrap(<NetworkPostsSection />);
+  it("is short between Home's games: one line to share, the newest three posts, the highlights", async () => {
+    await showFeed([1, 2, 3, 4].map((n) => feedPost({ id: `p${n}`, body: `Post ${n}` })));
     expect(screen.getByRole("heading", { name: "Posts" })).toBeTruthy();
-    expect(await screen.findByText(/No posts yet/)).toBeTruthy();
+    expect(share()).toBeTruthy();
+    expect(screen.queryByRole("textbox")).toBeNull();
+    expect(screen.getAllByText(/^Post \d$/).map((p) => p.textContent)).toEqual([
+      "Post 1",
+      "Post 2",
+      "Post 3",
+    ]);
+    expect(screen.getByText("Latest highlights")).toBeTruthy();
+    expect(screen.queryByRole("tablist")).toBeNull();
   });
-});
 
-describe("Following tab", () => {
-  it("switches the list to posts from people you follow", async () => {
+  it("opens the tabs and every post in its place, and closes again", async () => {
+    await showFeed([1, 2, 3, 4].map((n) => feedPost({ id: `p${n}`, body: `Post ${n}` })));
+    const toggle = screen.getByRole("button", { name: "See all posts" });
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getByRole("tab", { name: "All" }).getAttribute("aria-selected")).toBe("true");
+    expect(screen.getByText("Post 4")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Show fewer" }));
+    expect(screen.queryByRole("tablist")).toBeNull();
+    expect(screen.queryByText("Post 4")).toBeNull();
+  });
+
+  it("says nothing about having no posts, and opens Following then, which has more than posts", async () => {
     const mod = await import("@/lib/network-posts");
     wrap(<NetworkPostsSection />);
-    await screen.findByText(/No posts yet/);
-    fireEvent.click(screen.getByRole("tab", { name: "Following" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Following" }));
+    expect(screen.queryByText(/No posts/)).toBeNull();
     expect(
       await screen.findByText("Nothing yet from people, teams or venues you follow."),
     ).toBeTruthy();
@@ -113,41 +151,176 @@ describe("Following tab", () => {
     expect(screen.getByRole("tab", { name: "Following" }).getAttribute("aria-selected")).toBe(
       "true",
     );
+    fireEvent.click(screen.getByRole("tab", { name: "All" }));
+    expect(await screen.findByText("No posts yet.")).toBeTruthy();
+  });
+
+  it("says on one line that the posts couldn't load, and reads them again", async () => {
+    const mod = await import("@/lib/network-posts");
+    vi.mocked(mod.listFeedPosts).mockRejectedValueOnce(new Error("down"));
+    wrap(<NetworkPostsSection />);
+    expect(await screen.findByText("Posts couldn't load.")).toBeTruthy();
+    // Nothing is known of the posts, so the way to all of them stays.
+    expect(screen.getByRole("button", { name: "See all posts" })).toBeTruthy();
+    vi.mocked(mod.listFeedPosts).mockResolvedValueOnce([feedPost({ body: "Here it is" })]);
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("Here it is")).toBeTruthy();
   });
 });
 
-describe("PostComposer audiences", () => {
+describe("useNetworkPostsLoading", () => {
+  function Loading() {
+    return <p>{useNetworkPostsLoading() ? "loading" : "settled"}</p>;
+  }
+
+  it("is true until the first posts have answered", async () => {
+    wrap(<Loading />);
+    expect(screen.getByText("loading")).toBeTruthy();
+    expect(await screen.findByText("settled")).toBeTruthy();
+  });
+
+  it("waits for no posts while they are switched off or nobody is signed in", async () => {
+    const mod = await import("@/lib/network-posts");
+    vi.mocked(mod.listFeedPosts).mockClear();
+    state.enabled = false;
+    wrap(<Loading />);
+    expect(screen.getByText("settled")).toBeTruthy();
+    cleanup();
+    state.enabled = true;
+    state.user = null;
+    wrap(<Loading />);
+    expect(screen.getByText("settled")).toBeTruthy();
+    expect(mod.listFeedPosts).not.toHaveBeenCalled();
+  });
+});
+
+describe('"Share an update"', () => {
+  const box = () => screen.queryByRole("textbox", { name: "Write a post" }) as HTMLTextAreaElement;
+  const open = () => fireEvent.click(share()!);
+
+  it("opens the form in its place, ready to type in", () => {
+    wrap(<NetworkPostsSection />);
+    open();
+    expect(document.activeElement).toBe(box());
+    expect(share()).toBeNull();
+  });
+
+  it("keeps what was typed when it is closed, and gives the focus back", () => {
+    wrap(<NetworkPostsSection />);
+    open();
+    fireEvent.change(box(), { target: { value: "Anyone for Sunday?" } });
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(box()).toBeNull();
+    expect(document.activeElement).toBe(share());
+    open();
+    expect(box().value).toBe("Anyone for Sunday?");
+  });
+
+  it("closes, empty, once the post is out", async () => {
+    wrap(<NetworkPostsSection />);
+    open();
+    fireEvent.change(box(), { target: { value: " Anyone for Sunday? " } });
+    fireEvent.click(screen.getByRole("button", { name: "Post" }));
+    await waitFor(() => expect(share()).toBeTruthy());
+    expect(state.create).toHaveBeenCalledWith({
+      data: { audience: "public", body: "Anyone for Sunday?", teamId: null },
+    });
+    open();
+    expect(box().value).toBe("");
+  });
+
+  it("stays open with the text when the post fails", async () => {
+    state.create.mockRejectedValue(new Error("down"));
+    const { toast } = await import("sonner");
+    vi.mocked(toast.error).mockClear();
+    wrap(<NetworkPostsSection />);
+    open();
+    fireEvent.change(box(), { target: { value: "Anyone for Sunday?" } });
+    fireEvent.click(screen.getByRole("button", { name: "Post" }));
+    await waitFor(() => expect(toast.error).toHaveBeenCalled());
+    expect(box().value).toBe("Anyone for Sunday?");
+  });
+
+  it("leaves the focus with someone who went on to another part of the page", async () => {
+    let sent = (_: unknown) => {};
+    state.create.mockReturnValue(new Promise((resolve) => (sent = resolve)));
+    wrap(
+      <>
+        <NetworkPostsSection />
+        <input aria-label="Search" />
+      </>,
+    );
+    open();
+    fireEvent.change(box(), { target: { value: "Anyone for Sunday?" } });
+    fireEvent.click(screen.getByRole("button", { name: "Post" }));
+    const search = screen.getByRole("textbox", { name: "Search" });
+    act(() => search.focus());
+    await act(async () => sent({ id: "new" }));
+    await waitFor(() => expect(share()).toBeTruthy());
+    expect(document.activeElement).toBe(search);
+  });
+
+  it("starts empty for the next person who signs in here", () => {
+    const view = wrap(<NetworkPostsSection />);
+    open();
+    fireEvent.change(box(), { target: { value: "Anyone for Sunday?" } });
+    state.user = { id: "next" };
+    view.again();
+    expect(box()).toBeNull();
+    open();
+    expect(box().value).toBe("");
+  });
+
   it("offers an adult everyone, followers and family, and team only with a team", () => {
-    wrap(<PostComposer />);
+    wrap(<NetworkPostsSection />);
     expect(options()).toEqual(["Everyone", "Followers", "Family"]);
     cleanup();
     state.teams = [{ teamId: "t1", name: "Harbor FC" }];
-    wrap(<PostComposer />);
+    wrap(<NetworkPostsSection />);
     expect(options()).toEqual(["Everyone", "Followers", "My team", "Family"]);
   });
 
   it("offers a 16-17 year old no public audience", () => {
     state.age = 17;
-    wrap(<PostComposer />);
+    wrap(<NetworkPostsSection />);
     expect(options()).toEqual(["Followers", "Family"]);
   });
 
   it("offers a 13-15 year old team and family only", () => {
     state.age = 14;
     state.teams = [{ teamId: "t1", name: "Harbor FC" }];
-    wrap(<PostComposer />);
+    wrap(<NetworkPostsSection />);
     expect(options()).toEqual(["My team", "Family"]);
   });
 
-  it("does not offer posting under 13 or without a date of birth", () => {
-    state.age = 11;
-    wrap(<PostComposer />);
-    expect(screen.getByText("Posting isn't available for your account.")).toBeTruthy();
-    expect(screen.queryByRole("textbox")).toBeNull();
+  it("is not there under 13 or without a date of birth, and no form either", () => {
+    for (const age of [11, null]) {
+      state.age = age;
+      const { container } = wrap(<NetworkPostsSection />);
+      expect(share()).toBeNull();
+      expect(container.querySelector("form")).toBeNull();
+      cleanup();
+    }
+  });
+
+  it("has its room kept while the age is read, but not for an account found not to be allowed to post", () => {
+    const room = () => document.querySelector('[aria-hidden="true"].h-11');
+    const reading = () => {
+      cleanup();
+      state.ageLoading = true;
+      wrap(<NetworkPostsSection />);
+      expect(share()).toBeNull();
+      return room();
+    };
+    expect(reading()).toBeTruthy();
     cleanup();
-    state.age = null;
-    wrap(<PostComposer />);
-    expect(screen.getByText("Posting isn't available for your account.")).toBeTruthy();
+    state.ageLoading = false;
+    state.age = 11;
+    wrap(<NetworkPostsSection />);
+    expect(reading()).toBeNull();
+    // Nothing is remembered of someone who is gone.
+    forgetLoadedData();
+    expect(reading()).toBeTruthy();
   });
 });
 

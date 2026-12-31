@@ -123,6 +123,28 @@ function EventCard({ ev }: { ev: FeedEvent }) {
   return body;
 }
 
+/** The read behind FeedEventsList. Home asks how it stands before it makes room for the short list. */
+export function useFeedEvents(
+  kinds: FeedEventKind[],
+  sports: string[],
+  limit?: number,
+  enabled = true,
+) {
+  return useQuery({
+    queryKey: ["feed-events", kinds.join(","), sports.join(","), limit ?? 0],
+    queryFn: () =>
+      listFeedEvents(supabase as unknown as FeedEventsClient, kinds, {
+        sports,
+        limit: limit ?? 50,
+      }),
+    enabled,
+    // The short list stands between games: it keeps what it shows while another sport's is read, instead of closing up
+    // and opening again.
+    placeholderData: (shown, before) =>
+      limit && before?.queryKey[3] === limit ? shown : undefined,
+  });
+}
+
 /** Upcoming tryouts and/or clinics. `limit` keeps the All view's strip short. */
 export function FeedEventsList({
   kinds,
@@ -135,14 +157,7 @@ export function FeedEventsList({
   limit?: number;
   heading?: string;
 }) {
-  const q = useQuery({
-    queryKey: ["feed-events", kinds.join(","), sports.join(","), limit ?? 0],
-    queryFn: () =>
-      listFeedEvents(supabase as unknown as FeedEventsClient, kinds, {
-        sports,
-        limit: limit ?? 50,
-      }),
-  });
+  const q = useFeedEvents(kinds, sports, limit);
   const items = q.data ?? [];
   if (limit && (q.isLoading || q.isError || items.length === 0)) return null; // the All strip stays quiet
   return (

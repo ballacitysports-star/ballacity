@@ -413,15 +413,15 @@ describe("a link's sports", () => {
   it("are not saved with another setting changed during the visit", async () => {
     const feed = await openFeed(["Tennis"]);
     await feed.answer(row(["Golf"], true));
-    feed.change({ sortBy: "soonest" });
+    feed.change({ sortBy: "nearest", sortPicked: true });
     expect(feed.result.current.prefs).toMatchObject({
       preferredSports: ["Tennis"],
-      sortBy: "soonest",
+      sortBy: "nearest",
     });
     expect(await saved()).toMatchObject({
       preferredSports: ["Golf"],
       sportsPicked: true,
-      sortBy: "soonest",
+      sortBy: "nearest",
     });
   });
 });
@@ -515,13 +515,14 @@ describe("the feed's filters while a link's sports are shown", () => {
 
   it("change what they say, and leave the person's own sports saved", async () => {
     await openSheet();
-    tap("Soonest first");
+    tap("Nearest first");
     tap("Free only");
     expect(sports()).toBe("Tennis");
     expect(await saved()).toMatchObject({
       preferredSports: ["Golf"],
       sportsPicked: true,
-      sortBy: "soonest",
+      sortBy: "nearest",
+      sortPicked: true,
       moneyFilter: "free",
     });
   });

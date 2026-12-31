@@ -181,6 +181,39 @@ describe("feedEmptyKind", () => {
     });
   });
 
+  describe("with a day chosen that leaves nothing", () => {
+    it("says so when the games there are fall on other days, whatever else is on", () => {
+      expect(feedEmptyKind({ ...base, otherDays: true })).toBe("day");
+      expect(feedEmptyKind({ ...base, otherDays: true, query: "park", filtersActive: true })).toBe(
+        "day",
+      );
+      // One of the games they joined is on another day: they did join one.
+      expect(
+        feedEmptyKind({
+          ...base,
+          otherDays: true,
+          filtersActive: true,
+          mine: "joined",
+          mineKnown: "some",
+        }),
+      ).toBe("day");
+    });
+
+    it("gives the usual reason when no day would have shown one either", () => {
+      const day = { ...base, otherDays: false };
+      expect(feedEmptyKind({ ...day, query: "park" })).toBe("search");
+      expect(feedEmptyKind({ ...day, filtersActive: true })).toBe("filters");
+      expect(feedEmptyKind({ ...day, totalGames: 0 })).toBe("none-yet");
+      expect(feedEmptyKind({ ...day, mine: "joined", mineKnown: "none" })).toBe("not-joined");
+    });
+
+    it("waits while the games are still coming in: one on that day may be among them", () => {
+      expect(feedEmptyKind({ ...base, otherDays: true, loading: true })).toBe("loading");
+      // A refresh that failed brings none: what is saved has nothing on that day.
+      expect(feedEmptyKind({ ...base, otherDays: true, failed: true })).toBe("day");
+    });
+  });
+
   it("does not blame a search for a list that holds no game at all", () => {
     expect(feedEmptyKind({ ...base, totalGames: 0, query: "hoops" })).toBe("none-yet");
     expect(feedEmptyKind({ ...base, totalGames: 0, query: "hoops", filtersActive: true })).toBe(
@@ -206,6 +239,7 @@ describe("mapEmptyView", () => {
     "not-joined",
     "not-hosting",
     "mine-error",
+    "day",
   ];
 
   it("keeps the map, and its own words about the area, only when nothing but the area can be why", () => {
@@ -224,6 +258,7 @@ describe("mapEmptyView", () => {
       "not-joined",
       "not-hosting",
       "mine-error",
+      "day",
     ]);
   });
 });
@@ -235,7 +270,32 @@ describe("feedEmptyCopy", () => {
     query: "",
     mine: "joined" as const,
     upcomingOnMe: true,
+    day: null,
+    filtersActive: false,
   };
+
+  it("names the day that has none, and offers the others", () => {
+    const today = { ...ctx, day: "today" as const };
+    expect(feedEmptyCopy("day", today)).toEqual({
+      title: "No games today",
+      description: "There are games on other days.",
+      action: "any-day",
+      actionLabel: "Any day",
+    });
+    expect(feedEmptyCopy("day", { ...ctx, day: "tomorrow" }).title).toBe("No games tomorrow");
+    expect(feedEmptyCopy("day", { ...ctx, day: "weekend" }).title).toBe("No games this weekend");
+  });
+
+  it("says that a filter or a search is on as well: only games that match are on other days", () => {
+    const filtered = feedEmptyCopy("day", { ...ctx, day: "weekend", filtersActive: true });
+    expect(filtered.title).toBe("No games this weekend match your filters");
+    expect(filtered.description).toBe("Games that match are on other days.");
+    const searched = { ...ctx, day: "today" as const, query: "park", filtersActive: true };
+    expect(feedEmptyCopy("day", searched)).toMatchObject({
+      title: 'No games today match "park"',
+      description: "Games that match are on other days.",
+    });
+  });
 
   it('says "You haven\'t joined a game yet" for "I joined", with Show all games', () => {
     expect(feedEmptyCopy("not-joined", ctx)).toEqual({

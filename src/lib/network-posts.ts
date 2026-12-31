@@ -17,6 +17,11 @@ export * from "@/lib/network-posts-rules";
 
 /** Whether posts are switched on (public app_settings row). Off while loading or on error. */
 export function useNetworkPostsEnabled(): boolean {
+  return useNetworkPostsSwitch().on;
+}
+
+/** The same, and whether the switch is still being read. */
+export function useNetworkPostsSwitch(): { on: boolean; loading: boolean } {
   const q = useQuery({
     queryKey: ["app-setting", NETWORK_POSTS_SETTING_KEY],
     queryFn: async () => {
@@ -30,7 +35,7 @@ export function useNetworkPostsEnabled(): boolean {
     },
     staleTime: 60_000,
   });
-  return q.data === true;
+  return { on: q.data === true, loading: q.isLoading };
 }
 
 export type FeedPost = {

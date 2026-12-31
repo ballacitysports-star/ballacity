@@ -62,29 +62,14 @@ export async function fetchHomeAvailabilitySwitch(): Promise<boolean> {
 }
 
 /**
- * WP 1.6: the top of Home for a signed-in player. A large "I'm available" card (or, once they are listed, where their
- * availability stands, with "Still available" in one tap when it is about to run out), then four shortcuts: Find
- * players, Find games, My games and Invitations (pending invitations and contact requests to them, counted).
+ * WP 1.6: the top of Home for a signed-in player is the "I'm available" card (AvailabilityHome), then, under what is
+ * waiting for them ("Needs you now"), four shortcuts (HomeShortcuts). Both are hidden in parent mode (a guardian acting
+ * for a child uses the family screens) and when a Super admin turns the `home_availability_first` switch off. The rest
+ * of Home is the same either way.
  *
- * "Find games" is Home's own games list (/discover only redirects back to Home): `onFindGames` shows everyone's games
- * and Home scrolls to the list. "My games" is a link to the member's "Upcoming" list on Me (`/profile#my-games`):
- * the games they host, joined, asked to join or wait on. It never filters Home, so Home keeps showing games to join.
- *
- * Hidden in parent mode (a guardian acting for a child uses the family screens) and when a Super admin turns the
- * `home_availability_first` switch off. The feed below is unchanged.
- *
- * WP 4.1: while the switch loads, a placeholder of the section's height holds the space so Home doesn't jump. "I'm
- * available" and "Add a time" open the quick sheet; a member who can't post yet gets a dialog saying why, with the
- * next step ("Complete my profile" comes back to posting). "My availability" and "Invitations" open one screen,
- * /availability.
+ * WP 4.1: while the switch loads, placeholders of the same height hold the space so Home doesn't jump.
  */
-export function AvailabilityHome({
-  className = "",
-  onFindGames,
-}: {
-  className?: string;
-  onFindGames: () => void;
-}) {
+function useHomeAvailability() {
   const { user } = useAuth();
   const { isParentMode, isGuardianAccount } = useParentMode();
   const enabled = useQuery({
@@ -92,49 +77,99 @@ export function AvailabilityHome({
     queryFn: fetchHomeAvailabilitySwitch,
     staleTime: 5 * 60_000,
   });
-  if (!user || isParentMode) return null;
-  if (enabled.isLoading) return <HomeAvailabilitySkeleton className={className} />;
-  if (enabled.data !== true) return null;
-  return (
-    <Section
-      userId={user.id}
-      className={className}
-      onFindGames={onFindGames}
-      // A guardian's account acting as a team, trainer or gym still sees this section, but its Profile tab is the
-      // Parent Center, which has no Upcoming list: "My games" would drop it there with nothing to show.
-      showMyGames={!isGuardianAccount}
-    />
-  );
+  const hidden = !user || isParentMode || (!enabled.isLoading && enabled.data !== true);
+  return { userId: user?.id ?? "", hidden, loading: enabled.isLoading, isGuardianAccount };
 }
 
-/** The section's height while the switch loads: the card (112px), the gap (12px) and the shortcuts row (76px). */
-function HomeAvailabilitySkeleton({ className }: { className: string }) {
-  return (
-    <div className={className} aria-hidden data-testid="home-availability-skeleton">
-      <div className="h-[112px] animate-pulse rounded-3xl border border-border bg-surface" />
-      <div className="mt-3 grid grid-cols-4 gap-2">
-        {[0, 1, 2, 3].map((i) => (
+/**
+ * A large "I'm available" card or, once the member is listed, where their availability stands, with "Still available" in
+ * one tap when it is about to run out. "I'm available" and "Add a time" open the quick sheet; a member who can't post
+ * yet gets a dialog saying why, with the next step ("Complete my profile" comes back to posting).
+ */
+export function AvailabilityHome({ className = "" }: { className?: string }) {
+  const { userId, hidden, loading } = useHomeAvailability();
+  if (hidden) return null;
+  if (loading) {
+    return (
+      <div className={className} aria-hidden data-testid="home-availability-skeleton">
+        <div className="h-[112px] animate-pulse rounded-3xl border border-border bg-surface" />
+      </div>
+    );
+  }
+  return <Section userId={userId} className={className} />;
+}
+
+/**
+ * Four shortcuts: Find players, Find games, My games and Invitations (pending invitations and contact requests to them,
+ * counted).
+ *
+ * "Find games" is Home's own games list (/discover only redirects back to Home): `onFindGames` shows everyone's games
+ * and Home scrolls to the list. "My games" is a link to the member's "Upcoming" list on Me (`/profile#my-games`): the
+ * games they host, joined, asked to join or wait on. It never filters Home, so Home keeps showing games to join.
+ * "Invitations" and the card's "My availability" open one screen, /availability.
+ */
+export function HomeShortcuts({
+  className = "",
+  onFindGames,
+}: {
+  className?: string;
+  onFindGames: () => void;
+}) {
+  const { userId, hidden, loading, isGuardianAccount } = useHomeAvailability();
+  // A guardian's account acting as a team, trainer or gym still sees these, but its Profile tab is the Parent Center,
+  // which has no Upcoming list: "My games" would drop it there with nothing to show.
+  const showMyGames = !isGuardianAccount;
+  const invitations = useQuery({
+    queryKey: ["home-pending-invitations", userId],
+    // Pending contact requests plus game invitations waiting for an answer (WP 2.0).
+    queryFn: async () => {
+      const [requests, invites] = await Promise.all([
+        listMyContactRequests("inbox"),
+        listMyPendingGameInvites(userId).catch(() => []),
+      ]);
+      return requests.filter((r) => r.status === "pending").length + invites.length;
+    },
+    staleTime: 60_000,
+    enabled: !hidden && !loading,
+  });
+  if (hidden) return null;
+  const columns = showMyGames ? "grid-cols-4" : "grid-cols-3";
+  if (loading) {
+    return (
+      <div
+        className={`grid gap-2 ${columns} ${className}`}
+        aria-hidden
+        data-testid="home-shortcuts-skeleton"
+      >
+        {Array.from({ length: showMyGames ? 4 : 3 }, (_, i) => (
           <div
             key={i}
             className="h-[76px] animate-pulse rounded-2xl border border-border bg-surface"
           />
         ))}
       </div>
-    </div>
+    );
+  }
+  return (
+    <nav aria-label="Shortcuts" className={`grid gap-2 ${columns} ${className}`}>
+      <Shortcut to="/players" icon={Users} label="Find players" />
+      <button
+        type="button"
+        onClick={onFindGames}
+        className="relative flex min-h-[76px] flex-col items-center justify-center gap-1.5 rounded-2xl border border-border bg-surface px-1 text-center"
+      >
+        <Search className="h-5 w-5 text-lime" aria-hidden />
+        <span className="text-[11px] font-semibold leading-tight">Find games</span>
+      </button>
+      {showMyGames && (
+        <Shortcut to="/profile" hash={MY_GAMES_HASH} icon={CalendarDays} label="My games" />
+      )}
+      <Shortcut to="/availability" icon={Mail} label="Invitations" count={invitations.data ?? 0} />
+    </nav>
   );
 }
 
-function Section({
-  userId,
-  className,
-  onFindGames,
-  showMyGames,
-}: {
-  userId: string;
-  className: string;
-  onFindGames: () => void;
-  showMyGames: boolean;
-}) {
+function Section({ userId, className }: { userId: string; className: string }) {
   const qc = useQueryClient();
   const navigate = useNavigate();
   const gate = useAvailabilityGate();
@@ -163,19 +198,6 @@ function Section({
     queryFn: () => listMyAvailabilities(),
     staleTime: 30_000,
   });
-  const invitations = useQuery({
-    queryKey: ["home-pending-invitations", userId],
-    // Pending contact requests plus game invitations waiting for an answer (WP 2.0).
-    queryFn: async () => {
-      const [requests, invites] = await Promise.all([
-        listMyContactRequests("inbox"),
-        listMyPendingGameInvites(userId).catch(() => []),
-      ]);
-      return requests.filter((r) => r.status === "pending").length + invites.length;
-    },
-    staleTime: 60_000,
-  });
-
   const summary = summarizeHomeAvailability((mine.data ?? []) as unknown as HomePost[]);
   const refresh = () => qc.invalidateQueries({ queryKey: ["my-availabilities", userId] });
 
@@ -191,8 +213,6 @@ function Section({
       setBusy(false);
     }
   };
-
-  const pending = invitations.data ?? 0;
 
   return (
     <section aria-label="Your availability" className={className}>
@@ -287,25 +307,6 @@ function Section({
       <p role="status" className="sr-only">
         {waiting ? "Checking whether you can post…" : ""}
       </p>
-
-      <nav
-        aria-label="Shortcuts"
-        className={`mt-3 grid gap-2 ${showMyGames ? "grid-cols-4" : "grid-cols-3"}`}
-      >
-        <Shortcut to="/players" icon={Users} label="Find players" />
-        <button
-          type="button"
-          onClick={onFindGames}
-          className="relative flex min-h-[76px] flex-col items-center justify-center gap-1.5 rounded-2xl border border-border bg-surface px-1 text-center"
-        >
-          <Search className="h-5 w-5 text-lime" aria-hidden />
-          <span className="text-[11px] font-semibold leading-tight">Find games</span>
-        </button>
-        {showMyGames && (
-          <Shortcut to="/profile" hash={MY_GAMES_HASH} icon={CalendarDays} label="My games" />
-        )}
-        <Shortcut to="/availability" icon={Mail} label="Invitations" count={pending} />
-      </nav>
 
       {sheetMounted && (
         <QuickAvailabilitySheet

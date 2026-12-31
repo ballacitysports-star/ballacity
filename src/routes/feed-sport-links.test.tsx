@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   type AnyRoute,
@@ -98,16 +98,14 @@ vi.mock("@/components/DistanceSlider", () => ({ DistanceSlider: () => null }));
 vi.mock("@/components/UserAvatar", () => ({ MyAvatar: () => null }));
 vi.mock("@/components/home/NeedsActionStrip", () => ({ NeedsActionStrip: () => null }));
 vi.mock("@/components/home/AvailabilityHome", () => ({
-  AvailabilityHome: ({ onFindGames }: { onFindGames: () => void }) => (
+  AvailabilityHome: () => null,
+  HomeShortcuts: ({ onFindGames }: { onFindGames: () => void }) => (
     <button onClick={onFindGames}>Find games</button>
   ),
 }));
 vi.mock("@/components/home/KidsUpcomingSection", () => ({ KidsUpcomingSection: () => null }));
-vi.mock("@/components/posts/NetworkPostsSection", () => ({ NetworkPostsSection: () => null }));
-vi.mock("@/components/feed/FeedEvents", () => ({
-  FeedEventsList: () => null,
-  FeedTypeChips: () => null,
-}));
+vi.mock("@/components/home/HomeInsert", () => ({ HomeInsert: () => null }));
+vi.mock("@/components/feed/FeedEvents", () => ({ FeedTypeChips: () => null }));
 vi.mock("@/components/FilterBar", () => ({
   FilterBar: ({ chips }: { chips: ReactNode }) => <>{chips}</>,
 }));
@@ -195,11 +193,11 @@ const signIn = async (id: string | null) => {
 };
 /** The sports whose chips are on. */
 const shown = () =>
-  screen
+  within(screen.getByRole("group", { name: "Filter by sport" }))
     .getAllByRole("button", { pressed: true })
     .map((chip) => chip.textContent!.replace(/^\W+/, ""));
-const inAddress = (history: History) =>
-  new URLSearchParams(history.location.search).get("sport") ?? "";
+const inAddress = (history: History, key = "sport") =>
+  new URLSearchParams(history.location.search).get(key) ?? "";
 /** The account's saved sports: a pick, or a list that follows the profile (soccer). `others`: its other settings. */
 const account = (preferredSports: string[], sportsPicked?: true, others: object = {}) => {
   const prefs = {
@@ -351,6 +349,26 @@ describe("the feed's own sports in its address are not a link's", () => {
     await tap("Find tennis games");
     await settle(100);
     expect(shown()).toEqual(["Tennis"]);
+  });
+});
+
+describe("the order of the games in an address", () => {
+  it("is a link's to pick", async () => {
+    await load("/feed?sort=nearest");
+    await settle(100);
+    expect(getFeedPrefsSnapshot()).toMatchObject({ sortBy: "nearest", sortPicked: true });
+  });
+
+  it("is no pick in the feed's own address: on the way back, the one picked since holds", async () => {
+    account([], true, { sortBy: "nearest", sortPicked: true });
+    const history = await load("/feed");
+    await vi.waitFor(() => expect(inAddress(history, "sort")).toBe("nearest"));
+    await tap("A game");
+    // As the sync does with a pick made on another device.
+    act(() => setFeedPrefs({ ...getFeedPrefsSnapshot(), sortBy: "soonest" }));
+    await back(history);
+    expect(getFeedPrefsSnapshot().sortBy).toBe("soonest");
+    expect(inAddress(history, "sort")).toBe("");
   });
 });
 

@@ -102,12 +102,18 @@ type Prefs = typeof DEFAULT_PREFS;
 const WEEKEND_VIEW = {
   id: "v1",
   name: "Weekend",
-  filters: { ...DEFAULT_PREFS, preferredSports: ["Soccer"], sortBy: "soonest" },
+  filters: { ...DEFAULT_PREFS, preferredSports: ["Soccer"], sortBy: "nearest" },
   createdAt: "2026-11-01T10:00:00.000Z",
 };
-/** Account A's saved row: Soccer, soonest first, within 10 mi, one saved view. */
+/** Account A's saved row: Soccer, nearest first, within 10 mi, one saved view. */
 const A_ROW: SavedRow = {
-  prefs: { ...DEFAULT_PREFS, preferredSports: ["Soccer"], sortBy: "soonest", maxDistanceMi: 10 },
+  prefs: {
+    ...DEFAULT_PREFS,
+    preferredSports: ["Soccer"],
+    sortBy: "nearest",
+    sortPicked: true,
+    maxDistanceMi: 10,
+  },
   saved_views: [WEEKEND_VIEW],
   updated_at: "2026-12-01T10:00:00.000Z",
 };
@@ -122,9 +128,15 @@ const local = (): Prefs => normalizeFeedPrefs(getFeedPrefsSnapshot());
 /** The preferences an upsert wrote, in the shape the feed reads them back. */
 const written = (row: Record<string, unknown>): Prefs =>
   normalizeFeedPrefs({ ...(row.prefs as object), savedViews: row.saved_views });
-/** A local change, the way the feed makes one (a `?sort=` link, a chip, the filter sheet). */
+/** A local change, the way the feed makes one (a `?sort=` link, a chip, the filter sheet): an order as a picked one. */
 const change = (patch: Partial<Prefs>) =>
-  act(() => setFeedPrefs({ ...getFeedPrefsSnapshot(), ...patch } as Prefs));
+  act(() =>
+    setFeedPrefs({
+      ...getFeedPrefsSnapshot(),
+      ...patch,
+      ...(patch.sortBy ? { sortPicked: true } : {}),
+    } as Prefs),
+  );
 
 async function advance(ms: number) {
   await act(async () => {
@@ -202,16 +214,16 @@ describe("useFeedPrefsSync: the first read with nothing changing meanwhile (unch
     await advance(5_000);
     expect(upserts).toEqual([]);
 
-    change({ sortBy: "nearest" });
     change({ sortBy: "soonest" });
     change({ sortBy: "nearest" });
+    change({ sortBy: "soonest" });
     await advance(FEED_PREFS_SAVE_DEBOUNCE_MS - 1);
     expect(upserts).toEqual([]);
     await advance(1);
     expect(upserts).toHaveLength(1);
     expect(upserts[0]!.user_id).toBe("A");
     expect(written(upserts[0]!)).toEqual(local());
-    expect(written(upserts[0]!).sortBy).toBe("nearest");
+    expect(written(upserts[0]!).sortBy).toBe("soonest");
     expect(written(upserts[0]!).savedViews).toEqual([WEEKEND_VIEW]);
     // One read answered is the account's first read: nothing asks again.
     await advance(120_000);
@@ -229,11 +241,11 @@ describe("useFeedPrefsSync: the first read with nothing changing meanwhile (unch
     expect(upserts).toHaveLength(1);
 
     // The first device for the account has had its answer too: later changes are saved, not dropped.
-    change({ sortBy: "soonest" });
+    change({ sortBy: "nearest" });
     await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
     expect(upserts).toHaveLength(2);
     expect(upserts[1]!.user_id).toBe("A");
-    expect(written(upserts[1]!).sortBy).toBe("soonest");
+    expect(written(upserts[1]!).sortBy).toBe("nearest");
     expect(written(upserts[1]!).preferredSports).toEqual(["Basketball"]);
   });
 
@@ -241,14 +253,14 @@ describe("useFeedPrefsSync: the first read with nothing changing meanwhile (unch
     // A legacy section key from an older version, which normalizing drops.
     setFeedPrefs({
       ...DEFAULT_PREFS,
-      sortBy: "soonest",
+      distanceUnit: "km",
       sections: { ...DEFAULT_PREFS.sections, freeOnly: false },
     } as Prefs);
     await mount();
     await answer(reads[0], null);
     expect(upserts).toHaveLength(1);
     expect((upserts[0]!.prefs as Prefs).sections).toEqual(DEFAULT_PREFS.sections);
-    expect(written(upserts[0]!).sortBy).toBe("soonest");
+    expect(written(upserts[0]!).distanceUnit).toBe("km");
     // What was saved is what the feed shows, so nothing is saved a second time.
     await advance(5_000);
     expect(upserts).toHaveLength(1);
@@ -277,12 +289,12 @@ describe("useFeedPrefsSync: the first read with nothing changing meanwhile (unch
   it("saves a change back to the value the read gave, after an earlier change was saved", async () => {
     await mount();
     await answer(reads[0], A_ROW);
-    change({ sortBy: "nearest" });
-    await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
     change({ sortBy: "soonest" });
     await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
-    // The row now holds "soonest" again, not the "nearest" saved in between.
-    expect(upserts.map((u) => written(u).sortBy)).toEqual(["nearest", "soonest"]);
+    change({ sortBy: "nearest" });
+    await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
+    // The row now holds "nearest" again, not the "soonest" saved in between.
+    expect(upserts.map((u) => written(u).sortBy)).toEqual(["soonest", "nearest"]);
   });
 });
 
@@ -301,7 +313,7 @@ describe("useFeedPrefsSync: a local change while the first read is out", () => {
     await answer(reads[0], A_ROW);
     const merged = local();
     // The account's saved preferences apply...
-    expect(merged.sortBy).toBe("soonest");
+    expect(merged.sortBy).toBe("nearest");
     expect(merged.maxDistanceMi).toBe(10);
     expect(merged.savedViews).toEqual([WEEKEND_VIEW]);
     // ...except the field changed on this device during the read.
@@ -340,7 +352,7 @@ describe("useFeedPrefsSync: a local change while the first read is out", () => {
     expect(before).toEqual(after);
     expect(before.saved).toEqual([before.shown]);
     expect(before.shown.preferredSports).toEqual(["Basketball"]);
-    expect(before.shown.sortBy).toBe("soonest");
+    expect(before.shown.sortBy).toBe("nearest");
   });
 
   it("keeps a link's settings applied on the same mount, after the read was sent, over the saved ones", async () => {
@@ -352,7 +364,8 @@ describe("useFeedPrefsSync: a local change while the first read is out", () => {
         setFeedPrefs({
           ...normalizeFeedPrefs(getFeedPrefsSnapshot()),
           maxDistanceMi: 3,
-          sortBy: "soonest",
+          sortBy: "nearest",
+          sortPicked: true,
         });
       }, []);
     });
@@ -360,7 +373,7 @@ describe("useFeedPrefsSync: a local change while the first read is out", () => {
     expect(reads).toHaveLength(1);
     await answer(reads[0], B_ROW);
     expect(local().maxDistanceMi).toBe(3);
-    expect(local().sortBy).toBe("soonest");
+    expect(local().sortBy).toBe("nearest");
     // Every field the link did not set comes from the saved row.
     expect(local().moneyFilter).toBe("free");
     await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
@@ -388,7 +401,7 @@ describe("useFeedPrefsSync: a failed first read", () => {
     expect(upserts).toEqual([]);
 
     await answer(reads[2], A_ROW);
-    expect(local().sortBy).toBe("soonest");
+    expect(local().sortBy).toBe("nearest");
     expect(local().preferredSports).toEqual(["Basketball"]);
     await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
     expect(upserts).toHaveLength(1);
@@ -414,7 +427,7 @@ describe("useFeedPrefsSync: a failed first read", () => {
     // The account's Weekend view stays, and the view saved here is added after it.
     expect(local().savedViews).toEqual([WEEKEND_VIEW, mine]);
     expect(local().activeViewId).toBe("v2");
-    expect(local().sortBy).toBe("soonest");
+    expect(local().sortBy).toBe("nearest");
     await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
     expect(upserts).toHaveLength(1);
     expect(upserts[0]!.saved_views).toEqual([WEEKEND_VIEW, mine]);
@@ -433,7 +446,7 @@ describe("useFeedPrefsSync: a failed first read", () => {
     await advance(2 * READ_RETRY_FIRST_MS);
     expect(reads).toHaveLength(1);
     await answer(reads[0], A_ROW);
-    expect(local().sortBy).toBe("soonest");
+    expect(local().sortBy).toBe("nearest");
   });
 });
 
@@ -449,7 +462,7 @@ describe("useFeedPrefsSync: a slow first read", () => {
 
     await answer(reads[0], A_ROW);
     expect(reads[1]!.signal?.aborted).toBe(true);
-    expect(local().sortBy).toBe("soonest");
+    expect(local().sortBy).toBe("nearest");
     expect(local().preferredSports).toEqual(["Basketball"]);
     // The other try's late answer changes nothing.
     await answer(reads[1], B_ROW);
@@ -467,7 +480,7 @@ describe("useFeedPrefsSync: a slow first read", () => {
     expect(reads).toHaveLength(1);
     expect(reads[0]!.signal?.aborted ?? false).toBe(false);
     await answer(reads[0], A_ROW);
-    expect(local().sortBy).toBe("soonest");
+    expect(local().sortBy).toBe("nearest");
   });
 });
 
@@ -486,9 +499,9 @@ describe("useFeedPrefsSync: the account changes while the first read is out", ()
     await answer(reads[1], B_ROW);
     expect(local().preferredSports).toEqual(["Tennis"]);
     expect(local().moneyFilter).toBe("free");
-    expect(local().sortBy).toBe("nearest");
+    expect(local().sortBy).toBe("soonest");
 
-    change({ sortBy: "soonest" });
+    change({ sortBy: "nearest" });
     await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
     expect(upserts.map((u) => u.user_id)).toEqual(["B"]);
     expect(written(upserts[0]!).preferredSports).toEqual(["Tennis"]);
@@ -514,7 +527,7 @@ describe("useFeedPrefsSync: the account changes while the first read is out", ()
     clientUserId = "B";
     await answer(reads[0], A_ROW);
     expect(local()).toEqual(normalizeFeedPrefs(DEFAULT_PREFS));
-    change({ sortBy: "soonest" });
+    change({ sortBy: "nearest" });
     await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
     expect(upserts).toEqual([]);
   });
@@ -524,7 +537,7 @@ describe("useFeedPrefsSync: the account changes while the first read is out", ()
     // The browser client holds no session any more; useAuth still shows A.
     clientUserId = null;
     await answer(reads[0], null);
-    change({ sortBy: "soonest" });
+    change({ sortBy: "nearest" });
     await advance(5_000);
     // Nothing is adopted or saved for A on an answer read without A's session.
     expect(upserts).toEqual([]);
@@ -535,7 +548,7 @@ describe("useFeedPrefsSync: the account changes while the first read is out", ()
     await answer(reads[1], null);
     expect(upserts).toHaveLength(1);
     expect(upserts[0]!.user_id).toBe("A");
-    expect(written(upserts[0]!).sortBy).toBe("soonest");
+    expect(written(upserts[0]!).sortBy).toBe("nearest");
   });
 
   it("drops the answer and saves nothing when the member signs out while the read is out", async () => {
@@ -545,7 +558,7 @@ describe("useFeedPrefsSync: the account changes while the first read is out", ()
     rerender();
     await answer(reads[0], A_ROW);
     expect(local()).toEqual(normalizeFeedPrefs(DEFAULT_PREFS));
-    change({ sortBy: "soonest" });
+    change({ sortBy: "nearest" });
     await advance(30_000);
     expect(upserts).toEqual([]);
     expect(reads).toHaveLength(1);
@@ -564,17 +577,17 @@ describe("useFeedPrefsSync: the account changes while the first read is out", ()
     expect(reads).toHaveLength(2);
 
     // A change while A's new first read is out (it may still fail) is not written over A's row.
-    change({ sortBy: "nearest" });
+    change({ sortBy: "soonest" });
     await advance(5_000);
     expect(upserts).toEqual([]);
 
     await answer(reads[1], A_ROW);
-    expect(local().sortBy).toBe("nearest");
+    expect(local().sortBy).toBe("soonest");
     expect(local().maxDistanceMi).toBe(10);
     await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
     expect(upserts).toHaveLength(1);
     expect(upserts[0]!.user_id).toBe("A");
-    expect(written(upserts[0]!).sortBy).toBe("nearest");
+    expect(written(upserts[0]!).sortBy).toBe("soonest");
   });
 
   it("cancels the read when the page closes while it is out, and its answer changes nothing", async () => {
@@ -595,7 +608,7 @@ describe("useFeedPrefsSync: a later change while the browser client holds anothe
     await answer(reads[0], A_ROW);
     // The browser client already holds B; useAuth has not published it yet.
     clientUserId = "B";
-    change({ sortBy: "nearest" });
+    change({ sortBy: "soonest" });
     await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
     expect(upserts).toEqual([]);
 
@@ -604,7 +617,7 @@ describe("useFeedPrefsSync: a later change while the browser client holds anothe
     await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
     expect(upserts.map((u) => u.user_id)).toEqual(["A"]);
     expect(written(upserts[0]!).maxDistanceMi).toBe(5);
-    expect(written(upserts[0]!).sortBy).toBe("nearest");
+    expect(written(upserts[0]!).sortBy).toBe("soonest");
   });
 });
 
@@ -621,11 +634,11 @@ describe("useFeedPrefsSync: this browser's storage refuses the local write", () 
     await advance(5_000);
     expect(upserts).toHaveLength(1);
 
-    change({ sortBy: "soonest" });
+    change({ sortBy: "nearest" });
     await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
     expect(upserts).toHaveLength(2);
     expect(upserts[1]!.user_id).toBe("A");
-    expect(written(upserts[1]!).sortBy).toBe("soonest");
+    expect(written(upserts[1]!).sortBy).toBe("nearest");
   });
 
   it("still applies a saved row and saves later changes", async () => {
@@ -640,11 +653,11 @@ describe("useFeedPrefsSync: this browser's storage refuses the local write", () 
     await advance(5_000);
     expect(upserts).toEqual([]);
 
-    change({ sortBy: "nearest" });
+    change({ sortBy: "soonest" });
     await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
     expect(upserts).toHaveLength(1);
     expect(upserts[0]!.user_id).toBe("A");
-    expect(written(upserts[0]!).sortBy).toBe("nearest");
+    expect(written(upserts[0]!).sortBy).toBe("soonest");
   });
 
   it("never stores the previous account's copy as the next account's when the next account's copy is not stored", async () => {
@@ -666,22 +679,22 @@ describe("useFeedPrefsSync: this browser's storage refuses the local write", () 
 
   it("keeps the change in memory for this page and shows it to every reader", async () => {
     const reader = renderHook(() => useFeedPrefs());
-    await withStorageRefusingOnce(() => change({ sortBy: "soonest" }));
-    expect(reader.result.current.sortBy).toBe("soonest");
-    expect(local().sortBy).toBe("soonest");
+    await withStorageRefusingOnce(() => change({ sortBy: "nearest" }));
+    expect(reader.result.current.sortBy).toBe("nearest");
+    expect(local().sortBy).toBe("nearest");
   });
 
   it("gives the next account none of the previous account's copy after its answer write was refused", async () => {
     const hook = await mount();
     await withStorageRefusingOnce(() => answer(reads[0], A_ROW));
     // A's later change is stored, with A's copy, as A's.
-    change({ sortBy: "nearest" });
+    change({ sortBy: "soonest" });
     await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
     expect(storedCopy()).toEqual({
       ...A_PREFS,
-      sortBy: "nearest",
+      sortBy: "soonest",
       syncedFor: "A",
-      syncedValue: { ...A_PREFS, sortBy: "nearest" },
+      syncedValue: { ...A_PREFS, sortBy: "soonest" },
     });
     await switchAccount(hook, "B");
     await answer(reads[1], null);
@@ -720,7 +733,7 @@ describe("useFeedPrefsSync: this browser's storage refuses the local write", () 
     try {
       await mount();
       await answer(reads[0], A_ROW);
-      change({ sortBy: "nearest" });
+      change({ sortBy: "soonest" });
       await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
       signIn("B");
       await loadPageAgain();
@@ -739,7 +752,7 @@ describe("useFeedPrefsSync: this browser's storage refuses the local write", () 
     await advance(0);
     const mine = { ...WEEKEND_VIEW, id: "b1", name: "Mine" };
     await withStorageRefusingOnce(() => answer(reads[1], { ...B_ROW!, saved_views: [mine] }));
-    change({ sortBy: "soonest" });
+    change({ sortBy: "nearest" });
     await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
     await switchAccount(hook, "C");
     await answer(reads[2], null);
@@ -755,12 +768,12 @@ describe("useFeedPrefsSync: this browser's storage refuses the local write", () 
     });
     try {
       await answer(reads[0], A_ROW);
-      change({ sortBy: "nearest" });
+      change({ sortBy: "soonest" });
       await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
     } finally {
       refuse.mockRestore();
     }
-    expect(upserts.map((u) => [u.user_id, written(u).sortBy])).toEqual([["A", "nearest"]]);
+    expect(upserts.map((u) => [u.user_id, written(u).sortBy])).toEqual([["A", "soonest"]]);
     // This page holds A's copy as A's; the stored copy is still the one A's read was sent with, claimed for A then.
     expect(getFeedPrefsOwner()).toBe("A");
     expect(storedCopy()).toEqual({ ...DEFAULT_PREFS, syncedFor: "A" });
@@ -794,13 +807,13 @@ describe("useFeedPrefsSync: this browser's storage refuses the local write", () 
     await mount();
     await answer(reads[0], A_ROW);
     throwOnNextUpsert = true;
-    change({ sortBy: "nearest" });
+    change({ sortBy: "soonest" });
     await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
     expect(upserts).toEqual([]);
     change({ maxDistanceMi: 5 });
     await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
     expect(upserts.map((u) => [written(u).sortBy, written(u).maxDistanceMi])).toEqual([
-      ["nearest", 5],
+      ["soonest", 5],
     ]);
   });
 });
@@ -867,7 +880,7 @@ describe("useFeedPrefsSync: an account with no saved row on a device another acc
     expect(upserts).toHaveLength(1);
 
     // Later changes are B's own and are saved for B.
-    change({ sortBy: "soonest" });
+    change({ sortBy: "nearest" });
     await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
     expect(upserts.map((u) => u.user_id)).toEqual(["B", "B"]);
     expect(upserts[1]!.saved_views).toEqual([]);
@@ -957,9 +970,9 @@ describe("useFeedPrefsSync: an account with no saved row on a device another acc
   it("keeps the stored copy's owner for a change made before the page read the stored copy", async () => {
     window.localStorage.setItem(PREFS_KEY, JSON.stringify({ ...A_PREFS, syncedFor: "A" }));
     const store = await loadPageAgain({ mountSync: false });
-    store.setFeedPrefs({ ...A_PREFS, sortBy: "nearest" });
+    store.setFeedPrefs({ ...A_PREFS, sortBy: "soonest" });
     expect(store.getFeedPrefsOwner()).toBe("A");
-    expect(storedCopy()).toEqual({ ...A_PREFS, sortBy: "nearest", syncedFor: "A" });
+    expect(storedCopy()).toEqual({ ...A_PREFS, sortBy: "soonest", syncedFor: "A" });
   });
 
   it("gives the next account none of the copy this page holds when another tab stored that account's copy", async () => {
@@ -1260,7 +1273,7 @@ const FULL_COPY = normalizeFeedPrefs({
   preferredSports: ["Soccer"],
   maxDistanceMi: 10,
   distanceUnit: "km",
-  sortBy: "soonest",
+  sortBy: "nearest",
   moneyFilter: "paid",
   mineFilter: "hosting",
   sections: { showUrgent: false, showForYou: true },
@@ -1437,14 +1450,14 @@ describe("useFeedPrefsSync: a change still in its wait when the feed closes", ()
   it("is saved at once for the account it was made for", async () => {
     const hook = await mount();
     await answer(reads[0], A_ROW);
-    change({ sortBy: "nearest" });
+    change({ sortBy: "soonest" });
     await advance(FEED_PREFS_SAVE_DEBOUNCE_MS - 100);
     expect(upserts).toEqual([]);
     hook.unmount();
     await advance(0);
     expect(upserts).toHaveLength(1);
     expect(upserts[0]!.user_id).toBe("A");
-    expect(written(upserts[0]!).sortBy).toBe("nearest");
+    expect(written(upserts[0]!).sortBy).toBe("soonest");
     expect(written(upserts[0]!).savedViews).toEqual([WEEKEND_VIEW]);
     await advance(5_000);
     expect(upserts).toHaveLength(1);
@@ -1453,7 +1466,7 @@ describe("useFeedPrefsSync: a change still in its wait when the feed closes", ()
   it("saves nothing more when the change was already saved", async () => {
     const hook = await mount();
     await answer(reads[0], A_ROW);
-    change({ sortBy: "nearest" });
+    change({ sortBy: "soonest" });
     await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
     expect(upserts).toHaveLength(1);
     hook.unmount();
@@ -1464,8 +1477,8 @@ describe("useFeedPrefsSync: a change still in its wait when the feed closes", ()
   it("saves nothing when the change was undone within the wait", async () => {
     const hook = await mount();
     await answer(reads[0], A_ROW);
-    change({ sortBy: "nearest" });
     change({ sortBy: "soonest" });
+    change({ sortBy: "nearest" });
     hook.unmount();
     await advance(5_000);
     expect(upserts).toEqual([]);
@@ -1473,7 +1486,7 @@ describe("useFeedPrefsSync: a change still in its wait when the feed closes", ()
 
   it("saves nothing when the account's first read has not answered", async () => {
     const hook = await mount();
-    change({ sortBy: "soonest" });
+    change({ sortBy: "nearest" });
     hook.unmount();
     await advance(5_000);
     expect(upserts).toEqual([]);
@@ -1482,7 +1495,7 @@ describe("useFeedPrefsSync: a change still in its wait when the feed closes", ()
   it("saves nothing when the browser client already holds another account", async () => {
     const hook = await mount();
     await answer(reads[0], A_ROW);
-    change({ sortBy: "nearest" });
+    change({ sortBy: "soonest" });
     // useAuth has not published the move yet.
     clientUserId = "B";
     hook.unmount();
@@ -1493,7 +1506,7 @@ describe("useFeedPrefsSync: a change still in its wait when the feed closes", ()
   it("saves nothing for the previous account after an account switch", async () => {
     const hook = await mount();
     await answer(reads[0], A_ROW);
-    change({ sortBy: "nearest" });
+    change({ sortBy: "soonest" });
     await advance(300);
     signIn("B");
     hook.rerender();
@@ -1506,7 +1519,7 @@ describe("useFeedPrefsSync: a change still in its wait when the feed closes", ()
   it("saves nothing from before a sign-out when the same account signs in again and its read is out", async () => {
     const hook = await mount();
     await answer(reads[0], A_ROW);
-    change({ sortBy: "nearest" });
+    change({ sortBy: "soonest" });
     await advance(300);
     authState = { user: null, session: null, loading: false };
     clientUserId = null;

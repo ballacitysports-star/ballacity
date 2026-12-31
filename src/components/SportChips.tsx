@@ -2,6 +2,14 @@ import { SPORTS } from "@/lib/sample-data";
 import { orderSportsForViewer } from "@/lib/sport-hubs";
 import { motion } from "framer-motion";
 
+// One chip shape for every chip: a 44px tap floor, the same padding, and the
+// same active treatment (filled + aria-pressed) so the selected one is not
+// signalled by colour alone. `snap-x` keeps a chip from being left half cut
+// off at the edge of the scroller on a phone.
+export const CHIP =
+  "shrink-0 snap-start inline-flex min-h-11 items-center gap-1.5 rounded-full border px-4 text-sm font-semibold transition-colors";
+export const CHIP_ON = "border-lime bg-lime text-primary-foreground";
+
 export function SportChips({
   selected,
   onSelect,
@@ -25,14 +33,6 @@ export function SportChips({
   const selectedSet = new Set(selectedList);
   const noneSelected = selectedSet.size === 0;
 
-  // One chip shape for every chip: a 44px tap floor, the same padding, and the
-  // same active treatment (filled + aria-pressed) so the selected sport is not
-  // signalled by colour alone. `snap-x` keeps a chip from being left half cut
-  // off at the edge of the scroller on a phone.
-  const chip =
-    "shrink-0 snap-start inline-flex min-h-11 items-center gap-1.5 rounded-full border px-4 text-sm font-semibold transition-colors";
-  const on = "border-lime bg-lime text-primary-foreground";
-
   return (
     <div
       role="group"
@@ -42,8 +42,10 @@ export function SportChips({
       <button
         onClick={() => onSelect?.(null)}
         aria-pressed={noneSelected}
-        className={`${chip} ${
-          noneSelected ? on : "border-border bg-surface text-muted-foreground hover:text-foreground"
+        className={`${CHIP} ${
+          noneSelected
+            ? CHIP_ON
+            : "border-border bg-surface text-muted-foreground hover:text-foreground"
         }`}
       >
         All sports
@@ -58,8 +60,8 @@ export function SportChips({
             transition={{ delay: i * 0.03 }}
             onClick={() => onSelect?.(multi ? s.name : active ? null : s.name)}
             aria-pressed={active}
-            className={`${chip} ${
-              active ? on : "border-border bg-surface text-foreground hover:border-lime/40"
+            className={`${CHIP} ${
+              active ? CHIP_ON : "border-border bg-surface text-foreground hover:border-lime/40"
             }`}
           >
             <span aria-hidden>{s.emoji}</span>

@@ -28,10 +28,10 @@ const SAVED_VIEWS_MAX = 12;
 
 /**
  * The fields taken whole by `mergeFirstRead`, each by itself. Saved views are merged by id instead (`mergeSavedViews`),
- * and the sports go with whether they were picked (`keepsSportsHere`).
+ * and the sports and the order each go with whether they were picked (`keepsPickHere`).
  */
 const WHOLE_FIELDS = (Object.keys(DEFAULT_PREFS) as (keyof FeedPrefs)[]).filter(
-  (field) => field !== "savedViews" && field !== "preferredSports",
+  (field) => field !== "savedViews" && field !== "preferredSports" && field !== "sortBy",
 );
 
 /**
@@ -82,21 +82,32 @@ function mergeSavedViews(saved: FeedView[], baselines: FeedView[][], now: FeedVi
   return [...kept, ...added].slice(-SAVED_VIEWS_MAX);
 }
 
+/** The two settings that are only the person's own once picked, each with its mark. */
+const PICKS = {
+  sports: { value: "preferredSports", mark: "sportsPicked" },
+  sort: { value: "sortBy", mark: "sortPicked" },
+} as const;
+
 /**
- * Whether the first read leaves the sports list set on this device rather than the row's. A list goes with whether it was
- * picked (`sportsPicked`). Where only one of the two was, that one stays: the other list follows the profile, or was saved
- * by a feed that did not know of the pick. A list set here while the read was out still replaces the row's pick, as it is
- * what this device was just asked for. Where both or neither were picked, the list changed on this device
- * stays, as for any other field, and so does one picked while the read was out, also when that is the list the copy had
- * ("All sports" on a new device).
+ * Whether the first read leaves the sports, or the order, set on this device rather than the row's. Each goes with
+ * whether it was picked (`sportsPicked`, `sortPicked`). Where only one of the two was, that one stays: the other follows
+ * the profile, is the default, or was saved by a feed that did not know of the pick. One set here while the read was out
+ * still replaces the row's pick, as it is what this device was just asked for. Where both or neither were picked, the one
+ * changed on this device stays, as for any other field, and so does one picked while the read was out, also when that is
+ * what the copy had ("All sports" on a new device).
  */
-function keepsSportsHere(saved: FeedPrefs, local: FeedPrefs, baselines: FeedPrefs[]): boolean {
+function keepsPickHere(
+  { value, mark }: (typeof PICKS)[keyof typeof PICKS],
+  saved: FeedPrefs,
+  local: FeedPrefs,
+  baselines: FeedPrefs[],
+): boolean {
   const differsFrom = (before: FeedPrefs) =>
-    JSON.stringify(local.preferredSports) !== JSON.stringify(before.preferredSports);
+    JSON.stringify(local[value]) !== JSON.stringify(before[value]);
   const [sent] = baselines;
-  if (local.sportsPicked && !saved.sportsPicked) return true;
-  if (saved.sportsPicked && !local.sportsPicked) return differsFrom(sent);
-  return baselines.some(differsFrom) || (local.sportsPicked === true && !sent.sportsPicked);
+  if (local[mark] && !saved[mark]) return true;
+  if (saved[mark] && !local[mark]) return differsFrom(sent);
+  return baselines.some(differsFrom) || (local[mark] === true && !sent[mark]);
 }
 
 /**
@@ -117,10 +128,10 @@ function keepsSportsHere(saved: FeedPrefs, local: FeedPrefs, baselines: FeedPref
  * With no synced value (a copy never synced, or this account's copy stored by an earlier build), only what was changed
  * while the read was out is kept, as before.
  *
- * Each top-level field (the distance, the unit, the sort, the price and ownership filters, the section toggles, the
- * active view) is taken whole: one changed here keeps its local value, every other one is the saved value, including a
- * value another device saved for it since. The sports list is taken whole too, by whether it was picked first
- * (`keepsSportsHere`). Saved views are merged by id against the same two values (`mergeSavedViews`), so a view saved,
+ * Each top-level field (the distance, the unit, the price and ownership filters, the section toggles, the active view)
+ * is taken whole: one changed here keeps its local value, every other one is the saved value, including a value another
+ * device saved for it since. The sports list and the order are taken whole too, by whether they were picked first
+ * (`keepsPickHere`). Saved views are merged by id against the same two values (`mergeSavedViews`), so a view saved,
  * edited or deleted here stays so, and the account's other views stay as the row has them.
  */
 export function mergeFirstRead(
@@ -141,16 +152,17 @@ export function mergeFirstRead(
   return {
     ...saved,
     ...Object.fromEntries(changed.map((field) => [field, local[field]])),
-    preferredSports: keepsSportsHere(saved, local, baselines)
-      ? local.preferredSports
-      : saved.preferredSports,
+    preferredSports: (keepsPickHere(PICKS.sports, saved, local, baselines) ? local : saved)
+      .preferredSports,
+    sortBy: (keepsPickHere(PICKS.sort, saved, local, baselines) ? local : saved).sortBy,
     savedViews: mergeSavedViews(
       saved.savedViews,
       baselines.map((value) => value.savedViews),
       local.savedViews,
     ),
-    // A pick made on any device stays one, with the list that was picked (`keepsSportsHere`).
+    // A pick made on any device stays one, with what was picked (`keepsPickHere`).
     ...(local.sportsPicked ? { sportsPicked: true as const } : {}),
+    ...(local.sortPicked ? { sortPicked: true as const } : {}),
   };
 }
 
@@ -277,8 +289,8 @@ async function saveWhileClientHolds(userId: string, prefsJson: string): Promise<
  * - Two saves out at once can answer out of order; the synced value is then the value of the one that answered last.
  * - Fields are taken whole: a sports list changed here keeps this device's whole list, without a sport another device
  *   added to the same list.
- * - A feed already open when the sports are picked on another device saves its whole copy with its next change, without
- *   that pick. The device that made the pick puts it back when its feed next opens (`keepsSportsHere`).
+ * - A feed already open when the sports or the order are picked on another device saves its whole copy with its next
+ *   change, without that pick. The device that made the pick puts it back when its feed next opens (`keepsPickHere`).
  * - Each tab keeps its own copy and synced value; the last tab to write stores its own pair.
  * - A write during the read that sets a field to the value it already had, which is also the value the row last held
  *   as far as this device knows, is no change: that field takes the row's value, which differs when another device

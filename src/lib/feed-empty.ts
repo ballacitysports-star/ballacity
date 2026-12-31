@@ -1,3 +1,4 @@
+import type { FeedDay } from "@/lib/feed-day";
 import type { MineKnown } from "@/lib/feed-mine";
 import type { FeedMineFilter } from "@/lib/user-prefs-store";
 
@@ -21,7 +22,9 @@ export type FeedEmptyKind =
    * "I joined" or "I host" is on, none of the member's games is on hand, and a read that could bring one failed:
    * nothing is known to be missing.
    */
-  | "mine-error";
+  | "mine-error"
+  /** A day is chosen ("Today"), and the games there are fall on others. */
+  | "day";
 
 export function feedEmptyKind(input: {
   /** The first load has not finished. */
@@ -46,6 +49,8 @@ export function feedEmptyKind(input: {
    * left out when it cannot be asked (nobody is signed in): the filter is then blamed, never the member.
    */
   mineKnown?: MineKnown | null;
+  /** The same list, search and filters and all, holds a game on another day than the one chosen. */
+  otherDays?: boolean;
 }): FeedEmptyKind {
   // This list holds no game at all. While the read of the games is out, or once it failed, that is the reason:
   // "no games listed" is only known after it answered.
@@ -57,6 +62,9 @@ export function feedEmptyKind(input: {
   // the list. (With one of their saved games on hand it is "some", and a search or filter that hides it says so.)
   if (mineOn && input.mineKnown === "loading") return "loading";
   if (mineOn && input.mineKnown === "error") return "mine-error";
+  // Ahead of the search and the filters: with the day off, they leave something to show. While the games are still
+  // coming in, one on that day may be among them.
+  if (input.otherDays) return input.loading ? "loading" : "day";
   // A search hides nothing in a list that holds nothing.
   if (!nothingListed && input.query.trim()) return "search";
   // "You haven't joined a game yet" only when that is why the list is empty, and only about games still to come:
@@ -107,13 +115,20 @@ export function showsSavedCopyNote(input: {
 }
 
 /** What the button under an empty list does. The page supplies the action; the wording is decided here. */
-export type FeedEmptyAction = "retry" | "retry-mine" | "clear-search" | "host" | "show-all";
+export type FeedEmptyAction =
+  "retry" | "retry-mine" | "clear-search" | "host" | "show-all" | "any-day";
 
 export type FeedEmptyCopy = {
   title: string;
   description: string;
   action: FeedEmptyAction;
   actionLabel: string;
+};
+
+const ON_DAY: Record<FeedDay, string> = {
+  today: "today",
+  tomorrow: "tomorrow",
+  weekend: "this weekend",
 };
 
 /**
@@ -135,6 +150,10 @@ export function feedEmptyCopy(
      * yet, the words do not send anyone there either.
      */
     upcomingOnMe: boolean;
+    /** The day chosen above the list, if one is. */
+    day: FeedDay | null;
+    /** A filter is on besides the day. */
+    filtersActive: boolean;
   },
 ): FeedEmptyCopy {
   // Which of their games the member's filter is about, for a read that failed.
@@ -159,6 +178,21 @@ export function feedEmptyCopy(
         action: "retry-mine",
         actionLabel: "Try again",
       };
+    case "day": {
+      const searched = ctx.query.trim() !== "";
+      const matching = searched || ctx.filtersActive;
+      return {
+        title: [
+          `No games ${ctx.day ? ON_DAY[ctx.day] : "on that day"}`,
+          searched ? ` match "${ctx.query}"` : ctx.filtersActive ? " match your filters" : "",
+        ].join(""),
+        description: matching
+          ? "Games that match are on other days."
+          : "There are games on other days.",
+        action: "any-day",
+        actionLabel: "Any day",
+      };
+    }
     case "search":
       return {
         title: `No games match "${ctx.query}"`,

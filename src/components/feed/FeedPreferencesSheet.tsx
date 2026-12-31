@@ -325,10 +325,10 @@ export function FeedPreferencesBody({
 
       <SortSection
         value={prefs.sortBy}
-        onChange={(v) => patch({ sortBy: v })}
+        onChange={(v) => patch({ sortBy: v, sortPicked: true })}
         options={[
-          { value: "nearest" as const, label: "Nearest first" },
           { value: "soonest" as const, label: "Soonest first" },
+          { value: "nearest" as const, label: "Nearest first" },
         ]}
       />
 

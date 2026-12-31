@@ -184,7 +184,7 @@ vi.mock("@/components/profile/SeenAsNotice", () => ({
   ),
 }));
 
-import { AvailabilityHome } from "./AvailabilityHome";
+import { AvailabilityHome, HomeShortcuts } from "./AvailabilityHome";
 
 const DAY = 24 * 60 * 60 * 1000;
 const ago = (days: number) => new Date(Date.now() - days * DAY).toISOString();
@@ -198,10 +198,12 @@ const weekly = (id: string, confirmedDaysAgo: number) => ({
   last_confirmed_at: ago(confirmedDaysAgo),
 });
 
+/** The card and the shortcuts, as Home shows them: "Needs you now" goes between the two. */
 function tree(qc: QueryClient) {
   return (
     <QueryClientProvider client={qc}>
-      <AvailabilityHome onFindGames={env.games} />
+      <AvailabilityHome />
+      <HomeShortcuts onFindGames={env.games} />
     </QueryClientProvider>
   );
 }
@@ -236,7 +238,7 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-describe("AvailabilityHome", () => {
+describe("AvailabilityHome and HomeShortcuts", () => {
   it("nothing listed: a large I'm available card that opens the quick sheet, then four shortcuts", async () => {
     show();
     const card = await screen.findByRole("button", { name: /I'm available/ });
@@ -688,19 +690,32 @@ describe("AvailabilityHome", () => {
     expect(link.getAttribute("href")).toBe("/availability");
   });
 
-  it("holds the space with a placeholder while the switch loads, then shows the card", async () => {
+  it("holds the space with placeholders while the switch loads, then shows the card and the shortcuts", async () => {
     let release = () => {};
     env.settingHold = new Promise<void>((r) => (release = r));
-    const { container } = show();
-    const skeleton = screen.getByTestId("home-availability-skeleton");
-    expect(skeleton.getAttribute("aria-hidden")).toBe("true");
-    // The card (112px) and the shortcuts row (76px), so Home doesn't jump when it arrives.
-    expect(skeleton.innerHTML).toContain("h-[112px]");
-    expect(skeleton.innerHTML).toContain("h-[76px]");
+    show();
+    const card = screen.getByTestId("home-availability-skeleton");
+    const shortcuts = screen.getByTestId("home-shortcuts-skeleton");
+    for (const skeleton of [card, shortcuts])
+      expect(skeleton.getAttribute("aria-hidden")).toBe("true");
+    // The card (112px) and the shortcuts row (76px), so Home doesn't jump when they arrive.
+    expect(card.innerHTML).toContain("h-[112px]");
+    expect(shortcuts.innerHTML).toContain("h-[76px]");
+    expect(shortcuts.children).toHaveLength(4);
     expect(screen.queryByRole("button", { name: /I'm available/ })).toBeNull();
+    expect(screen.queryByRole("navigation", { name: "Shortcuts" })).toBeNull();
     release();
     expect(await screen.findByRole("button", { name: /I'm available/ })).toBeTruthy();
-    expect(container.querySelector('[data-testid="home-availability-skeleton"]')).toBeNull();
+    expect(screen.getByRole("navigation", { name: "Shortcuts" }).children).toHaveLength(4);
+    expect(screen.queryByTestId("home-availability-skeleton")).toBeNull();
+    expect(screen.queryByTestId("home-shortcuts-skeleton")).toBeNull();
+  });
+
+  it("holds the space of three shortcuts where My games is left out", () => {
+    env.settingHold = new Promise<void>(() => {});
+    env.guardianAccount = true;
+    show();
+    expect(screen.getByTestId("home-shortcuts-skeleton").children).toHaveLength(3);
   });
 
   it("no placeholder in parent mode or signed out, even while the switch loads", () => {

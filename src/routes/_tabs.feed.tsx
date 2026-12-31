@@ -1,4 +1,4 @@
-import { createFileRoute, Link, useNavigate, useRouter } from "@tanstack/react-router";
+import { createFileRoute, Link, useRouter } from "@tanstack/react-router";
 import { pageHead } from "@/lib/seo";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -17,13 +17,16 @@ import { useUnreadNotificationCount } from "@/lib/notifications";
 import { Logo } from "@/components/Logo";
 import { MyAvatar } from "@/components/UserAvatar";
 import { SportChips } from "@/components/SportChips";
-import { parseSportList, serializeSportList } from "@/lib/sport-filter";
+import { parseSportList } from "@/lib/sport-filter";
 import { GameCard } from "@/components/GameCard";
 import { GameCardSkeleton } from "@/components/GameCardSkeleton";
 import { FilterBar, FiltersOnRow } from "@/components/FilterBar";
+import { FeedDayChips } from "@/components/feed/FeedDayChips";
 import { FeedPreferencesBody, FeedViewsRow } from "@/components/feed/FeedPreferencesSheet";
+import { useAppDay } from "@/hooks/use-app-day";
+import { useFeedAddress } from "@/hooks/use-feed-address";
 import { useFeedPrefsSync } from "@/hooks/use-feed-prefs-sync";
-import { GAMES, SPORTS, POSITIONS_BY_SPORT, type Sport } from "@/lib/sample-data";
+import { GAMES, POSITIONS_BY_SPORT, type Game, type Sport } from "@/lib/sample-data";
 import {
   HOSTED_GAMES_READ_DEADLINE_MS,
   retryHostedGames,
@@ -32,7 +35,10 @@ import {
   useHostedGamesStatus,
 } from "@/lib/hosted-games-store";
 import { myHiddenGamesQuery, resendMyHiddenGames } from "@/lib/my-hidden-games-query";
+import { feedGamesOn, parseFeedDay, type FeedDay } from "@/lib/feed-day";
 import { feedEmptyCopy, feedEmptyKind, mapEmptyView, showsSavedCopyNote } from "@/lib/feed-empty";
+import { feedHeading, nearYouMi } from "@/lib/feed-heading";
+import { feedMatches, feedOrder } from "@/lib/feed-list";
 import {
   feedGamesFor,
   hasUpcomingOfMine,
@@ -42,13 +48,8 @@ import {
 } from "@/lib/feed-mine";
 import { countActiveFilters } from "@/lib/feed-views";
 import { retryRosterLoad, useJoinedGameIds, useRosterLoadState } from "@/lib/games-store";
-import { DEFAULT_PREFS, useMyProfile } from "@/lib/user-prefs-store";
-import {
-  OWN_SPORTS,
-  useDefaultSports,
-  useFeedSportDefault,
-  useShownFeedPrefs,
-} from "@/lib/default-sports";
+import { useMyProfile, type FeedPrefs } from "@/lib/user-prefs-store";
+import { useDefaultSports, useFeedSportDefault, useShownFeedPrefs } from "@/lib/default-sports";
 import { clearFilters } from "@/lib/feed-views";
 import { useAuth } from "@/hooks/use-auth";
 import { useUserLocation } from "@/lib/geo";
@@ -56,18 +57,19 @@ import { gameDistanceMi } from "@/lib/game-distance";
 
 import { clearScrollRestore, useScrollRestore } from "@/hooks/use-scroll-restore";
 import { motion } from "framer-motion";
-import { zodValidator, fallback } from "@tanstack/zod-adapter";
-import { z } from "zod";
+import { zodValidator } from "@tanstack/zod-adapter";
+import { feedAddress } from "@/lib/feed-url";
+import { feedSearchSchema } from "@/lib/feed-search";
 import { hideFinishedGames, onlyFinishedGames } from "@/lib/game-time";
 import { LocationAccessDialog } from "@/components/LocationAccessDialog";
 import { PreviewGate } from "@/components/public/PreviewGate";
 import { NeedsActionStrip } from "@/components/home/NeedsActionStrip";
-import { AvailabilityHome } from "@/components/home/AvailabilityHome";
+import { AvailabilityHome, HomeShortcuts } from "@/components/home/AvailabilityHome";
+import { HomeInsert } from "@/components/home/HomeInsert";
 import { useParentMode } from "@/hooks/use-parent-mode";
 import { useWaitedTooLong } from "@/hooks/use-waited-too-long";
 import { KidsUpcomingSection } from "@/components/home/KidsUpcomingSection";
-import { FeedEventsList, FeedTypeChips } from "@/components/feed/FeedEvents";
-import { NetworkPostsSection } from "@/components/posts/NetworkPostsSection";
+import { FeedTypeChips } from "@/components/feed/FeedEvents";
 import {
   VENUE_EVENTS_SETTING_KEY,
   kindsForFeedType,
@@ -79,27 +81,8 @@ import { supabase as feedEventsClient } from "@/integrations/supabase/client";
 import { useQuery as useFeedQuery, useQueryClient } from "@tanstack/react-query";
 import { pluralize } from "@/lib/pluralize";
 
-// URL-persisted feed state. Refreshing or sharing the URL preserves search
-// text, sport chip, sort, distance cap, position, view/density toggles, and
-// section flags. Values fall back to defaults when malformed or absent.
-const feedSearchSchema = z.object({
-  q: fallback(z.string(), "").default(""),
-  sport: fallback(z.string(), "").default(""),
-  sort: fallback(z.string(), "").default(""),
-  dist: fallback(z.number().nullable(), null).default(null),
-  pos: fallback(z.string(), "").default(""),
-  view: fallback(z.string(), "").default(""),
-  density: fallback(z.string(), "").default(""),
-  urgent: fallback(z.boolean().optional(), undefined).default(undefined),
-  foryou: fallback(z.boolean().optional(), undefined).default(undefined),
-  hosted: fallback(z.boolean().optional(), undefined).default(undefined),
-  joined: fallback(z.boolean().optional(), undefined).default(undefined),
-  free: fallback(z.boolean().optional(), undefined).default(undefined),
-  paid: fallback(z.boolean().optional(), undefined).default(undefined),
-  tab: fallback(z.string(), "upcoming").default("upcoming"),
-  // Home feed type chips (docs/design/home-feed.md, slice D).
-  type: fallback(z.string(), "all").default("all"),
-});
+/** How many games come before tryouts, clinics and posts. */
+const HEAD_GAMES = 3;
 
 export const Route = createFileRoute("/_tabs/feed")({
   head: () =>
@@ -124,27 +107,29 @@ function FeedGate() {
 
 function Feed() {
   const search = Route.useSearch();
-  const navigate = useNavigate({ from: "/feed" });
+  const router = useRouter();
   const [q, setQ] = useState(search.q ?? "");
+  // For this visit only, so in the address and never among the saved filters (FeedDay).
+  const [day, setDay] = useState<FeedDay | null>(() => parseFeedDay(search.day));
   const [tab, setTab] = useState<"upcoming" | "archive">(
     search.tab === "archive" ? "archive" : "upcoming",
   );
   // Slice D: the type chips appear only while events reads are switched on (events_v2).
-  const eventsOn =
-    useFeedQuery({
-      queryKey: ["events-v2-switch"],
-      queryFn: () => isEventsV2Enabled(feedEventsClient as unknown as EventsClient),
-      staleTime: 5 * 60_000,
-    }).data === true;
+  const eventsSwitch = useFeedQuery({
+    queryKey: ["events-v2-switch"],
+    queryFn: () => isEventsV2Enabled(feedEventsClient as unknown as EventsClient),
+    staleTime: 5 * 60_000,
+  });
+  const eventsOn = eventsSwitch.data === true;
   // Slice E: venue events and the Camps, Tournaments and Open gym chips (venue_events).
-  const venueEventsOn =
-    useFeedQuery({
-      queryKey: ["venue-events-switch"],
-      queryFn: () =>
-        isAppSwitchOn(feedEventsClient as unknown as EventsClient, VENUE_EVENTS_SETTING_KEY),
-      staleTime: 5 * 60_000,
-      enabled: eventsOn,
-    }).data === true;
+  const venueEventsSwitch = useFeedQuery({
+    queryKey: ["venue-events-switch"],
+    queryFn: () =>
+      isAppSwitchOn(feedEventsClient as unknown as EventsClient, VENUE_EVENTS_SETTING_KEY),
+    staleTime: 5 * 60_000,
+    enabled: eventsOn,
+  });
+  const venueEventsOn = venueEventsSwitch.data === true;
   const [feedTypeState, setFeedType] = useState<FeedType>(parseFeedType(search.type));
   const feedType: FeedType = !eventsOn
     ? "all"
@@ -168,6 +153,8 @@ function Feed() {
   };
   // Card density is automatic: one column on phones, 2–3 on wider screens.
   const listContainerClass = "grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3";
+  // Of the first three games the last one takes its whole row where there are two columns: no hole beside it.
+  const headRowClass = "sm:max-lg:[&>:nth-child(3)]:col-span-2";
   const emptyColSpan = "sm:col-span-2 lg:col-span-3";
   const renderGame = (g: (typeof GAMES)[number], i: number) => (
     <GameCard key={g.id} game={g} index={i} />
@@ -233,12 +220,17 @@ function Feed() {
   // One-time hydration: URL wins over the stored prefs so a shared link
   // reproduces exactly what the sender saw. Runs once on mount. Its sports
   // are not stored: useShownFeedPrefs shows them for this visit.
-  const hydratedRef = useRef(false);
+  const [hydrated, setHydrated] = useState(false);
   useEffect(() => {
-    if (hydratedRef.current) return;
-    hydratedRef.current = true;
-    const patch: Partial<typeof DEFAULT_PREFS> = {};
-    if (search.sort === "nearest" || search.sort === "soonest") patch.sortBy = search.sort;
+    setHydrated(true);
+    const patch: Partial<FeedPrefs> = {};
+    // An address the feed wrote itself only says what was set at that time. The settings may have changed since, on
+    // another device, so an order is taken from a link's address alone.
+    const ownAddress = !!router.state.location.state.ownSports;
+    if (!ownAddress && (search.sort === "nearest" || search.sort === "soonest")) {
+      patch.sortBy = search.sort;
+      patch.sortPicked = true;
+    }
     if (search.dist !== undefined) patch.maxDistanceMi = search.dist;
     const sec = { ...prefs.sections };
     let secTouched = false;
@@ -266,43 +258,20 @@ function Feed() {
   // trigger the URL sync below and fight that redirect (nothing has answered then).
   useFeedSportDefault(prefsAnswered);
 
-  // Reflect current state back into the URL so refresh/share preserves it.
-  useEffect(() => {
-    if (!hydratedRef.current) return;
-    const next: Record<string, unknown> = {};
-    if (q) next.q = q;
-    if (prefs.preferredSports.length) next.sport = serializeSportList(prefs.preferredSports);
-    if (prefs.sortBy !== DEFAULT_PREFS.sortBy) next.sort = prefs.sortBy;
-    if (prefs.maxDistanceMi != null) next.dist = prefs.maxDistanceMi;
-    if (positionFilter) next.pos = positionFilter;
-    if (viewMode !== "list") next.view = viewMode;
-    if (tab !== "upcoming") next.tab = tab;
-    if (feedTypeState !== "all") next.type = feedTypeState;
-    for (const [k, defKey, urlKey] of [
-      ["showUrgent", "showUrgent", "urgent"],
-      ["showForYou", "showForYou", "foryou"],
-      ["hostedByMeOnly", "showUrgent" as any, "hosted"],
-      ["joinedOnly", "showUrgent" as any, "joined"],
-      ["freeOnly", "showUrgent" as any, "free"],
-      ["paidOnly", "showUrgent" as any, "paid"],
-    ] as const) {
-      const cur = (prefs.sections as any)[k];
-      const def = (DEFAULT_PREFS.sections as any)[k];
-      if (cur !== def) next[urlKey] = cur;
-      void defKey;
-    }
-    // Only write the URL while this route is still the active match and the
-    // viewer is signed in — otherwise this fights the auth gate's redirect to
-    // /auth and can strand the app on the loading screen.
-    if (!authUser) return;
-    if (!router.state.location.pathname.startsWith("/feed")) return;
-    try {
-      navigate({ search: next as any, state: fromLink ? {} : OWN_SPORTS, replace: true });
-    } catch (e) {
-      console.warn("feed url sync skipped", e);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [q, prefs, fromLink, positionFilter, viewMode, tab, authUser, feedTypeState]);
+  useFeedAddress({
+    address: search,
+    next: feedAddress({
+      q,
+      prefs,
+      position: positionFilter,
+      day,
+      view: viewMode,
+      tab,
+      type: feedTypeState,
+    }),
+    fromLink,
+    on: hydrated && !!authUser,
+  });
 
   const userCityToken = useMemo(
     () => (profile?.city ?? "").toLowerCase().split(",")[0].trim(),
@@ -347,73 +316,27 @@ function Feed() {
         : feedGamesFor([...hosted, ...GAMES], tab, "all", viewer).length,
     [hosted, tab, prefs.mineFilter, viewer, mineGames],
   );
-  const filtered = useMemo(() => {
-    return (
-      mineGames
-        .filter((g) =>
-          prefs.preferredSports.length ? prefs.preferredSports.includes(g.sport) : true,
-        )
-        .filter((g) =>
-          positionFilter
-            ? !!(g.positionsNeeded && (g.positionsNeeded[positionFilter] ?? 0) > 0)
-            : true,
-        )
-        .filter((g) => (prefs.moneyFilter === "free" ? g.price === 0 : true))
-        .filter((g) => (prefs.moneyFilter === "paid" ? g.price > 0 : true))
-
-        // Distance cap uses the live viewer→venue distance. Games we can't
-        // measure (no viewer location yet, or an ungeocoded venue) are never
-        // hidden — hiding them would look like the game vanished.
-        .filter((g) => {
-          if (prefs.maxDistanceMi == null) return true;
-          const mi = gameDistanceMi(g, coords);
-          return mi == null ? true : mi <= prefs.maxDistanceMi;
-        })
-        .filter((g) =>
-          q
-            ? (
-                g.title +
-                " " +
-                g.location +
-                " " +
-                g.host.name +
-                " " +
-                g.sport +
-                " " +
-                (g.neighborhood ?? "")
-              )
-                .toLowerCase()
-                .includes(q.toLowerCase())
-            : true,
-        )
-        .sort((a, b) => {
-          // Archive lists the most recently finished games first.
-          if (tab === "archive") return +new Date(b.date) - +new Date(a.date);
-          // Runs that need players now lead the one unified list (their cards
-          // carry the urgency badge) instead of a separate duplicate section.
-          if (prefs.sections.showUrgent) {
-            const ua = a.urgent && a.joined < a.maxPlayers ? 0 : 1;
-            const ub = b.urgent && b.joined < b.maxPlayers ? 0 : 1;
-            if (ua !== ub) return ua - ub;
-          }
-          if (prefs.sortBy === "nearest") {
-            // Nearest first; prefer local city, then distanceMi, then date.
-            const la = isLocal(a) ? 0 : 1;
-            const lb = isLocal(b) ? 0 : 1;
-            if (la !== lb) return la - lb;
-            const dA = gameDistanceMi(a, coords) ?? Infinity;
-            const dB = gameDistanceMi(b, coords) ?? Infinity;
-            if (dA !== dB) return dA - dB;
-            return +new Date(a.date) - +new Date(b.date);
-          }
-          // Soonest first; break ties by distance.
-          const da = +new Date(a.date) - +new Date(b.date);
-          if (da !== 0) return da;
-          return (gameDistanceMi(a, coords) ?? Infinity) - (gameDistanceMi(b, coords) ?? Infinity);
-        })
-    );
+  // The day chosen above the list picks among the games to come, never among the finished ones.
+  const shownDay = tab === "archive" ? null : day;
+  const today = useAppDay();
+  const dayGames = useMemo(
+    () =>
+      shownDay
+        ? feedGamesOn([...hosted, ...GAMES], shownDay, today, prefs.mineFilter, viewer)
+        : mineGames,
+    [hosted, shownDay, today, prefs.mineFilter, viewer, mineGames],
+  );
+  const { filtered, otherDays } = useMemo(() => {
+    const distance = (g: Game) => gameDistanceMi(g, coords);
+    const matches = feedMatches({ prefs, position: positionFilter, query: q, distance });
+    const finished = tab === "archive";
+    const filtered = dayGames
+      .filter(matches)
+      .sort(feedOrder({ prefs, finished, isLocal, distance }));
+    // Whether only the day leaves nothing to show.
+    return { filtered, otherDays: filtered.length === 0 && mineGames.some(matches) };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [q, mineGames, prefs, userCityToken, positionFilter, tab, coords]);
+  }, [q, dayGames, mineGames, prefs, userCityToken, positionFilter, tab, coords]);
 
   const suggestions = useMemo(() => {
     if (!q) return [] as { label: string; sub: string }[];
@@ -444,14 +367,16 @@ function Feed() {
       : null;
   const finishedCount = useMemo(() => onlyFinishedGames([...hosted, ...GAMES]).length, [hosted]);
   // What the badge and "N filters on" count: every filter that can hide a game (sport, distance, price, "I host" or
-  // "I joined", a position). The layout switches in the sheet hide nothing, so they are not counted, and "Clear all"
-  // always brings the count to zero.
-  const activeFilterCount = countActiveFilters(prefs) + (positionFilter ? 1 : 0);
+  // "I joined", a position), and the day. The layout switches in the sheet hide nothing, so they are not counted, and
+  // "Clear all" always brings the count to zero.
+  const savedFilterCount = countActiveFilters(prefs) + (positionFilter ? 1 : 0);
+  const activeFilterCount = savedFilterCount + (shownDay ? 1 : 0);
   // "Show all games" on an empty list and "Clear all" on the filter bar: every filter goes, saved views stay. "All
   // sports" is the member's own choice from here on, so their profile's sports do not come back (clearFilters), and a
   // link's sports end with it (useShownFeedPrefs).
   const showAllGames = () => {
     setPositionFilter(null);
+    setDay(null);
     changePrefs(clearFilters(prefs));
   };
 
@@ -460,8 +385,10 @@ function Feed() {
   const PAGE_SIZE = 12;
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
 
-  const sentinelRef = useRef<HTMLDivElement | null>(null);
-  const filterKey = `${tab}|${q}|${JSON.stringify(prefs)}|${hosted.length}`;
+  // In state, so the observer below follows it: it stands after all the games or after the rest of them, and is gone
+  // while the map shows.
+  const [sentinel, setSentinel] = useState<HTMLDivElement | null>(null);
+  const filterKey = `${tab}|${q}|${shownDay}|${JSON.stringify(prefs)}|${hosted.length}`;
   // Locks: prevent overlapping refresh and pagination so the same cards
   // never get appended twice when the user pulls while a fetch is mid-flight
   // (or the IO sentinel fires multiple times during a single scroll).
@@ -472,9 +399,7 @@ function Feed() {
   }, [filterKey]);
   const hasMore = visibleCount < filtered.length;
   useEffect(() => {
-    if (!hasMore) return;
-    const el = sentinelRef.current;
-    if (!el) return;
+    if (!hasMore || !sentinel) return;
     const io = new IntersectionObserver(
       (entries) => {
         if (!entries.some((e) => e.isIntersecting)) return;
@@ -488,9 +413,9 @@ function Feed() {
       },
       { rootMargin: "600px 0px" },
     );
-    io.observe(el);
+    io.observe(sentinel);
     return () => io.disconnect();
-  }, [hasMore, filtered.length]);
+  }, [hasMore, filtered.length, sentinel]);
   const visible = useMemo(() => filtered.slice(0, visibleCount), [filtered, visibleCount]);
   const offline = typeof navigator !== "undefined" && navigator.onLine === false;
   // The "I joined" or "I host" filter narrows both lists, the finished games as well as the ones still to come.
@@ -543,6 +468,7 @@ function Feed() {
     mine: mineFilter,
     tab,
     mineKnown: mineOverdue ? "error" : mineState,
+    otherDays: shownDay !== null && otherDays,
   });
   // "Try again" under a list whose own games could not be read: every read that failed is sent again, and one this
   // list rests on that has been out too long (mineReadsToRetry). The wait then starts over.
@@ -572,6 +498,8 @@ function Feed() {
           query: q,
           mine: mineFilter,
           upcomingOnMe,
+          day: shownDay,
+          filtersActive: savedFilterCount > 0,
         });
   const emptyButtonClass =
     "inline-flex min-h-11 items-center rounded-full bg-lime px-5 py-2.5 text-sm font-bold text-primary-foreground";
@@ -604,7 +532,9 @@ function Feed() {
                   ? retryMine
                   : emptyCopy.action === "clear-search"
                     ? () => setQ("")
-                    : showAllGames
+                    : emptyCopy.action === "any-day"
+                      ? () => setDay(null)
+                      : showAllGames
             }
             className={emptyButtonClass}
           >
@@ -645,6 +575,8 @@ function Feed() {
     </div>
   );
 
+  const dayChips = tab !== "archive" && <FeedDayChips value={day} onChange={setDay} />;
+
   // Persist + restore scroll position and pagination depth across refresh /
   // back-forward so the user lands right back where they left off.
   useScrollRestore("feed", {
@@ -657,7 +589,6 @@ function Feed() {
   });
 
   // Pull-to-refresh: drag from the top of the page when scrollY === 0.
-  const router = useRouter();
   const [pull, setPull] = useState(0); // px pulled (clamped)
   const [refreshing, setRefreshing] = useState(false);
   const startYRef = useRef<number | null>(null);
@@ -722,6 +653,27 @@ function Feed() {
       window.removeEventListener("touchcancel", onTouchEnd);
     };
   }, [pull, refreshing, runRefresh]);
+  const list = showGames && viewMode === "list";
+  // The first games stand apart from the rest, with tryouts, clinics and posts in between (HomeInsert). What the member
+  // asked for stays together: the results of a search, their own games, pickup games alone, the finished ones.
+  const together = tab === "archive" || !!q || mineFilter !== "all" || feedType === "pickup";
+  const head = together ? visible : visible.slice(0, HEAD_GAMES);
+  const tail = list ? visible.slice(head.length) : [];
+  const listEnd = <InfiniteSentinel ref={setSentinel} hasMore={hasMore} total={filtered.length} />;
+  // Whether the first games can be called near: measured where that is possible, else by the member's city.
+  const nearMi = nearYouMi(prefs.maxDistanceMi, profile?.searchRadiusMi);
+  const nearby =
+    (!!coords || !!userCityToken) &&
+    head.every((g) => {
+      const mi = gameDistanceMi(g, coords);
+      return mi == null ? isLocal(g) : mi <= nearMi;
+    });
+  const heading = q
+    ? `${pluralize(filtered.length, "result")} for "${q}"`
+    : tab === "archive"
+      ? null
+      : feedHeading(mineFilter, nearby);
+
   const indicatorOffset = refreshing ? 56 : pull;
   const indicatorProgress = Math.min(1, pull / PULL_THRESHOLD);
 
@@ -760,14 +712,20 @@ function Feed() {
       </div>
 
       <h1 className="sr-only">{tab === "archive" ? "Finished games" : "Pickup games"}</h1>
-      {/* WP 1.6: availability first (switch: app_settings home_availability_first). */}
+      {/* One order for everyone (docs/design/home-feed.md): availability first (WP 1.6; switch: app_settings
+          home_availability_first), what waits for the member, the shortcuts, then the games. */}
+      {tab !== "archive" && <AvailabilityHome className="mb-4" />}
+      {tab !== "archive" && <NeedsActionStrip />}
+      {tab !== "archive" && <KidsUpcomingSection className="mb-4" />}
       {tab !== "archive" && (
-        <AvailabilityHome
+        <HomeShortcuts
           className="mb-4"
           onFindGames={() => {
-            // Home's "Find games": everyone's games, then the list. "My games" is a link to the Upcoming list on Me
-            // and never filters this one.
+            // Home's "Find games": everyone's games on any day, then the list. "My games" is a link to the Upcoming
+            // list on Me and never filters this one.
             changePrefs({ mineFilter: "all" });
+            setDay(null);
+            if (!showGames) setFeedType("all");
             requestAnimationFrame(() =>
               document
                 .getElementById("feed-games")
@@ -776,23 +734,9 @@ function Feed() {
           }}
         />
       )}
-      {tab !== "archive" && <NeedsActionStrip />}
-      {tab !== "archive" && <KidsUpcomingSection className="mb-4" />}
       {tab !== "archive" && eventsOn && (
         <FeedTypeChips value={feedType} onChange={setFeedType} venueEventsOn={venueEventsOn} />
       )}
-      {tab !== "archive" && eventsOn && feedType !== "pickup" && (
-        <FeedEventsList
-          kinds={kindsForFeedType(feedType, venueEventsOn)}
-          sports={prefs.preferredSports}
-          limit={feedType === "all" ? 3 : undefined}
-          heading={
-            feedType === "all" ? (venueEventsOn ? "Coming up" : "Tryouts & clinics") : undefined
-          }
-        />
-      )}
-      {/* Posts (network_posts switch) belong to All: people, teams and venues, with a Following tab. */}
-      {tab !== "archive" && feedType === "all" && <NetworkPostsSection />}
       {showGames && (
         <>
           {/* Tier 2: where you are + game count on the left (tap to update
@@ -801,51 +745,56 @@ function Feed() {
             id="feed-games"
             initial={{ opacity: 0, y: 8 }}
             animate={{ opacity: 1, y: 0 }}
-            className="mb-3 flex scroll-mt-4 items-center justify-between gap-3"
+            className="mb-3 scroll-mt-4"
           >
-            {tab === "archive" ? (
-              <button
-                type="button"
-                onClick={() => setTab("upcoming")}
-                className="inline-flex min-h-9 items-center gap-1 text-sm font-semibold text-lime"
-              >
-                <ArrowLeft className="h-4 w-4" /> Back to upcoming
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={handleLocationTap}
-                title={locationExplanation}
-                className="inline-flex min-h-9 min-w-0 items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground"
-              >
-                <MapPin className="h-3.5 w-3.5 shrink-0 text-lime" />
-                <span className="truncate">
-                  <span className="font-semibold text-foreground">
-                    {geoStatus === "prompting"
-                      ? "Locating…"
-                      : profile?.city || (coords ? "Near you" : "Set location")}
-                  </span>
-                  {" · "}
-                  {pluralize(filtered.length, "game")}
-                </span>
-              </button>
+            {heading && (
+              <h2 className="font-display text-lg font-bold [overflow-wrap:anywhere]">{heading}</h2>
             )}
-            <button
-              type="button"
-              onClick={() => switchView(viewMode === "map" ? "list" : "map")}
-              aria-label={viewMode === "map" ? "Show list" : "Show map"}
-              className="inline-flex min-h-9 shrink-0 items-center gap-1.5 rounded-full border border-border bg-surface px-3 text-xs font-bold"
-            >
-              {viewMode === "map" ? (
-                <>
-                  <List className="h-3.5 w-3.5" /> List
-                </>
+            <div className="flex items-center justify-between gap-3">
+              {tab === "archive" ? (
+                <button
+                  type="button"
+                  onClick={() => setTab("upcoming")}
+                  className="inline-flex min-h-9 items-center gap-1 text-sm font-semibold text-lime"
+                >
+                  <ArrowLeft className="h-4 w-4" /> Back to upcoming
+                </button>
               ) : (
-                <>
-                  <MapIcon className="h-3.5 w-3.5" /> Map
-                </>
+                <button
+                  type="button"
+                  onClick={handleLocationTap}
+                  title={locationExplanation}
+                  className="inline-flex min-h-9 min-w-0 items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground"
+                >
+                  <MapPin className="h-3.5 w-3.5 shrink-0 text-lime" />
+                  <span className="truncate">
+                    <span className="font-semibold text-foreground">
+                      {geoStatus === "prompting"
+                        ? "Locating…"
+                        : profile?.city || (coords ? "Near you" : "Set location")}
+                    </span>
+                    {" · "}
+                    {pluralize(filtered.length, "game")}
+                  </span>
+                </button>
               )}
-            </button>
+              <button
+                type="button"
+                onClick={() => switchView(viewMode === "map" ? "list" : "map")}
+                aria-label={viewMode === "map" ? "Show list" : "Show map"}
+                className="inline-flex min-h-9 shrink-0 items-center gap-1.5 rounded-full border border-border bg-surface px-3 text-xs font-bold"
+              >
+                {viewMode === "map" ? (
+                  <>
+                    <List className="h-3.5 w-3.5" /> List
+                  </>
+                ) : (
+                  <>
+                    <MapIcon className="h-3.5 w-3.5" /> Map
+                  </>
+                )}
+              </button>
+            </div>
           </motion.div>
           <LocationAccessDialog open={locationDialogOpen} onOpenChange={setLocationDialogOpen} />
 
@@ -853,6 +802,7 @@ function Feed() {
             <>
               {/* The filters themselves are set in the list; here the map says they are on, with the way out. */}
               <FiltersOnRow count={activeFilterCount} onReset={showAllGames} className="mb-2" />
+              {dayChips && <div className="mb-3">{dayChips}</div>}
               {savedCopyRow}
               {mapShows === "placeholders" ? (
                 <div className={listContainerClass}>{renderSkeletons(3)}</div>
@@ -920,12 +870,15 @@ function Feed() {
                   }
                   onReset={showAllGames}
                   chips={
-                    <SportChips
-                      multi
-                      selected={chipSelected}
-                      onSelect={setChipSport}
-                      prioritize={mySports}
-                    />
+                    <div className="space-y-2">
+                      <SportChips
+                        multi
+                        selected={chipSelected}
+                        onSelect={setChipSport}
+                        prioritize={mySports}
+                      />
+                      {dayChips}
+                    </div>
                   }
                 />
                 {q && suggestions.length > 0 && (
@@ -944,26 +897,42 @@ function Feed() {
                 )}
               </div>
 
-              {q && (
-                <h2 className="section-eyebrow mb-2 text-muted-foreground">
-                  {filtered.length} result{filtered.length === 1 ? "" : "s"} for "{q}"
-                </h2>
-              )}
               {savedCopyRow}
-              <div className={listContainerClass}>
+              <div className={`${listContainerClass} ${tail.length > 0 ? headRowClass : ""}`}>
                 {refreshing && filtered.length === 0
                   ? renderSkeletons(3)
-                  : visible.map((g, i) => renderGame(g, i))}
-                {hasMore && !refreshing && renderSkeletons(3)}
+                  : head.map((g, i) => renderGame(g, i))}
+                {hasMore && tail.length === 0 && !refreshing && renderSkeletons(3)}
                 {!refreshing &&
                   filtered.length === 0 &&
                   emptyKind === "loading" &&
                   renderSkeletons(3)}
                 {!refreshing && filtered.length === 0 && emptyState}
               </div>
-              <InfiniteSentinel ref={sentinelRef} hasMore={hasMore} total={filtered.length} />
+              {tail.length === 0 && listEnd}
             </>
           )}
+        </>
+      )}
+      {/* One place in the page whatever the games around it do, so nothing in it starts over. */}
+      {tab !== "archive" && (
+        <HomeInsert
+          type={feedType}
+          eventsOn={eventsOn}
+          venueEventsOn={venueEventsOn}
+          switchesLoading={eventsSwitch.isLoading || venueEventsSwitch.isLoading}
+          sports={prefs.preferredSports}
+          dayPicked={shownDay !== null}
+          gamesBelow={tail.length > 0}
+        />
+      )}
+      {tail.length > 0 && (
+        <>
+          <div className={`mt-3 ${listContainerClass}`}>
+            {tail.map((g, i) => renderGame(g, i))}
+            {hasMore && !refreshing && renderSkeletons(3)}
+          </div>
+          {listEnd}
         </>
       )}
     </div>

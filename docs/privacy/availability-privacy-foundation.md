@@ -269,15 +269,15 @@ Migration `20261118100000_availability_expiry_job.sql`, test `870` (33 assertion
 
 ## WP 1.6: Home, availability first (app only)
 
-No database change. `src/components/home/AvailabilityHome.tsx` at the top of Home (`/feed`), rules in
-`src/lib/home-availability.ts`.
+No database change. `src/components/home/AvailabilityHome.tsx` at the top of Home (`/feed`): the card first, then "Needs you
+now" and the family's upcoming games, then the shortcuts. Rules in `src/lib/home-availability.ts`.
 
 - **Card:** with nothing listed, a large "I'm available" card that opens the quick sheet (or, without a player profile, My
   availability with its setup notice). Once listed, where the member's availability stands, with My availability's own rules
   (`listingFor`): "You're available · Basketball · Listed until …", or "Still available to play?" with "Still available" in one
   tap when a weekly post is about to run out or has run out. Dated posts whose dates passed are left to My availability.
 - **Shortcuts:** Find players (the Players tab); Find games, which uses Home's own games list (`/discover` only redirects
-  to Home): it sets the feed's "My games" filter back to everyone's and scrolls to the list; My games, a link to the
+  to Home): it sets the feed's "My games" filter back to everyone's, on any day, and scrolls to the list; My games, a link to the
   member's own "Upcoming" list on Me (`/profile#my-games`: the games they host, joined, were approved for, asked to join
   or wait on, by date), which never filters Home's list (left out for a guardian's account, whose Me tab is the Parent
   Center and has no such list); Invitations (My availability), with the number of pending invitations and contact

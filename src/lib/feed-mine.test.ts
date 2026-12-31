@@ -414,10 +414,11 @@ describe("Home's games list (src/routes/_tabs.feed.tsx)", () => {
     expect(handler.match(/changePrefs\(/g)).toHaveLength(1);
   });
 
-  it("counts the filters for the badge with countActiveFilters, and the position filter the page holds", () => {
+  it("counts the filters for the badge with countActiveFilters, and the position and the day the page holds", () => {
     expect(feed).toContain(
-      "const activeFilterCount = countActiveFilters(prefs) + (positionFilter ? 1 : 0);",
+      "const savedFilterCount = countActiveFilters(prefs) + (positionFilter ? 1 : 0);",
     );
+    expect(feed).toContain("const activeFilterCount = savedFilterCount + (shownDay ? 1 : 0);");
     // The bar draws the badge from this prop alone.
     expect(feed).toContain("activeFilterCount={activeFilterCount}");
   });
@@ -430,14 +431,14 @@ describe("Home's games list (src/routes/_tabs.feed.tsx)", () => {
   it("asks the empty-list rules with the My games filter, the list on screen and what is known of the member's games", () => {
     // Left out, each of these still type-checks, and the list would go back to blaming "your filters".
     expect(feed).toMatch(
-      /feedEmptyKind\(\{[^}]*filtersActive: activeFilterCount > 0,\s*mine: mineFilter,\s*tab,\s*mineKnown: mineOverdue \? "error" : mineState,\s*\}\)/,
+      /feedEmptyKind\(\{[^}]*filtersActive: activeFilterCount > 0,\s*mine: mineFilter,\s*tab,\s*mineKnown: mineOverdue \? "error" : mineState,\s*otherDays: shownDay !== null && otherDays,\s*\}\)/,
     );
     // The filter narrows the finished games too, so it is passed for both lists (the rules keep "You haven't joined
     // a game yet" to the games still to come).
     expect(feed).toContain("const mineFilter = prefs.mineFilter;");
     expect(feed).not.toMatch(/tab === "upcoming" \? prefs\.mineFilter : "all"/);
     expect(feed).toMatch(
-      /feedEmptyCopy\(emptyKind, \{\s*tab,\s*offline,\s*query: q,\s*mine: mineFilter,\s*upcomingOnMe,\s*\}\)/,
+      /feedEmptyCopy\(emptyKind, \{\s*tab,\s*offline,\s*query: q,\s*mine: mineFilter,\s*upcomingOnMe,\s*day: shownDay,\s*filtersActive: savedFilterCount > 0,\s*\}\)/,
     );
   });
 
@@ -463,13 +464,14 @@ describe("Home's games list (src/routes/_tabs.feed.tsx)", () => {
     expect(feed).toMatch(
       /return mineKnown\(\{\s*filter: mineFilter,\s*tab,\s*onHand: mineGames\.length > 0,\s*joinedCount: viewer\.joinedIds\.size,\s*games: loadStatus,\s*roster: rosterLoad,\s*hidden: hiddenLoad,\s*hiddenHasOne:\s*hiddenAnswer !== undefined && hasUpcomingOfMine\(hiddenAnswer, mineFilter, viewer\),\s*\}\);/,
     );
-    // "On hand" is the very list the page shows, before the other filters and the search.
+    // "On hand" is the very list the page shows, before the day, the other filters and the search.
     expect(feed).toMatch(
       /const mineGames = useMemo\(\s*\(\) => feedGamesFor\(\[\.\.\.hosted, \.\.\.GAMES\], tab, prefs\.mineFilter, viewer\),/,
     );
     expect(feed).toMatch(
-      /const filtered = useMemo\(\(\) => \{\s*return \(\s*mineGames\s*\.filter\(/,
+      /shownDay\s*\? feedGamesOn\(\[\.\.\.hosted, \.\.\.GAMES\], shownDay, today, prefs\.mineFilter, viewer\)\s*: mineGames,/,
     );
+    expect(feed).toMatch(/const filtered = dayGames\s*\.filter\(matches\)/);
   });
 
   it("counts a hidden game before saying a member hosts or has joined nothing", () => {
@@ -513,7 +515,7 @@ describe("Home's games list (src/routes/_tabs.feed.tsx)", () => {
       '<FiltersOnRow count={activeFilterCount} onReset={showAllGames} className="mb-2" />',
     );
     expect(feed).toMatch(
-      /: emptyCopy\.action === "clear-search"\s*\? \(\) => setQ\(""\)\s*: showAllGames/,
+      /: emptyCopy\.action === "clear-search"\s*\? \(\) => setQ\(""\)\s*: emptyCopy\.action === "any-day"\s*\? \(\) => setDay\(null\)\s*: showAllGames/,
     );
     // Nothing else on the page clears the filters by itself, however it reads them: a second reset would leave the
     // position filter on.
@@ -529,7 +531,7 @@ describe("Home's games list (src/routes/_tabs.feed.tsx)", () => {
   it("leaves the empty list's words out while the list is being refreshed: placeholders stand there", () => {
     expect(feed).toContain("{!refreshing && filtered.length === 0 && emptyState}");
     expect(feed).toMatch(
-      /\{refreshing && filtered\.length === 0\s*\? renderSkeletons\(3\)\s*: visible\.map/,
+      /\{refreshing && filtered\.length === 0\s*\? renderSkeletons\(3\)\s*: head\.map/,
     );
   });
 
@@ -563,9 +565,10 @@ describe("Home's games list (src/routes/_tabs.feed.tsx)", () => {
     const reset = feed.slice(feed.indexOf("const showAllGames = "));
     const body = reset.slice(0, reset.indexOf("};"));
     // clearFilters keeps the saved views and the layout, and makes "all sports" the member's own choice, so their
-    // profile's sports do not come back (src/lib/feed-views.test.ts). The position filter is the page's own.
+    // profile's sports do not come back (src/lib/feed-views.test.ts). The position filter and the day are the page's.
     expect(body).toContain("changePrefs(clearFilters(prefs));");
     expect(body).toContain("setPositionFilter(null);");
+    expect(body).toContain("setDay(null);");
     expect(body).not.toContain("DEFAULT_PREFS");
     // No other reset in the file wipes the whole preferences (which holds the saved views).
     expect(feed).not.toMatch(/(setFeedPrefs|changePrefs)\(DEFAULT_PREFS\)/);

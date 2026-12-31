@@ -403,6 +403,8 @@ button:disabled,
 @utility bleed-x-gutter {
   margin-inline: calc(-1 * min(1rem, 4vw));
   padding-inline: min(1rem, 4vw);
+  /* A row that snaps (`snap-x`) rests its first chip on the gutter, in line with the page, not on the screen's edge. */
+  scroll-padding-inline: min(1rem, 4vw);
 }
 
 /* Long-form reading — legal documents, policies, guidelines. Narrower than

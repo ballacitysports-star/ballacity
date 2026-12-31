@@ -4,6 +4,17 @@ import { useServerFn } from "@tanstack/react-start";
 import { Film } from "lucide-react";
 import { listHighlightFeed, type HighlightFeedItem } from "@/lib/highlight-feed.functions";
 
+/** The read behind HighlightsStrip. Home asks how it stands before it makes room for the strip. */
+export function useHighlights({ following = false, limit = 6, enabled = true } = {}) {
+  const list = useServerFn(listHighlightFeed);
+  return useQuery({
+    queryKey: ["highlights-strip", following ? "following" : "all", limit],
+    queryFn: () => list({ data: { limit, following } }),
+    staleTime: 60_000,
+    enabled,
+  });
+}
+
 /**
  * Reels in Home and Following (P3-2): a short row of recent highlight reels.
  *
@@ -15,18 +26,13 @@ import { listHighlightFeed, type HighlightFeedItem } from "@/lib/highlight-feed.
 export function HighlightsStrip({
   following = false,
   heading,
-  limit = 6,
+  limit,
 }: {
   following?: boolean;
   heading: string;
   limit?: number;
 }) {
-  const list = useServerFn(listHighlightFeed);
-  const q = useQuery({
-    queryKey: ["highlights-strip", following ? "following" : "all", limit],
-    queryFn: () => list({ data: { limit, following } }),
-    staleTime: 60_000,
-  });
+  const q = useHighlights({ following, limit });
   const items: HighlightFeedItem[] = q.data?.items ?? [];
   if (q.isLoading || q.isError || items.length === 0) return null;
 

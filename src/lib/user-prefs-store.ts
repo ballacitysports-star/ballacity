@@ -114,13 +114,20 @@ export type FeedPrefs = FeedFilterSnapshot & {
    * follows the profile. It is optional, and not in DEFAULT_PREFS, so a copy stored without it stays readable.
    */
   sportsPicked?: true;
+  /**
+   * The person picked `sortBy` themselves (in the filters, with a saved view, by a link that asks for an order; "Clear
+   * all" picks the default). A feed saved before there was this mark holds "nearest", the default of that time, whether
+   * it was picked or not, so without the mark "nearest" reads as the default (`normalizeFeedPrefs`). Optional for the
+   * same reason as `sportsPicked`.
+   */
+  sortPicked?: true;
 };
 
 export const DEFAULT_FILTERS: FeedFilterSnapshot = {
   preferredSports: [],
   maxDistanceMi: null,
   distanceUnit: "auto",
-  sortBy: "nearest",
+  sortBy: "soonest",
   moneyFilter: "all",
   mineFilter: "all",
 };
@@ -174,6 +181,13 @@ export function normalizeFeedPrefs(raw: unknown): FeedPrefs {
           createdAt: typeof v.createdAt === "string" ? v.createdAt : new Date().toISOString(),
         }))
     : [];
+  const activeViewId = typeof parsed.activeViewId === "string" ? parsed.activeViewId : null;
+
+  // "Nearest" counts only as a pick. A saved view in use that holds it is one, also from before picks were marked.
+  const sortPicked =
+    parsed.sortPicked === true ||
+    (parsed.sortBy === "nearest" &&
+      savedViews.some((v) => v.id === activeViewId && v.filters.sortBy === "nearest"));
 
   return {
     preferredSports: Array.isArray(parsed.preferredSports) ? parsed.preferredSports : [],
@@ -183,13 +197,14 @@ export function normalizeFeedPrefs(raw: unknown): FeedPrefs {
         : null,
     distanceUnit:
       parsed.distanceUnit === "km" ? "km" : parsed.distanceUnit === "mi" ? "mi" : "auto",
-    sortBy: parsed.sortBy === "soonest" ? "soonest" : "nearest",
+    sortBy: parsed.sortBy === "nearest" && sortPicked ? "nearest" : "soonest",
     moneyFilter,
     mineFilter,
     sections,
     savedViews,
-    activeViewId: typeof parsed.activeViewId === "string" ? parsed.activeViewId : null,
+    activeViewId,
     ...(parsed.sportsPicked === true ? { sportsPicked: true as const } : {}),
+    ...(sortPicked ? { sortPicked: true as const } : {}),
   };
 }
 

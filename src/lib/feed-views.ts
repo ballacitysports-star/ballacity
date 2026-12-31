@@ -41,7 +41,7 @@ export function countActiveFilters(f: FeedFilterSnapshot): number {
   );
 }
 
-/** A readable default name for "save current as view", e.g. "Basketball · 10 mi · Soonest". */
+/** A readable default name for "save current as view", e.g. "Basketball · 10 mi · Nearest". */
 export function suggestViewName(f: FeedFilterSnapshot, unit: DistanceUnit): string {
   const parts: string[] = [];
   if (f.preferredSports.length === 1) parts.push(f.preferredSports[0]);
@@ -51,21 +51,35 @@ export function suggestViewName(f: FeedFilterSnapshot, unit: DistanceUnit): stri
   if (f.moneyFilter === "paid") parts.push("Paid");
   if (f.mineFilter === "hosting") parts.push("Hosting");
   if (f.mineFilter === "joined") parts.push("Joined");
-  parts.push(f.sortBy === "soonest" ? "Soonest" : "Nearest");
-  return parts.join(" · ").slice(0, 40);
+  // The order everyone starts with is not worth a word.
+  if (f.sortBy === "nearest") parts.push("Nearest");
+  return parts.join(" · ").slice(0, 40) || "All games";
 }
 
-/** The view's filters, its sports included: choosing a view is picking its sports. */
+/** The view's filters, its sports and its order included: choosing a view is picking them. */
 export function applyView(prefs: FeedPrefs, view: FeedView): FeedPrefs {
-  return { ...prefs, ...view.filters, sportsPicked: true, activeViewId: view.id };
+  return {
+    ...prefs,
+    ...view.filters,
+    sportsPicked: true,
+    sortPicked: true,
+    activeViewId: view.id,
+  };
 }
 
 /**
- * No filters. That is the person's own choice of every sport, like a tap on "All sports", so the profile's sports do
- * not come back. The saved views and the layout stay.
+ * No filters, soonest first. That is the person's own choice, of every sport, like a tap on "All sports", and of the
+ * order: the profile's sports do not come back, nor does an order picked before on another device. The saved views and
+ * the layout stay.
  */
 export function clearFilters(prefs: FeedPrefs): FeedPrefs {
-  return { ...prefs, ...DEFAULT_FILTERS, sportsPicked: true, activeViewId: null };
+  return {
+    ...prefs,
+    ...DEFAULT_FILTERS,
+    sportsPicked: true,
+    sortPicked: true,
+    activeViewId: null,
+  };
 }
 
 export function makeViewId(): string {
