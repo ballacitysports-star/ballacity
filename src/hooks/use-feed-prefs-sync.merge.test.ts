@@ -164,7 +164,7 @@ describe("mergeFirstRead", () => {
       sections: { showUrgent: true, showForYou: true, freeOnly: false },
       savedViews: [legacyView],
     };
-    // The feed's URL hydration writes { ...useFeedPrefs(), ...patch }: the normalized copy, one field changed.
+    // The feed writes the normalized copy, with one field changed (useShownFeedPrefs).
     const rewritten = { ...normalizeFeedPrefs(stored), preferredSports: ["Basketball"] };
     expect(mergeFirstRead(saved, stored, rewritten)).toEqual({
       ...saved,

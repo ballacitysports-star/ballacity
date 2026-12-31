@@ -355,9 +355,7 @@ describe("useFeedPrefsSync: a local change while the first read is out", () => {
     expect(before.shown.sortBy).toBe("nearest");
   });
 
-  it("keeps a link's settings applied on the same mount, after the read was sent, over the saved ones", async () => {
-    // As the feed route does: useFeedPrefsSync() first, then its one-time hydration from the URL, which writes the
-    // normalized copy with the link's fields on top.
+  it("keeps what the page itself changes as it opens, after the read was sent, over the saved ones", async () => {
     renderHook(() => {
       useFeedPrefsSync();
       useEffect(() => {
@@ -374,7 +372,7 @@ describe("useFeedPrefsSync: a local change while the first read is out", () => {
     await answer(reads[0], B_ROW);
     expect(local().maxDistanceMi).toBe(3);
     expect(local().sortBy).toBe("nearest");
-    // Every field the link did not set comes from the saved row.
+    // Every other field comes from the saved row.
     expect(local().moneyFilter).toBe("free");
     await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
     expect(upserts).toHaveLength(1);

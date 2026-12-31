@@ -420,6 +420,15 @@ describe("a shared address, with the sender's order, distance and layout", () =>
     expect(says(history)).toBe("Golf|nearest|3|false");
   });
 
+  it("has ended for good after a tap on Home, also when the address comes to say the same again", async () => {
+    const history = await load(SHARED);
+    await tap("Home");
+    for (const maxDistanceMi of [3, 10]) {
+      changedElsewhere({ maxDistanceMi });
+      await vi.waitFor(() => expect(says(history)).toBe(`Volleyball||${maxDistanceMi}|`));
+    }
+  });
+
   it("leaves alone what it does not name", async () => {
     const history = await load("/feed?dist=3");
     expect(says(history)).toBe("Volleyball||3|");

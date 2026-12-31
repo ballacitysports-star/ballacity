@@ -440,18 +440,26 @@ describe("before the place is found", () => {
     },
   );
 
-  it("one who leaves is not taken for one who scrolls on, when the browser holds the page as something comes in above", async () => {
-    const link = screen.getByText("A game");
-    fireEvent.pointerDown(link);
-    // The games in view stay where they are: the browser moves the window as far as they moved.
-    await arrives({ above: 300 });
-    await scroll(END + 300);
-    await arrives({ games: 40 });
-    expect(finding).toBe(false);
-    await click("A game");
-    await back();
-    expect([at(30), rows()]).toEqual([0, 36]);
-  });
+  it.each([
+    ["games fill the window", 10, 0],
+    ["the first game stands further down", 2, 600],
+  ])(
+    "one who leaves is not taken for one who scrolls on, when the browser holds the page as something comes in above: %s",
+    async (_, games, above) => {
+      Object.assign(world, { games, above });
+      await reload();
+      const stood = at(0);
+      fireEvent.pointerDown(screen.getByText("A game"));
+      // The games in view stay where they are: the browser moves the window as far as they moved.
+      await arrives({ above: above + 300 });
+      await scroll(y + 300);
+      expect([at(0), finding]).toEqual([stood, false]);
+      await arrives({ games: 40 });
+      await click("A game");
+      await back();
+      expect([at(30), rows()]).toEqual([0, 36]);
+    },
+  );
 
   it("one who leaves with the window near it, and the game itself still missing, finds that game next time", async () => {
     await arrives({ games: 40, gone: [30] });

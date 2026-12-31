@@ -72,18 +72,20 @@ function topOf(item: HTMLElement): number {
   return top;
 }
 
+/** Where in the window each item stands. */
+const itemsNow = () =>
+  allItems().map((item) => ({
+    id: idOf(item)!,
+    top: topOf(item) - window.scrollY,
+    height: item.offsetHeight,
+  }));
+
 /**
  * The item to find the place by: the one just pressed, which is what the member comes back from, else the first in view,
  * else the last one above. None while the list begins further down.
  */
 function itemInView(pressed: string | null): Place["item"] {
-  const started = allItems()
-    .map((item) => ({
-      id: idOf(item)!,
-      top: topOf(item) - window.scrollY,
-      height: item.offsetHeight,
-    }))
-    .filter(({ top }) => top < window.innerHeight);
+  const started = itemsNow().filter(({ top }) => top < window.innerHeight);
   if (started.length === 0 || started[0].top > 0) return undefined;
   const inView = started.filter(({ top, height }) => top + height > 0);
   const { id, top } =
@@ -92,10 +94,8 @@ function itemInView(pressed: string | null): Place["item"] {
 }
 
 /** Whether that item still stands where it stood in the window. */
-function stands({ id, top }: NonNullable<Place["item"]>): boolean {
-  const item = allItems().find((i) => idOf(i) === id);
-  return item !== undefined && Math.abs(topOf(item) - window.scrollY - top) <= 1;
-}
+const stands = ({ id, top }: NonNullable<Place["item"]>) =>
+  itemsNow().some((item) => item.id === id && Math.abs(item.top - top) <= 1);
 
 /**
  * Whether the page is finding its place. For a moment it is also held there: what comes in above moves nothing in view.
@@ -118,8 +118,8 @@ export function useScrollRestore(key: string, opts: UseScrollRestoreOptions = {}
    * stored stays, until they go on here: a scroll, another address of the page, a tap on an item.
    */
   const stateRef = useRef<"looking" | "let go" | "there">("looking");
-  /** What was in view as they were let go. */
-  const inViewRef = useRef<Place["item"]>(undefined);
+  /** The item in view as they were let go, or the first one where the list began further down. */
+  const stoodRef = useRef<Place["item"]>(undefined);
   /** The page has been left: what the window shows from then on is the next page's place. */
   const leftRef = useRef(false);
   const pressedRef = useRef<string | null>(null);
@@ -191,7 +191,7 @@ export function useScrollRestore(key: string, opts: UseScrollRestoreOptions = {}
     const letGo = () => {
       if (stateRef.current === "looking") {
         stateRef.current = "let go";
-        inViewRef.current = itemInView(null);
+        stoodRef.current = itemInView(null) ?? itemsNow()[0];
       }
       stop();
     };
@@ -245,7 +245,7 @@ export function useScrollRestore(key: string, opts: UseScrollRestoreOptions = {}
     };
     const onScroll = () => {
       // The browser scrolls too, to keep what is in view where it is as something above it comes or goes.
-      if (stateRef.current === "let go" && !(inViewRef.current && stands(inViewRef.current)))
+      if (stateRef.current === "let go" && !(stoodRef.current && stands(stoodRef.current)))
         goesOnHere();
       if (rafPending) return;
       rafPending = true;
