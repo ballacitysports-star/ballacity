@@ -14,13 +14,16 @@ import {
  * The viewer's favorite sports, straight from their profile.
  *
  * `loaded` mirrors the profile row load so callers never seed a filter or
- * form from the auth-derived fallback (which has no sports at all).
+ * form from the auth-derived fallback (which has no sports at all). When the
+ * row could not be read, `failed` is true instead and the sports are the last
+ * ones this device knew: fine to start a screen from, never to save.
  */
-export function useDefaultSports(): { sports: string[]; loaded: boolean } {
-  const { profile, loaded } = useMyProfileState();
+export function useDefaultSports(): { sports: string[]; loaded: boolean; failed: boolean } {
+  const { profile, loaded, failed } = useMyProfileState();
   return {
     sports: (profile?.sports ?? []).map((s) => s.name as string).filter(Boolean),
     loaded,
+    failed,
   };
 }
 

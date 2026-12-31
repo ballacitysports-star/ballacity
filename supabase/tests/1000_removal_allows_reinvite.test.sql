@@ -299,9 +299,11 @@ SELECT t.eq((SELECT availability_id FROM public.game_invites WHERE game_id = 'go
   NULL, 'WAY BACK: through no post');
 
 -- ================= 6. the definition =================
-SELECT t.eq((SELECT md5(pg_get_functiondef('public.game_invite_player(text,uuid,uuid,text)'::regprocedure))),
+-- 20261228180000 changed the time in the link; before_all_day undoes that first.
+\ir support/before_20261228180000.sql
+SELECT t.eq((SELECT md5(pg_temp.before_all_day('public.game_invite_player(text,uuid,uuid,text)'))),
   '16d6c569332d023af87d431c55fe1e40', 'PINNED: game_invite_player is the one 20261207100000 created (the rollback guard expects it)');
-SELECT t.eq((SELECT md5(replace(pg_get_functiondef('public.game_invite_player(text,uuid,uuid,text)'::regprocedure), $b$  -- Not a regular either: an adult this host removed from this game (public.game_removals; 20261207100000) may still be
+SELECT t.eq((SELECT md5(replace(pg_temp.before_all_day('public.game_invite_player(text,uuid,uuid,text)'), $b$  -- Not a regular either: an adult this host removed from this game (public.game_removals; 20261207100000) may still be
   -- invited back, so a removed player whose third ask was refused has a way back. Only host_remove_player writes a record
   -- and only the game's host gets this far, so the record is this host's. Not after an invitation-only removal: with an
   -- invitation to this game sent by the time of the removal (created_at at or before removed_at), none accepted, and no

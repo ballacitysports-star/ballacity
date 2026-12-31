@@ -7,16 +7,21 @@ import {
 } from "@/lib/availability";
 import { buildSkillFields, parsePostSkillLevels } from "@/lib/availability-levels";
 
+/** What profile saves changed. A part that is missing was not changed, and stays as it is on the posts. */
 export type ProfileSyncInput = {
-  /** Favorite sports with their per-sport level, straight from the profile form. */
-  sports: { name: string; level?: SportLevel | null }[];
+  /** The profile's sports after the save, with their levels. This device may not know all of the member's sports. */
+  sports?: { name: string; level?: SportLevel | null }[];
+  /** The sports removed from the profile. */
+  removedSports?: string[];
+  /** The sports whose level was set, changed or cleared. */
+  changedLevels?: string[];
   city?: string | null;
   /** Location preference in miles. */
   searchRadiusMi?: number | null;
 };
 
 /**
- * The patch a single open post needs so it mirrors the profile again.
+ * The patch a single open post needs to follow a profile save.
  * Returns null when nothing would change.
  */
 export function availabilityPatchFromProfile(
@@ -35,30 +40,30 @@ export function availabilityPatchFromProfile(
 ): Partial<PlayerAvailability> | null {
   const patch: Partial<PlayerAvailability> = {};
 
-  // Sports: drop what the profile no longer lists; fall back to the profile's
+  // Sports: drop what was removed from the profile; fall back to the profile's
   // full set when that would leave the post empty.
-  const profileSports = input.sports.map((s) => s.name);
-  if (profileSports.length) {
-    const kept = (post.sports ?? []).filter((s) => profileSports.includes(s));
-    const nextSports = kept.length ? kept : profileSports;
-    if (JSON.stringify(nextSports) !== JSON.stringify(post.sports ?? [])) {
-      patch.sports = nextSports;
-    }
+  const postSports = post.sports ?? [];
+  const kept = postSports.filter((s) => !input.removedSports?.includes(s));
+  if (kept.length < postSports.length) {
+    const nextSports = kept.length ? kept : (input.sports ?? []).map((s) => s.name);
+    if (nextSports.length) patch.sports = nextSports;
   }
 
-  // Skill: levels the player picked on the post itself stay; otherwise the
-  // profile level for the post's primary sport wins.
-  const finalSports = patch.sports ?? post.sports ?? [];
+  // Skill, when the post's primary sport or its level changed: levels the player
+  // picked on the post itself stay; otherwise the profile level wins.
+  const finalSports = patch.sports ?? postSports;
   const postLevels = parsePostSkillLevels(post.skill_levels, finalSports);
   const primary = finalSports[0] ?? null;
-  const level = input.sports.find((s) => s.name === primary)?.level ?? null;
-  const explicit = primary ? postLevels[primary] : undefined;
-  const nextSkill = explicit
-    ? serializeSkillTiers(primary, explicit)
-    : level
-      ? serializeSkillTiers(primary, levelTiers(level))
-      : ANY_SKILL;
-  if (nextSkill !== post.skill_level) patch.skill_level = nextSkill;
+  if (primary && (primary !== postSports[0] || input.changedLevels?.includes(primary))) {
+    const level = input.sports?.find((s) => s.name === primary)?.level ?? null;
+    const explicit = postLevels[primary];
+    const nextSkill = explicit
+      ? serializeSkillTiers(primary, explicit)
+      : level
+        ? serializeSkillTiers(primary, levelTiers(level))
+        : ANY_SKILL;
+    if (nextSkill !== post.skill_level) patch.skill_level = nextSkill;
+  }
   // Drop picked levels for sports the post no longer lists.
   if (patch.sports && post.skill_levels && typeof post.skill_levels === "object") {
     const before = Object.keys(post.skill_levels as Record<string, unknown>).length;
@@ -90,14 +95,20 @@ export function availabilityPatchFromProfile(
 }
 
 /**
- * Mirrors profile changes (sports, skill level, location) onto the viewer's
- * open availability posts so they never advertise stale details.
+ * Mirrors what a profile save changed (sports, skill level, location) onto the
+ * member's open availability posts so they never advertise stale details.
  * Best-effort: failures are logged, never surfaced as a profile save error.
+ * Returns how many posts it updated, or null when it failed: the same input
+ * can then be sent again.
  */
-export async function syncAvailabilitiesFromProfile(input: ProfileSyncInput): Promise<number> {
+export async function syncAvailabilitiesFromProfile(
+  userId: string,
+  input: ProfileSyncInput,
+): Promise<number | null> {
   try {
     const rows = await listMyAvailabilities();
-    const open = rows.filter((r) => r.status === "open");
+    // The list is that of whoever is signed in by now, which can be another account after a switch.
+    const open = rows.filter((r) => r.status === "open" && r.user_id === userId);
     if (!open.length) return 0;
     let updated = 0;
     for (const post of open) {
@@ -109,6 +120,6 @@ export async function syncAvailabilitiesFromProfile(input: ProfileSyncInput): Pr
     return updated;
   } catch (e) {
     console.warn("availability sync from profile failed", e);
-    return 0;
+    return null;
   }
 }

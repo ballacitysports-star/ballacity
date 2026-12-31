@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { Game } from "@/lib/sample-data";
+import { gameEndsAt } from "@/lib/game-time";
 
 /** Parse "90 min" / "2 h" / "1.5 hr" into minutes. Defaults to 90. */
 function parseDurationMin(duration: string | undefined): number {
@@ -19,11 +20,15 @@ export function computeLiveStatus(game: Game, now: number = Date.now()): LiveSta
   if (game.status === "in_progress" || game.status === "completed") return game.status;
   const start = new Date(game.date).getTime();
   if (Number.isNaN(start)) return "scheduled";
-  const end = start + parseDurationMin(game.duration) * 60_000;
+  const end = game.allDay ? gameEndsAt(game) : start + parseDurationMin(game.duration) * 60_000;
   if (now < start) return "scheduled";
   if (now < end) return "in_progress";
   return "completed";
 }
+
+/** The times that decide when a game is over, as one string for the hooks' keys. */
+const timesKey = (g: Game) =>
+  [g.date, g.duration, g.allDay ? `${g.endsAt}|${g.timezone}` : ""].join("|");
 
 /** Global 30s ticker so every subscriber re-renders together. */
 const tickListeners = new Set<() => void>();
@@ -43,7 +48,7 @@ export function useLiveStatus(game: Game): LiveStatus {
   // setState → re-render → new object → effect re-run loops forever.
   const gameRef = useRef(game);
   gameRef.current = game;
-  const key = `${game.id}|${game.date}|${game.duration}|${game.status ?? ""}`;
+  const key = `${game.id}|${timesKey(game)}|${game.status ?? ""}`;
   useEffect(() => {
     ensureTicker();
     const cb = () => {
@@ -145,7 +150,8 @@ export function resolveJoinGate(
       waitlistOpen: false,
     };
   }
-  if (liveStatus === "in_progress") {
+  // An all-day game takes players while its days last, unless the host started it.
+  if (liveStatus === "in_progress" && !(game.allDay && game.status !== "in_progress")) {
     return {
       liveStatus,
       joinState: "in_progress",
@@ -223,10 +229,7 @@ const NO_GAME_GATE: JoinGate = {
   waitlistOpen: false,
 };
 
-export function useJoinGate(
-  game: Game | null | undefined,
-  opts: JoinGateOptions = {},
-): JoinGate {
+export function useJoinGate(game: Game | null | undefined, opts: JoinGateOptions = {}): JoinGate {
   const spotsLeft = opts.spotsLeft;
   const [gate, setGate] = useState<JoinGate>(() =>
     game ? resolveJoinGate(game, Date.now(), { spotsLeft }) : NO_GAME_GATE,
@@ -239,8 +242,7 @@ export function useJoinGate(
   const key = game
     ? [
         game.id,
-        game.date,
-        game.duration,
+        timesKey(game),
         game.status ?? "",
         (game as { cancelledAt?: string | null }).cancelledAt ?? "",
         game.joinsClosed ? 1 : 0,

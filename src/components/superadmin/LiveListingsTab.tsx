@@ -30,6 +30,7 @@ import {
   type ListingVisibility,
   type TryoutKind,
 } from "@/lib/live-listings";
+import { formatDatedWhen } from "@/lib/format";
 import { SPORTS, type Sport } from "@/lib/sample-data";
 import { errorCode, errorText, userErrorMessage } from "@/lib/user-error";
 import { scaleForSport } from "@/lib/sport-levels";
@@ -344,7 +345,11 @@ function ListingCard({
   const title = section === "availability" ? availabilityTitle(row) : row.title;
   const details: string[] = [];
   if (section === "games") {
-    details.push(row.sport, formatWhen(row.date), row.location);
+    details.push(
+      row.sport,
+      row.all_day ? formatDatedWhen({ date: row.date, allDay: true }) : formatWhen(row.date),
+      row.location,
+    );
     details.push(`${row.joined}/${row.max_players} players`);
     if (row.is_private) details.push("Private");
   } else if (section === "tryouts") {

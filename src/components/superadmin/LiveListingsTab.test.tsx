@@ -66,6 +66,14 @@ describe("LiveListingsTab", () => {
     });
   });
 
+  it("names the day of an all-day game, without a clock time", async () => {
+    const allDay = { ...game, date: "2099-10-20T04:00:00+00:00", all_day: true };
+    listListings.mockResolvedValue({ total: 1, rows: [allDay] });
+    renderTab();
+    expect(await screen.findByText(/Tue, Oct 20 \(all day\)/)).toBeTruthy();
+    expect(document.body.textContent).not.toMatch(/\d:\d\d/);
+  });
+
   it("hides one listing through the audited moderation action", async () => {
     renderTab();
     fireEvent.click(await screen.findByRole("button", { name: "Hide" }));

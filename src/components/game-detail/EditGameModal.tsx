@@ -3,7 +3,19 @@ import { SPORTS, imageFor } from "@/lib/sample-data";
 import { TierChips } from "@/components/sports/TierChips";
 import { AgeRequirementFields } from "@/components/games/AgeRequirementFields";
 import { formatAllDayStart, formatDatedWhen } from "@/lib/format";
-import { gameEndsAt, parseDurationMin } from "@/lib/game-time";
+import { gameEndsAt, storedEndsAt } from "@/lib/game-time";
+import {
+  ALL_DAY_MIN,
+  DEFAULT_TIME_ZONE,
+  MINUTE_MS,
+  addDaysToKey,
+  allDayLastKey,
+  dateKeyInZone,
+  daysBetweenKeys,
+  isDateKey,
+  isValidTimeZone,
+  zonedTimeToInstant,
+} from "@/lib/datetime";
 import { GamePolicyFields } from "@/components/games/GamePolicyFields";
 import { normalizeGamePolicy, validateGamePolicy, type GamePolicy } from "@/lib/game-policy";
 import { normalizeRefundPolicy } from "@/lib/refund-policy";
@@ -169,9 +181,33 @@ export function EditGameModal({
   });
   // The game's length as the form opened, and whether that was an all-day game's.
   const [duration] = useState(game.duration);
-  const [openedAllDay] = useState(!!game.allDay);
-  const [allDay, setAllDay] = useState(openedAllDay);
-  const [endLocal, setEndLocal] = useState(() => toLocalInput(gameEndsAt(game)));
+  const [allDay, setAllDay] = useState(!!game.allDay);
+  const [endLocal, setEndLocal] = useState(() => toLocalInput(storedEndsAt(game)));
+  // An all-day game's days are the ones its times cover, in the game's zone, whatever zone this phone is in: the stored
+  // times until the host taps "All-day event" here, then the times in the form.
+  const zone = isValidTimeZone(game.timezone) ? game.timezone! : DEFAULT_TIME_ZONE;
+  const [timesFromForm, setTimesFromForm] = useState(!game.allDay);
+  const covered = allDay
+    ? timesFromForm
+      ? daysCovered(new Date(dateLocal).getTime(), new Date(endLocal).getTime(), zone)
+      : daysCovered(new Date(game.date).getTime(), storedEndsAt(game), zone, true)
+    : null;
+  // The first day the host picked instead; the last one moves along with it.
+  const [pickedDay, setPickedDay] = useState<string | null>(null);
+  const firstDay = pickedDay ?? covered?.first ?? "";
+  const movedBy = covered && isDateKey(firstDay) ? daysBetweenKeys(covered.first, firstDay) : 0;
+  const lastDay = covered ? addDaysToKey(covered.last, movedBy) : "";
+  const toggleAllDay = () => {
+    if (movedBy) {
+      const move = (local: string) =>
+        local && `${addDaysToKey(local.slice(0, 10), movedBy)}${local.slice(10)}`;
+      setDateLocal(move);
+      setEndLocal(move);
+    }
+    setPickedDay(null);
+    setTimesFromForm(true);
+    setAllDay(!allDay);
+  };
   const [maxPlayers, setMaxPlayers] = useState<number>(
     Math.max(2, Math.min(30, Number(game.maxPlayers) || 10)),
   );
@@ -405,7 +441,11 @@ export function EditGameModal({
       }
       const mp = Math.max(2, Math.min(30, Number(maxPlayers) || game.maxPlayers));
       const pr = Math.max(0, Number(price) || 0);
-      const iso = new Date(dateLocal).toISOString();
+      if (allDay && !isDateKey(firstDay)) {
+        toast.error("Pick a start date.");
+        return;
+      }
+      const iso = allDay ? "" : new Date(dateLocal).toISOString();
       const startMs = new Date(dateLocal).getTime();
       const endMs = new Date(endLocal).getTime();
       if (!allDay && Number.isFinite(startMs) && Number.isFinite(endMs) && endMs <= startMs) {
@@ -432,16 +472,14 @@ export function EditGameModal({
       }
       const trimmedImage = image.trim();
       const finalImage = trimmedImage || imageFor(sport);
-      const schedule: Schedule = {
-        date: Number.isFinite(new Date(dateLocal).getTime()) ? iso : game.date,
-        duration: nextDurationMin ? `${nextDurationMin} min` : duration.trim() || game.duration,
-        endsAt: allDay ? null : Number.isFinite(endMs) ? new Date(endMs).toISOString() : null,
-        allDay,
-      };
-      // Whole days of an all-day game count from its start (allDayLastDay): 48 hours from Friday 6 PM would end on
-      // Saturday. With a minute less, a timed game made all-day ends on the day its times did, Sunday.
-      const minutes = parseDurationMin(schedule.duration);
-      if (allDay && !openedAllDay && minutes % 1440 === 0) schedule.duration = `${minutes - 1} min`;
+      const schedule: Schedule = allDay
+        ? allDaySchedule(firstDay, lastDay, zone)
+        : {
+            date: Number.isFinite(startMs) ? iso : game.date,
+            duration: nextDurationMin ? `${nextDurationMin} min` : duration.trim() || game.duration,
+            endsAt: Number.isFinite(endMs) ? new Date(endMs).toISOString() : null,
+            allDay: false,
+          };
       const before = playersKnow.current ?? game;
       const changes = {
         title: title.trim() || game.title,
@@ -579,7 +617,7 @@ export function EditGameModal({
       }
 
       // Tell confirmed players when the schedule changed: their plans and calendar invites depend on it.
-      const news = scheduleNews(before, schedule, title.trim() || game.title);
+      const news = scheduleNews(before, schedule, title.trim() || game.title, zone);
       if (news) {
         void (async () => {
           try {
@@ -849,19 +887,21 @@ export function EditGameModal({
           </Field>
 
           <div className="grid grid-cols-2 gap-3">
-            <Field label="Date & time">
+            <Field label={allDay ? "First day" : "Date & time"}>
               <input
-                type="datetime-local"
-                value={dateLocal}
-                onChange={(e) => setDateLocal(e.target.value)}
+                type={allDay ? "date" : "datetime-local"}
+                value={allDay ? firstDay : dateLocal}
+                onChange={(e) =>
+                  allDay ? setPickedDay(e.target.value) : setDateLocal(e.target.value)
+                }
                 className="w-full rounded-xl border border-border bg-background px-3 py-2 text-sm [color-scheme:dark]"
               />
             </Field>
-            <Field label="Ends (date & time)">
+            <Field label={allDay ? "Last day" : "Ends (date & time)"}>
               <input
-                type="datetime-local"
-                value={endLocal}
-                min={dateLocal}
+                type={allDay ? "date" : "datetime-local"}
+                value={allDay ? lastDay : endLocal}
+                min={allDay ? firstDay : dateLocal}
                 disabled={allDay}
                 onChange={(e) => setEndLocal(e.target.value)}
                 className="w-full rounded-xl border border-border bg-background px-3 py-2 text-sm [color-scheme:dark] disabled:opacity-50"
@@ -871,7 +911,7 @@ export function EditGameModal({
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={() => setAllDay((v) => !v)}
+              onClick={toggleAllDay}
               className={`rounded-full border px-3 py-1.5 text-xs font-semibold ${
                 allDay
                   ? "border-lime bg-lime/10 text-lime"
@@ -1194,14 +1234,41 @@ function EditToggle({
 
 type Schedule = Pick<Game, "date" | "duration" | "allDay"> & { endsAt?: string | null };
 
+/** The first and last day that times (ms) cover in the game's zone, or null when there is no start. */
+function daysCovered(start: number, end: number, zone: string, allDay = false) {
+  if (!Number.isFinite(start)) return null;
+  let last = end > start ? end : start;
+  // Whole days of an all-day game count from its start (allDayLastDay): 48 hours from Friday 6 PM would end on
+  // Saturday. With a minute less, a timed game made all-day ends on the day its times did, Sunday.
+  if (!allDay && (last - start) % (ALL_DAY_MIN * MINUTE_MS) === 0) last -= MINUTE_MS;
+  return {
+    first: dateKeyInZone(start, zone),
+    last: allDayLastKey(new Date(start), new Date(last), zone),
+  };
+}
+
+/** Stored as a game created all-day (whenRangeToPlan): from midnight in its zone, in whole days. */
+function allDaySchedule(first: string, last: string, zone: string): Schedule {
+  const start = zonedTimeToInstant(first, "00:00", zone);
+  const minutes = (daysBetweenKeys(first, last) + 1) * ALL_DAY_MIN;
+  return {
+    date: start.toISOString(),
+    duration: `${minutes} min`,
+    endsAt: new Date(start.getTime() + minutes * MINUTE_MS).toISOString(),
+    allDay: true,
+  };
+}
+
 /**
  * What players are told about a changed schedule, or "" when it is the same to the minute. It is stored and pushed, and
  * maybe read on a later day, so it names the date, never "Today" or "Tomorrow".
  */
-function scheduleNews(before: Schedule, after: Schedule, title: string): string {
+function scheduleNews(before: Schedule, after: Schedule, title: string, zone: string): string {
   if (after.allDay) {
-    // Only a new first day is news. An all-day game's clock time isn't shown, but changing it can move the last day.
-    if (formatDatedWhen(before) === formatDatedWhen(after)) return "";
+    // Only a new first day is news: in the game's zone, or as the app shows it, which can change alone when old times
+    // are put right.
+    const day = (s: Schedule) => `${dateKeyInZone(s.date, zone)} ${formatDatedWhen(s)}`;
+    if (before.allDay && day(before) === day(after)) return "";
     return `${title} is now an all-day event ${formatAllDayStart(after)}.`;
   }
   const line = (label: string, was: number, now: number) =>

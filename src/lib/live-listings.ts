@@ -8,7 +8,8 @@
  */
 
 import { z } from "zod";
-import { SPORTS } from "@/lib/sample-data";
+import { gameEndsAt } from "@/lib/game-time";
+import { SPORTS, type Game } from "@/lib/sample-data";
 import {
   AVAILABILITY_INTENTS,
   buildSkillFields,
@@ -68,6 +69,12 @@ function isPast(iso: string | null | undefined, now: number): boolean {
   return Number.isFinite(t) && t < now;
 }
 
+/** An all-day game lasts to the end of its last day, whatever clock times it holds. */
+const gameOver = (row: Row, now: number) =>
+  row.all_day
+    ? gameEndsAt({ ...(row as Game), endsAt: row.ends_at, allDay: true }) <= now
+    : isPast(row.ends_at ?? row.date, now);
+
 /**
  * One status per listing, most decisive first: hidden beats everything, then
  * text screening (a held or unscreened team post is not public), then the
@@ -77,7 +84,7 @@ export function listingStatus(section: ListingSection, row: Row, now = Date.now(
   if (row.hidden_at) return "hidden";
   if (section === "games") {
     if (row.status === "cancelled" || row.cancelled_at) return "cancelled";
-    if (row.completed_at || isPast(row.ends_at ?? row.date, now)) return "completed";
+    if (row.completed_at || gameOver(row, now)) return "completed";
     if (row.max_players > 0 && row.joined >= row.max_players) return "full";
     if (row.joins_closed) return "joins_closed";
     return "active";

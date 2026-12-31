@@ -5,6 +5,7 @@ import { CalendarDays, Repeat as RepeatIcon } from "lucide-react";
 import { toast } from "sonner";
 import { supabase } from "@/integrations/supabase/client";
 import type { Game } from "@/lib/sample-data";
+import { formatGameWhen } from "@/lib/format";
 import { repeatLabel, repeatOf, stopGameSeries } from "@/lib/game-series-api";
 import { userErrorMessage } from "@/lib/user-error";
 
@@ -107,7 +108,7 @@ export function SeriesSessionsStrip({ game, isHost = false }: { game: Game; isHo
               }`}
             >
               {s.all_day
-                ? formatSession(s.date)
+                ? formatGameWhen({ date: s.date, allDay: true })
                 : `${formatSession(s.date)} · ${formatTime(s.date)}`}
             </Link>
           );
