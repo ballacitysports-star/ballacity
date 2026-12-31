@@ -23,6 +23,8 @@ const env = vi.hoisted(() => ({
   /** Whose session the client holds: not always the page's account, right after a switch. */
   session: "me" as string,
   row: null as Record<string, unknown> | null,
+  /** The member's stored date of birth. */
+  birthday: "1990-01-02",
   readError: null as unknown,
   /** The next writes' errors, in order. */
   writeErrors: [] as unknown[],
@@ -128,7 +130,7 @@ vi.mock("@/integrations/supabase/client", () => {
         return query;
       },
       rpc: async (name: string, args?: unknown) => {
-        if (name === "get_my_birthday") return { data: "1990-01-02", error: null };
+        if (name === "get_my_birthday") return { data: env.birthday, error: null };
         env.writes.push(["rpc", name, args]);
         return { data: null, error: null };
       },
@@ -235,6 +237,7 @@ beforeEach(async () => {
   Object.assign(env, { user: ME_USER, session: "me", posts: [POST], location: null });
   setFeedPrefsFor("me", { ...DEFAULT_PREFS, preferredSports: ["Tennis"], maxDistanceMi: 7 });
   env.syncGone = false;
+  env.birthday = "1990-01-02";
   env.writeErrors = [];
   env.writes = [];
   env.hold = null;
@@ -740,6 +743,18 @@ describe("Done after a save that was not accepted", () => {
     expect(env.writes).toEqual([]);
   });
 
+  it("says what the form lacks now, not why an earlier save failed", async () => {
+    await open();
+    env.writeErrors = [TAKEN];
+    await change({ username: "@taken" });
+    await change({ username: "@free" });
+    expect(storedCopy().username).toBe("@free");
+    await change({ name: " " });
+    pressDone();
+    await advance(1000);
+    expect(said()).toEqual(["Not saved: name is required."]);
+  });
+
   it("says what the form lacks by the time the save before it is answered", async () => {
     await open();
     const release = holdWrites();
@@ -749,6 +764,45 @@ describe("Done after a save that was not accepted", () => {
     await release();
     expect(said()).toEqual(["Not saved: name is required."]);
     expect(env.writes).toEqual([["update", "profiles", { bio: "Edited" }]]);
+  });
+
+  describe("for a member under 18 whose username the form refused as unsafe", () => {
+    /** Opens the form, types the username, and hands back what the form said as it refused it. */
+    async function refuseUsername() {
+      env.birthday = `${new Date().getFullYear() - 14}-01-02`;
+      await open();
+      await change({ username: "@sam@example.test" });
+      const refusal = said();
+      expect(refusal).toHaveLength(1);
+      expect(refusal[0]).toMatch(/^Pick a different username/);
+      vi.mocked(toast.error).mockClear();
+      return refusal;
+    }
+
+    it("says that once more, and nothing about the connection", async () => {
+      const refusal = await refuseUsername();
+      pressDone();
+      await advance(1000);
+      expect(said()).toEqual(refusal);
+      expect(env.writes).toEqual([]);
+    });
+
+    it("says what the form lacks since", async () => {
+      await refuseUsername();
+      await change({ name: " " });
+      pressDone();
+      await advance(1000);
+      expect(said()).toEqual(["Not saved: name is required."]);
+    });
+
+    it("says why a later save of a safe username failed", async () => {
+      await refuseUsername();
+      env.writeErrors = [OFFLINE, OFFLINE];
+      await change({ username: "@hooper" });
+      pressDone();
+      await advance(1000);
+      expect(said()).toEqual([NO_CONNECTION]);
+    });
   });
 
   it("does not blame a name that was typed back before the save failed", async () => {

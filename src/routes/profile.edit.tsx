@@ -148,6 +148,9 @@ function EditProfile() {
   );
 }
 
+/** A refusal of the form's own, which it said as it refused. "Done" does not say it a second time in other words. */
+class SaidRefusal extends Error {}
+
 /** The form, filled once from the saved profile: from then on it holds what the member sees and changes. */
 function EditProfileForm({
   profileUser,
@@ -248,7 +251,7 @@ function EditProfileForm({
     });
     if (safetyErr) {
       toast.error(safetyErr);
-      throw new Error(safetyErr);
+      throw new SaidRefusal(safetyErr);
     }
 
     const saved = await saveProfileForm(savedProfile.current!, row, sports);
@@ -369,6 +372,7 @@ function EditProfileForm({
     if (!ok) {
       // A save that was under way is answered first, and the form may have changed by then.
       const refused = check.current();
+      if (!refused && failure.current instanceof SaidRefusal) return;
       toast.error(
         refused
           ? `Not saved: ${refused}.`
