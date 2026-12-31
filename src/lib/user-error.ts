@@ -526,6 +526,9 @@ export const FEATURE_ERROR_MESSAGES = {
   signupNotAllowed: "You can only change your own or your linked children's sign-ups.",
   // ensureOrgForEditing (org-store.ts): the page's last save has no answer yet.
   pageStillSaving: "Your last change is still being saved. Please try again in a moment.",
+  // saveProfileRow and saveProfileChanges (profile-payload.ts): someone else has the username, so nothing of that save
+  // was stored.
+  usernameTaken: "That username is taken.",
   // reviewJoinRequest (payments.ts): a host's decline that reached a request already approved, e.g. the player accepted
   // the host's invitation meanwhile (WP 5.5).
   declineAlreadyApproved:

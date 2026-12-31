@@ -26,6 +26,8 @@ const env = vi.hoisted(() => ({
   readError: null as unknown,
   /** The next writes' errors, in order. */
   writeErrors: [] as unknown[],
+  /** Holds back the answers to writes until it is released. */
+  hold: null as Promise<void> | null,
   writes: [] as unknown[][],
   basics: null as null | { value: Basics; onChange: (patch: Partial<Basics>) => void },
   sports: null as null | { sports: Sports; onChange: (next: Sports) => void },
@@ -104,9 +106,11 @@ vi.mock("@/integrations/supabase/client", () => {
     const found = mine && (kind === "upsert" || env.row !== null);
     if (!error && found) env.row = { ...env.row, ...value };
     const answer = { data: error || !found ? null : [{ ...env.row }], error };
-    return Object.assign(Promise.resolve(answer), {
-      eq: () => ({ select: async () => answer }),
-    });
+    const answered = async () => {
+      await env.hold;
+      return answer;
+    };
+    return Object.assign(answered(), { eq: () => ({ select: answered }) });
   };
   return {
     supabase: {
@@ -135,6 +139,7 @@ vi.mock("@/integrations/supabase/client", () => {
   };
 });
 
+import { toast } from "sonner";
 import { Route } from "@/routes/profile.edit";
 import { listMyAvailabilities, updateAvailability } from "@/lib/availability";
 import { invalidateUserAvatar } from "@/lib/user-avatars";
@@ -194,6 +199,31 @@ async function changeSports(next: Sports) {
   await advance(1000);
 }
 const storedCopy = () => JSON.parse(window.localStorage.getItem(KEY) ?? "null");
+/** What the database answers when another member has the username. */
+const TAKEN = {
+  code: "23505",
+  message: 'duplicate key value violates unique constraint "profiles_username_key"',
+};
+const OFFLINE = { message: "TypeError: Failed to fetch" };
+const NO_CONNECTION = "We couldn't connect. Check your internet connection and try again.";
+/** What the pill under the title says. */
+const pill = () =>
+  screen
+    .getAllByRole("status")
+    .map((el) => el.textContent)
+    .join(" ");
+/** Presses "Done". What it says comes once the saves under way are answered. */
+const pressDone = () => fireEvent.click(screen.getAllByRole("button", { name: "Done" })[0]!);
+/** Holds back the answers to the writes from here on. Returns what lets them through. */
+function holdWrites() {
+  let release!: () => void;
+  env.hold = new Promise((r) => (release = r));
+  return async () => {
+    env.hold = null;
+    await act(async () => release());
+    await advance(1000);
+  };
+}
 
 beforeEach(async () => {
   // Loaded once with real timers, so a save never waits on a module.
@@ -207,6 +237,7 @@ beforeEach(async () => {
   env.syncGone = false;
   env.writeErrors = [];
   env.writes = [];
+  env.hold = null;
 });
 afterEach(() => {
   cleanup();
@@ -643,6 +674,95 @@ describe("the username", () => {
     await open();
     expect(env.basics!.value.username).toBe("");
     expect(env.writes).toHaveLength(1);
+  });
+
+  it("that another member has is said as that, and nothing of that save counts as saved", async () => {
+    await open();
+    env.writeErrors = [TAKEN];
+    await change({ username: "@taken", bio: "Edited" });
+    expect(pill()).toContain("That username is taken.");
+    expect(pill()).not.toContain("already exists");
+    expect(storedCopy().bio).toBe("New bio");
+
+    await change({ username: "@free" });
+    expect(env.writes.at(-1)).toEqual(["update", "profiles", { username: "free", bio: "Edited" }]);
+    expect(storedCopy()).toMatchObject({ username: "@free", bio: "Edited" });
+  });
+
+  it("is not blamed for another rule of the database", async () => {
+    await open();
+    env.writeErrors = [{ ...TAKEN, message: TAKEN.message.replace("username_key", "pkey") }];
+    await change({ bio: "Edited" });
+    expect(pill()).toContain("That already exists.");
+    expect(pill()).not.toContain("username");
+  });
+});
+
+describe("Done after a save that was not accepted", () => {
+  const said = () => vi.mocked(toast.error).mock.calls.map(([text]) => text);
+
+  it("says that the username is taken", async () => {
+    await open();
+    env.writeErrors = [TAKEN, TAKEN];
+    await change({ username: "@taken" });
+    pressDone();
+    await advance(1000);
+    expect(said()).toEqual(["That username is taken."]);
+    expect(env.writes).toHaveLength(2);
+  });
+
+  it("says that there is no connection", async () => {
+    await open();
+    env.writeErrors = [OFFLINE, OFFLINE];
+    await change({ bio: "Edited" });
+    pressDone();
+    await advance(1000);
+    expect(said()).toEqual([NO_CONNECTION]);
+  });
+
+  it("says no more than that it was not saved, when it cannot tell why", async () => {
+    await open();
+    env.writeErrors = [{ message: "boom" }, { message: "boom" }];
+    await change({ bio: "Edited" });
+    pressDone();
+    await advance(1000);
+    expect(said()).toEqual([
+      "Your changes couldn't be saved. Check your connection and try again.",
+    ]);
+  });
+
+  it("says what the form lacks, and sends nothing", async () => {
+    await open();
+    await change({ name: " " });
+    pressDone();
+    await advance(1000);
+    expect(said()).toEqual(["Not saved: name is required."]);
+    expect(env.writes).toEqual([]);
+  });
+
+  it("says what the form lacks by the time the save before it is answered", async () => {
+    await open();
+    const release = holdWrites();
+    await change({ bio: "Edited" });
+    pressDone();
+    act(() => env.basics!.onChange({ name: " " }));
+    await release();
+    expect(said()).toEqual(["Not saved: name is required."]);
+    expect(env.writes).toEqual([["update", "profiles", { bio: "Edited" }]]);
+  });
+
+  it("does not blame a name that was typed back before the save failed", async () => {
+    await open();
+    await change({ name: " " });
+    env.writeErrors = [OFFLINE, OFFLINE];
+    const release = holdWrites();
+    act(() => env.basics!.onChange({ name: "New Name", bio: "Edited" }));
+    await advance(1000);
+    act(() => env.basics!.onChange({ name: " " }));
+    pressDone();
+    act(() => env.basics!.onChange({ name: "New Name", bio: "Edited again" }));
+    await release();
+    expect(said()).toEqual([NO_CONNECTION]);
   });
 });
 
