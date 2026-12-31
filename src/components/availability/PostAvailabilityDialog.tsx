@@ -87,8 +87,8 @@ export function PostAvailabilityDialog({
   const gate = useAvailabilityGate();
   const isEdit = !!initial;
   // "No sport with a level" is said only once the stored profile has been read and holds none. The check alone may
-  // say so on this browser's copy of the profile, which a second phone does not have, or after a read that failed;
-  // a member who has a level must not be sent to Edit profile for it.
+  // say so on this browser's copy of the profile, which a second phone does not have before its first read, or
+  // after a read that failed; a member who has a level must not be sent to Edit profile for it.
   const levelSaidMissing =
     !gate.loading && gate.reason === "incomplete_profile" && gate.missing.sportLevel;
   const stored = useStoredSportLevels(user?.id, levelSaidMissing);

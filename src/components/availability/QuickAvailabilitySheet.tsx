@@ -115,7 +115,7 @@ export function QuickAvailabilitySheet({
   // Read here and not in the body, which is new at every opening: once the sheet has been mounted for a moment the
   // profile and the posting check have answered before it opens, so the area is filled in and "More options" is
   // there when it does.
-  const { profile, loaded, failed, rowRead, rowCity, ownName } = useMyProfileState();
+  const { profile, loaded, failed, rowRead, ownName } = useMyProfileState();
   // The stored profile has answered: it was read, or it could not be (no answer for a while counts as that).
   const profileLoaded = loaded || failed;
   const gate = useAvailabilityGate();
@@ -159,7 +159,6 @@ export function QuickAvailabilitySheet({
           profile={profile}
           profileLoaded={profileLoaded}
           profileRowRead={rowRead}
-          profileRowCity={rowCity}
           ownName={ownName}
           gate={gate}
           saving={saving}
@@ -177,7 +176,6 @@ function QuickAvailabilityBody({
   profile,
   profileLoaded,
   profileRowRead,
-  profileRowCity,
   ownName,
   gate,
   saving,
@@ -189,10 +187,11 @@ function QuickAvailabilityBody({
   profile: MyProfile | null;
   /** The stored profile has answered. Until then `profile` is this browser's copy alone. */
   profileLoaded: boolean;
-  /** It answered with the saved row. False after an answer: the read failed, and `profile` is still that copy. */
+  /**
+   * It answered with the saved row, and `profile` is that row from then on. False after an answer: the read failed,
+   * and `profile` is still what this browser last knew.
+   */
   profileRowRead: boolean;
-  /** The area in that row ("" for none), or null while the row is not read. */
-  profileRowCity: string | null;
   /** The member's name as saved, or null while it is not known (`profile.name` may be a guess). */
   ownName: string | null;
   gate: AvailabilityGate;
@@ -242,7 +241,12 @@ function QuickAvailabilityBody({
   const scrollRef = useRef<HTMLDivElement>(null);
   const ids = useId();
 
-  const merged = mergeKnownSports(localSports, stored.status === "ok" ? stored.sports : null);
+  const storedSports = stored.status === "ok" ? stored.sports : null;
+  // The profile's sports, as far as the sheet knows. This browser's copy is the row once the profile's own read has
+  // worked. Before that, and after a read that failed, it is only what this browser last knew: a look at the row
+  // that worked says more, and a sport or a level the row no longer holds does not count.
+  const merged =
+    storedSports && !profileRowRead ? storedSports : mergeKnownSports(localSports, storedSports);
   // What this opening saved is known at once: this browser's copy of the profile may not have caught up, or could
   // not be written.
   const known: KnownSport[] = [
@@ -254,27 +258,45 @@ function QuickAvailabilityBody({
   const knownNames = known.map((s) => s.name);
   const anyLevel = known.some((s) => !!s.level?.tier);
 
-  // Decided once per opening, when it is known: does the profile have a level anywhere? It stays decided, and so do
-  // the order of the sports and the one picked to begin with, so neither the question nor a chip moves under the
-  // member's finger: not when their own answer is saved, and not when the profile answers a moment after the sheet's
-  // own look at it, with the same sports in another order. A signed-in member never sees the sports before this is
-  // decided, so the sport on the screen is the sport that is posted.
+  // Decided per opening, when it is known: does the profile have a level anywhere? Once the sheet asks, it goes on
+  // asking, and the order of the sports and the one picked to begin with stay as they are, so neither the question
+  // nor a chip moves under the member's finger: not when their own answer is saved, and not when the profile answers
+  // a moment after the sheet's own look at it, with the same sports in another order. A signed-in member never sees
+  // the sports before this is decided, so the sport on the screen is the sport that is posted.
+  //
+  // "No question" holds only for as long as a level is known. The profile's read can answer after the sheet opened
+  // and take the level out of this browser's copy (it was taken off on another device). The sheet then looks at the
+  // row itself and, if that has none either, asks after all: a post never goes out for a profile with no level.
   const [asking, setAsking] = useState<boolean | null>(null);
   const [settled, setSettled] = useState<{ options: string[]; first: string | null } | null>(null);
   const decided = anyLevel ? false : stored.status === "ok" ? true : null;
-  if (asking === null && decided !== null) {
+  if (decided !== null && asking !== true && asking !== decided) {
     setAsking(decided);
     setSettled({
       options: quickSportOptions(knownNames, decided ? ALL_SPORTS : null),
       first: knownNames[0] ?? null,
     });
+  } else if (asking === false && decided === false && settled) {
+    // Not asking, and the profile's sports are no longer the ones settled on: a read of the row brought a change
+    // made somewhere else. The chips follow, so the sport posted is one the profile holds. Those that stay keep
+    // their place, and a new one goes last.
+    const kept = settled.options.filter((name) => knownNames.includes(name));
+    const options = [...kept, ...knownNames.filter((name) => !kept.includes(name))];
+    const moved =
+      options.length !== settled.options.length ||
+      options.some((name, i) => name !== settled.options[i]);
+    if (moved) {
+      const first = settled.first && options.includes(settled.first) ? settled.first : null;
+      setSettled({ options, first: first ?? options[0] ?? null });
+      if (pickedSport && !options.includes(pickedSport)) setPickedSport(null);
+    }
   }
-  // The stored profile is being looked at and has not answered: neither "ask" nor "ready" would be honest yet.
-  const waiting = asking === null && !!userId && !localHasLevel;
+  // A signed-in member with no level known is asked once the row has been looked at. Until that look answers,
+  // neither "ask" nor "ready" would be honest.
   const mode =
     asking === true
       ? "ask"
-      : asking === false || !waiting
+      : anyLevel || !userId
         ? "ready"
         : stored.status === "failed"
           ? "failed"
@@ -285,10 +307,11 @@ function QuickAvailabilityBody({
   const defaultSport =
     firstKnown ?? (mode === "ask" && cameFrom ? cameFrom : sportOptions[0]) ?? "Basketball";
   const sport = pickedSport ?? defaultSport;
-  // The stored area, from whichever read of the profile brought it. An area left empty in this browser's copy is
-  // not an answer: the row may hold one saved from another device.
-  const storedCity = profileRowCity || (stored.status === "ok" ? (stored.city ?? "") : "");
-  const city = typedCity ?? (localCity.trim() ? localCity : storedCity);
+  // The profile's area, as far as the sheet knows. This browser's copy is the row once the profile's own read has
+  // worked. Before that, and after a read that failed, the sheet's own look at the row says more than the copy:
+  // the area may have been changed, or taken off, on another device.
+  const lookedCity = stored.status === "ok" ? (stored.city ?? "") : null;
+  const city = typedCity ?? (profileRowRead || lookedCity === null ? localCity : lookedCity);
 
   // Whether the stored area is known (it may be none), and whether an answer about it can still come: from the
   // profile, or from the sheet's own look where the profile answered without its row.

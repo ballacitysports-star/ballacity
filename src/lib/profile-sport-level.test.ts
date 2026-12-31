@@ -258,7 +258,7 @@ describe("saveSportLevelToProfile", () => {
     });
     expect(row().sport).toBe("Soccer");
     // And this browser's copy is brought up to that row, not to what the sheet knew when it opened: a copy without
-    // Soccer would hide it here, and the next whole-profile save from this browser would take it off the profile.
+    // Soccer would hide it here until the row is next read.
     expect(readOverrides("me").sports).toEqual([
       { name: "Soccer", level: { system: "Level", tier: "Rec League" } },
       { name: "Basketball", level: REC },
@@ -353,8 +353,8 @@ describe("saveSportLevelToProfile", () => {
 
   it("a browser with no copy: the profile's main sport comes first, whatever the levels list first", async () => {
     // Tennis was made the main sport on another device while this sheet was open; Soccer was kept, and its level
-    // is still listed first. The first sport of this browser's copy is what its next whole-profile save writes as
-    // the main sport: Soccer there would undo the change.
+    // is still listed first. The first sport of this browser's copy is the one shown as the main sport: Soccer there
+    // would show the old one until the row is next read.
     db.row = {
       sport: "Tennis",
       sport_levels: { Soccer: { system: "Level", tier: "Rec League" }, Tennis: NTRP_35 },

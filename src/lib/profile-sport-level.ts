@@ -6,8 +6,8 @@
  * the stored map (`sport_levels`) and keeps every other sport as it is stored. It also names the sport as the
  * profile's main one (`sport`) when the profile has none, and writes no other column. The only tiers it ever takes
  * off are ones the same opening of the sheet drew as picked or sent, and the member has since taken off. It is not a
- * profile save (`buildProfileRow` and `saveProfileRow` write the whole row and would blank what this sheet does not
- * know), and it changes no feed preference and no existing post.
+ * form's save (`saveProfileForm` sends what a filled form changed against the saved row, and the sheet has no form),
+ * and it changes no feed preference and no existing post.
  */
 import { useCallback, useEffect, useState } from "react";
 import { supabase } from "@/integrations/supabase/client";
@@ -61,8 +61,12 @@ export function sportsFromRow(row: { sport: string | null; sport_levels: unknown
 }
 
 /**
- * What the sheet knows: this browser's sports in their own order, then the stored ones it does not list. A level this
- * browser holds wins; a sport it lists without one takes the stored level.
+ * What the sheet knows from this browser's copy and from its own look at the row: this browser's sports in their own
+ * order, then the stored ones it does not list. A level this browser holds wins; a sport it lists without one takes
+ * the stored level.
+ *
+ * The sheet uses it once the profile's own read has worked, when the copy is the row. Before that, a look that worked
+ * stands alone: a copy that was never checked against the row adds nothing to it.
  */
 export function mergeKnownSports(
   local: { name: string; level?: SportLevel | null }[],

@@ -9,8 +9,8 @@ import type { User } from "@supabase/supabase-js";
  * `profile.name` is never null: with no saved name it is a stand-in made from the sign-in details, in the end the
  * start of the email address (a saved name that is blank is passed on as it is). And until the row is read, the
  * profile is this browser's copy, which may be older than the row or hold nothing. So whatever states a fact about
- * the stored profile needs more answers: was the row really read (`rowRead`), what area does it hold (`rowCity`), and
- * what name was saved (`ownName`), if any.
+ * the stored profile needs more answers: was the row really read (`rowRead`), and what name was saved (`ownName`),
+ * if any. Once the row is read, the profile's area is the row's.
  *
  * The real store and this browser's storage; the database is a stand-in.
  */
@@ -87,7 +87,6 @@ describe("useMyProfileState: what is known about the stored profile", () => {
     await waitFor(() => expect(result.current.loaded).toBe(true));
     expect(result.current.rowRead).toBe(true);
     expect(result.current.ownName).toBe("Jane D");
-    expect(result.current.rowCity).toBe("Buford, GA");
     expect(result.current.profile).toMatchObject({ name: "Jane D", city: "Buford, GA" });
   });
 
@@ -98,7 +97,6 @@ describe("useMyProfileState: what is known about the stored profile", () => {
       loaded: false,
       failed: false,
       rowRead: false,
-      rowCity: null,
       ownName: null,
     });
     expect(result.current.profile?.name).toBe("jane.doe83");
@@ -113,7 +111,6 @@ describe("useMyProfileState: what is known about the stored profile", () => {
     expect(result.current.loaded).toBe(false);
     expect(result.current.rowRead).toBe(false);
     expect(result.current.ownName).toBeNull();
-    expect(result.current.rowCity).toBeNull();
     // The stand-in and an empty area: neither says anything about the stored profile.
     expect(result.current.profile).toMatchObject({ name: "jane.doe83", city: "" });
     // And the hook does not read again by itself while it stays mounted.
@@ -128,7 +125,6 @@ describe("useMyProfileState: what is known about the stored profile", () => {
     expect(result.current.rowRead).toBe(false);
     // Nor is its name or its area taken for the stored one, here or in this browser's copy.
     expect(result.current.ownName).toBeNull();
-    expect(result.current.rowCity).toBeNull();
     expect(result.current.profile?.city).toBe("");
     expect(window.localStorage.getItem("openrun.profile.v2.u1")).toBeNull();
   });
@@ -140,12 +136,8 @@ describe("useMyProfileState: what is known about the stored profile", () => {
     db.error = null;
     act(() => result.current.retry());
     await waitFor(() => expect(result.current.rowRead).toBe(true));
-    expect(result.current).toMatchObject({
-      loaded: true,
-      failed: false,
-      ownName: "Jane D",
-      rowCity: "Buford, GA",
-    });
+    expect(result.current).toMatchObject({ loaded: true, failed: false, ownName: "Jane D" });
+    expect(result.current.profile?.city).toBe("Buford, GA");
   });
 
   it("no row at all is not a row that was read", async () => {
@@ -155,7 +147,6 @@ describe("useMyProfileState: what is known about the stored profile", () => {
     expect(result.current.failed).toBe(false);
     expect(result.current.rowRead).toBe(false);
     expect(result.current.ownName).toBeNull();
-    expect(result.current.rowCity).toBeNull();
   });
 
   it("a row with no name saved: read, and still no name of the member's own", async () => {
@@ -217,7 +208,7 @@ describe("useMyProfileState: what is known about the stored profile", () => {
     await waitFor(() => expect(result.current.rowRead).toBe(true));
     expect(result.current.ownName).toBe("Jane Doe");
     // The area was not saved, so the read still answers for it.
-    expect(result.current.rowCity).toBe("Buford, GA");
+    expect(result.current.profile?.city).toBe("Buford, GA");
   });
 
   it("an area left empty in this browser does not hide the row's: once read, the profile and the row agree", async () => {
@@ -227,10 +218,9 @@ describe("useMyProfileState: what is known about the stored profile", () => {
     const result = state();
     expect(result.current.profile?.city).toBe("");
     // Not read yet: the empty area here says nothing about the stored one.
-    expect(result.current.rowCity).toBeNull();
+    expect(result.current.rowRead).toBe(false);
     release();
     await waitFor(() => expect(result.current.rowRead).toBe(true));
-    expect(result.current.rowCity).toBe("Buford, GA");
     expect(result.current.profile?.city).toBe("Buford, GA");
   });
 
@@ -241,16 +231,18 @@ describe("useMyProfileState: what is known about the stored profile", () => {
     act(() => setProfileOverrides("u1", { city: "Atlanta, GA" }));
     release();
     await waitFor(() => expect(result.current.rowRead).toBe(true));
-    expect(result.current.rowCity).toBe("Atlanta, GA");
+    expect(result.current.profile?.city).toBe("Atlanta, GA");
   });
 
   it.each([null, "", "   "])(
-    "a row with no area (%j): read, and its area is empty, not unknown",
+    "a row with no area (%j): read, and the profile's area is empty, also where this browser kept one",
     async (city) => {
+      // The area was taken off on another device since this browser last read the profile.
+      keptHere({ city: "Duluth, GA" });
       db.row = { display_name: "Jane D", city };
       const result = state();
       await waitFor(() => expect(result.current.rowRead).toBe(true));
-      expect(result.current.rowCity).toBe("");
+      expect((result.current.profile?.city ?? "").trim()).toBe("");
     },
   );
 
@@ -263,7 +255,6 @@ describe("useMyProfileState: what is known about the stored profile", () => {
       failed: false,
       retry: expect.any(Function),
       rowRead: false,
-      rowCity: null,
       ownName: null,
     });
     expect(db.reads).toBe(0);

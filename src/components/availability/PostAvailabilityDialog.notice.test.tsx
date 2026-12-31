@@ -6,8 +6,9 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
  * The full availability form says, above its fields, why saving would be refused and how to fix it.
  *
  * It must not say "add your sports and level" on the word of this browser's copy of the profile alone. A member with
- * a level who opens the form on a second phone has no copy there, and a profile that could not be read is not a
- * profile without a level. So a missing level is said only after the stored profile was read and holds none.
+ * a level who opens the form on a second phone has no copy there before its first read, and a profile that could not
+ * be read is not a profile without a level. So a missing level is said only after the stored profile was read and
+ * holds none.
  */
 type Known = { name: string; level: { system: string; tier: string } | null };
 const env = vi.hoisted(() => ({

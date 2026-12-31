@@ -140,7 +140,7 @@ describe("useAvailabilityGate", () => {
 
   describe("profilePending: a no that rests on this browser's copy of the profile alone", () => {
     it("is said while the stored profile has not answered, and taken back when it has", () => {
-      // A browser the member never saved their profile in: no sports here, though the stored profile has a level.
+      // A browser that has not read the profile before: no sports here, though the stored profile has a level.
       env.profileLoaded = false;
       const { result, rerender } = renderHook(() => useAvailabilityGate(), { wrapper });
       expect(result.current.reason).toBe("incomplete_profile");

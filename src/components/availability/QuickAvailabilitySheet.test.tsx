@@ -35,10 +35,11 @@ const mocks = vi.hoisted(() => ({
   },
   /** The stored profile has answered. False: `profile` is this browser's copy alone. */
   profileLoaded: true,
-  /** It answered with its row. Null: yes, whenever it has answered. False: the read failed. */
+  /**
+   * It answered with its row, and `profile` is that row from then on. Null: yes, whenever it has answered. False:
+   * the read failed, and `profile` is still what this browser last knew.
+   */
   profileRowRead: null as boolean | null,
-  /** The area in that row. Undefined: the same as this browser's copy, the usual case. */
-  profileRowCity: undefined as string | undefined,
   /** The member's name as saved. `profile.name` alone may be a guess from the sign-in details. */
   ownName: null as string | null,
   /** How many times something began reading the profile: once per mount of whoever calls the hook. */
@@ -70,8 +71,6 @@ vi.mock("@/lib/user-prefs-store", async () => {
         loaded: mocks.profileLoaded && rowRead,
         failed: mocks.profileLoaded && !rowRead,
         rowRead,
-        // As the real hook: null until the row is read, then its area, "" for none.
-        rowCity: rowRead ? (mocks.profileRowCity ?? mocks.profile?.city ?? "") : null,
         ownName: mocks.ownName,
       };
     },
@@ -128,7 +127,6 @@ beforeEach(() => {
   mocks.profile = LEVELED;
   mocks.profileLoaded = true;
   mocks.profileRowRead = null;
-  mocks.profileRowCity = undefined;
   mocks.ownName = null;
   mocks.profileReads = 0;
   mocks.user = { id: "me" };
@@ -534,14 +532,12 @@ describe("QuickAvailabilitySheet: the area, when the profile has not answered ye
     expect(screen.queryByRole("status")).toBeNull();
   });
 
-  it("an area left empty in this browser does not hide the one the profile holds", async () => {
-    // Setup on this device saved no area, so its copy holds an empty one. One was added on another device since.
-    // When the profile answers, `profile.city` is still this browser's empty copy.
+  it("an area added on another device arrives with the profile, and the sheet does not look a second time", async () => {
+    // Setup on this device saved no area, so its copy holds none. One was added on another device since. The read
+    // brings the row, and this browser's copy is the row from then on.
     const view = render(sheet());
     expect(postButton().textContent).toBe("Getting your area…");
-    mocks.profileLoaded = true;
-    mocks.profileRowCity = "Buford";
-    view.rerender(sheet());
+    arrives(view, "Buford");
     expect(area().value).toBe("Buford");
     expect(screen.queryByText(/Add your area|Add it here/)).toBeNull();
     expect(postButton()).toHaveProperty("disabled", false);
@@ -555,7 +551,7 @@ describe("QuickAvailabilitySheet: the area, when the profile has not answered ye
 
   it("the profile's area, once shown, is the member's to clear: it does not come back", () => {
     mocks.profileLoaded = true;
-    mocks.profileRowCity = "Buford";
+    mocks.profile = { sports: LEVELED.sports, city: "Buford" };
     render(sheet());
     expect(area().value).toBe("Buford");
     fireEvent.change(area(), { target: { value: "" } });
@@ -729,8 +725,36 @@ describe("QuickAvailabilitySheet: the area, when the profile answered without it
     expect(screen.queryByText(HINT_NONE)).toBeNull();
   });
 
-  it("an area this browser holds comes before the stored one", () => {
-    // A member with no level here is looked up anyway; the area saved in this browser is the newer one.
+  it("the area the sheet's own look brings comes before the one this browser last knew", () => {
+    // The profile could not be read, so this browser's copy is only what it last knew. A member with no level here
+    // is looked up anyway, and that look worked: the area was changed on another device since.
+    mocks.profile = { sports: [], city: "Duluth, GA" };
+    mocks.stored = { status: "ok", sports: LEVELED.sports, city: "Buford, GA" };
+    open();
+    expect(area().value).toBe("Buford, GA");
+  });
+
+  it("an area taken off the profile since is not shown either", () => {
+    mocks.profile = { sports: [], city: "Duluth, GA" };
+    mocks.stored = { status: "ok", sports: LEVELED.sports, city: null };
+    open();
+    expect(area().value).toBe("");
+    expect(screen.getByText(HINT_NONE)).toBeTruthy();
+  });
+
+  it("while that look is out, or after it failed, the area this browser last knew is shown", () => {
+    mocks.profile = { sports: [], city: "Duluth, GA" };
+    mocks.stored = { status: "loading", sports: null };
+    const view = render(sheet());
+    expect(area().value).toBe("Duluth, GA");
+    mocks.stored = { status: "failed", sports: null };
+    view.rerender(sheet());
+    expect(area().value).toBe("Duluth, GA");
+  });
+
+  it("once the profile's own read has worked, its area is the one shown", () => {
+    // The copy is the row then. An earlier look by the sheet is not newer than it.
+    mocks.profileRowRead = null;
     mocks.profile = { sports: [], city: "Duluth, GA" };
     mocks.stored = { status: "ok", sports: LEVELED.sports, city: "Buford, GA" };
     open();

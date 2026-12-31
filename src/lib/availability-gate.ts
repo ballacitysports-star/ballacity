@@ -27,9 +27,9 @@ export type AvailabilityGate = {
   canStartQuickPost: boolean;
   /**
    * True while "incomplete profile" rests on this browser's copy of the profile alone: the stored profile has not
-   * answered yet, and may hold the level this copy lacks, as it does in a browser the member never saved their
-   * profile in. A caller that would act on the refusal waits for it. It is false again once the stored profile has
-   * answered, whether or not it could be read.
+   * answered yet, and may hold the level this copy lacks, as it does in a browser that has not read the profile
+   * before, or where the level was added on another device since. A caller that would act on the refusal waits for
+   * it. It is false again once the stored profile has answered, whether or not it could be read.
    *
    * In practice it is a missing level that is pending. Until the stored profile answers, the copy's name falls back
    * to the sign-in details (a name, or the start of the email address), so a name is missing that early only if

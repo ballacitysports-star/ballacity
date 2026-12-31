@@ -632,10 +632,10 @@ const PROFILE_ANSWER_MS = 15_000;
  * `saved`: once loaded, what the server holds without any fallback. A field that is empty there is empty or missing,
  * and a member without a row has none.
  *
- * Three more answers are for whatever states a fact about the stored profile:
- * - `rowRead`: the saved row really was read. It is not, yet, while the read is out, after one that failed, and for a
- *   member without a row. Until then an empty `profile.city` says nothing about the stored area.
- * - `rowCity`: the area in the saved row ("" for none), or null while the row has not been read.
+ * Two more answers are for whatever states a fact about the stored profile:
+ * - `rowRead`: the saved row really was read, and the profile is that row from then on. It is not, yet, while the
+ *   read is out, after one that failed, and for a member without a row. Until then an empty `profile.city` says
+ *   nothing about the stored area.
  * - `ownName`: the member's name as it is saved, or null while that is not known. Once the row is read it is the
  *   row's name, the one other people see; before that, and after a read that failed, the name in this device's
  *   copy. `profile.name` is never null, but it is not always the saved name: with none saved it is a guess from the
@@ -649,7 +649,6 @@ export function useMyProfileState(currentUser?: User | null): {
   failed: boolean;
   retry: () => void;
   rowRead: boolean;
-  rowCity: string | null;
   ownName: string | null;
 } {
   const { user: authUser } = useAuth();
@@ -696,7 +695,6 @@ export function useMyProfileState(currentUser?: User | null): {
       failed: false,
       retry,
       rowRead: false,
-      rowCity: null,
       ownName: null,
     };
   }
@@ -737,7 +735,6 @@ export function useMyProfileState(currentUser?: User | null): {
   // A read that worked has put the row into the copy, so the copy answers for the row from then on. Before that, and
   // after a read that failed, the copy's name is the one last saved or read on this device.
   const rowRead = loaded && answered.found === true;
-  const rowCity = rowRead ? (overrides.city ?? "").trim() : null;
   const ownName = (overrides.name ?? "").trim() || null;
   return {
     profile,
@@ -746,7 +743,6 @@ export function useMyProfileState(currentUser?: User | null): {
     failed: answered?.ok === false,
     retry,
     rowRead,
-    rowCity,
     ownName,
   };
 }

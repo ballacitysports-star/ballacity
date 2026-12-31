@@ -77,7 +77,7 @@ function AvailabilityPage() {
   // Never in parent mode, and not before we know whether it is parent mode: the page redirects to /feed then, and
   // clearing the flag here would race that redirect. Nor when parent mode is not known (parentUnknown).
   // A "no" that rests on this browser's copy of the profile alone is not acted on (gate.profilePending): in a
-  // browser the member never saved their profile in, the copy lacks a level the stored profile holds, and "More
+  // browser that has not read the profile before, the copy lacks a level the stored profile holds, and "More
   // options" would open the sheet they have just left instead of the full form.
   useEffect(() => {
     if (!search.compose || gate.checking || parentLoading || parentUnknown || isParentMode) return;
