@@ -128,7 +128,7 @@ const local = (): Prefs => normalizeFeedPrefs(getFeedPrefsSnapshot());
 /** The preferences an upsert wrote, in the shape the feed reads them back. */
 const written = (row: Record<string, unknown>): Prefs =>
   normalizeFeedPrefs({ ...(row.prefs as object), savedViews: row.saved_views });
-/** A local change, the way the feed makes one (a `?sort=` link, a chip, the filter sheet): an order as a picked one. */
+/** A local change, the way the feed makes one (a chip, the filter sheet): an order as a picked one. */
 const change = (patch: Partial<Prefs>) =>
   act(() =>
     setFeedPrefs({

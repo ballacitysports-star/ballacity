@@ -18,6 +18,7 @@ import { leaveGame } from "@/lib/games-store";
 import { clearPendingSubmissions, notifyHostOfLeave } from "@/lib/leave-game";
 import { supabase } from "@/integrations/supabase/client";
 import { isLateCancel, lateCancelWarning } from "@/lib/cancel-window";
+import { leaveWords } from "@/lib/game-summary";
 import { userErrorMessage } from "@/lib/user-error";
 
 export type LeaveFlowVariant = "link" | "danger";
@@ -77,8 +78,8 @@ const COPY: Record<
   leave: {
     button: "Leave game",
     title: "Leave this game?",
-    description: (t, holdsSpot) =>
-      `Leave ${t}? ${holdsSpot ? "Your spot will be released. " : ""}If you paid, contact the host about refunds.`,
+    description: (t) =>
+      `Leave ${t}? Your spot will be released. If you paid, contact the host about refunds.`,
     confirm: "Leave game",
     keep: "Keep my spot",
     success: "You left the game.",
@@ -117,6 +118,7 @@ export function LeaveFlowButton({
 }) {
   const navigate = useNavigate();
   const { status, onRoster, approved } = useMyFlowStatus(isGameId(gameId) ? gameId : undefined);
+  /** What a leave takes from them: a place on the roster, or the host's approval. */
   const holdsSpot = !!onRoster || !!approved;
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -147,6 +149,12 @@ export function LeaveFlowButton({
   const action = actionFor(status);
   if (!action) return null;
   const copy = COPY[action];
+  // Paid, or approved, and not on the roster all the same (the game was full, say): there is no spot to give up, and the
+  // game page's own dialog says so in these words.
+  const offRoster =
+    action === "leave" && onRoster === false
+      ? leaveWords(status === "confirmed" ? "approved_off_roster" : "paid_off_roster", !!approved)
+      : null;
   // The database records a late cancellation when a place on the roster or an approval goes, on a game that is still on
   // (track_late_game_cancel; for the game page's own dialog: leaveIsLate).
   const recorded = action !== "cancel" && holdsSpot && timing && !timing.over;
@@ -188,8 +196,9 @@ export function LeaveFlowButton({
         void navigate({ to: navigateTo });
       }
     } catch (e: any) {
-      const spotUnsure = outcomeUnknown || (action === "leave" && !holdsSpot);
-      toast.error(userErrorMessage(e, spotUnsure ? LEAVE_OUTCOME_UNKNOWN : copy.error));
+      toast.error(
+        userErrorMessage(e, outcomeUnknown || offRoster ? LEAVE_OUTCOME_UNKNOWN : copy.error),
+      );
     } finally {
       setBusy(false);
     }
@@ -222,7 +231,9 @@ export function LeaveFlowButton({
           <AlertDialogHeader>
             <AlertDialogTitle>{copy.title}</AlertDialogTitle>
             <AlertDialogDescription>
-              {copy.description(gameTitle, holdsSpot)}
+              {offRoster
+                ? `Leave ${gameTitle}? ${offRoster.gives}`
+                : copy.description(gameTitle, holdsSpot)}
             </AlertDialogDescription>
           </AlertDialogHeader>
           {lateWarning && (
@@ -235,7 +246,7 @@ export function LeaveFlowButton({
           )}
           <AlertDialogFooter>
             <AlertDialogCancel disabled={busy}>
-              {action === "cancel" || holdsSpot ? copy.keep : "Go back"}
+              {offRoster?.stay ?? (action === "withdraw" && !holdsSpot ? "Go back" : copy.keep)}
             </AlertDialogCancel>
             <AlertDialogAction
               disabled={busy}

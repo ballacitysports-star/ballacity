@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { feedSearchSchema } from "@/lib/feed-search";
-import { feedAddress, feedAddressDiffers } from "@/lib/feed-url";
+import { feedAddress, feedAddressDiffers, settingsInAddress } from "@/lib/feed-url";
 import { DEFAULT_PREFS } from "@/lib/user-prefs-store";
 
 /** An address as the page reads it: the router fills in the defaults, and keeps what the schema does not know. */
@@ -13,6 +13,7 @@ describe("feedAddress", () => {
   const home = {
     q: "",
     prefs: DEFAULT_PREFS,
+    link: {},
     position: null,
     day: null,
     view: "list",
@@ -34,6 +35,7 @@ describe("feedAddress", () => {
         maxDistanceMi: 25,
         sections: { showUrgent: false, showForYou: true },
       },
+      link: {},
       position: "Goalkeeper",
       day: "weekend",
       view: "map",
@@ -53,6 +55,41 @@ describe("feedAddress", () => {
       urgent: false,
     });
     expect(feedSearchSchema.parse(next)).toMatchObject(next);
+  });
+
+  it("names what a link asked for also where it is the default: it holds while the address says it", () => {
+    const link = { sortBy: "soonest", showUrgent: true, showForYou: true } as const;
+    const next = feedAddress({ ...home, link });
+    expect(next).toEqual({ sort: "soonest", urgent: true, foryou: true });
+    expect(settingsInAddress(feedSearchSchema.parse(next))).toEqual(link);
+  });
+});
+
+describe("settingsInAddress", () => {
+  const named = (search: Record<string, unknown>) =>
+    settingsInAddress(feedSearchSchema.parse(search));
+
+  it("finds every setting that an address names, and none in one that names none", () => {
+    expect(
+      named({ sport: "Tennis,Soccer", sort: "nearest", dist: 3, urgent: false, foryou: true }),
+    ).toEqual({
+      preferredSports: ["Tennis", "Soccer"],
+      sortBy: "nearest",
+      maxDistanceMi: 3,
+      showUrgent: false,
+      showForYou: true,
+    });
+    expect(named({ q: "park", day: "today", view: "map" })).toEqual({});
+  });
+
+  it.each([
+    ["an order there is not", { sort: "cheapest" }],
+    ["no distance", { dist: 0 }],
+    ["any distance", { dist: 12500 }],
+    ["a distance that is none", { dist: "near" }],
+    ["what no filter reads any more", { hosted: true, free: true }],
+  ])("takes %s for no wish", (_, search) => {
+    expect(named(search)).toEqual({});
   });
 });
 

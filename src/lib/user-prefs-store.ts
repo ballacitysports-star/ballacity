@@ -115,10 +115,9 @@ export type FeedPrefs = FeedFilterSnapshot & {
    */
   sportsPicked?: true;
   /**
-   * The person picked `sortBy` themselves (in the filters, with a saved view, by a link that asks for an order; "Clear
-   * all" picks the default). A feed saved before there was this mark holds "nearest", the default of that time, whether
-   * it was picked or not, so without the mark "nearest" reads as the default (`normalizeFeedPrefs`). Optional for the
-   * same reason as `sportsPicked`.
+   * The person picked `sortBy` themselves (in the filters or with a saved view; "Clear all" picks the default). A feed
+   * saved before there was this mark holds "nearest", the default of that time, whether it was picked or not, so without
+   * the mark "nearest" reads as the default (`normalizeFeedPrefs`). Optional for the same reason as `sportsPicked`.
    */
   sortPicked?: true;
 };

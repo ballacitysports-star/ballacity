@@ -91,6 +91,12 @@ function itemInView(pressed: string | null): Place["item"] {
   return { id, top };
 }
 
+/** Whether that item still stands where it stood in the window. */
+function stands({ id, top }: NonNullable<Place["item"]>): boolean {
+  const item = allItems().find((i) => idOf(i) === id);
+  return item !== undefined && Math.abs(topOf(item) - window.scrollY - top) <= 1;
+}
+
 /**
  * Whether the page is finding its place. For a moment it is also held there: what comes in above moves nothing in view.
  */
@@ -112,6 +118,8 @@ export function useScrollRestore(key: string, opts: UseScrollRestoreOptions = {}
    * stored stays, until they go on here: a scroll, another address of the page, a tap on an item.
    */
   const stateRef = useRef<"looking" | "let go" | "there">("looking");
+  /** What was in view as they were let go. */
+  const inViewRef = useRef<Place["item"]>(undefined);
   /** The page has been left: what the window shows from then on is the next page's place. */
   const leftRef = useRef(false);
   const pressedRef = useRef<string | null>(null);
@@ -181,7 +189,10 @@ export function useScrollRestore(key: string, opts: UseScrollRestoreOptions = {}
       stop();
     };
     const letGo = () => {
-      stateRef.current = aim === null && stateRef.current === "looking" ? "let go" : "there";
+      if (stateRef.current === "looking") {
+        stateRef.current = "let go";
+        inViewRef.current = itemInView(null);
+      }
       stop();
     };
     // Nothing moves under a finger any more once the window is there. Before that a press on a control ends the search:
@@ -233,7 +244,9 @@ export function useScrollRestore(key: string, opts: UseScrollRestoreOptions = {}
       keep();
     };
     const onScroll = () => {
-      goesOnHere();
+      // The browser scrolls too, to keep what is in view where it is as something above it comes or goes.
+      if (stateRef.current === "let go" && !(inViewRef.current && stands(inViewRef.current)))
+        goesOnHere();
       if (rafPending) return;
       rafPending = true;
       requestAnimationFrame(flush);

@@ -1,12 +1,11 @@
 import { useEffect, useRef } from "react";
-import { useNavigate, useRouter, useRouterState } from "@tanstack/react-router";
-import { OWN_SETTINGS, OWN_SPORTS } from "@/lib/default-sports";
+import { useNavigate, useRouter, useRouterState, type HistoryState } from "@tanstack/react-router";
 import { feedAddressDiffers } from "@/lib/feed-url";
 
 /**
  * Keeps Home's address in step with what it shows, so a reload, Back and a shared address find it again. `address` is
- * the one on screen, `next` what it should say (feedAddress), `fromLink` whether its sports are a link's. The history
- * entry is marked by that (OWN_SPORTS, OWN_SETTINGS).
+ * the one on screen, `next` what it should say (feedAddress), and `mark` tells in the history entry what of it is a
+ * link's (feedMark).
  *
  * The page keeps its place: a sport, a day or a search picked half way down the list must not throw the member back to
  * the top. Only the switch between the games to come and the finished ones starts at the top, as a new page would.
@@ -17,12 +16,12 @@ import { feedAddressDiffers } from "@/lib/feed-url";
 export function useFeedAddress({
   address,
   next,
-  fromLink,
+  mark,
   on,
 }: {
   address: Record<string, unknown>;
   next: Record<string, unknown>;
-  fromLink: boolean;
+  mark: HistoryState;
   /** Off for a visitor on the way to signing in: a write would fight the redirect to /auth. */
   on: boolean;
 }): void {
@@ -38,14 +37,14 @@ export function useFeedAddress({
     if (!on || state.__TSR_key !== rendered || !/^\/feed\/?$/.test(pathname)) return;
     // Once for each change, also where the address cannot hold it as it is (half an emoji in the search): compared
     // again, it would be written for ever.
-    const said = JSON.stringify([next, fromLink]);
+    const said = JSON.stringify([next, mark]);
     const last = written.current;
     if (last && last.key === rendered && last.said === said) return;
-    const marked = fromLink ? state.ownSettings && !state.ownSports : state.ownSports;
+    const marked = state.ownSports === mark.ownSports && state.linkSettings === mark.linkSettings;
     if (!feedAddressDiffers(address, next) && marked) return;
     navigate({
       search: next as never,
-      state: fromLink ? OWN_SETTINGS : OWN_SPORTS,
+      state: mark,
       replace: true,
       resetScroll: address.tab !== (next.tab ?? "upcoming"),
     }).catch((e) => console.warn("feed url sync skipped", e));

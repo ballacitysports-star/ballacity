@@ -4,6 +4,7 @@ import {
   type FeedPrefs,
   type FeedView,
 } from "@/lib/user-prefs-store";
+import type { LinkSettings } from "@/lib/feed-url";
 import type { DistanceUnit } from "@/lib/measurement-system";
 import { formatDistance } from "@/lib/distance";
 
@@ -64,6 +65,16 @@ export function applyView(prefs: FeedPrefs, view: FeedView): FeedPrefs {
     sportsPicked: true,
     sortPicked: true,
     activeViewId: view.id,
+  };
+}
+
+/** The filters a link asked for, as the person's own pick. The sections it names are the layout, and in no view. */
+export function pickedFromLink(link: LinkSettings): Partial<FeedPrefs> {
+  const { preferredSports, sortBy, maxDistanceMi } = link;
+  return {
+    ...(preferredSports && { preferredSports, sportsPicked: true }),
+    ...(sortBy && { sortBy, sortPicked: true }),
+    ...(maxDistanceMi && { maxDistanceMi }),
   };
 }
 

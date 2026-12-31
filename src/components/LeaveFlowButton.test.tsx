@@ -4,7 +4,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 
 const h = vi.hoisted(() => ({
   status: "requested" as string,
-  onRoster: false,
+  /** Null here: as the status has it, "confirmed" on the roster and the others not. */
+  onRoster: null as boolean | null,
   approved: false,
   /** The game's row, as the dialog reads it. */
   game: null as Record<string, unknown> | null,
@@ -23,7 +24,7 @@ vi.mock("@/lib/game-flow-status", () => ({
   useMyFlowStatus: () => ({
     status: h.status,
     // "confirmed" is said only of someone on the roster, or approved.
-    onRoster: h.onRoster || h.status === "confirmed",
+    onRoster: h.onRoster ?? h.status === "confirmed",
     approved: h.approved,
   }),
   isGameId: () => true,
@@ -49,7 +50,7 @@ import { LeaveFlowButton } from "./LeaveFlowButton";
 
 beforeEach(() => {
   h.status = "requested";
-  h.onRoster = false;
+  h.onRoster = null;
   h.approved = false;
   h.game = null;
   h.cancel.mockClear();
@@ -108,16 +109,28 @@ describe("LeaveFlowButton on a request that is waiting for the host", () => {
     }
   });
 
-  it.each(["payment_submitted", "payment_rejected", "payment_verified"])(
-    "speaks of no spot to someone who has only paid (%s), as on an open game",
-    async (status) => {
-      h.status = status;
+  // Paid on an open game; or approved, and even paid, when the roster was full already.
+  it.each([
+    ["payment_submitted", false, /If you already paid, contact the host about refunds\.$/],
+    ["payment_rejected", false, /If you already paid, contact the host about refunds\.$/],
+    [
+      "payment_verified",
+      false,
+      /You're not on the roster\. Message the host about your payment\.$/,
+    ],
+    ["payment_verified", true, /gives up your approval, and the host's refund policy then applies/],
+    ["confirmed", true, /You're not on the roster\. Leaving gives up the host's approval\.$/],
+  ])(
+    "speaks of no spot to someone who is not on the roster (%s, approved: %s)",
+    async (status, approved, says) => {
+      Object.assign(h, { status, approved, onRoster: false });
       h.leave.mockRejectedValue({ message: "canceling statement", code: "57014" });
       render(<LeaveFlowButton gameId="g1" gameTitle="Paid run" variant="danger" />);
       fireEvent.click(screen.getByRole("button", { name: /withdraw from game|leave game/i }));
       expect(screen.getByRole("button", { name: "Go back" })).toBeTruthy();
-      expect(screen.getByRole("alertdialog").textContent).not.toMatch(/spot/i);
-      expect(screen.getByRole("alertdialog").textContent).toMatch(/contact the host about refunds/);
+      const dialog = screen.getByRole("alertdialog");
+      expect(dialog.textContent).not.toMatch(/spot/i);
+      expect(dialog.querySelector("p")!.textContent).toMatch(says);
       fireEvent.click(screen.getByRole("button", { name: /^(withdraw|leave game)$/i }));
       await waitFor(() => expect(h.toast.error).toHaveBeenCalled());
       expect(h.toast.error.mock.calls[0][0]).not.toMatch(/spot/i);

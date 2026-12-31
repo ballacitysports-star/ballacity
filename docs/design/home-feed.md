@@ -72,6 +72,10 @@ the sport chips it goes by; the finished games have none of the blocks.
   The place is kept per person in this browser: signing out forgets it, and nobody who signs in after them sees it.
 - **The distance** a member sets stays set (it is saved with the filters). Setup asks for it once, "Show games within",
   and an address without one leaves it alone.
+- **What a link asks for** holds for that visit, on the way back from a game and after a reload too, and is never saved:
+  the sports of "Find tennis games", and from a copied Home address also the order, the distance and the sections of
+  whoever copied it. What the member changes there is theirs from then on, and a tap on Home shows their own settings
+  again (`useShownFeedPrefs` in `src/lib/default-sports.ts`).
 - **How far a member travels** is on their profile and their posts once they chose a distance, in setup or in Edit
   profile: a post says 25 miles while they chose none, or any. The 9 miles that setup used to save for everybody who did
   not touch its slider count as none (`src/lib/distance.ts`). Changing it on the profile changes the distance on Home too,

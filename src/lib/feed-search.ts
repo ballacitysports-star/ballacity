@@ -24,3 +24,5 @@ export const feedSearchSchema = z.object({
   // Home feed type chips (docs/design/home-feed.md, slice D).
   type: fallback(z.string(), "all").default("all"),
 });
+
+export type FeedSearch = z.infer<typeof feedSearchSchema>;

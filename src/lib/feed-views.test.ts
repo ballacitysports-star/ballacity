@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { applyView, clearFilters, filterSnapshot, suggestViewName } from "@/lib/feed-views";
+import {
+  applyView,
+  clearFilters,
+  filterSnapshot,
+  pickedFromLink,
+  suggestViewName,
+} from "@/lib/feed-views";
 import { DEFAULT_FILTERS, normalizeFeedPrefs, type FeedView } from "@/lib/user-prefs-store";
 
 const VIEW: FeedView = {
@@ -45,6 +51,28 @@ describe("clearing the filters", () => {
 describe("what a saved view stores", () => {
   it("is the filters only, not that the sports or the order were picked", () => {
     expect(filterSnapshot(applyView(FOLLOWING, VIEW))).toEqual(VIEW.filters);
+  });
+});
+
+describe("what a link asked for, once it is in a view the person saves", () => {
+  it("is their own pick, but for the sections, which are in no view", () => {
+    expect(
+      pickedFromLink({
+        preferredSports: ["Tennis"],
+        sortBy: "nearest",
+        maxDistanceMi: 3,
+        showUrgent: false,
+      }),
+    ).toEqual({
+      preferredSports: ["Tennis"],
+      sportsPicked: true,
+      sortBy: "nearest",
+      sortPicked: true,
+      maxDistanceMi: 3,
+    });
+    // What the link left alone is not picked with it.
+    expect(pickedFromLink({ maxDistanceMi: 3 })).toEqual({ maxDistanceMi: 3 });
+    expect(pickedFromLink({})).toEqual({});
   });
 });
 

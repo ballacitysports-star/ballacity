@@ -1,5 +1,12 @@
 import { useEffect, useRef, useState } from "react";
-import { useRouter, type AnyRouter } from "@tanstack/react-router";
+import {
+  useRouter,
+  type AnyRouter,
+  type HistoryState,
+  type ParsedLocation,
+} from "@tanstack/react-router";
+import type { FeedSearch } from "@/lib/feed-search";
+import { linkAddress, settingsInAddress, type LinkSettings } from "@/lib/feed-url";
 import type { Sport } from "@/lib/sample-data";
 import {
   getFeedPrefsSnapshot,
@@ -73,22 +80,49 @@ declare module "@tanstack/react-router" {
   interface HistoryState {
     /** See OWN_SPORTS. */
     ownSports?: true;
-    /** See OWN_SETTINGS. */
-    ownSettings?: true;
+    /** See feedMark. */
+    linkSettings?: string;
   }
 }
 
 /**
  * A screen puts its own sports in its address too, so a reload or Back finds them there. It marks the history entry
- * with this then, which a reload and Back keep. Sports in an entry without the mark are a link's.
+ * with this then, which a reload and Back keep. Sports in an entry without the mark are a link's (the feed has a mark
+ * for those as well: feedMark).
  */
 export const OWN_SPORTS = { ownSports: true } as const;
 
 /**
- * The feed's mark for a visit that shows a link's sports: they stay the link's, but the order, the distance and the
- * sections in the address are the feed's own by now, and are not taken from it again.
+ * The feed's mark for its history entry: which of the settings in the address are a link's, by their names there. The
+ * others are the feed's own, which it has saved, and are not read from it again. With none of a link's it is OWN_SPORTS.
  */
-export const OWN_SETTINGS = { ownSettings: true } as const;
+export function feedMark(link: LinkSettings): HistoryState {
+  const names = Object.keys(linkAddress(link)).join();
+  return names ? { linkSettings: names } : OWN_SPORTS;
+}
+
+/** What the feed's address says for a link, going by the feed's mark: all of it where there is none. */
+function askedByLink(search: object, { ownSports, linkSettings }: HistoryState): object {
+  if (ownSports) return {};
+  const names = linkSettings?.split(",");
+  return Object.fromEntries(
+    Object.entries(search).filter(([name]) => !names || names.includes(name)),
+  );
+}
+
+/**
+ * The address to come back to after signing in. What a screen put there itself are the filters of the member who was
+ * here, and someone else may sign in now. What a link asked for stays.
+ */
+export function addressToReturnTo(location: ParsedLocation): string {
+  const { pathname, href, search, state } = location;
+  if (!state.ownSports && !state.linkSettings) return href;
+  const asked = Object.entries(askedByLink(search, state)).map(([name, value]) => [
+    name,
+    `${value}`,
+  ]);
+  return asked.length > 0 ? `${pathname}?${new URLSearchParams(asked)}` : pathname;
+}
 
 /** The history state for a list's change of its own address: other sports are its own, any other change keeps the mark. */
 export const listState = (patch: object) => ("sport" in patch ? OWN_SPORTS : true);
@@ -159,30 +193,51 @@ export function useFeedSportDefault(answered: boolean) {
 /** The feed's settings as this visit shows them, for its own controls. */
 export type ShownFeedPrefs = {
   prefs: FeedPrefs;
-  /** The sports in `prefs` are a link's: the saved settings still have the person's own. */
-  fromLink: boolean;
-  /** Changes the saved settings. Sports among them are the person's pick, and take the place of a link's. */
+  /** What in `prefs` is a link's: the saved settings still have the person's own. */
+  link: LinkSettings;
+  /** Changes the saved settings. What is changed is the person's pick, and takes the place of a link's. */
   change: (next: Partial<FeedPrefs>) => void;
 };
 
+const only = (settings: LinkSettings, which: (name: string) => boolean): LinkSettings =>
+  Object.fromEntries(Object.entries(settings).filter(([name]) => which(name)));
+
 /**
- * The feed's settings, with the sports a link asked for (`areLinkSports`) in place of the saved ones. Those stay for
- * this visit, whatever loads after them, and are never saved: the next visit has the person's own sports again, and so
- * has the feed opened again without sports in its address (a tap on Home).
+ * The feed's settings, with what a link asked for in place of the saved ones: its sports ("Find tennis games"), and
+ * from a shared address also its order, its distance and its sections. That stays for this visit, whatever loads after
+ * it, also after a reload and on the way back from a game, and is never saved: the next visit has the person's own
+ * settings again, and so has the feed opened again without them in its address (a tap on Home).
  */
-export function useShownFeedPrefs(inAddress: string[]): ShownFeedPrefs {
+export function useShownFeedPrefs(search: FeedSearch): ShownFeedPrefs {
   const router = useRouter();
   const saved = useFeedPrefs();
-  const [linkSports, setLinkSports] = useState(() =>
-    areLinkSports(router, inAddress) ? inAddress : null,
+  const named = settingsInAddress(search);
+  const [held, setHeld] = useState(() =>
+    settingsInAddress(askedByLink(search, router.state.location.state)),
   );
-  if (linkSports && !sameSports(inAddress, linkSports)) setLinkSports(null);
+  const says = (settings: LinkSettings, name: string) =>
+    JSON.stringify(settings[name as keyof LinkSettings]);
+  const link = only(held, (name) => says(held, name) === says(named, name));
+  if (Object.keys(link).length < Object.keys(held).length) setHeld(link);
+
+  const isSection = (name: string) => name in saved.sections;
+  const prefs = normalizeFeedPrefs({
+    ...saved,
+    ...only(link, (name) => !isSection(name)),
+    ...(link.sortBy && { sortPicked: true }),
+    sections: { ...saved.sections, ...only(link, isSection) },
+  });
   return {
-    prefs: linkSports ? { ...saved, preferredSports: linkSports as Sport[] } : saved,
-    fromLink: linkSports !== null,
+    prefs,
+    link,
     change: (next) => {
-      if (next.preferredSports) setLinkSports(null);
-      setFeedPrefs({ ...normalizeFeedPrefs(getFeedPrefsSnapshot()), ...next });
+      // A saved view and "Clear all" pass the sections on as they are shown: those are not picked with them.
+      const { sections, ...others } = next;
+      const picked: Partial<FeedPrefs> = sections === prefs.sections ? others : next;
+      setHeld((now) =>
+        only(now, (name) => !(name in picked || (picked.sections && isSection(name)))),
+      );
+      setFeedPrefs({ ...normalizeFeedPrefs(getFeedPrefsSnapshot()), ...picked });
     },
   };
 }

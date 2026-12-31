@@ -17,7 +17,6 @@ import { useUnreadNotificationCount } from "@/lib/notifications";
 import { Logo } from "@/components/Logo";
 import { MyAvatar } from "@/components/UserAvatar";
 import { SportChips } from "@/components/SportChips";
-import { parseSportList } from "@/lib/sport-filter";
 import { GameCard } from "@/components/GameCard";
 import { GameCardSkeleton } from "@/components/GameCardSkeleton";
 import { FilterBar, FiltersOnRow } from "@/components/FilterBar";
@@ -49,12 +48,16 @@ import {
 } from "@/lib/feed-mine";
 import { countActiveFilters } from "@/lib/feed-views";
 import { retryRosterLoad, useJoinedGameIds, useRosterLoadState } from "@/lib/games-store";
-import { useMyProfile, type FeedPrefs } from "@/lib/user-prefs-store";
-import { useDefaultSports, useFeedSportDefault, useShownFeedPrefs } from "@/lib/default-sports";
+import { useMyProfile } from "@/lib/user-prefs-store";
+import {
+  feedMark,
+  useDefaultSports,
+  useFeedSportDefault,
+  useShownFeedPrefs,
+} from "@/lib/default-sports";
 import { clearFilters } from "@/lib/feed-views";
 import { useAuth } from "@/hooks/use-auth";
 import { areaName } from "@/lib/area-point";
-import { distanceLimitMi } from "@/lib/distance";
 import { useUserLocation } from "@/lib/geo";
 import { gameDistanceMi } from "@/lib/game-distance";
 
@@ -168,8 +171,8 @@ function Feed() {
   const hosted = useHostedGames();
   const loadStatus = useHostedGamesStatus();
   const joinedIds = useJoinedGameIds();
-  const shownPrefs = useShownFeedPrefs(parseSportList(search.sport));
-  const { prefs, fromLink, change: changePrefs } = shownPrefs;
+  const shownPrefs = useShownFeedPrefs(search);
+  const { prefs, link, change: changePrefs } = shownPrefs;
   const { user: authUser } = useAuth();
   // A guardian's Profile tab is the Parent Center, which has no Upcoming list: the empty list must not send them there.
   const { upcomingOnMe } = useParentMode();
@@ -194,43 +197,6 @@ function Feed() {
     [authUser?.id, joinedSet],
   );
 
-  // One-time hydration: URL wins over the stored prefs so a shared link
-  // reproduces exactly what the sender saw. Runs once on mount. Its sports
-  // are not stored: useShownFeedPrefs shows them for this visit.
-  const [hydrated, setHydrated] = useState(false);
-  useEffect(() => {
-    setHydrated(true);
-    const patch: Partial<FeedPrefs> = {};
-    // An address the feed wrote itself only says what was set at that time. The settings may have changed since, here or
-    // on another device, so they are taken from a link's address alone. Most addresses name none: that is no wish for the
-    // defaults, and what the member set stays.
-    const { ownSports, ownSettings } = router.state.location.state;
-    if (ownSports || ownSettings) return;
-    if (search.sort === "nearest" || search.sort === "soonest") {
-      patch.sortBy = search.sort;
-      patch.sortPicked = true;
-    }
-    if (search.dist != null) patch.maxDistanceMi = distanceLimitMi(search.dist);
-    const sec = { ...prefs.sections };
-    let secTouched = false;
-    for (const [k, v] of [
-      ["showUrgent", search.urgent],
-      ["showForYou", search.foryou],
-      ["hostedByMeOnly", search.hosted],
-      ["joinedOnly", search.joined],
-      ["freeOnly", search.free],
-      ["paidOnly", search.paid],
-    ] as const) {
-      if (typeof v === "boolean") {
-        (sec as any)[k] = v;
-        secTouched = true;
-      }
-    }
-    if (secTouched) patch.sections = sec;
-    if (Object.keys(patch).length > 0) changePrefs(patch);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
   const { sports: mySports } = useDefaultSports();
   // Until they pick their own: the feed filtered to the viewer's profile sports.
   // Signed-out viewers are mid-redirect to /auth — writing prefs there would
@@ -242,14 +208,15 @@ function Feed() {
     next: feedAddress({
       q,
       prefs,
+      link,
       position: positionFilter,
       day,
       view: viewMode,
       tab,
       type: feedTypeState,
     }),
-    fromLink,
-    on: hydrated && !!authUser,
+    mark: feedMark(link),
+    on: !!authUser,
   });
 
   const userCityToken = useMemo(
@@ -356,7 +323,7 @@ function Feed() {
   const activeFilterCount = savedFilterCount + (shownDay ? 1 : 0);
   // "Show all games" on an empty list and "Clear all" on the filter bar: every filter goes, saved views stay. "All
   // sports" is the member's own choice from here on, so their profile's sports do not come back (clearFilters), and a
-  // link's sports end with it (useShownFeedPrefs).
+  // link's filters end with it (useShownFeedPrefs).
   const showAllGames = () => {
     setPositionFilter(null);
     setDay(null);

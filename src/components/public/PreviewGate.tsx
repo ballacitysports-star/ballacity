@@ -2,6 +2,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { useLocation } from "@tanstack/react-router";
 import { useAuth } from "@/hooks/use-auth";
 import { readStoredSupabaseSession } from "@/lib/authgate-log";
+import { addressToReturnTo } from "@/lib/default-sports";
 import type { PreviewTab } from "@/lib/preview-samples";
 import { LoadingState } from "@/components/ui/loading-state";
 import { SignedOutPreview } from "./SignedOutPreview";
@@ -34,7 +35,5 @@ export function PreviewGate({ tab, children }: { tab: PreviewTab; children: Reac
 
   if (user) return <>{children}</>;
   if (loading || waitingForSession) return <LoadingState label="Loading…" className="py-24" />;
-  // An address with the screen's own sports has that member's filters in it, and someone else may sign in now.
-  const next = location.state.ownSports ? location.pathname : location.href;
-  return <SignedOutPreview tab={tab} next={next} />;
+  return <SignedOutPreview tab={tab} next={addressToReturnTo(location)} />;
 }

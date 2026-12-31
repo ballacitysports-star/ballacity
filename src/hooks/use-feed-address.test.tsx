@@ -13,11 +13,12 @@ import {
 import { zodValidator } from "@tanstack/zod-adapter";
 import { useReducer, useState } from "react";
 import { useFeedAddress } from "@/hooks/use-feed-address";
+import { feedMark, OWN_SPORTS } from "@/lib/default-sports";
 import { feedSearchSchema } from "@/lib/feed-search";
 
 /** Home's address and the place on the page, with the router's own scroll restoration, as in the app. */
 
-const page = { on: true, writes: 0 };
+const page = { on: true, writes: 0, mark: OWN_SPORTS as ReturnType<typeof feedMark> };
 
 function Feed() {
   const search = feed.useSearch() as Record<string, string>;
@@ -28,7 +29,7 @@ function Feed() {
   useFeedAddress({
     address: search,
     next: { ...(q && { q }), ...(day && { day }), ...(tab !== "upcoming" && { tab }) },
-    fromLink: false,
+    mark: page.mark,
     on: page.on,
   });
   return (
@@ -96,7 +97,7 @@ const scrollTo = (y: number) => {
 };
 
 beforeEach(() => {
-  Object.assign(page, { on: true, writes: 0 });
+  Object.assign(page, { on: true, writes: 0, mark: OWN_SPORTS });
   window.sessionStorage.clear();
   window.scrollTo = ((to: ScrollToOptions) => scrollTo(to.top ?? 0)) as typeof window.scrollTo;
   scrollTo(0);
@@ -130,6 +131,22 @@ describe("Home's address", () => {
     expect(page.writes).toBe(first + 1);
     await tap("Render again");
     expect(page.writes).toBe(first + 1);
+  });
+
+  it("keeps in the history entry what of it is a link's, by name, and for as long as it is", async () => {
+    const marks = () => {
+      const { ownSports, linkSettings } = history.location.state;
+      return [ownSports, linkSettings];
+    };
+    page.mark = feedMark({ showUrgent: false, preferredSports: ["Tennis"] });
+    const history = await load("/feed");
+    expect(marks()).toEqual([undefined, "sport,urgent"]);
+    page.mark = feedMark({ preferredSports: ["Tennis"] });
+    await tap("Render again");
+    expect(marks()).toEqual([undefined, "sport"]);
+    page.mark = feedMark({});
+    await tap("Render again");
+    expect(marks()).toEqual([true, undefined]);
   });
 
   it("is written once also where it cannot hold the text as it is", async () => {

@@ -18,6 +18,7 @@ import {
   clearFilters,
   filterSnapshot,
   makeViewId,
+  pickedFromLink,
   suggestViewName,
   viewIsEdited,
 } from "@/lib/feed-views";
@@ -58,7 +59,7 @@ function Segmented<T extends string>({
  * user can jump back to. Rendered both inside the sheet and above the feed.
  */
 export function FeedViewsRow({
-  shown: { prefs, fromLink, change },
+  shown: { prefs, link, change },
   compact = false,
 }: {
   shown: ShownFeedPrefs;
@@ -71,11 +72,7 @@ export function FeedViewsRow({
 
   if (compact && prefs.savedViews.length === 0) return null;
 
-  // A saved view holds what is shown. With a link's sports in it, those are the person's pick from then on.
-  const shownSports = fromLink
-    ? { preferredSports: prefs.preferredSports, sportsPicked: true as const }
-    : {};
-
+  // A saved view holds what is shown. What a link asked for is the person's pick from then on.
   const saveCurrent = () => {
     const trimmed = name.trim() || suggestViewName(filterSnapshot(prefs), unit);
     const view = {
@@ -85,7 +82,7 @@ export function FeedViewsRow({
       createdAt: new Date().toISOString(),
     };
     change({
-      ...shownSports,
+      ...pickedFromLink(link),
       savedViews: [...prefs.savedViews, view].slice(-12),
       activeViewId: view.id,
     });
@@ -95,7 +92,7 @@ export function FeedViewsRow({
 
   const updateActive = () => {
     change({
-      ...shownSports,
+      ...pickedFromLink(link),
       savedViews: prefs.savedViews.map((v) =>
         v.id === prefs.activeViewId ? { ...v, filters: filterSnapshot(prefs) } : v,
       ),
