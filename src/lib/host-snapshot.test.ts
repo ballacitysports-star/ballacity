@@ -109,6 +109,27 @@ describe("resolveHostSnapshot — host name under slow profile loading", () => {
   });
 });
 
+describe("resolveHostSnapshot — a host without a username", () => {
+  const snapshot = (db: object | null, username: string | undefined) =>
+    resolveHostSnapshot({
+      userId: USER_ID,
+      userEmail: EMAIL,
+      fallback: { name: META_DISPLAY_NAME, username, avatar: "AS" },
+      fetchDbProfile: async () => db,
+    });
+
+  it("has none on the game, never the email's first part", async () => {
+    const row = { display_name: META_DISPLAY_NAME, username: null, avatar_initials: "AS" };
+    expect((await snapshot(row, `@${EMAIL_PREFIX}`)).username).toBe("");
+    // The row could not be read, and this device knows the username is empty.
+    expect((await snapshot(null, "")).username).toBe("");
+  });
+
+  it("falls back to the email's first part only when nothing is known", async () => {
+    expect((await snapshot(null, undefined)).username).toBe(`@${EMAIL_PREFIX}`);
+  });
+});
+
 describe("snapshot shape matches what GameCard + games.$gameId render", () => {
   it("returns name/username/avatar fields the UI reads directly", async () => {
     const snap = await resolveHostSnapshot({

@@ -185,7 +185,9 @@ async function profileAge(userId: string): Promise<number | null> {
 }
 
 export async function listMyAvailabilities(): Promise<PlayerAvailability[]> {
-  const { data: u } = await supabase.auth.getUser();
+  const { data: u, error: userError } = await supabase.auth.getUser();
+  // A lookup that failed is not a member without posts.
+  if (userError) throw userError;
   if (!u.user) return [];
   const { data, error } = await supabase
     .from("player_availabilities" as any)
