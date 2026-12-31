@@ -38,6 +38,8 @@ const env = vi.hoisted(() => ({
   syncGone: false,
   /** The signed-in member's availability posts. */
   posts: [] as Record<string, unknown>[],
+  /** Where the page goes: leaving the editor is a call of this. */
+  navigate: vi.fn(),
 }));
 
 vi.mock("@tanstack/react-router", () => ({
@@ -45,7 +47,7 @@ vi.mock("@tanstack/react-router", () => ({
     options: opts,
     useSearch: () => ({}),
   }),
-  useNavigate: () => vi.fn(),
+  useNavigate: () => env.navigate,
   Link: ({ children }: { children: ReactNode }) => <a href="#">{children}</a>,
 }));
 vi.mock("sonner", () => ({ toast: { error: vi.fn(), success: vi.fn() } }));
@@ -703,6 +705,18 @@ describe("the username", () => {
 
 describe("Done after a save that was not accepted", () => {
   const said = () => vi.mocked(toast.error).mock.calls.map(([text]) => text);
+  /** Done did not leave the editor: leaving would drop what was not saved. */
+  const stayed = () => expect(env.navigate).not.toHaveBeenCalled();
+
+  it("leaves once the save it starts is accepted, so staying below means something", async () => {
+    await open();
+    act(() => env.basics!.onChange({ bio: "Edited" }));
+    pressDone();
+    await advance(1000);
+    expect(env.writes).toEqual([["update", "profiles", { bio: "Edited" }]]);
+    expect(said()).toEqual([]);
+    expect(env.navigate.mock.calls).toEqual([[{ to: "/profile" }]]);
+  });
 
   it("says that the username is taken", async () => {
     await open();
@@ -712,6 +726,7 @@ describe("Done after a save that was not accepted", () => {
     await advance(1000);
     expect(said()).toEqual(["That username is taken."]);
     expect(env.writes).toHaveLength(2);
+    stayed();
   });
 
   it("says that there is no connection", async () => {
@@ -721,6 +736,7 @@ describe("Done after a save that was not accepted", () => {
     pressDone();
     await advance(1000);
     expect(said()).toEqual([NO_CONNECTION]);
+    stayed();
   });
 
   it("says no more than that it was not saved, when it cannot tell why", async () => {
@@ -732,6 +748,7 @@ describe("Done after a save that was not accepted", () => {
     expect(said()).toEqual([
       "Your changes couldn't be saved. Check your connection and try again.",
     ]);
+    stayed();
   });
 
   it("says what the form lacks, and sends nothing", async () => {
@@ -741,6 +758,7 @@ describe("Done after a save that was not accepted", () => {
     await advance(1000);
     expect(said()).toEqual(["Not saved: name is required."]);
     expect(env.writes).toEqual([]);
+    stayed();
   });
 
   it("says what the form lacks now, not why an earlier save failed", async () => {
@@ -753,6 +771,7 @@ describe("Done after a save that was not accepted", () => {
     pressDone();
     await advance(1000);
     expect(said()).toEqual(["Not saved: name is required."]);
+    stayed();
   });
 
   it("says what the form lacks by the time the save before it is answered", async () => {
@@ -764,6 +783,7 @@ describe("Done after a save that was not accepted", () => {
     await release();
     expect(said()).toEqual(["Not saved: name is required."]);
     expect(env.writes).toEqual([["update", "profiles", { bio: "Edited" }]]);
+    stayed();
   });
 
   describe("for a member under 18 whose username the form refused as unsafe", () => {
@@ -785,6 +805,7 @@ describe("Done after a save that was not accepted", () => {
       await advance(1000);
       expect(said()).toEqual(refusal);
       expect(env.writes).toEqual([]);
+      stayed();
     });
 
     it("says what the form lacks since", async () => {
@@ -793,6 +814,7 @@ describe("Done after a save that was not accepted", () => {
       pressDone();
       await advance(1000);
       expect(said()).toEqual(["Not saved: name is required."]);
+      stayed();
     });
 
     it("says why a later save of a safe username failed", async () => {
@@ -802,6 +824,7 @@ describe("Done after a save that was not accepted", () => {
       pressDone();
       await advance(1000);
       expect(said()).toEqual([NO_CONNECTION]);
+      stayed();
     });
   });
 
@@ -817,6 +840,7 @@ describe("Done after a save that was not accepted", () => {
     act(() => env.basics!.onChange({ name: "New Name", bio: "Edited again" }));
     await release();
     expect(said()).toEqual([NO_CONNECTION]);
+    stayed();
   });
 });
 

@@ -86,10 +86,17 @@ describe("a username that another member has", () => {
 describe("any other refusal of the row", () => {
   const OTHER_RULE = { ...TAKEN, message: TAKEN.message.replace("username_key", "pkey") };
   const NOT_ALLOWED = { code: "42501", message: "new row violates row-level security policy" };
+  /** The database's own refusal of a name or username of a member under 18. It speaks of the username too. */
+  const UNSAFE = {
+    code: "P0001",
+    message:
+      "MINOR_HANDLE_UNSAFE: remove personal details (email, phone, address or date of birth) from the name or username.",
+  };
 
   it.each([
     ["another rule that keeps rows apart", OTHER_RULE],
     ["a refusal for who is signed in", NOT_ALLOWED],
+    ["personal details in the name or username of a member under 18", UNSAFE],
   ])("is handed on as it came: %s", async (_what, refused) => {
     const changed = clientAnswering({ update: { data: null, error: refused } });
     expect(await caught(saveProfileChanges(changed.client, ROW, { username: "sam" }))).toBe(
@@ -97,7 +104,7 @@ describe("any other refusal of the row", () => {
     );
     const whole = clientAnswering({ upsert: { error: refused } });
     expect(await caught(saveProfileRow(whole.client, ROW))).toBe(refused);
-    expect(userErrorMessage(refused, "Couldn't save.")).not.toContain("username");
+    expect(userErrorMessage(refused, "Couldn't save.")).not.toBe("That username is taken.");
   });
 
   it("an accepted save stores the birthday after the row", async () => {
@@ -117,11 +124,22 @@ describe("a photo that is not shown to everyone", () => {
     expect(calls).toEqual(["update"]);
   });
 
-  it("is removed for good when the member removes it, before the birthday is stored", async () => {
+  it("is not removed when another photo takes its place", async () => {
     const { client, calls } = clientAnswering({ update: HIDDEN });
-    await saveProfileChanges(client, ROW, { avatar_url: null, birthday: ROW.birthday });
-    expect(calls).toEqual(["update", "remove photo", "set_my_birthday"]);
+    await saveProfileChanges(client, ROW, { avatar_url: "https://x.test/other.png" });
+    expect(calls).toEqual(["update"]);
   });
+
+  it.each(["members", "game_members"])(
+    "shown to %s only is removed for good when the member removes it, before the birthday is stored",
+    async (shownTo) => {
+      const { client, calls } = clientAnswering({
+        update: { data: [{ avatar_visibility: shownTo }], error: null },
+      });
+      await saveProfileChanges(client, ROW, { avatar_url: null, birthday: ROW.birthday });
+      expect(calls).toEqual(["update", "remove photo", "set_my_birthday"]);
+    },
+  );
 
   it("is not counted as removed when that write is refused, and the refusal is handed on", async () => {
     const { client, calls } = clientAnswering({
