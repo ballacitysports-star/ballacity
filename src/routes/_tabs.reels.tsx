@@ -1,6 +1,7 @@
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { ReelShareButton } from "@/components/reels/ReelShareButton";
 import { RecapShareButton } from "@/components/RecapShareButton";
+import { APP_TIME_ZONE } from "@/lib/all-day";
 import { pageHead } from "@/lib/seo";
 import { useEffect, useRef, useState } from "react";
 import {
@@ -766,7 +767,8 @@ function ReelsPage() {
   const [autoLink, setAutoLink] = useState(true);
   // Sport context for style defaults: the game's sport when uploading from a
   // game, otherwise the athlete's first profile sport.
-  const { sports: profileSports, loaded: profileLoaded } = useDefaultSports();
+  const { sports: profileSports, loaded, failed } = useDefaultSports();
+  const profileLoaded = loaded || failed;
   const [gameSport, setGameSport] = useState<string | null>(null);
   useEffect(() => {
     if (isParentMode) navigate({ to: "/highlights", replace: true });
@@ -1407,6 +1409,7 @@ function ReelsPage() {
                   autoGame.sport,
                   autoGame.date
                     ? new Date(autoGame.date).toLocaleDateString(undefined, {
+                        timeZone: APP_TIME_ZONE,
                         weekday: "short",
                         month: "short",
                         day: "numeric",

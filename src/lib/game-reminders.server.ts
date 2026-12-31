@@ -502,8 +502,11 @@ export async function sendDueGameReminders(
     // No row: another caller claimed it first.
     if (!Array.isArray(claimed) || claimed.length === 0) continue;
 
-    // Worded from the minutes actually left, not from the window.
-    const title = `${game.title} starts in ${leadText((startMs - now) / 60000)}`;
+    // Worded from the minutes actually left, not from the window. An all-day game has no hour to count down to: the
+    // time left is to its midnight.
+    const title = game.all_day
+      ? `Coming up: ${game.title}`
+      : `${game.title} starts in ${leadText((startMs - now) / 60000)}`;
     // All-day games never surface a clock time in reminders.
     const whenFor = { date: String(game.date), allDay: !!game.all_day };
     const link = `/games/${r.game_id}`;
@@ -724,8 +727,9 @@ async function invitePushesStillWanted(
 }
 
 /**
- * The game's start from an invite link (`exp=<ms>`, written by game_invite_player): a push held past it (a minor's quiet
- * hours) is dropped rather than sent after the game began. Null when the link has none.
+ * Until when an invite link's game takes players (`exp=<ms>`, written by game_invite_player: its start, or an all-day
+ * game's end): a push held past it (a minor's quiet hours) is dropped rather than sent too late. Null when the link has
+ * none.
  */
 export function inviteLinkExpiry(link: string | null): string | null {
   if (!link) return null;
@@ -919,6 +923,8 @@ export type AttendanceGame = {
   date: string;
   duration: string | null;
   ends_at: string | null;
+  all_day: boolean | null;
+  timezone: string | null;
   status: string | null;
   cancelled_at: string | null;
 };
@@ -969,7 +975,9 @@ export async function promptHostsForAttendance(
     (from, to) =>
       admin
         .from("hosted_games")
-        .select("id, host_id, title, date, duration, ends_at, status, cancelled_at")
+        .select(
+          "id, host_id, title, date, duration, ends_at, all_day, timezone, status, cancelled_at",
+        )
         .is("attendance_prompted_at", null)
         .is("cancelled_at", null)
         .or("status.is.null,status.neq.cancelled")
@@ -987,8 +995,13 @@ export async function promptHostsForAttendance(
     );
   }
   const dueAt = (g: AttendanceGame) =>
-    gameEndsAt({ date: g.date, duration: g.duration ?? "", endsAt: g.ends_at }) +
-    ATTENDANCE_PROMPT_DELAY_MS;
+    gameEndsAt({
+      date: g.date,
+      duration: g.duration ?? "",
+      endsAt: g.ends_at,
+      allDay: g.all_day,
+      timezone: g.timezone,
+    }) + ATTENDANCE_PROMPT_DELAY_MS;
   const candidates = games.rows
     .filter((g) => {
       if (g.status === "cancelled" || g.cancelled_at != null || !g.host_id) return false;

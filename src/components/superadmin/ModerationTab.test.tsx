@@ -55,6 +55,16 @@ beforeEach(() => {
 });
 
 describe("ModerationTab", () => {
+  it("names the day of an all-day game, without a clock time", async () => {
+    const { rows, ...rest } = answer();
+    const allDay = { ...rows[0], date: "2026-12-20T05:00:00Z", all_day: true };
+    listContent.mockResolvedValue({ ...rest, rows: [allDay] });
+    renderTab();
+    const line = await screen.findByText(/Sunday run/);
+    expect(line.textContent).toContain("Sun, Dec 20 (all day)");
+    expect(line.textContent).not.toMatch(/\d:\d\d/);
+  });
+
   it("shows an error with Try again when the read fails, not an empty queue", async () => {
     listContent.mockRejectedValue(new Error("boom"));
     renderTab();

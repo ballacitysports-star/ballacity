@@ -61,9 +61,9 @@ vi.mock("@/lib/child-safety", () => ({
   }),
 }));
 vi.mock("@/lib/account-profiles", () => ({ useMyProfiles: () => ({ active: null }) }));
-vi.mock("@/lib/default-sports", () => ({
-  useDefaultSports: () => ({ sports: [], loaded: true }),
-}));
+/** What the read of the member's profile sports answers. */
+let profileSports = { sports: [] as string[], loaded: true, failed: false };
+vi.mock("@/lib/default-sports", () => ({ useDefaultSports: () => profileSports }));
 vi.mock("@/lib/availability-gate", () => ({
   useAvailabilityGate: () => ({ loading: false, hasOpenAvailability: true }),
 }));
@@ -182,6 +182,7 @@ function pickDays(count: number) {
 }
 
 beforeEach(() => {
+  profileSports = { sports: [], loaded: true, failed: false };
   saveSettings.mockReset();
   saveSettings.mockImplementation(async () => ({ kind: "written", row: {} }));
   vi.mocked(toast.error).mockClear();
@@ -231,6 +232,30 @@ describe("Host a game: the form's button checks the fields first", () => {
     const fee = screen.getByLabelText("Entry fee in dollars");
     expect(fee.getAttribute("aria-invalid")).toBe("true");
     await waitFor(() => expect(document.activeElement).toBe(fee));
+  });
+});
+
+describe("Host a game: the sport the form starts with", () => {
+  const picked = (sport: string) =>
+    screen.getByRole("button", { name: sport }).getAttribute("aria-pressed") === "true";
+
+  it.each([
+    ["was read", { loaded: true, failed: false }],
+    // The sports are then the last ones this device knew.
+    ["could not be read", { loaded: false, failed: true }],
+  ])("is the first favourite sport when the profile %s", async (_name, read) => {
+    profileSports = { sports: ["Soccer", "Tennis"], ...read };
+    renderCreate();
+    await waitFor(() => expect(picked("Soccer")).toBe(true));
+    expect(picked("Basketball")).toBe(false);
+  });
+
+  it("stays as it is while the profile is still being read", async () => {
+    profileSports = { sports: ["Soccer"], loaded: false, failed: false };
+    renderCreate();
+    await screen.findByRole("button", { name: /^review and publish$/i });
+    expect(picked("Basketball")).toBe(true);
+    expect(picked("Soccer")).toBe(false);
   });
 });
 

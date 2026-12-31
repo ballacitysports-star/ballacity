@@ -938,6 +938,27 @@ describe("promptHostsForAttendance (WP 5.6)", () => {
     ]);
   });
 
+  it("waits for the last day of an all-day game to end, whatever clock times it holds", async () => {
+    // Monday, November 30, 6 to 7 PM in New York, made all-day later: over at the midnight after it.
+    const evening = {
+      date: "2026-11-30T23:00:00.000Z",
+      ends_at: "2026-12-01T00:00:00.000Z",
+      timezone: "America/New_York",
+    };
+    const { admin, tables } = fakeDb({
+      hosted_games: [
+        game("day", 0, { ...evening, all_day: true }),
+        game("timed", 0, { ...evening, all_day: false }),
+      ],
+      game_participants: [player("day", "a"), player("timed", "a")],
+    });
+    const at = (time: string) => promptHostsForAttendance(admin, { now: Date.parse(time) });
+    await at("2026-12-01T06:59:00Z");
+    expect(prompts(tables).map((n) => n.title)).toEqual(["Who showed up at Run timed?"]);
+    await at("2026-12-01T07:01:00Z");
+    expect(prompts(tables).map((n) => n.title)).toContain("Who showed up at Run day?");
+  });
+
   it("sends nothing for a cancelled game", async () => {
     const { admin, tables } = fakeDb({
       hosted_games: [

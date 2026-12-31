@@ -66,7 +66,9 @@ vi.mock("@/lib/user-prefs-store", async () => {
       const rowRead = mocks.profileRowRead ?? mocks.profileLoaded;
       return {
         profile: mocks.profile,
-        loaded: mocks.profileLoaded,
+        // As the real hook: loaded only after a read that worked, and failed after one that did not.
+        loaded: mocks.profileLoaded && rowRead,
+        failed: mocks.profileLoaded && !rowRead,
         rowRead,
         // As the real hook: null until the row is read, then its area, "" for none.
         rowCity: rowRead ? (mocks.profileRowCity ?? mocks.profile?.city ?? "") : null,

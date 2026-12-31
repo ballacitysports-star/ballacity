@@ -9,6 +9,7 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
+import { formatDatedWhen } from "@/lib/format";
 import {
   assertSuperadmin,
   buildOrFilter,
@@ -41,7 +42,7 @@ const SECTION_TABLE: Record<ListingSection, string> = {
 
 const SECTION_SELECT: Record<ListingSection, string> = {
   games:
-    "id, title, sport, date, ends_at, location, neighborhood, host_id, status, joined, max_players, joins_closed, is_private, hidden_at, cancelled_at, completed_at, created_at",
+    "id, title, sport, date, all_day, duration, timezone, ends_at, location, neighborhood, host_id, status, joined, max_players, joins_closed, is_private, hidden_at, cancelled_at, completed_at, created_at",
   tryouts:
     "id, team_id, author_id, kind, title, body, event_date, location, spots_max, spots_taken, hidden_at, moderation_status, created_at, team:teams(name, handle)",
   availability:
@@ -296,8 +297,11 @@ async function notifyScheduleChange(
       // Only games record their time zone; without one, a server-formatted
       // time could be hours off, so point people at the listing instead.
       let when: string | null = null;
+      const allDay = section === "games" && before.all_day;
       try {
-        if (before.timezone) {
+        if (allDay) {
+          when = formatDatedWhen({ date: changes[whenKey], allDay });
+        } else if (before.timezone) {
           when = new Date(changes[whenKey]).toLocaleString("en-US", {
             dateStyle: "medium",
             timeStyle: "short",
@@ -308,7 +312,9 @@ async function notifyScheduleChange(
         when = null;
       }
       bits.push(
-        when ? `New time: ${when}.` : "The time changed. Open the listing for the new time.",
+        when
+          ? `New ${allDay ? "day" : "time"}: ${when}.`
+          : "The time changed. Open the listing for the new time.",
       );
     }
     if (placeMoved) bits.push(`New location: ${changes.location}.`);

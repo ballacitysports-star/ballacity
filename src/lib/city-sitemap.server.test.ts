@@ -1,11 +1,15 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-/** The sitemap asked for 5,000 games, teams and gyms, and the server answers at most 1,000 rows per request. */
+/**
+ * The sitemap asked for 5,000 games, teams and gyms, and the server answers at most 1,000 rows per request. Beside the
+ * pages of upcoming games it reads, once, the all-day games that have begun (running-games.ts).
+ */
 type Row = Record<string, unknown> & { id: string };
 
 const h = vi.hoisted(() => ({
   tables: {} as Record<string, Row[]>,
   requests: {} as Record<string, number>,
+  runningReads: 0,
   failAt: 0,
 }));
 
@@ -15,18 +19,33 @@ vi.mock("@/integrations/supabase/client.server", () => ({
       let after = "";
       let limit = 1000;
       let up = true;
+      let from = "";
+      // Set by the read of all-day games that have begun: it asks for the ones that started before now.
+      let before = "";
       const q = {
         select: () => q,
         eq: () => q,
         is: () => q,
-        gte: () => q,
+        gte: (column: string, value: unknown) => {
+          if (column === "date") from = String(value);
+          return q;
+        },
+        or: () => q,
+        lt: (_column: string, date: string) => ((before = date), q),
         gt: (_column: string, id: string) => ((after = id), q),
         order: (_column: string, { ascending = true } = {}) => ((up = ascending), q),
         limit: (n: number) => ((limit = n), q),
         then: (done: (a: unknown) => unknown) => {
+          const inDates = (r: Row) =>
+            typeof r.date !== "string" || (r.date >= from && (!before || r.date < before));
+          if (before) {
+            h.runningReads += 1;
+            const begun = h.tables[table]!.filter(inDates).slice(0, Math.min(limit, 1000));
+            return Promise.resolve({ data: begun, error: null }).then(done);
+          }
           h.requests[table] = (h.requests[table] ?? 0) + 1;
           const failed = h.requests[table] === h.failAt;
-          const rows = h.tables[table]!.filter((r) => r.id > after)
+          const rows = h.tables[table]!.filter((r) => r.id > after && inDates(r))
             .sort((a, b) => (a.id < b.id === up ? -1 : 1))
             .slice(0, Math.min(limit, 1000));
           return Promise.resolve(
@@ -66,6 +85,7 @@ const listed = async () =>
 beforeEach(() => {
   h.tables = { hosted_games: [], teams: [], trainer_orgs: [] };
   h.requests = {};
+  h.runningReads = 0;
   h.failAt = 0;
 });
 
@@ -74,6 +94,22 @@ describe("city sitemap: every public game", () => {
     h.tables.hosted_games = games(2300);
     expect(await listed()).toEqual(games(2300).map((g) => `/games/${g.id}`));
     expect(h.requests).toEqual({ hosted_games: 3, teams: 1, trainer_orgs: 1 });
+    expect(h.runningReads).toBe(1);
+  });
+
+  it("lists an all-day game that has begun beside all the pages of upcoming ones", async () => {
+    const begun = {
+      ...games(1)[0]!,
+      id: "all-day",
+      all_day: true,
+      date: new Date(Date.now() - 3_600_000).toISOString(),
+      duration: "360 min",
+      ends_at: new Date(Date.now() + 5 * 3_600_000).toISOString(),
+    };
+    h.tables.hosted_games = [...games(2300), begun];
+    expect(await listed()).toEqual(["/games/all-day", ...games(2300).map((g) => `/games/${g.id}`)]);
+    expect(h.requests.hosted_games).toBe(3);
+    expect(h.runningReads).toBe(1);
   });
 
   it("keeps the pages it has when a later one fails", async () => {

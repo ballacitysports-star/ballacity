@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { ErrorState } from "@/components/ui/error-state";
+import { APP_TIME_ZONE } from "@/lib/all-day";
 import { attachReelToGame, listAttachableGames } from "@/lib/reels.functions";
 import type { RecapSummary } from "@/lib/recaps";
 import { errorText, userErrorMessage } from "@/lib/user-error";
@@ -97,7 +98,12 @@ export function AttachReelDialog({
             >
               <span className="block truncate font-semibold text-foreground">{g.title}</span>
               <span className="block truncate text-[10px] text-muted-foreground">
-                {[g.sport, g.date ? new Date(g.date).toLocaleDateString() : null]
+                {[
+                  g.sport,
+                  g.date
+                    ? new Date(g.date).toLocaleDateString(undefined, { timeZone: APP_TIME_ZONE })
+                    : null,
+                ]
                   .filter(Boolean)
                   .join(" · ")}
               </span>

@@ -26,6 +26,8 @@ const env = vi.hoisted(() => ({
     sports: [] as { name: string; level?: unknown }[],
     links: [],
   },
+  /** What the server holds: a new member has saved nothing yet. */
+  saved: {},
 }));
 
 vi.mock("@tanstack/react-router", () => ({
@@ -47,7 +49,14 @@ vi.mock("@/lib/account-type", () => ({
 }));
 vi.mock("@/lib/user-prefs-store", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/user-prefs-store")>()),
-  useMyProfileState: () => ({ profile: env.profile, loaded: true }),
+  // The saved profile has been read: setup shows no form before that.
+  useMyProfileState: () => ({
+    profile: env.profile,
+    saved: env.saved,
+    loaded: true,
+    failed: false,
+    retry: () => {},
+  }),
   setProfileOverrides: vi.fn(),
 }));
 vi.mock("@/lib/profile-payload", async (importOriginal) => ({

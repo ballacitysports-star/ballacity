@@ -56,7 +56,9 @@ export type AvailabilityGate = {
 export function useAvailabilityGate(): AvailabilityGate {
   const { user, loading: authLoading } = useAuth();
   const { active, loading: profilesLoading } = useMyProfiles();
-  const { profile, loaded: profileLoaded } = useMyProfileState();
+  const { profile, loaded, failed } = useMyProfileState();
+  // The stored profile has answered: it was read, or it could not be.
+  const profileAnswered = loaded || failed;
 
   const availQuery = useQuery({
     queryKey: ["my-availabilities", user?.id],
@@ -99,7 +101,7 @@ export function useAvailabilityGate(): AvailabilityGate {
     missing: stableMissing,
     // The same wait as `canPost`: the posts query is not part of either answer.
     canStartQuickPost: !checking && canStartQuickPost(reason, missing),
-    profilePending: reason === "incomplete_profile" && !profileLoaded,
+    profilePending: reason === "incomplete_profile" && !profileAnswered,
     hasOpenAvailability,
     checking,
     loading: checking || availQuery.isLoading,

@@ -18,8 +18,10 @@ const env = vi.hoisted(() => ({
     name: string;
     sports: { level?: { tier?: string } | null }[];
   },
-  /** The stored profile has answered. False: `profile` is this browser's copy alone. */
+  /** The stored profile was read. False: `profile` is this browser's copy alone. */
   profileLoaded: true,
+  /** The stored profile could not be read (or gave no answer for too long): the copy is all there is. */
+  profileFailed: false,
   posts: null as null | Promise<unknown[]>,
 }));
 vi.mock("@/hooks/use-auth", () => ({
@@ -29,7 +31,11 @@ vi.mock("@/lib/account-profiles", () => ({
   useMyProfiles: () => ({ active: env.active, loading: env.profilesLoading }),
 }));
 vi.mock("@/lib/user-prefs-store", () => ({
-  useMyProfileState: () => ({ profile: env.profile, loaded: env.profileLoaded }),
+  useMyProfileState: () => ({
+    profile: env.profile,
+    loaded: env.profileLoaded,
+    failed: env.profileFailed,
+  }),
 }));
 vi.mock("@/lib/availability", () => ({
   listMyAvailabilities: () => env.posts ?? Promise.resolve([]),
@@ -49,6 +55,7 @@ beforeEach(() => {
   env.profilesLoading = false;
   env.profile = { name: "Sam", sports: [] };
   env.profileLoaded = true;
+  env.profileFailed = false;
   env.posts = null;
 });
 afterEach(cleanup);
@@ -150,6 +157,28 @@ describe("useAvailabilityGate", () => {
     it("a stored profile that answered and still lacks a level is a settled no", () => {
       const { result } = renderHook(() => useAvailabilityGate(), { wrapper });
       expect(result.current.reason).toBe("incomplete_profile");
+      expect(result.current.profilePending).toBe(false);
+    });
+
+    // A read that failed, or one with no answer for too long, is an answer too: nothing more is coming, so the wait
+    // ends and the no stands on what this browser holds. A read that is never "loaded" must not hold a tap for ever.
+    it("a stored profile that could not be read ends the wait as well", () => {
+      env.profileLoaded = false;
+      const { result, rerender } = renderHook(() => useAvailabilityGate(), { wrapper });
+      expect(result.current.profilePending).toBe(true);
+      env.profileFailed = true;
+      rerender();
+      expect(result.current.reason).toBe("incomplete_profile");
+      expect(result.current.profilePending).toBe(false);
+      // The sheet still opens: it looks the level up itself, and says so when that fails too.
+      expect(result.current.canStartQuickPost).toBe(true);
+      expect(quickPostStep(result.current)).toBe("sheet");
+      // An answer that comes after all counts.
+      env.profile = { name: "Sam", sports: [{ level: { tier: "Rec League" } }] };
+      env.profileLoaded = true;
+      env.profileFailed = false;
+      rerender();
+      expect(result.current.canPost).toBe(true);
       expect(result.current.profilePending).toBe(false);
     });
 

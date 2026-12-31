@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Link } from "@tanstack/react-router";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
+import { formatGameWhen } from "@/lib/format";
 import { safeTimezone } from "@/lib/availability-lifecycle";
 import {
   acceptWaitsForGuardian,
@@ -101,7 +102,10 @@ export function GameInvitationsSection({
             <p className="font-semibold">{r.game?.title ?? "A game"}</p>
             {r.game && (
               <p className="text-xs text-muted-foreground">
-                {r.game.sport} · {when(r.game.date, r.game.timezone)}
+                {r.game.sport} ·{" "}
+                {r.game.all_day
+                  ? formatGameWhen({ date: r.game.date, allDay: true })
+                  : when(r.game.date, r.game.timezone)}
                 {r.game.location ? ` · ${r.game.location}` : ""}
               </p>
             )}

@@ -5,7 +5,7 @@ import { BackHeader } from "@/components/layout/BackHeader";
 import { PolicyLinks } from "@/components/PolicyLinks";
 import { getCityListings } from "@/lib/city-pages.functions";
 import { filterBySport, type CityGameRow } from "@/lib/city-seo";
-import { formatWhen } from "@/lib/format";
+import { formatGameWhen } from "@/lib/format";
 import { LAUNCH_CITIES, cityBySlug, cityLabel, distanceKm } from "@/lib/launch-cities";
 import { pageHead, SITE_URL } from "@/lib/seo";
 import { SPORT_GUIDES } from "@/lib/sports-guide";
@@ -73,7 +73,8 @@ function GameRow({ g }: { g: CityGameRow }) {
         <div className="min-w-0 flex-1">
           <p className="truncate text-base font-bold">{g.title}</p>
           <p className="mt-0.5 flex items-center gap-1 text-sm text-muted-foreground">
-            <Calendar className="h-3.5 w-3.5" aria-hidden /> {formatWhen(g.date)}
+            <Calendar className="h-3.5 w-3.5" aria-hidden />{" "}
+            {formatGameWhen({ date: g.date, allDay: g.all_day })}
           </p>
           <p className="mt-0.5 flex items-center gap-1 truncate text-sm text-muted-foreground">
             <MapPin className="h-3.5 w-3.5 shrink-0" aria-hidden />

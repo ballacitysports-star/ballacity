@@ -1,6 +1,7 @@
 import { Link } from "@tanstack/react-router";
 import { AlertTriangle, CalendarDays, ExternalLink, Lock, Users } from "lucide-react";
 import { COHORT_META } from "@/lib/child-policy";
+import { APP_TIME_ZONE } from "@/lib/all-day";
 import { formatRelativeDay } from "@/lib/datetime";
 import type { RosterEntry } from "@/lib/family-roster";
 
@@ -104,7 +105,7 @@ function ChildCard({
           {child.nextGame ? (
             <>
               Next: <span className="font-semibold">{child.nextGame.title ?? "Game"}</span>{" "}
-              {formatRelativeDay(child.nextGame.at)}
+              {formatRelativeDay(child.nextGame.at, APP_TIME_ZONE)}
             </>
           ) : (
             "No upcoming games."

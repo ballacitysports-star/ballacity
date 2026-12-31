@@ -18,7 +18,7 @@ import {
   serializeSportLevels,
   type SportLevel,
 } from "@/lib/sport-levels";
-import { readOverrides, setProfileOverrides, type ProfileOverrides } from "@/lib/user-prefs-store";
+import { setProfileOverrides, sportsInCopy, type ProfileOverrides } from "@/lib/user-prefs-store";
 
 /** A sport the member has, with its level if one is stored. */
 export type KnownSport = { name: string; level: SportLevel | null };
@@ -166,14 +166,13 @@ export function sportsForLocalCopy(
  * drew as picked or sent (`replaces`), which the member may have taken off again. The write names `updated_at` as it
  * was read: if the profile was saved from somewhere else in between, nothing is written and the save starts over.
  *
- * This browser's copy of the sports is then brought up to the row as it was just written. A sport saved from another
- * device in the meantime shows here too: a copy that listed fewer sports than the row would hide the others in this
- * browser, and the next whole-profile save from it would take them off the profile. The row alone says which sports
- * join the copy, with which level, and in which order, its main sport first: the first sport of the copy is the one
- * a whole-profile save writes as the main sport. What the sheet had read when it opened says none of that. A sport
- * it listed then may have been taken off somewhere else, a level changed, another sport made the main one, and a
- * copy built on the old list would write each of those back over the newer profile. This browser's own entries are
- * kept whole, and first, either way.
+ * This browser's copy of the sports is then brought up to the row as it was just written, so the posting check and
+ * every page see the level at once. A sport saved from another device in the meantime shows here too. The row alone
+ * says which sports join the copy, with which level, and in which order, its main sport first. What the sheet had
+ * read when it opened says none of that: a sport it listed then may have been taken off somewhere else, a level
+ * changed, another sport made the main one. This browser's own entries are kept whole, and first, until the row is
+ * next read: each read sets the copy by the row again (user-prefs-store), and a read that was already out when this
+ * save was accepted does not bring the older sports back.
  */
 export async function saveSportLevelToProfile(input: {
   userId: string;
@@ -229,20 +228,12 @@ export async function saveSportLevelToProfile(input: {
   // The row is saved. What follows only helps this browser show it sooner, so it may never fail the save: storage
   // can be full or switched off, and the next read of the row brings the level anyway.
   try {
-    const current = readOverrides(userId);
+    // Only the sports were saved: every other field of the copy stays as it is.
     setProfileOverrides(userId, {
-      ...current,
-      sports: sportsForLocalCopy(current.sports, sportsFromRow(written), sport, stored),
+      sports: sportsForLocalCopy(sportsInCopy(userId), sportsFromRow(written), sport, stored),
     });
   } catch {
     /* this browser catches up when it next reads the row */
-  }
-  try {
-    // Setup skips its own save when nothing changed since its last one; the profile has changed now.
-    const { onboardingSaveKey } = await import("@/lib/profile-payload");
-    window.localStorage.removeItem(onboardingSaveKey(userId));
-  } catch {
-    /* ignore */
   }
   return stored;
 }

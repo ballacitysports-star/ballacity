@@ -335,7 +335,7 @@ function rowToGame(r: DbRow): Game {
     title: r.title,
     host: {
       name: snap.name ?? "Host",
-      username: snap.username ?? "@host",
+      username: snap.username ?? "",
       avatar: snap.avatar ?? "H",
       rating: snap.rating ?? 5,
     },

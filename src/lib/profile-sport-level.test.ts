@@ -90,8 +90,11 @@ import {
   sportsFromRow,
   useStoredSportLevels,
 } from "./profile-sport-level";
-import { onboardingSaveKey } from "./profile-payload";
-import { readOverrides, setProfileOverrides } from "./user-prefs-store";
+import { setProfileOverrides } from "./user-prefs-store";
+
+/** This browser's copy of a member's profile, as it is stored. */
+const readOverrides = (userId: string) =>
+  JSON.parse(window.localStorage.getItem(`openrun.profile.v2.${userId}`) ?? "{}");
 
 const REC = { system: "Level", tier: "Rec League" };
 const HIGH = { system: "Level", tier: "High School" };
@@ -318,16 +321,14 @@ describe("saveSportLevelToProfile", () => {
     expect(readOverrides("me")).toEqual({});
   });
 
-  it("then tells this browser: the sport and level join its copy, and setup's saved mark is cleared", async () => {
+  it("then tells this browser: the sport and level join its copy, and nothing else in it changes", async () => {
     setProfileOverrides("me", { name: "Sam", city: "Buford, GA" });
-    window.localStorage.setItem(onboardingSaveKey("me"), "fingerprint");
     await save();
     expect(readOverrides("me")).toEqual({
       name: "Sam",
       city: "Buford, GA",
       sports: [{ name: "Basketball", level: REC }],
     });
-    expect(window.localStorage.getItem(onboardingSaveKey("me"))).toBeNull();
   });
 
   it("this browser's copy keeps its own entries whole, in its order, then the row's sports with its main one first", async () => {

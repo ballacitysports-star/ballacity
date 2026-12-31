@@ -115,7 +115,9 @@ export function QuickAvailabilitySheet({
   // Read here and not in the body, which is new at every opening: once the sheet has been mounted for a moment the
   // profile and the posting check have answered before it opens, so the area is filled in and "More options" is
   // there when it does.
-  const { profile, loaded: profileLoaded, rowRead, rowCity, ownName } = useMyProfileState();
+  const { profile, loaded, failed, rowRead, rowCity, ownName } = useMyProfileState();
+  // The stored profile has answered: it was read, or it could not be (no answer for a while counts as that).
+  const profileLoaded = loaded || failed;
   const gate = useAvailabilityGate();
   const [saving, setSavingState] = useState(false);
   // A new body for every opening and every account, so each opening starts from fresh defaults with nothing picked.
@@ -202,8 +204,9 @@ function QuickAvailabilityBody({
   const localSports = profile?.sports ?? [];
   const localHasLevel = localSports.some((s) => !!s.level?.tier);
   const localCity = profile?.city ?? "";
-  // The profile answered without its row (the read failed) and this browser holds no area: the area may still be
-  // stored. The profile is not read again while the page stays, so the sheet's own look at it brings the area.
+  // The profile answered without its row (the read failed, or gave no answer for a long while) and this browser
+  // holds no area: the area may still be stored. The profile is not read again by itself while the page stays, so
+  // the sheet's own look at it brings the area.
   const areaUnread = !!userId && profileLoaded && !profileRowRead && !localCity.trim();
   // A member with no level in this browser's copy needs the stored profile looked at: is there really none?
   const stored = useStoredSportLevels(userId, !localHasLevel || areaUnread);

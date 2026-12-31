@@ -152,8 +152,8 @@ vi.mock("@/lib/privacy", () => ({ usePublicPrivacyFlags: () => ({ data: undefine
 vi.mock("@/lib/follows", () => ({ useFollow: () => ({ followers: 0, following: 0 }) }));
 vi.mock("@/lib/reviews-db", () => ({ useReviewsFor: () => [] }));
 vi.mock("@/lib/review-subject", () => ({ useReviewSubjectIsAdult: () => null }));
-vi.mock("@/lib/user-prefs-store", () => ({
-  useProfileOverrides: () => ({}),
+vi.mock("@/lib/user-prefs-store", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/user-prefs-store")>()),
   useDistanceUnit: () => "mi",
 }));
 vi.mock("@/components/messages/useMessageOrGuardian", () => ({
@@ -222,6 +222,7 @@ const never = () => new Promise<QueryAnswer>(() => {});
 
 afterEach(() => {
   cleanup();
+  window.localStorage.clear();
   vi.useRealTimers();
   toastError.mockReset();
   routeUserId = USER_ID;
@@ -291,6 +292,20 @@ function watchShown(what: string | (() => boolean)) {
     return shown;
   };
 }
+
+describe("a player whose account was used on this device", () => {
+  it("is shown as the server has them, not from the copy left here", async () => {
+    window.localStorage.setItem(
+      `openrun.profile.v2.${USER_ID}`,
+      JSON.stringify({ name: "Old Name", bio: "Old bio", city: "Boston", username: "@old" }),
+    );
+    profileAnswer = { data: PROFILE, error: null };
+    renderPage();
+    await screen.findByRole("heading", { level: 1, name: "Pat Player" });
+    expect(metaLine()).toContain("@pat");
+    expect(document.body.textContent).not.toMatch(/Old Name|Old bio|Boston|@old/);
+  });
+});
 
 describe("player profile the viewer may not see", () => {
   it("shows the private-or-unavailable screen, not 'removed'", async () => {

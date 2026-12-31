@@ -26,7 +26,7 @@ vi.mock("@/integrations/supabase/client", () => ({
           return Promise.resolve({ data }).then(done);
         },
       };
-      for (const m of ["select", "eq", "is", "gte", "lte", "order", "limit"]) q[m] = () => q;
+      for (const m of ["select", "eq", "is", "gte", "lte", "or", "order", "limit"]) q[m] = () => q;
       return q;
     },
   },

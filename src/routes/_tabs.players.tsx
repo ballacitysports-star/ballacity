@@ -121,6 +121,7 @@ import {
   scaleForSport,
 } from "@/lib/sport-levels";
 import { TierChips } from "@/components/sports/TierChips";
+import { formatGameWhen } from "@/lib/format";
 import { hideFinishedGames } from "@/lib/game-time";
 import {
   countSkillSelections,
@@ -1374,9 +1375,9 @@ function ContactDialog({
   >("none");
   const isPending = existingStatus === "pending";
 
-  const formattedDate = (iso: string) => {
-    const d = new Date(iso);
-    return d.toLocaleString(undefined, {
+  const formattedDate = (g: Game) => {
+    if (g.allDay) return formatGameWhen(g);
+    return new Date(g.date).toLocaleString(undefined, {
       weekday: "short",
       month: "short",
       day: "numeric",
@@ -1492,7 +1493,7 @@ function ContactDialog({
               <div className="rounded-2xl border border-border bg-surface p-3">
                 <p className="font-semibold text-sm truncate">{hostedGames[0].title}</p>
                 <p className="text-xs text-muted-foreground mt-0.5">
-                  {hostedGames[0].sport} · {formattedDate(hostedGames[0].date)}
+                  {hostedGames[0].sport} · {formattedDate(hostedGames[0])}
                 </p>
                 <p className="text-xs text-muted-foreground truncate">{hostedGames[0].location}</p>
               </div>
@@ -1509,7 +1510,7 @@ function ContactDialog({
                     >
                       <p className="font-semibold text-sm truncate">{g.title}</p>
                       <p className="text-xs text-muted-foreground mt-0.5">
-                        {g.sport} · {formattedDate(g.date)}
+                        {g.sport} · {formattedDate(g)}
                       </p>
                       <p className="text-xs text-muted-foreground truncate">{g.location}</p>
                     </button>
