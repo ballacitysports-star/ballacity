@@ -65,6 +65,13 @@ What the member asked for stays in one piece, with step 4 after it: the results 
 joined, and the map. Pickup shows the games alone; Tryouts, Clinics and the like show their own list and no games; the
 finished games have none of the blocks.
 
+- **One place for every distance** (`src/lib/geo.ts`): this browser's position, or a place the member typed, else the
+  middle of the city on their profile (`src/hooks/use-area-origin.ts`). The line above the search names it, with
+  "Change", and the cards, the distance filter, "Nearest first", Find players, Teams, Trainers and the game page measure
+  from it. Without one it says "Set location", and a distance that is set hides nothing and is not counted as a filter.
+  The place is kept per person in this browser: signing out forgets it, and nobody who signs in after them sees it.
+- **The distance** a member sets stays set (it is saved with the filters). Setup asks for it once, "Show games within",
+  and an address without one leaves it alone.
 - **The heading** says "Games near you" only when that is true of the first games shown: each is in the member's city, or
   within the distance they set (their filter, else how far they travel, else 25 miles; 50 at most). Otherwise it says
   "Upcoming games" (`src/lib/feed-heading.ts`).

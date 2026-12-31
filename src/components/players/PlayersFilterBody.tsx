@@ -5,6 +5,7 @@ import { DistanceSlider } from "@/components/DistanceSlider";
 import { SportSkillLevels } from "@/components/filters/SportSkillLevels";
 import { SortSection } from "@/components/filters/SortSection";
 import { SPORTS } from "@/lib/sample-data";
+import { formatDistance } from "@/lib/distance";
 import { useDistanceUnit } from "@/lib/user-prefs-store";
 import { orderSportsForViewer } from "@/lib/sport-hubs";
 import type { SportSkillMap } from "@/lib/sport-filter";
@@ -35,6 +36,7 @@ export function PlayersFilterBody({
   setSkills,
   maxDistance,
   setMaxDistance,
+  usualDistance = null,
   ageMin,
   setAgeMin,
   ageMax,
@@ -56,6 +58,8 @@ export function PlayersFilterBody({
   setSkills: (v: SportSkillMap) => void;
   maxDistance: number;
   setMaxDistance: (v: number) => void;
+  /** How far the list reaches, in miles, while no distance is chosen; null when it has no limit. */
+  usualDistance?: number | null;
   ageMin: number | "";
   setAgeMin: (v: number | "") => void;
   ageMax: number | "";
@@ -108,6 +112,11 @@ export function PlayersFilterBody({
           valueMi={maxDistance > 0 ? maxDistance : null}
           onChange={(mi) => setMaxDistance(mi ?? 0)}
           unit={unit}
+          any={
+            usualDistance
+              ? `Within ${formatDistance(usualDistance, unit)}, unless you choose`
+              : undefined
+          }
           label="Max travel distance"
         />
       </FilterSection>

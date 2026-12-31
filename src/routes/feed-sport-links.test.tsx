@@ -372,6 +372,46 @@ describe("the order of the games in an address", () => {
   });
 });
 
+describe("the distance in an address", () => {
+  const limit = () => getFeedPrefsSnapshot().maxDistanceMi;
+
+  it("is a link's to set", async () => {
+    account([], true, { maxDistanceMi: 25 });
+    await load("/feed?dist=10");
+    await settle(100);
+    expect(limit()).toBe(10);
+  });
+
+  it("is no wish for any distance where a link names none", async () => {
+    account([], true, { maxDistanceMi: 25 });
+    await load("/feed?sport=Tennis");
+    await settle(FEED_PREFS_SAVE_DEBOUNCE_MS + 50);
+    expect(limit()).toBe(25);
+    expect(world.row!.prefs.maxDistanceMi).toBe(25);
+  });
+
+  it("is no wish in the feed's own address: on the way back, the one set since holds", async () => {
+    account([], true, { maxDistanceMi: 25 });
+    const history = await load("/feed");
+    await vi.waitFor(() => expect(inAddress(history, "dist")).toBe("25"));
+    await tap("A game");
+    act(() => setFeedPrefs({ ...getFeedPrefsSnapshot(), maxDistanceMi: 5 }));
+    await back(history);
+    expect(limit()).toBe(5);
+    expect(inAddress(history, "dist")).toBe("5");
+  });
+
+  it("is not brought back when the app is opened again, after another device has changed it", async () => {
+    account([], true, { maxDistanceMi: 25 });
+    await load("/feed");
+    account([], true, { maxDistanceMi: 10 });
+    await load("/");
+    await tap("Start");
+    await settle(100);
+    expect(limit()).toBe(10);
+  });
+});
+
 it("a visitor who is not signed in keeps the link's sport through the sign-in", async () => {
   world.user = null;
   await load("/feed?sport=Tennis");

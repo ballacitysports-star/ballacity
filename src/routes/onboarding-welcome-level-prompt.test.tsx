@@ -68,14 +68,6 @@ vi.mock("@/hooks/use-autosave", () => ({
 }));
 vi.mock("@/components/SaveStatus", () => ({ SaveStatus: () => null }));
 vi.mock("@/components/ui/loading-state", () => ({ LoadingState: () => null }));
-vi.mock("@/components/onboarding/OnboardingShell", () => ({
-  OnboardingShell: ({ children, description }: { children: ReactNode; description?: string }) => (
-    <div>
-      <p data-testid="shell-description">{description}</p>
-      {children}
-    </div>
-  ),
-}));
 vi.mock("@/components/PrimaryCTA", () => ({
   PrimaryCTA: ({ children, onClick }: { children: ReactNode; onClick?: () => void }) => (
     <button type="button" onClick={onClick}>
@@ -83,12 +75,7 @@ vi.mock("@/components/PrimaryCTA", () => ({
     </button>
   ),
 }));
-vi.mock("@/components/profile/ProfileFormPrimitives", () => ({
-  Section: ({ children, title }: { children: ReactNode; title: string }) => (
-    <section aria-label={title}>{children}</section>
-  ),
-  validateBirthday: () => null,
-}));
+vi.mock("@/components/profile/ProfileFormPrimitives", () => ({ validateBirthday: () => null }));
 vi.mock("@/components/profile/ProfileBasicsFields", () => ({
   ProfileBasicsFields: () => <p>Basics fields</p>,
 }));
@@ -123,7 +110,13 @@ function open() {
 }
 
 const press = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
-const onStep = (title: string) => screen.queryByRole("region", { name: title }) !== null;
+/** The one heading of the step on screen, which is what it asks. */
+const onStep = (question: string) => {
+  expect(screen.getAllByRole("heading")).toHaveLength(1);
+  return screen.queryByRole("heading", { level: 1, name: question }) !== null;
+};
+const SPORTS = "What do you play?";
+const LOCATION = "Where do you play?";
 const INTRO = "You need a level in one sport to post when you're free.";
 
 beforeEach(() => {
@@ -141,7 +134,7 @@ describe("setup: the Sports step and the level", () => {
     env.profile = { ...env.profile, sports: [{ name: "Basketball" }, { name: "Soccer" }] };
     open();
     press("Continue");
-    expect(onStep("Sports")).toBe(true);
+    expect(onStep(SPORTS)).toBe(true);
     expect(screen.getAllByText(`Hosts use your level to invite you. ${INTRO}`)).toHaveLength(1);
     // The level is asked as a question under each sport.
     expect(screen.getAllByText("What's your level?")).toHaveLength(2);
@@ -162,13 +155,13 @@ describe("setup: the Sports step and the level", () => {
     press("Continue");
     expect(screen.queryByRole("alert")).toBeNull();
     press("Continue");
-    expect(onStep("Sports")).toBe(true);
+    expect(onStep(SPORTS)).toBe(true);
     const prompt = screen.getByRole("alert");
     expect(prompt.textContent).toContain("Add your basketball level to post when you're free.");
     expect(prompt.textContent).toContain("You can also add it later, when you post.");
     // Continue again moves on: the prompt never blocks.
     press("Continue");
-    expect(onStep("Location")).toBe(true);
+    expect(onStep(LOCATION)).toBe(true);
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
@@ -180,18 +173,18 @@ describe("setup: the Sports step and the level", () => {
     const skip = screen.getByRole("button", { name: "Skip for now" });
     expect(skip.className).toContain("min-h-11");
     fireEvent.click(skip);
-    expect(onStep("Location")).toBe(true);
+    expect(onStep(LOCATION)).toBe(true);
     // Back to Sports and on again: said once already, so Continue goes straight through.
     press("Back");
-    expect(onStep("Sports")).toBe(true);
+    expect(onStep(SPORTS)).toBe(true);
     expect(screen.queryByRole("alert")).toBeNull();
     press("Continue");
-    expect(onStep("Location")).toBe(true);
+    expect(onStep(LOCATION)).toBe(true);
   });
 
   // "Skip for now" is part of the step it leaves, so pressing it took the pressed button away and the keyboard fell
-  // back to the page. It now goes to the name of the step that replaced it.
-  it("Skip for now leaves the keyboard on the name of the next step, not on the page", () => {
+  // back to the page. It now goes to the heading of the step that replaced it.
+  it("Skip for now leaves the keyboard on the heading of the next step, not on the page", () => {
     env.profile = { ...env.profile, sports: [{ name: "Basketball" }] };
     open();
     press("Continue");
@@ -203,7 +196,7 @@ describe("setup: the Sports step and the level", () => {
     expect(skip.isConnected).toBe(false);
     const now = document.activeElement as HTMLElement;
     expect(now).not.toBe(document.body);
-    expect(now.textContent).toBe("Location");
+    expect(now.textContent).toBe(LOCATION);
     expect(now.tabIndex).toBe(-1);
     expect(now.className.split(/\s+/)).toContain("focus-visible:ring-2");
   });
@@ -214,11 +207,11 @@ describe("setup: the Sports step and the level", () => {
     const next = screen.getByRole("button", { name: "Continue" });
     next.focus();
     fireEvent.click(next);
-    expect(onStep("Sports")).toBe(true);
+    expect(onStep(SPORTS)).toBe(true);
     expect(document.activeElement).toBe(next);
     fireEvent.click(next);
     fireEvent.click(next);
-    expect(onStep("Location")).toBe(true);
+    expect(onStep(LOCATION)).toBe(true);
     expect(document.activeElement).toBe(next);
   });
 
@@ -231,7 +224,7 @@ describe("setup: the Sports step and the level", () => {
     press("Basketball Rec League");
     expect(screen.queryByRole("alert")).toBeNull();
     press("Continue");
-    expect(onStep("Location")).toBe(true);
+    expect(onStep(LOCATION)).toBe(true);
   });
 
   it("with no sport picked it asks for both, and picking a sport keeps the prompt until a level is added", () => {
@@ -255,7 +248,7 @@ describe("setup: the Sports step and the level", () => {
     open();
     press("Continue");
     press("Continue");
-    expect(onStep("Location")).toBe(true);
+    expect(onStep(LOCATION)).toBe(true);
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
@@ -265,10 +258,10 @@ describe("setup: the Sports step and the level", () => {
       env.profile = { ...env.profile, sports: [{ name: "Basketball" }] };
       open();
       press("Continue");
-      expect(onStep("Sports")).toBe(true);
+      expect(onStep("Your sports")).toBe(true);
       expect(screen.queryByText(new RegExp(INTRO))).toBeNull();
       press("Continue");
-      expect(onStep("Location")).toBe(true);
+      expect(onStep("Where are you based?")).toBe(true);
       expect(screen.queryByRole("alert")).toBeNull();
       cleanup();
     }
@@ -282,16 +275,18 @@ describe("setup: the Sports step and the level", () => {
 describe("setup: what the basics are for", () => {
   it("a player is told hosts will know who is asking, not that people can find them", () => {
     open();
-    expect(screen.getByTestId("shell-description").textContent).toBe(
+    expect(onStep("About you")).toBe(true);
+    screen.getByText(
       "Add the basics so hosts know who's asking to join. You can change any of it later.",
     );
+    expect(screen.queryByText(/people can find/)).toBeNull();
   });
 
   it("a team, gym or trainer keeps the sentence about being found", () => {
     for (const type of ["team", "gym", "trainer"]) {
       env.accountType = type;
       open();
-      expect(screen.getByTestId("shell-description").textContent).toBe(
+      screen.getByText(
         "Add the basics so people can find and trust you. You can change any of it later.",
       );
       cleanup();

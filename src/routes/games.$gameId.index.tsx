@@ -188,6 +188,7 @@ import { JoinBlockedReason } from "@/components/JoinBlockedReason";
 import { useAuth } from "@/hooks/use-auth";
 import { useParentMode } from "@/hooks/use-parent-mode";
 import { useMyChildStatus } from "@/lib/child-safety";
+import { useAreaOrigin } from "@/hooks/use-area-origin";
 import { useMyProfile } from "@/lib/user-prefs-store";
 import { getOrCreateDirectConversation } from "@/lib/messages";
 import { createNotification } from "@/lib/notifications";
@@ -412,6 +413,7 @@ function GameDetail() {
   const authSearch = useAuthSearchHere();
   const { isParentMode } = useParentMode();
   const myProfile = useMyProfile(user);
+  useAreaOrigin(myProfile?.city);
   const { can: canChildFeature } = useMyChildStatus();
   const participationDecision = canChildFeature("game_participation");
   const messagingDecision = canChildFeature("direct_messaging");

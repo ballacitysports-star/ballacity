@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 /**
  * The full availability form says, above its fields, why saving would be refused and how to fix it.
@@ -26,10 +26,32 @@ const env = vi.hoisted(() => ({
   create: vi.fn(async () => "new-id"),
   /** The member's name as saved, or null while it is not known. */
   ownName: "Sam Okafor" as string | null,
+  /** The profile's area and distance, and whether the profile has answered with them. */
+  profile: { city: "Brooklyn, New York", searchRadiusMi: undefined as number | undefined },
+  loaded: true,
+  /** What use-posting-area.ts answers. */
+  hidden: false,
+  required: true,
+  becomesCity: false,
+  keepArea: vi.fn(),
+  update: vi.fn(async () => {}),
 }));
 
 vi.mock("sonner", () => ({ toast: { error: env.toastError, success: vi.fn() } }));
+vi.mock("@tanstack/react-router", () => ({
+  Link: ({ to, children }: { to: string; children: React.ReactNode }) => (
+    <a href={to}>{children}</a>
+  ),
+}));
 vi.mock("@/hooks/use-auth", () => ({ useAuth: () => ({ user: { id: "me" } }) }));
+vi.mock("@/hooks/use-posting-area", () => ({
+  usePostingArea: () => ({
+    hidden: env.hidden,
+    required: env.required,
+    becomesCity: () => env.becomesCity,
+    keep: env.keepArea,
+  }),
+}));
 vi.mock("@/lib/availability-gate", () => ({
   useAvailabilityGate: () => env.gate,
   availabilityGateMessage: (reason: string, missing: { name: boolean; sportLevel: boolean }) =>
@@ -44,8 +66,8 @@ vi.mock("@/lib/profile-sport-level", () => ({
 vi.mock("@/lib/user-prefs-store", () => ({
   // `profile.name` is never null: with no saved name it is a stand-in made from the sign-in details.
   useMyProfileState: () => ({
-    profile: { name: "sam.okafor7", sports: [] },
-    loaded: true,
+    profile: { name: "sam.okafor7", sports: [], ...env.profile },
+    loaded: env.loaded,
     rowRead: env.ownName !== null,
     ownName: env.ownName,
   }),
@@ -55,7 +77,7 @@ vi.mock("@/lib/default-sports", () => ({ useDefaultSports: () => ({ sports: [] }
 vi.mock("@/lib/availability-conflicts", () => ({ useMyBusyBlocks: () => ({ data: [] }) }));
 vi.mock("@/lib/availability", () => ({
   createAvailability: env.create,
-  updateAvailability: vi.fn(),
+  updateAvailability: env.update,
 }));
 vi.mock("@/components/availability/AvailabilitySchedulePicker", () => ({
   AvailabilitySchedulePicker: () => null,
@@ -104,6 +126,11 @@ beforeEach(() => {
   };
   env.stored = { status: "idle", sports: null };
   env.ownName = "Sam Okafor";
+  env.profile = { city: "Brooklyn, New York", searchRadiusMi: undefined };
+  env.loaded = true;
+  env.hidden = false;
+  env.required = true;
+  env.becomesCity = false;
 });
 afterEach(() => {
   cleanup();
@@ -245,5 +272,122 @@ describe("the full availability form: how others will see the post", () => {
   it("an edit shows no notice: it tells the people who showed interest, by the member's name", () => {
     form({ id: "a1", sports: ["Basketball"], time_slots: [] } as unknown as PlayerAvailability);
     expect(screen.queryByTestId("seen-as")).toBeNull();
+  });
+});
+
+describe("the full availability form: where can you play?", () => {
+  const MISSING = "Where can you play? Add a city or neighborhood.";
+  const POST = {
+    id: "a1",
+    sports: ["Basketball"],
+    time_slots: [],
+    city: "Astoria",
+    lat: 40.77,
+    lng: -73.93,
+    travel_radius_km: 16,
+  } as unknown as PlayerAvailability;
+  const area = () => screen.getByLabelText("Where can you play?") as HTMLInputElement;
+  const press = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
+  const pickBasketball = () => fireEvent.click(screen.getByText("Basketball"));
+  const sent = (call: typeof env.create | typeof env.update) =>
+    (call.mock.calls as unknown[][])[0].at(-1) as Record<string, unknown>;
+
+  beforeEach(() => {
+    env.gate.canPost = true;
+    env.gate.reason = null;
+    env.gate.missing = { name: false, sportLevel: false };
+  });
+
+  it("a new post starts from the profile's area and distance", async () => {
+    env.profile.searchRadiusMi = 10;
+    form();
+    expect(area().value).toBe("Brooklyn, New York");
+    pickBasketball();
+    press("Post");
+    await waitFor(() => expect(env.create).toHaveBeenCalled());
+    expect(sent(env.create)).toMatchObject({ city: "Brooklyn, New York", travel_radius_km: 16 });
+    await waitFor(() => expect(env.keepArea).toHaveBeenCalledWith("Brooklyn, New York"));
+  });
+
+  it("a profile that answers after the form opened still fills the area in, until the member types one", () => {
+    env.profile.city = "";
+    env.loaded = false;
+    const view = form();
+    expect(screen.getByRole("status").textContent).toBe("Getting your area from your profile…");
+    env.profile.city = "Brooklyn";
+    env.loaded = true;
+    view.rerender(<PostAvailabilityDialog onClose={() => {}} onPosted={() => {}} />);
+    expect(area().value).toBe("Brooklyn");
+    fireEvent.change(area(), { target: { value: "Queens" } });
+    env.profile.city = "Harlem";
+    view.rerender(<PostAvailabilityDialog onClose={() => {}} onPosted={() => {}} />);
+    expect(area().value).toBe("Queens");
+  });
+
+  it("without an area Post stops at the field", async () => {
+    env.profile.city = "";
+    form();
+    pickBasketball();
+    press("Post");
+    expect(screen.getByRole("alert").textContent).toBe(MISSING);
+    expect(document.activeElement).toBe(area());
+    expect(env.create).not.toHaveBeenCalled();
+    fireEvent.change(area(), { target: { value: "Brooklyn" } });
+    press("Post");
+    await waitFor(() => expect(env.create).toHaveBeenCalled());
+  });
+
+  it("an edit that leaves the area alone does not send it, so the post keeps its point", async () => {
+    form(POST);
+    expect(area().value).toBe("Astoria");
+    press("Save");
+    await waitFor(() => expect(env.update).toHaveBeenCalled());
+    expect(sent(env.update)).not.toHaveProperty("city");
+    expect(sent(env.update)).toMatchObject({ travel_radius_km: 16 });
+  });
+
+  it("an edit sends a changed area, and also the same one while the post has no point yet", async () => {
+    form(POST);
+    fireEvent.change(area(), { target: { value: "Harlem" } });
+    press("Save");
+    await waitFor(() => expect(env.update).toHaveBeenCalled());
+    expect(sent(env.update)).toMatchObject({ city: "Harlem" });
+    cleanup();
+    env.update.mockClear();
+    form({ ...POST, lat: null, lng: null });
+    press("Save");
+    await waitFor(() => expect(env.update).toHaveBeenCalled());
+    expect(sent(env.update)).toMatchObject({ city: "Astoria" });
+  });
+
+  it("an old post without an area is asked for one, and is not given the profile's unasked", () => {
+    form({ ...POST, city: null, lat: null, lng: null });
+    expect(area().value).toBe("");
+    press("Save");
+    expect(screen.getByRole("alert").textContent).toBe(MISSING);
+    expect(env.update).not.toHaveBeenCalled();
+  });
+
+  it("a member who may be a minor posts with or without one, and is not urged to give it", async () => {
+    env.required = false;
+    env.profile.city = "";
+    form();
+    expect(screen.getByText("Optional. It is shown on your post.")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Use my location" })).toBeNull();
+    pickBasketball();
+    press("Post");
+    await waitFor(() => expect(env.create).toHaveBeenCalled());
+    expect(sent(env.create)).toMatchObject({ city: "" });
+  });
+
+  it("a member whose location is hidden posts without an area", async () => {
+    env.hidden = true;
+    env.required = false;
+    form();
+    expect(screen.queryByLabelText("Where can you play?")).toBeNull();
+    pickBasketball();
+    press("Post");
+    await waitFor(() => expect(env.create).toHaveBeenCalled());
+    expect(sent(env.create)).toMatchObject({ city: null });
   });
 });

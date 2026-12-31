@@ -1,13 +1,13 @@
 import { useState } from "react";
-import { Link } from "@tanstack/react-router";
-import { Bookmark, BookmarkPlus, Check, Trash2, X } from "lucide-react";
+import { Bookmark, BookmarkPlus, Check, Navigation, Trash2, X } from "lucide-react";
 import { FilterSection } from "@/components/FilterSheet";
 import { SortSection } from "@/components/filters/SortSection";
 import { SPORTS, type Sport } from "@/lib/sample-data";
 import { DistanceSlider } from "@/components/DistanceSlider";
+import { LocationAccessDialog } from "@/components/LocationAccessDialog";
 import type { ShownFeedPrefs } from "@/lib/default-sports";
+import { useUserLocation } from "@/lib/geo";
 import {
-  useMyProfile,
   useDistanceUnit,
   type DistanceUnitPref,
   type FeedMineFilter,
@@ -204,8 +204,8 @@ export function FeedPreferencesBody({
   onClearAll?: () => void;
 }) {
   const { prefs, change: patch } = shown;
-  const profile = useMyProfile();
-  const hasCity = Boolean(profile?.city?.trim());
+  const { origin, status, request } = useUserLocation();
+  const [placeOpen, setPlaceOpen] = useState(false);
   const unit = useDistanceUnit();
   const sections = prefs.sections;
 
@@ -257,14 +257,7 @@ export function FeedPreferencesBody({
       <FilterSection
         label={
           <span className="flex items-center justify-between">
-            <span>
-              Narrow results · Distance
-              {hasCity && profile?.city ? (
-                <span className="ml-2 normal-case tracking-normal text-muted-foreground/80">
-                  · {profile.city}
-                </span>
-              ) : null}
-            </span>
+            <span>Narrow results · Distance</span>
             <span className="inline-flex rounded-full border border-border bg-surface p-0.5">
               {(["auto", "mi", "km"] as const).map((u) => (
                 <button
@@ -283,19 +276,55 @@ export function FeedPreferencesBody({
           </span>
         }
       >
-        {!hasCity && (
-          <p className="mb-2 text-xs text-muted-foreground">
-            <Link to="/profile/edit" className="font-semibold text-lime">
-              Set your city
-            </Link>{" "}
-            to filter by distance.
+        {origin ? (
+          <p className="text-[13px] text-muted-foreground">
+            Measured from {origin.label ?? "where you are"}
+            {origin.kind === "city" ? ", your city" : ""} ·{" "}
+            <button
+              type="button"
+              onClick={() => setPlaceOpen(true)}
+              className="-my-3 py-3 font-semibold text-lime"
+            >
+              Change
+            </button>
           </p>
+        ) : (
+          <>
+            <p className="text-[13px] text-muted-foreground">
+              {prefs.maxDistanceMi == null
+                ? "Where should distances be measured from?"
+                : "Applies once we know where you are."}
+            </p>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                disabled={status === "prompting"}
+                onClick={async () => {
+                  const { coords, status: now } = await request();
+                  // The dialog says why the browser gave no position, and takes a place instead.
+                  if (!coords || now !== "granted") setPlaceOpen(true);
+                }}
+                className="inline-flex min-h-11 items-center gap-1.5 rounded-full border border-lime bg-lime/10 px-4 text-xs font-bold text-lime disabled:opacity-60"
+              >
+                <Navigation className="h-3.5 w-3.5" aria-hidden />
+                {status === "prompting" ? "Locating…" : "Use my location"}
+              </button>
+              <button
+                type="button"
+                onClick={() => setPlaceOpen(true)}
+                className="min-h-11 rounded-full border border-border bg-surface px-4 text-xs font-bold"
+              >
+                Enter a place
+              </button>
+            </div>
+          </>
         )}
+        <LocationAccessDialog open={placeOpen} onOpenChange={setPlaceOpen} />
         <DistanceSlider
           valueMi={prefs.maxDistanceMi}
           onChange={(mi) => patch({ maxDistanceMi: mi })}
           unit={unit}
-          disabled={!hasCity}
+          disabled={!origin}
         />
       </FilterSection>
 

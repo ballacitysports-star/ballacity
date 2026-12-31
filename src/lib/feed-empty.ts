@@ -228,7 +228,7 @@ export function feedEmptyCopy(
             ? "No finished games match your filters"
             : "No games match your filters",
         description:
-          "Your sport, distance, price, or hosting/joined filters are narrowing this down. Clearing them shows everything nearby.",
+          "Your sport, distance, price, or hosting/joined filters are narrowing this down. Clearing them shows every game.",
         action: "show-all",
         actionLabel: "Show all games",
       };

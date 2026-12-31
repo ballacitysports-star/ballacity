@@ -108,7 +108,7 @@ const sportChips = () =>
     .getAllByRole("button")
     .map((b) => b.textContent);
 const post = () => fireEvent.click(screen.getByRole("button", { name: "Post availability" }));
-const area = () => screen.getByPlaceholderText("City, e.g. Buford") as HTMLInputElement;
+const area = () => screen.getByLabelText("Where can you play?") as HTMLInputElement;
 
 beforeEach(() => {
   db.profileHold = null;

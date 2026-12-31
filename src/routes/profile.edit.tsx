@@ -7,6 +7,7 @@ import type { User } from "@supabase/supabase-js";
 import { toast } from "sonner";
 import { SPORTS, type Sport } from "@/lib/sample-data";
 import { validateProfileSafety } from "@/lib/profile-payload";
+import { distanceLimitMi } from "@/lib/distance";
 import {
   graduatingYear,
   profileRowFromForm,
@@ -186,9 +187,9 @@ function EditProfileForm({
     profile.graduatingClass != null ? String(profile.graduatingClass) : "",
   );
   const [birthdayError, setBirthdayError] = useState<string | null>(null);
-  // Location preference: saved search radius, canonical in miles.
-  const [searchRadiusMi, setSearchRadiusMi] = useState<number>(
-    profile.searchRadiusMi ?? prefs.maxDistanceMi ?? 25,
+  // How far away games may be, in miles: null while it was never set, on the profile or in Home's filters.
+  const [searchRadiusMi, setSearchRadiusMi] = useState<number | null>(
+    profile.searchRadiusMi ?? prefs.maxDistanceMi,
   );
   const [sports, setSports] = useState(profile.sports);
   const [links, setLinks] = useState<ProfileLink[]>(profile.links);
@@ -283,7 +284,7 @@ function EditProfileForm({
       const written = await setFeedPrefsWhileClientHolds(profileUser.id, (current) => ({
         ...current,
         ...(feedSportsPicked ? { preferredSports, sportsPicked: true as const } : {}),
-        ...(feedRadiusOwed.current ? { maxDistanceMi: searchRadiusMi } : {}),
+        ...(feedRadiusOwed.current ? { maxDistanceMi: distanceLimitMi(searchRadiusMi) } : {}),
       }));
       if (written) {
         savedFeedSports.current = preferredSports;

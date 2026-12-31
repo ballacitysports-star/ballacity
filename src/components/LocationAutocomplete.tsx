@@ -21,7 +21,9 @@ export function LocationAutocomplete({
   placeholder = "Court, park or venue",
   mode = "place",
   showCurrentButton = true,
+  bias,
   onPick,
+  onPickFailed,
   inputId,
   ariaLabel,
   ariaDescribedBy,
@@ -33,7 +35,15 @@ export function LocationAutocomplete({
   /** "place" returns full venue address; "city" returns just city, region */
   mode?: "place" | "city";
   showCurrentButton?: boolean;
+  /**
+   * Where to look first. When it is given, also as null, the field never asks the device for a position by itself, so
+   * opening the screen it is on raises no permission question.
+   */
+  bias?: { lat: number; lng: number } | null;
+  /** Called twice for a suggestion: at once with its name, then with `geo` when its position is known. */
   onPick?: (v: string, placeId: string, geo?: PickedPlaceGeo) => void;
+  /** The position of the picked suggestion could not be read. */
+  onPickFailed?: () => void;
   /** For a visible <label htmlFor> and inline errors (aria-describedby / aria-invalid). */
   inputId?: string;
   ariaLabel?: string;
@@ -53,9 +63,14 @@ export function LocationAutocomplete({
   const watchIdRef = useRef<number | null>(null);
   const reqIdRef = useRef(0);
 
+  const biasGiven = bias !== undefined;
+  useEffect(() => {
+    if (biasGiven) biasRef.current = bias;
+  }, [biasGiven, bias]);
+
   // Bias autocomplete results to the user's current location when available.
   useEffect(() => {
-    if (typeof navigator === "undefined" || !navigator.geolocation) return;
+    if (biasGiven || typeof navigator === "undefined" || !navigator.geolocation) return;
     watchIdRef.current = navigator.geolocation.watchPosition(
       (pos) => {
         biasRef.current = { lat: pos.coords.latitude, lng: pos.coords.longitude };
@@ -66,7 +81,7 @@ export function LocationAutocomplete({
     return () => {
       if (watchIdRef.current != null) navigator.geolocation.clearWatch(watchIdRef.current);
     };
-  }, []);
+  }, [biasGiven]);
 
   const queryAutocomplete = async (input: string) => {
     if (!input.trim() || input.trim().length < 2) {
@@ -126,6 +141,7 @@ export function LocationAutocomplete({
       })
       .catch((err) => {
         console.error("[LocationAutocomplete] place details failed:", err);
+        onPickFailed?.();
       });
   };
 

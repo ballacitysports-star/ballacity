@@ -100,6 +100,19 @@ No database change; it uses WP 1.1's pause and reconfirm.
   sport, level and area come from the profile; the player picks Today, Tomorrow or a date, a time of day, and optionally
   "every <weekday>". It respects the existing posting gate (a player profile with a sport level). "More options" opens the
   full form. The Players tab's "+" and the Mine tab's new "I'm available" button open it.
+  - Later change (`src/hooks/use-posting-area.ts`, `src/components/availability/AreaField.tsx`): both posting forms ask
+    "Where can you play?", start from the area and the travel distance on the profile, and stop at the field when it is
+    empty, because no host near the player finds a post without an area.
+    - Only a confirmed adult who decides about their own account has to answer. For a minor, a managed child and an age
+      that is not known or under review the area stays optional, as before: the database keeps no position for them.
+    - A member whose location is set to Hidden is not asked. The field gives way to a line that says why their post has no
+      area, and none is sent.
+    - "Use my location" (adults only) fills in the name of the city and nothing finer. The device's position is never part
+      of a post, which is placed by the name of its area as before.
+    - The first area an adult posts with becomes the city on their profile if that has none, and the field says so. The
+      update runs only where the city is empty, so it never replaces one. An area with digits in it (a street address,
+      say) is not kept.
+    - A post without an area reads "Area not given" instead of "Anywhere".
 - **My availability** (`src/components/players/MineView.tsx`, rules in `src/lib/availability-lifecycle.ts`): each post shows
   Listed until <date>, Paused, Not listed (run out) or Closed; Pause and Resume; "Still available" for weekly posts within
   three days of running out or already run out; "Pick new dates" for dated posts whose dates passed. The expiry date mirrors
@@ -247,6 +260,12 @@ No database change; it uses WP 1.3's `players_available_near`.
 - Without a location the list is the newest posts, as before. If the search fails (an older database, a network error)
   the page falls back to that list for the visit instead of showing an error; checked on the sandbox before WP 1.3 was
   applied there (the search answered 404, the page listed posts, no error shown).
+- Later change (one place for every distance, `src/lib/geo.ts`): without a position the search runs from the middle of the
+  city on the viewer's profile, and the cards then say "about N mi away". The line under the title names the place the
+  list is measured from, with "Change", or says "Newest posts" with "Set location". At the end of a list measured from a
+  place, "Show players everywhere" lists the newest posts instead, until another place is set. The viewer's place is kept
+  in the browser alone (`src/lib/stored-location.ts`): it goes out with a search, no table holds it, and signing out
+  forgets it.
 
 ## WP 1.2: expiry and "Still available?" reminders
 

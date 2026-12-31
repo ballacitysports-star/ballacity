@@ -61,6 +61,14 @@ vi.mock("@/lib/user-prefs-store", () => ({
   },
 }));
 vi.mock("@/hooks/use-auth", () => ({ useAuth: () => ({ user: { id: "me" } }) }));
+vi.mock("@/hooks/use-posting-area", () => ({
+  usePostingArea: () => ({
+    hidden: false,
+    required: true,
+    becomesCity: () => false,
+    keep: () => {},
+  }),
+}));
 vi.mock("@/integrations/supabase/client", () => ({ supabase: {} }));
 vi.mock("@/lib/profile-sport-level", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/profile-sport-level")>()),

@@ -17,12 +17,17 @@ export function DistanceSlider({
   unit,
   disabled,
   label = "Distance",
+  within = "Within",
+  any = "Any distance",
 }: {
   valueMi: number | null;
   onChange: (mi: number | null) => void;
   unit: DistanceUnit;
   disabled?: boolean;
   label?: string;
+  /** What the line above the slider says before the distance, and when there is no limit. */
+  within?: string;
+  any?: string;
 }) {
   const index = distanceSliderIndex(valueMi, unit);
   const stop = DISTANCE_SLIDER_STOPS[index];
@@ -34,11 +39,7 @@ export function DistanceSlider({
         className={`mb-3 text-sm font-semibold${disabled ? " text-muted-foreground" : ""}`}
         aria-live="polite"
       >
-        {disabled
-          ? "Distance filter off"
-          : stop == null
-            ? "Any distance"
-            : `Within ${stop} ${unit}`}
+        {disabled ? "Distance filter off" : stop == null ? any : `${within} ${stop} ${unit}`}
       </p>
       <Slider
         className={disabled ? "opacity-50" : undefined}

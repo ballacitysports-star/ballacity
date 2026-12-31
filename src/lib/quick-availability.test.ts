@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   buildQuickPost,
   levelQuestion,
+  postTravelKm,
   quickDateKey,
   quickDefaults,
   quickSportOptions,
@@ -34,6 +35,17 @@ describe("quickDefaults", () => {
 
   it("with no profile: basketball, no city", () => {
     expect(quickDefaults(null, tuesdayMorning)).toMatchObject({ sport: "Basketball", city: "" });
+  });
+});
+
+describe("postTravelKm", () => {
+  it("is the distance the member chose, in whole kilometres", () => {
+    expect(postTravelKm(10)).toBe(16);
+    expect(postTravelKm(50)).toBe(80);
+  });
+
+  it("is 25 miles where nobody chose: none, setup's old untouched 15 km, or any distance", () => {
+    for (const mi of [null, undefined, 0, 9, 12500]) expect(postTravelKm(mi)).toBe(40);
   });
 });
 

@@ -1,10 +1,16 @@
 import { useCallback, useEffect, useSyncExternalStore } from "react";
 import { recordDenial } from "@/lib/location-denial-telemetry";
+import {
+  __resetStoredLocationForTests,
+  forgetStoredLocation,
+  onStoredLocationChange,
+  readStoredLocation,
+  writeStoredLocation,
+} from "@/lib/stored-location";
 
 export type LatLng = { lat: number; lng: number };
 export type GeoStatus = "idle" | "prompting" | "granted" | "denied" | "unsupported";
 
-const CACHE_KEY = "openrun.userLoc.v1";
 /** How long a stored fix counts as "fresh" before we label it remembered. */
 const CACHE_TTL_MS = 10 * 60 * 1000;
 
@@ -22,8 +28,19 @@ export function haversineKm(a: LatLng, b: LatLng): number {
   return 2 * R * Math.asin(Math.min(1, Math.sqrt(s)));
 }
 
-type LocationSnapshot = {
-  /** Coordinates currently used for every distance in the UI. */
+/** What every distance in the UI is measured from. */
+export type Origin = {
+  coords: LatLng;
+  /** A device fix, a place the member typed, or the middle of the city on their profile. */
+  kind: "device" | "place" | "city";
+  /** The name of the place or city; a device fix has none. */
+  label: string | null;
+  /** The distances are rough: from an old fix, or from the middle of a city. */
+  approx: boolean;
+};
+
+type LocationState = {
+  /** This browser's position: a device fix or a typed-in place. */
   coords: LatLng | null;
   status: GeoStatus;
   /** When `coords` were captured (ms epoch), or null when we have none. */
@@ -36,7 +53,10 @@ type LocationSnapshot = {
   label: string | null;
   /** Why the last attempt failed ("denied" | "blocked" | "timeout" | "unavailable"). */
   error: "denied" | "blocked" | "timeout" | "unavailable" | null;
+  /** The middle of the member's own city, for as long as there is no position. Never stored (setAreaOrigin). */
+  area: { coords: LatLng; label: string } | null;
 };
+type LocationSnapshot = LocationState & { origin: Origin | null };
 
 const EMPTY: LocationSnapshot = {
   coords: null,
@@ -46,6 +66,8 @@ const EMPTY: LocationSnapshot = {
   source: null,
   label: null,
   error: null,
+  area: null,
+  origin: null,
 };
 
 let snapshot: LocationSnapshot = EMPTY;
@@ -56,79 +78,52 @@ function emit() {
   for (const l of [...listeners]) l();
 }
 
-function setSnapshot(next: LocationSnapshot) {
-  snapshot = next;
+function originOf({ coords, source, label, remembered, area }: LocationState): Origin | null {
+  if (coords) {
+    return { coords, kind: source === "manual" ? "place" : "device", label, approx: remembered };
+  }
+  return area && { coords: area.coords, kind: "city", label: area.label, approx: true };
+}
+
+function setSnapshot(next: LocationState) {
+  snapshot = { ...next, origin: originOf(next) };
   emit();
-}
-
-function readCache(): { coords: LatLng; at: number } | null {
-  if (typeof window === "undefined") return null;
-  for (const store of [window.localStorage, window.sessionStorage]) {
-    try {
-      const raw = store?.getItem(CACHE_KEY);
-      if (!raw) continue;
-      const parsed = JSON.parse(raw) as { at: number; coords: LatLng };
-      if (
-        !parsed?.coords ||
-        typeof parsed.coords.lat !== "number" ||
-        typeof parsed.coords.lng !== "number"
-      ) {
-        continue;
-      }
-      return { coords: parsed.coords, at: typeof parsed.at === "number" ? parsed.at : 0 };
-    } catch {
-      /* ignore */
-    }
-  }
-  return null;
-}
-
-function writeCache(coords: LatLng) {
-  if (typeof window === "undefined") return;
-  const payload = JSON.stringify({ at: Date.now(), coords });
-  // localStorage remembers the last granted location across sessions;
-  // sessionStorage keeps older builds/tabs in sync.
-  try {
-    window.localStorage.setItem(CACHE_KEY, payload);
-  } catch {
-    /* ignore */
-  }
-  try {
-    window.sessionStorage.setItem(CACHE_KEY, payload);
-  } catch {
-    /* ignore */
-  }
 }
 
 /** Forget the remembered fix (used by "reset location" affordances). */
 export function clearRememberedLocation() {
-  if (typeof window !== "undefined") {
-    try {
-      window.localStorage.removeItem(CACHE_KEY);
-      window.sessionStorage.removeItem(CACHE_KEY);
-    } catch {
-      /* ignore */
-    }
-  }
-  setSnapshot(EMPTY);
+  forgetStoredLocation();
+}
+
+function load() {
+  const kept = readStoredLocation();
+  if (!kept) return;
+  const manual = kept.source === "manual";
+  setSnapshot({
+    ...snapshot,
+    coords: kept.coords,
+    status: "granted",
+    fixedAt: kept.at,
+    // A typed place does not grow old: it is where the member said, not where they were.
+    remembered: !manual && Date.now() - kept.at > CACHE_TTL_MS,
+    source: manual ? "manual" : "device",
+    label: (manual && kept.label) || null,
+    error: null,
+  });
 }
 
 /** Load the remembered fix once, after hydration, so SSR/CSR markup matches. */
 function hydrateOnce() {
   if (hydrated) return;
   hydrated = true;
-  const cached = readCache();
-  if (!cached) return;
-  const fresh = Date.now() - cached.at <= CACHE_TTL_MS;
-  setSnapshot({
-    ...EMPTY,
-    coords: cached.coords,
-    status: "granted",
-    fixedAt: cached.at,
-    remembered: !fresh,
-    source: "device",
-  });
+  load();
 }
+
+// Another person took over, or the one whose place it is turned out to be here.
+onStoredLocationChange((gone) => {
+  if (gone) setSnapshot(EMPTY);
+  else if (hydrated && !snapshot.coords) load();
+});
 
 /** The single viewer location every distance in the app is derived from. */
 export function getViewerLocation(): LocationSnapshot {
@@ -141,8 +136,9 @@ export function getViewerLocation(): LocationSnapshot {
  * preview, unsupported browser) — distances still work, just from a chosen spot.
  */
 export function setManualViewerLocation(coords: LatLng, label?: string): void {
-  writeCache(coords);
+  writeStoredLocation({ at: Date.now(), coords, source: "manual", label });
   setSnapshot({
+    ...snapshot,
     coords,
     status: "granted",
     fixedAt: Date.now(),
@@ -151,6 +147,12 @@ export function setManualViewerLocation(coords: LatLng, label?: string): void {
     label: label ?? null,
     error: null,
   });
+}
+
+/** Measure from the middle of the member's own city while this browser has no position (use-area-origin.ts). */
+export function setAreaOrigin(area: LocationState["area"]): void {
+  if (JSON.stringify(area) === JSON.stringify(snapshot.area)) return;
+  setSnapshot({ ...snapshot, area });
 }
 
 /**
@@ -192,8 +194,9 @@ export function requestViewerLocation(): Promise<LocationSnapshot> {
       (pos) => {
         clearTimeout(watchdog);
         const coords = { lat: pos.coords.latitude, lng: pos.coords.longitude };
-        writeCache(coords);
+        writeStoredLocation({ at: Date.now(), coords });
         setSnapshot({
+          ...snapshot,
           coords,
           status: "granted",
           fixedAt: Date.now(),
@@ -222,6 +225,22 @@ export function requestViewerLocation(): Promise<LocationSnapshot> {
       { enableHighAccuracy: false, maximumAge: 5 * 60 * 1000, timeout: 10_000 },
     );
   });
+}
+
+/** Why the browser gave no position, and what to do about it. `instead` is the other way on the screen that asks. */
+export function locationProblem(error: LocationState["error"], instead: string): string | null {
+  switch (error) {
+    case "denied":
+      return `Location is blocked for this site. Allow it in your browser's site settings (the lock or ⓘ icon in the address bar) and try again, or ${instead}.`;
+    case "blocked":
+      return `This view can't ask for your location. Open BallaCity in its own browser tab, or ${instead}.`;
+    case "timeout":
+      return `Your device took too long to find itself. Try again, or ${instead}.`;
+    case "unavailable":
+      return `Your device couldn't tell where it is. Try again, or ${instead}.`;
+    default:
+      return null;
+  }
 }
 
 /** Human explanation of the current location state, for tooltips/help text. */
@@ -271,6 +290,8 @@ export function useUserLocation() {
     source: snap.source,
     label: snap.label,
     error: snap.error,
+    /** What to measure from: the position, else the member's own city. */
+    origin: snap.origin,
     explanation: locationStatusExplanation(snap.status, snap.remembered),
     request,
     forget,
@@ -282,5 +303,6 @@ export function useUserLocation() {
 export function __resetViewerLocationForTests() {
   hydrated = false;
   snapshot = EMPTY;
+  __resetStoredLocationForTests();
   emit();
 }

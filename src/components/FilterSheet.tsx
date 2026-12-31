@@ -28,7 +28,8 @@ export function FilterSheet({
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      // Not when a dialog opened from the sheet took the key to close itself.
+      if (e.key === "Escape" && !e.defaultPrevented) onClose();
     };
     document.addEventListener("keydown", onKey);
     const prev = document.body.style.overflow;

@@ -3,7 +3,7 @@ import type { User } from "@supabase/supabase-js";
 import { ME, type Sport } from "@/lib/sample-data";
 import { earnedBadgeIds } from "@/lib/badges";
 import { getDetectedDistanceUnit, type DistanceUnit } from "@/lib/measurement-system";
-import { clampDistanceMi } from "@/lib/distance";
+import { clampDistanceMi, distanceLimitMi } from "@/lib/distance";
 import { emailLocalPart } from "@/lib/managed-children";
 import { onPersonGone } from "@/lib/per-user-state";
 
@@ -191,10 +191,7 @@ export function normalizeFeedPrefs(raw: unknown): FeedPrefs {
 
   return {
     preferredSports: Array.isArray(parsed.preferredSports) ? parsed.preferredSports : [],
-    maxDistanceMi:
-      typeof parsed.maxDistanceMi === "number" && parsed.maxDistanceMi > 0
-        ? clampDistanceMi(parsed.maxDistanceMi)
-        : null,
+    maxDistanceMi: distanceLimitMi(parsed.maxDistanceMi),
     distanceUnit:
       parsed.distanceUnit === "km" ? "km" : parsed.distanceUnit === "mi" ? "mi" : "auto",
     sortBy: parsed.sortBy === "nearest" && sortPicked ? "nearest" : "soonest",

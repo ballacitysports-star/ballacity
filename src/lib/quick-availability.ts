@@ -5,7 +5,7 @@
 import type { PlayerAvailability } from "./availability";
 import { buildSkillFields, type AvailabilityIntent } from "./availability-levels";
 import { TIME_PRESETS, toDateKey, toMin, type TimeSlot } from "./availability-timeslots";
-import { miToKm } from "./distance";
+import { distanceLimitMi, miToKm } from "./distance";
 import type { Sport } from "./sample-data";
 import { levelNounForSport, levelTiers, scaleForSport, type SportLevel } from "./sport-levels";
 
@@ -24,10 +24,20 @@ export type QuickChoice = {
 export type QuickProfile = {
   sports: { name: string; level?: SportLevel | null }[];
   city?: string | null;
+  /** How far away games may be, as saved on the profile, in miles. */
+  searchRadiusMi?: number | null;
 };
 
-/** 25 miles, the full form's default, in whole kilometres (the column is an integer, as miToKm rounds). */
+/** 25 miles in whole kilometres (the column is an integer, as miToKm rounds): for a member who chose no distance. */
 export const QUICK_TRAVEL_RADIUS_KM = miToKm(25);
+/** What setup used to save, as 15 km, for everybody who did not touch its slider. */
+const NEVER_CHOSEN_MI = 9;
+
+/** How far a post says its member travels: the distance they chose, in setup or in Edit profile. */
+export function postTravelKm(searchRadiusMi: number | null | undefined): number {
+  const chosen = distanceLimitMi(searchRadiusMi);
+  return chosen == null || chosen === NEVER_CHOSEN_MI ? QUICK_TRAVEL_RADIUS_KM : miToKm(chosen);
+}
 
 export function quickDefaults(profile: QuickProfile | null, now: Date = new Date()): QuickChoice {
   const sport = profile?.sports.find((s) => s.name)?.name ?? "Basketball";
@@ -114,7 +124,7 @@ export function buildQuickPost(
       looking_for: choice.intents,
       time_slots: [slot],
       city: choice.city.trim() || null,
-      travel_radius_km: QUICK_TRAVEL_RADIUS_KM,
+      travel_radius_km: postTravelKm(profile?.searchRadiusMi),
     },
   };
 }

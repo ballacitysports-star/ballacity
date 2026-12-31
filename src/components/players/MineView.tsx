@@ -192,7 +192,7 @@ export function MineView({
                     </span>
                   </div>
                   <p className="mt-1 text-xs text-muted-foreground">
-                    {formatAvailabilityWindow(m) || "No date set"} · {m.city || "Anywhere"}
+                    {formatAvailabilityWindow(m) || "No date set"} · {m.city || "Area not given"}
                   </p>
                   <p
                     className={`mt-1 text-xs font-medium ${listing.needsAttention ? "text-coral" : "text-muted-foreground"}`}

@@ -1,4 +1,4 @@
-import { createFileRoute, Link, redirect, useNavigate } from "@tanstack/react-router";
+import { createFileRoute, redirect, useNavigate } from "@tanstack/react-router";
 import { DiscoverCardActions } from "@/components/feed/DiscoverCardActions";
 import { matchesOrgQuery } from "@/lib/org-search";
 import { pageHead } from "@/lib/seo";
@@ -32,6 +32,8 @@ import { usePersistedSearch } from "@/hooks/use-persisted-search";
 import { toast } from "sonner";
 import { SPORT_CONFIG, SESSION_TYPES } from "@/lib/sport-config";
 import { KM_PER_MI, MI_PER_KM, useUserLocation } from "@/lib/geo";
+import { PlaceButton } from "@/components/PlaceButton";
+import { useAreaOrigin } from "@/hooks/use-area-origin";
 import { orgDistance } from "@/lib/org-distance";
 import { filterTrainersByVenue } from "@/lib/trainer-feed-filter";
 import { SortSection, SortSummary } from "@/components/filters/SortSection";
@@ -199,7 +201,8 @@ function TrainersPage() {
 
   const distanceUnit = useDistanceUnit();
   const unitLabel = distanceUnit === "km" ? "km" : "mi";
-  const { coords, status: geoStatus, request: requestLocation } = useUserLocation();
+  const { origin, status: geoStatus, request: requestLocation } = useUserLocation();
+  useAreaOrigin(profile?.city);
   const radiusKm = radius > 0 ? (distanceUnit === "km" ? radius : radius * KM_PER_MI) : 0;
 
   const setQ = (v: string) => updateSearch({ q: v });
@@ -327,7 +330,7 @@ function TrainersPage() {
       .map((rawOrg) => {
         // Real review stats replace a missing (or stale) rating.
         const o = withReviewStats(rawOrg, ratings.get(rawOrg.id));
-        const measured = orgDistance(o, coords);
+        const measured = orgDistance(o, origin?.coords ?? null);
         return {
           o,
           dist: measured,
@@ -336,7 +339,7 @@ function TrainersPage() {
         };
       })
       .filter((x) => {
-        if (radiusKm <= 0 || !coords) return true;
+        if (radiusKm <= 0 || !origin) return true;
         return x.minKm != null && x.minKm <= radiusKm;
       });
     withDist.sort((a, b) => {
@@ -364,7 +367,7 @@ function TrainersPage() {
     sortBy,
     avail,
     radiusKm,
-    coords,
+    origin,
     maxRate,
     ageGroup,
     ratings,
@@ -405,25 +408,18 @@ function TrainersPage() {
     <div className="page-shell-content pt-6">
       <motion.div initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} className="mb-4">
         <h1 className="page-title">Trainers.</h1>
-        <p className="text-muted-foreground text-sm inline-flex items-center gap-1">
-          {coords && sortBy === "nearest" ? (
+        <p className="text-muted-foreground text-sm flex flex-wrap items-center gap-x-1">
+          {origin && sortBy === "nearest" && (
             <>
-              <MapPin className="h-3.5 w-3.5 text-lime" /> Nearest to {profile?.city || "you"} ·{" "}
-              {list.length} {list.length === 1 ? "result" : "results"}
+              <MapPin className="h-3.5 w-3.5 text-lime" aria-hidden /> Nearest to{" "}
+              {origin.label ?? "you"} ·{" "}
             </>
-          ) : (
+          )}
+          {list.length} {list.length === 1 ? "result" : "results"}
+          {(!origin || sortBy === "nearest") && (
             <>
-              {list.length} {list.length === 1 ? "result" : "results"}
-              {!profile?.city && !coords ? (
-                <>
-                  {" "}
-                  ·{" "}
-                  <Link to="/profile/edit" className="text-lime font-semibold">
-                    Set your city
-                  </Link>{" "}
-                  for nearby
-                </>
-              ) : null}
+              {" "}
+              · <PlaceButton />
             </>
           )}
         </p>
@@ -606,7 +602,11 @@ function TrainersPage() {
 
                   <FilterSection
                     label="Distance"
-                    hint={radius > 0 ? `Within ${radius} ${unitLabel}` : "Any distance"}
+                    hint={
+                      radius > 0
+                        ? `Within ${radius} ${unitLabel}${origin ? ` of ${origin.label ?? "you"}` : ""}`
+                        : "Any distance"
+                    }
                   >
                     <Slider
                       value={[radius]}
@@ -616,13 +616,13 @@ function TrainersPage() {
                       onValueChange={(v) => {
                         const nv = Math.round(v[0] ?? 0);
                         setRadius(nv);
-                        if (nv > 0 && geoStatus !== "granted" && geoStatus !== "prompting") {
+                        if (nv > 0 && !origin && geoStatus !== "prompting") {
                           requestLocation();
                         }
                       }}
                       aria-label="Distance radius"
                     />
-                    {radius > 0 && geoStatus !== "granted" && (
+                    {radius > 0 && !origin && (
                       <div className="mt-2 flex items-center justify-between gap-2 text-[11px]">
                         <span className="text-muted-foreground">
                           {geoStatus === "denied" || geoStatus === "unsupported"
@@ -707,7 +707,7 @@ function TrainersPage() {
               const distLabel =
                 minKm == null
                   ? null
-                  : `${dist?.approx ? "~" : ""}${
+                  : `${dist?.approx || origin?.approx ? "~" : ""}${
                       distanceUnit === "km"
                         ? `${minKm.toFixed(1)} km`
                         : `${(minKm * MI_PER_KM).toFixed(1)} mi`

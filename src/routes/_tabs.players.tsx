@@ -112,6 +112,8 @@ import { useMyProfile } from "@/lib/user-prefs-store";
 import { FilterBar } from "@/components/FilterBar";
 import { usePersistedSearch } from "@/hooks/use-persisted-search";
 import { Distance } from "@/components/Distance";
+import { PlaceButton } from "@/components/PlaceButton";
+import { useAreaOrigin } from "@/hooks/use-area-origin";
 import {
   formatSportLevel,
   levelTiers,
@@ -142,7 +144,7 @@ import {
 } from "@/lib/default-sports";
 import { basketballFirstPriority } from "@/lib/sport-hubs";
 import { SortSummary } from "@/components/filters/SortSection";
-import { haversineKm, MI_PER_KM, useUserLocation } from "@/lib/geo";
+import { haversineKm, MI_PER_KM, useUserLocation, type LatLng } from "@/lib/geo";
 import { availabilityWindowFor } from "@/lib/availability-window";
 import { useParentMode } from "@/hooks/use-parent-mode";
 import { Shield } from "lucide-react";
@@ -461,25 +463,29 @@ function PlayersPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sportsKey, search.skill]);
 
-  // With the viewer's location, Find Players asks the database (players_available_near, migration 20261114120000):
-  // real distance within both radii, the "When" window in each post's timezone, intent, and paging. Without it, the
-  // newest posts are listed as before.
-  const { coords } = useUserLocation();
+  // With a place to measure from (the viewer's location, else the city on their profile), Find Players asks the
+  // database (players_available_near, migration 20261114120000): real distance within both radii, the "When" window in
+  // each post's timezone, intent, and paging. Without one, or when asked for everyone, the newest posts are listed.
+  const { origin } = useUserLocation();
+  useAreaOrigin(profile?.city);
+  const from = origin?.coords ?? null;
+  /** The place the viewer asked to look beyond: everyone is listed until they set another one. */
+  const [everyoneFrom, setEveryoneFrom] = useState<LatLng | null>(null);
   // If the search is unavailable (an older database, a network error), fall back to the newest-posts list for this
   // visit rather than showing an empty page.
   const [serverSearchFailed, setServerSearchFailed] = useState(false);
-  const serverSearch = !!coords && !serverSearchFailed;
+  const serverSearch = !!from && from !== everyoneFrom && !serverSearchFailed;
   const [hasMore, setHasMore] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const nearQuery = (offset: number): NearbyAvailabilityQuery => {
-    const { from, to } = availabilityWindowFor(when);
+    const time = availabilityWindowFor(when);
     return {
-      lat: coords?.lat ?? null,
-      lng: coords?.lng ?? null,
+      lat: from?.lat ?? null,
+      lng: from?.lng ?? null,
       radiusMi: maxDistance > 0 ? maxDistance : NEARBY_DEFAULT_RADIUS_MI,
       sport: sports.length === 1 ? sports[0] : null,
-      from: from.toISOString(),
-      to: to.toISOString(),
+      from: time.from.toISOString(),
+      to: time.to.toISOString(),
       intent: availableAs || null,
       // Posts saved before locations were captured still show, after the located ones.
       includeUnlocated: true,
@@ -544,8 +550,8 @@ function PlayersPage() {
     reloadTick,
     hydrated,
     serverSearch,
-    coords?.lat,
-    coords?.lng,
+    from?.lat,
+    from?.lng,
     // Without a location these are filtered in the browser; refetching on them is harmless.
     maxDistance,
     when,
@@ -671,8 +677,8 @@ function PlayersPage() {
       return dates[0] ?? a.starts_on ?? "9999-12-31";
     };
     const distMi = (a: AvailabilityWithAuthor) => {
-      if (!coords || a.lat == null || a.lng == null) return Number.POSITIVE_INFINITY;
-      return haversineKm(coords, { lat: a.lat, lng: a.lng }) * MI_PER_KM;
+      if (!from || a.lat == null || a.lng == null) return Number.POSITIVE_INFINITY;
+      return haversineKm(from, { lat: a.lat, lng: a.lng }) * MI_PER_KM;
     };
     const out = [...filtered];
     // Nearest and Soonest come ordered from the server search (Array.prototype.sort is stable).
@@ -684,7 +690,7 @@ function PlayersPage() {
       return new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
     });
     return out;
-  }, [filtered, sortBy, coords, serverSearch]);
+  }, [filtered, sortBy, from, serverSearch]);
 
   // Search results: warm the first screenful eagerly, the rest speculatively,
   // then let the viewport observer promote rows as they approach the screen.
@@ -718,21 +724,15 @@ function PlayersPage() {
 
       <motion.div initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} className="mb-4">
         <h1 className="page-title">Players ready to play.</h1>
-        <p className="text-muted-foreground text-sm inline-flex items-center gap-1">
-          {profile?.city ? (
+        <p className="text-muted-foreground text-sm flex flex-wrap items-center gap-x-1">
+          {serverSearch ? (
             <>
-              <MapPin className="h-3.5 w-3.5 text-lime" /> Nearest to {profile.city} ·{" "}
-              {pluralize(filtered?.length ?? 0, "player")}
+              <MapPin className="h-3.5 w-3.5 text-lime" aria-hidden /> {origin?.label ?? "Near you"}
             </>
           ) : (
-            <>
-              {pluralize(filtered?.length ?? 0, "player")} ·{" "}
-              <Link to="/profile/edit" className="text-lime font-semibold">
-                Set your city
-              </Link>{" "}
-              for nearby
-            </>
-          )}
+            "Newest posts"
+          )}{" "}
+          · {pluralize(filtered?.length ?? 0, "player")} · <PlaceButton />
         </p>
       </motion.div>
 
@@ -749,7 +749,6 @@ function PlayersPage() {
       <NearbyPlayersPanel
         players={list}
         mySports={profile?.sports?.map((s) => s.name)}
-        myCity={profile?.city}
         currentUserId={user?.id ?? null}
       />
 
@@ -805,6 +804,7 @@ function PlayersPage() {
             setSkills={setSkills}
             maxDistance={maxDistance}
             setMaxDistance={setMaxDistance}
+            usualDistance={serverSearch ? NEARBY_DEFAULT_RADIUS_MI : null}
             ageMin={ageMin}
             setAgeMin={setAgeMin}
             ageMax={ageMax}
@@ -884,7 +884,13 @@ function PlayersPage() {
         <LoadingRows />
       ) : sorted.length === 0 ? (
         <EmptyState
-          title={list && list.length > 0 ? "No matches" : "No one's posted yet"}
+          title={
+            list && list.length > 0
+              ? "No matches"
+              : serverSearch
+                ? `No one near ${origin?.label ?? "you"} yet`
+                : "No one's posted yet"
+          }
           body={
             list && list.length > 0
               ? "Try a different search or sport."
@@ -927,6 +933,7 @@ function PlayersPage() {
               <AvailabilityCard
                 key={a.id}
                 a={a}
+                roughly={!!origin?.approx}
                 rowRef={avatarRowRef}
                 isMine={user?.id === a.user_id}
                 hasHostedGames={myUpcomingHosted.length > 0}
@@ -949,6 +956,16 @@ function PlayersPage() {
             </button>
           )}
         </>
+      )}
+      {/* The list reaches only so far from the viewer's place: at its end, the way to everyone else. */}
+      {serverSearch && sorted && !hasMore && viewMode !== "map" && (
+        <Button
+          variant="ghost"
+          onClick={() => setEveryoneFrom(from)}
+          className="mb-6 h-11 w-full text-muted-foreground"
+        >
+          Show players everywhere
+        </Button>
       )}
 
       {/* A tap that waits for the posting check, in words for a screen reader: a turning icon says nothing there. */}
@@ -1078,6 +1095,7 @@ function EmptyState({ title, body, cta }: { title: string; body: string; cta?: R
 
 function AvailabilityCard({
   a,
+  roughly,
   isMine,
   hasHostedGames,
   onContact,
@@ -1086,6 +1104,8 @@ function AvailabilityCard({
   rowRef,
 }: {
   a: AvailabilityWithAuthor;
+  /** Its distance is measured from the middle of the viewer's city, not from where they are. */
+  roughly: boolean;
   isMine: boolean;
   hasHostedGames: boolean;
   onContact: () => void;
@@ -1185,12 +1205,13 @@ function AvailabilityCard({
               {typeof a.distance_mi === "number" && (
                 <>
                   <span className="font-semibold text-foreground">
+                    {roughly && "about "}
                     <Distance mi={a.distance_mi} /> away
                   </span>{" "}
                   ·{" "}
                 </>
               )}
-              {a.city || "Anywhere"} · up to <Distance km={a.travel_radius_km} />
+              {a.city || "Area not given"} · up to <Distance km={a.travel_radius_km} />
             </p>
           )}
           {a.note && <p className="mt-2 text-sm leading-snug">{a.note}</p>}

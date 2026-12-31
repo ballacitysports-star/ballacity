@@ -22,6 +22,12 @@ export function clampDistanceMi<T extends number | null | undefined>(value: T): 
   return Math.min(MAX_DISTANCE_MI, Math.max(1, value as number)) as T;
 }
 
+/** A limit on how far away a game may be, or null for none: the far end of the slider is "anywhere", which is none. */
+export function distanceLimitMi(value: unknown): number | null {
+  if (typeof value !== "number" || !(value > 0) || value >= MAX_DISTANCE_MI) return null;
+  return clampDistanceMi(value);
+}
+
 export function miToKm(mi: number): number {
   return Math.round(mi * KM_PER_MI);
 }
@@ -43,6 +49,18 @@ export function formatDistance(
   if (valueMi == null || Number.isNaN(valueMi)) return "";
   const value = unit === "km" ? valueMi * KM_PER_MI : valueMi;
   return `${value.toFixed(decimals)} ${unit}`;
+}
+
+/** Where a player is and how far they go, in one line ("Brooklyn · travels up to 25 mi"); "" when neither is known. */
+export function placeAndReach(
+  city: string,
+  reachMi: number | null | undefined,
+  unit: DistanceUnit,
+): string {
+  if (!reachMi) return city;
+  const far =
+    distanceLimitMi(reachMi) == null ? "any distance" : `up to ${formatDistance(reachMi, unit)}`;
+  return city ? `${city} · travels ${far}` : `Travels ${far}`;
 }
 
 /**

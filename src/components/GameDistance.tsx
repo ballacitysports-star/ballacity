@@ -17,7 +17,8 @@ type GameGeo = Pick<Game, "lat" | "lng" | "pseudoGeo" | "distanceMi">;
  *  - no position yet → tappable "Enable location"
  *  - permission denied → "Retry location" (re-requests; explains the block)
  *  - venue never geocoded → "Distance unavailable"
- * A remembered last-granted fix keeps distances visible and is labelled as such.
+ * A remembered last-granted fix, or the middle of the viewer's own city while
+ * there is no position at all, keeps distances visible and is labelled "approx".
  */
 export function GameDistance({
   game,
@@ -40,7 +41,7 @@ export function GameDistance({
    */
   whenUnavailable?: ReactNode;
 }) {
-  const { mi, reason, status, remembered, explanation, error, requestLocation } =
+  const { mi, reason, status, remembered, approx, explanation, error, requestLocation } =
     useGameDistance(game);
   const [dialogOpen, setDialogOpen] = useState(false);
 
@@ -82,7 +83,7 @@ export function GameDistance({
       <span className={className} title={explanation ?? undefined}>
         {prefix}
         <Distance mi={mi} decimals={decimals ?? (mi < 10 ? 1 : 0)} />
-        {remembered ? <span className="ml-1 opacity-70">· approx</span> : null}
+        {approx ? <span className="ml-1 opacity-70">· approx</span> : null}
       </span>
     );
     if (!remembered || !showPrompt) return value;

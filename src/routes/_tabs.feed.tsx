@@ -24,6 +24,7 @@ import { FilterBar, FiltersOnRow } from "@/components/FilterBar";
 import { FeedDayChips } from "@/components/feed/FeedDayChips";
 import { FeedPreferencesBody, FeedViewsRow } from "@/components/feed/FeedPreferencesSheet";
 import { useAppDay } from "@/hooks/use-app-day";
+import { useAreaOrigin } from "@/hooks/use-area-origin";
 import { useFeedAddress } from "@/hooks/use-feed-address";
 import { useFeedPrefsSync } from "@/hooks/use-feed-prefs-sync";
 import { GAMES, POSITIONS_BY_SPORT, type Game, type Sport } from "@/lib/sample-data";
@@ -52,6 +53,8 @@ import { useMyProfile, type FeedPrefs } from "@/lib/user-prefs-store";
 import { useDefaultSports, useFeedSportDefault, useShownFeedPrefs } from "@/lib/default-sports";
 import { clearFilters } from "@/lib/feed-views";
 import { useAuth } from "@/hooks/use-auth";
+import { areaName } from "@/lib/area-point";
+import { distanceLimitMi } from "@/lib/distance";
 import { useUserLocation } from "@/lib/geo";
 import { gameDistanceMi } from "@/lib/game-distance";
 
@@ -172,42 +175,14 @@ function Feed() {
   const { upcomingOnMe } = useParentMode();
   const prefsAnswered = useFeedPrefsSync();
   const profile = useMyProfile();
-  const {
-    coords,
-    status: geoStatus,
-    remembered: locationRemembered,
-    explanation: locationExplanation,
-    request: requestLocation,
-    error: locationError,
-  } = useUserLocation();
+  // What the distance filter, "Nearest first" and the distances on the cards are measured from: this browser's
+  // position, else the member's own city.
+  const { origin, status: geoStatus } = useUserLocation();
+  useAreaOrigin(profile?.city);
+  const from = origin?.coords ?? null;
+  /** How that place is called; the member's city also while its middle is being looked up. */
+  const place = origin ? (origin.label ?? "Near you") : areaName(profile?.city ?? "") || null;
   const [locationDialogOpen, setLocationDialogOpen] = useState(false);
-  // A tap must always do something: fall back to manual entry when the browser
-  // refuses to hand over a position.
-  // The prompt is shown once per session; dismissing it hides it until the next.
-  const [locPromptHidden, setLocPromptHidden] = useState(false);
-  useEffect(() => {
-    try {
-      if (sessionStorage.getItem("openrun:loc-prompt-hidden") === "1") setLocPromptHidden(true);
-    } catch {
-      /* storage unavailable */
-    }
-  }, []);
-  const dismissLocPrompt = () => {
-    setLocPromptHidden(true);
-    try {
-      sessionStorage.setItem("openrun:loc-prompt-hidden", "1");
-    } catch {
-      /* ignore */
-    }
-  };
-  const handleLocationTap = async () => {
-    if (geoStatus === "denied" || geoStatus === "unsupported" || locationError) {
-      setLocationDialogOpen(true);
-      return;
-    }
-    const snap = await requestLocation();
-    if (!snap?.coords || snap.status !== "granted") setLocationDialogOpen(true);
-  };
 
   const joinedSet = useMemo(() => new Set(joinedIds), [joinedIds]);
   const rosterLoad = useRosterLoadState();
@@ -225,13 +200,14 @@ function Feed() {
     setHydrated(true);
     const patch: Partial<FeedPrefs> = {};
     // An address the feed wrote itself only says what was set at that time. The settings may have changed since, on
-    // another device, so an order is taken from a link's address alone.
+    // another device, so an order and a distance are taken from a link's address alone. Most addresses name neither:
+    // that is no wish for the defaults, and what the member set stays.
     const ownAddress = !!router.state.location.state.ownSports;
     if (!ownAddress && (search.sort === "nearest" || search.sort === "soonest")) {
       patch.sortBy = search.sort;
       patch.sortPicked = true;
     }
-    if (search.dist !== undefined) patch.maxDistanceMi = search.dist;
+    if (!ownAddress && search.dist != null) patch.maxDistanceMi = distanceLimitMi(search.dist);
     const sec = { ...prefs.sections };
     let secTouched = false;
     for (const [k, v] of [
@@ -278,7 +254,8 @@ function Feed() {
     [profile?.city],
   );
 
-  const isLocal = (g: { location: string; neighborhood?: string }) => {
+  /** Whether a game's address names the member's own city. */
+  const inMyCity = (g: { location: string; neighborhood?: string }) => {
     if (!userCityToken) return false;
     const hay = `${g.location} ${g.neighborhood ?? ""}`.toLowerCase();
     return hay.includes(userCityToken);
@@ -327,16 +304,18 @@ function Feed() {
     [hosted, shownDay, today, prefs.mineFilter, viewer, mineGames],
   );
   const { filtered, otherDays } = useMemo(() => {
-    const distance = (g: Game) => gameDistanceMi(g, coords);
+    const distance = (g: Game) => gameDistanceMi(g, from);
     const matches = feedMatches({ prefs, position: positionFilter, query: q, distance });
     const finished = tab === "archive";
+    // Miles say what is near. The city's name stands in for them only while there is nothing to measure from.
+    const isLocal = (g: Game) => !from && inMyCity(g);
     const filtered = dayGames
       .filter(matches)
       .sort(feedOrder({ prefs, finished, isLocal, distance }));
     // Whether only the day leaves nothing to show.
     return { filtered, otherDays: filtered.length === 0 && mineGames.some(matches) };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [q, dayGames, mineGames, prefs, userCityToken, positionFilter, tab, coords]);
+  }, [q, dayGames, mineGames, prefs, userCityToken, positionFilter, tab, from]);
 
   const suggestions = useMemo(() => {
     if (!q) return [] as { label: string; sub: string }[];
@@ -367,9 +346,10 @@ function Feed() {
       : null;
   const finishedCount = useMemo(() => onlyFinishedGames([...hosted, ...GAMES]).length, [hosted]);
   // What the badge and "N filters on" count: every filter that can hide a game (sport, distance, price, "I host" or
-  // "I joined", a position), and the day. The layout switches in the sheet hide nothing, so they are not counted, and
-  // "Clear all" always brings the count to zero.
-  const savedFilterCount = countActiveFilters(prefs) + (positionFilter ? 1 : 0);
+  // "I joined", a position), and the day. The layout switches in the sheet hide nothing, so they are not counted, nor is
+  // a distance with nothing to measure it from, and "Clear all" always brings the count to zero.
+  const savedFilterCount =
+    countActiveFilters(from ? prefs : { ...prefs, maxDistanceMi: null }) + (positionFilter ? 1 : 0);
   const activeFilterCount = savedFilterCount + (shownDay ? 1 : 0);
   // "Show all games" on an empty list and "Clear all" on the filter bar: every filter goes, saved views stay. "All
   // sports" is the member's own choice from here on, so their profile's sports do not come back (clearFilters), and a
@@ -660,13 +640,15 @@ function Feed() {
   const head = together ? visible : visible.slice(0, HEAD_GAMES);
   const tail = list ? visible.slice(head.length) : [];
   const listEnd = <InfiniteSentinel ref={setSentinel} hasMore={hasMore} total={filtered.length} />;
-  // Whether the first games can be called near: measured where that is possible, else by the member's city.
+  // Whether the first games can be called near: measured where that is possible, else by the member's city, unless they
+  // are somewhere else now.
   const nearMi = nearYouMi(prefs.maxDistanceMi, profile?.searchRadiusMi);
+  const atHome = !origin || origin.kind === "city";
   const nearby =
-    (!!coords || !!userCityToken) &&
+    (!!from || !!userCityToken) &&
     head.every((g) => {
-      const mi = gameDistanceMi(g, coords);
-      return mi == null ? isLocal(g) : mi <= nearMi;
+      const mi = gameDistanceMi(g, from);
+      return mi == null ? atHome && inMyCity(g) : mi <= nearMi;
     });
   const heading = q
     ? `${pluralize(filtered.length, "result")} for "${q}"`
@@ -739,8 +721,8 @@ function Feed() {
       )}
       {showGames && (
         <>
-          {/* Tier 2: where you are + game count on the left (tap to update
-          location), one Map/List switch on the right. */}
+          {/* Tier 2: where distances are measured from + game count on the left (tap to change
+          the place), one Map/List switch on the right. */}
           <motion.div
             id="feed-games"
             initial={{ opacity: 0, y: 8 }}
@@ -762,20 +744,18 @@ function Feed() {
               ) : (
                 <button
                   type="button"
-                  onClick={handleLocationTap}
-                  title={locationExplanation}
-                  className="inline-flex min-h-9 min-w-0 items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground"
+                  onClick={() => setLocationDialogOpen(true)}
+                  className="inline-flex min-h-11 min-w-0 items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground"
                 >
                   <MapPin className="h-3.5 w-3.5 shrink-0 text-lime" />
-                  <span className="truncate">
-                    <span className="font-semibold text-foreground">
-                      {geoStatus === "prompting"
-                        ? "Locating…"
-                        : profile?.city || (coords ? "Near you" : "Set location")}
-                    </span>
-                    {" · "}
-                    {pluralize(filtered.length, "game")}
+                  <span className="truncate font-semibold text-foreground">
+                    {geoStatus === "prompting" ? "Locating…" : (place ?? "Set location")}
                   </span>
+                  {/* The narrowest phones have no room for the count beside the place and the way to change it. */}
+                  <span className="shrink-0 max-[359px]:hidden">
+                    · {pluralize(filtered.length, "game")}
+                  </span>
+                  {place && <span className="shrink-0 font-semibold text-lime">· Change</span>}
                 </button>
               )}
               <button

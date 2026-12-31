@@ -92,6 +92,14 @@ describe("ProfileBasicsFields: the field Complete my profile lands on", () => {
     expect(screen.queryByRole("status")).toBeNull();
   });
 
+  it("asks for the city on Edit profile alone: setup has a step for it", () => {
+    render(<Harness />);
+    expect(screen.getByRole("textbox", { name: "City" })).toBeTruthy();
+    cleanup();
+    render(<Harness compact />);
+    expect(screen.queryByRole("textbox", { name: "City" })).toBeNull();
+  });
+
   it("the short form in setup carries it too", () => {
     arriveAt("#profile-name");
     render(<Harness compact />);

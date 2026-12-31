@@ -73,6 +73,9 @@ vi.mock("@/components/home/HomeInsert", () => ({
     <p>{`[tryouts, posts${p.gamesBelow ? "; games below" : ""}${p.dayPicked ? "; a day" : ""}]`}</p>
   ),
 }));
+vi.mock("@/components/LocationAccessDialog", () => ({
+  LocationAccessDialog: ({ open }: { open: boolean }) => (open ? <p>[the place dialog]</p> : null),
+}));
 vi.mock("@/components/FilterBar", () => ({
   FilterBar: (p: { chips: ReactNode; q: string; onQChange: (q: string) => void }) => (
     <>
@@ -94,6 +97,7 @@ vi.mock("@/components/public/SignedOutPreview", () => ({ SignedOutPreview: () =>
 
 const { Route: FeedRoute } = await import("@/routes/_tabs.feed");
 const { DEFAULT_PREFS, setFeedPrefs } = await import("@/lib/user-prefs-store");
+const { __resetViewerLocationForTests, setManualViewerLocation } = await import("@/lib/geo");
 
 const root = createRootRoute();
 const feed = FeedRoute.update({
@@ -131,6 +135,7 @@ const search = async (value: string) => {
 const page = () =>
   [...document.body.querySelectorAll("p, h2, button, [role=radiogroup], [role=group]")]
     .map((el) => el.getAttribute("aria-label") ?? el.textContent ?? "")
+    .map((text) => text.replace(/\s*·\s*/g, " · "))
     .filter((text) =>
       /^\[|^g-?\d+$|games|results|What to show|Filter by sport|Which day| · \d+ game/i.test(text),
     );
@@ -159,6 +164,7 @@ beforeEach(() => {
   world.games = [5, 3, 1, 2, 4].map((n) => game(n));
   world.observers = [];
   window.localStorage.clear();
+  __resetViewerLocationForTests();
   window.scrollTo = (() => {}) as typeof window.scrollTo;
   Element.prototype.scrollIntoView = vi.fn();
   setFeedPrefs(DEFAULT_PREFS);
@@ -196,7 +202,7 @@ describe("the order of Home", () => {
       "[shortcuts]",
       "What to show",
       "Games near you",
-      "Brooklyn · 5 games",
+      "Brooklyn · 5 games · Change",
       "[search]",
       "Filter by sport",
       "Which day",
@@ -214,7 +220,7 @@ describe("the order of Home", () => {
     await search("run");
     expect(page().slice(5)).toEqual([
       '5 results for "run"',
-      "Brooklyn · 5 games",
+      "Brooklyn · 5 games · Change",
       "[search]",
       "Filter by sport",
       "Which day",
@@ -228,7 +234,7 @@ describe("the order of Home", () => {
     await load();
     expect(page().slice(5)).toEqual([
       "Games you joined",
-      "Brooklyn · 1 game",
+      "Brooklyn · 1 game · Change",
       "[search]",
       "Filter by sport",
       "Which day",
@@ -250,7 +256,7 @@ describe("the order of Home", () => {
     await load("/feed?view=map&day=today");
     expect(page().slice(5)).toEqual([
       "Games near you",
-      "Brooklyn · 5 games",
+      "Brooklyn · 5 games · Change",
       "[1 on]",
       "Which day",
       "[map of 5]",
@@ -275,6 +281,60 @@ describe("the heading over the games", () => {
     world.games = [game(1)];
     await load();
     expect(page()).toContain("Upcoming games");
+  });
+});
+
+describe("where distances are measured from", () => {
+  /** The line over the list: the place, the count and the way to change it. */
+  const line = () => document.querySelector("#feed-games button")!;
+  const place = () => line().textContent!.replace(/\s*·\s*/g, " · ");
+  // About 3 and 9 miles from the middle of Brooklyn, one in Atlanta, and one whose place is not known.
+  const near = game(4, { lat: 40.72, lng: -73.95 });
+  const across = game(3, { lat: 40.8, lng: -73.97 });
+  const atlanta = game(1, { lat: 33.75, lng: -84.39, location: "Atlanta" });
+  const unknown = game(2, { location: "Prospect Park, Brooklyn" });
+  beforeEach(() => {
+    world.games = [near, across, atlanta, unknown];
+  });
+
+  it("is the member's city, and a tap on the line changes it", async () => {
+    await load();
+    expect(place()).toBe("Brooklyn · 4 games · Change");
+    fireEvent.click(line());
+    await settle();
+    expect(page()).toContain("[the place dialog]");
+  });
+
+  it("is the place the member set, over their city", async () => {
+    await load();
+    act(() => setManualViewerLocation({ lat: 33.75, lng: -84.39 }, "Atlanta"));
+    await settle();
+    expect(place()).toBe("Atlanta · 4 games · Change");
+    // Away from home, a game that names the city on the profile is not near.
+    world.games = [unknown];
+    cleanup();
+    await load();
+    expect(page()).toContain("Upcoming games");
+  });
+
+  it("the distance filter and Nearest first work from the city alone", async () => {
+    setFeedPrefs({ ...DEFAULT_PREFS, maxDistanceMi: 5, sortBy: "nearest", sortPicked: true });
+    await load();
+    // Atlanta and the far side are left out; a game that cannot be measured is not hidden, and comes last.
+    expect(games()).toEqual(["g4", "g2"]);
+    expect(page()).toContain("Games near you");
+    await tap("Show map");
+    expect(page()).toContain("[1 on]");
+  });
+
+  it("without a place, a saved distance hides nothing and is not counted as a filter", async () => {
+    world.city = "";
+    setFeedPrefs({ ...DEFAULT_PREFS, maxDistanceMi: 5 });
+    await load();
+    expect(place()).toBe("Set location · 4 games");
+    expect(games()).toEqual(["g1", "g2", "g3", "g4"]);
+    await tap("Show map");
+    expect(page().filter((text) => / on\]$/.test(text))).toEqual([]);
   });
 });
 

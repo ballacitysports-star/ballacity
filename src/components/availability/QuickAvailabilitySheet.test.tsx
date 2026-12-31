@@ -32,6 +32,7 @@ const mocks = vi.hoisted(() => ({
     name?: string;
     sports: { name: string; level?: unknown }[];
     city: string;
+    searchRadiusMi?: number;
   },
   /** The stored profile has answered. False: `profile` is this browser's copy alone. */
   profileLoaded: true,
@@ -50,6 +51,14 @@ const mocks = vi.hoisted(() => ({
   useStored: vi.fn(),
   save: vi.fn(),
   toastError: vi.fn(),
+  /**
+   * What use-posting-area.ts answers: is the location hidden, does a post wait for an area, does an area become the
+   * city on the profile.
+   */
+  area: { hidden: false, required: true, becomesCity: false },
+  /** The profile's city as the sheet tells it to that hook: null while it is not known. */
+  profileCity: undefined as string | null | undefined,
+  keepArea: vi.fn(),
 }));
 vi.mock("@/lib/availability", () => ({ createAvailability: mocks.createAvailability }));
 vi.mock("@/lib/availability-gate", () => ({
@@ -77,6 +86,18 @@ vi.mock("@/lib/user-prefs-store", async () => {
   };
 });
 vi.mock("@/hooks/use-auth", () => ({ useAuth: () => ({ user: mocks.user }) }));
+// Whose area is kept, and when, is tested in use-posting-area.test.tsx.
+vi.mock("@/hooks/use-posting-area", () => ({
+  usePostingArea: (profileCity: string | null) => {
+    mocks.profileCity = profileCity;
+    return {
+      hidden: mocks.area.hidden,
+      required: mocks.area.required,
+      becomesCity: () => mocks.area.becomesCity,
+      keep: mocks.keepArea,
+    };
+  },
+}));
 vi.mock("@/integrations/supabase/client", () => ({ supabase: {} }));
 // The reading and the saving are tested in profile-sport-level.test.ts. Here they are stand-ins; what the sheet
 // knows and how it compares levels is the real code.
@@ -89,6 +110,12 @@ vi.mock("@/lib/profile-sport-level", async (importOriginal) => ({
   saveSportLevelToProfile: mocks.save,
 }));
 vi.mock("sonner", () => ({ toast: { error: mocks.toastError, success: vi.fn() } }));
+vi.mock("@tanstack/react-router", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@tanstack/react-router")>()),
+  Link: ({ to, children }: { to: string; children: React.ReactNode }) => (
+    <a href={to}>{children}</a>
+  ),
+}));
 // What the notice says and saves is tested in SeenAsNotice.test.tsx. Here: where it sits and what it is given.
 vi.mock("@/components/profile/SeenAsNotice", () => ({
   SeenAsNotice: ({
@@ -136,6 +163,7 @@ beforeEach(() => {
   mocks.gate.canStartQuickPost = true;
   mocks.gate.reason = null;
   mocks.gate.missing = { name: false, sportLevel: false };
+  mocks.area = { hidden: false, required: true, becomesCity: false };
   mocks.save.mockImplementation(async (input: { level: Level }) => input.level);
   clearSportContext();
 });
@@ -155,7 +183,7 @@ afterEach(() => {
 
 /** Lets promises that are already settled run their continuations, without waiting on a timer. */
 const settle = () => act(async () => {});
-const area = () => screen.getByPlaceholderText("City, e.g. Buford") as HTMLInputElement;
+const area = () => screen.getByLabelText("Where can you play?") as HTMLInputElement;
 const postButton = () =>
   screen.getByRole("button", { name: /Post availability|Posting…|Getting your area…/ });
 
@@ -169,8 +197,8 @@ function open(onPosted = vi.fn()) {
 }
 
 /** A member with a name and no sport with a level anywhere: the stored profile was read and has none. */
-function asNewcomer(own: Known[] = []) {
-  mocks.profile = { sports: own, city: "" };
+function asNewcomer(own: Known[] = [], city = "Buford, GA") {
+  mocks.profile = { sports: own, city };
   mocks.stored = { status: "ok", sports: own };
   mocks.gate.canPost = false;
   mocks.gate.reason = "incomplete_profile";
@@ -227,7 +255,7 @@ describe("QuickAvailabilitySheet", () => {
   it("a sport on the profile without a level still posts as All Levels when another sport has one", async () => {
     mocks.profile = {
       sports: [{ name: "Soccer" }, { name: "Basketball", level: REC }],
-      city: "",
+      city: "Buford, GA",
     };
     open();
     expect(screen.getByRole("button", { name: "Soccer", pressed: true })).toBeTruthy();
@@ -454,6 +482,121 @@ describe("QuickAvailabilitySheet", () => {
   });
 });
 
+describe("QuickAvailabilitySheet: where can you play?", () => {
+  const MISSING = "Where can you play? Add a city or neighborhood.";
+  beforeEach(() => {
+    mocks.profile = { sports: LEVELED.sports, city: "" };
+  });
+
+  it("without an area Post stops at the field and says so; with one it posts, and the area may be kept", async () => {
+    const onPosted = open();
+    fireEvent.click(screen.getByRole("button", { name: "Tomorrow" }));
+    post();
+    await settle();
+    expect(mocks.createAvailability).not.toHaveBeenCalled();
+    expect(screen.getByRole("alert").textContent).toBe(MISSING);
+    expect(area().getAttribute("aria-invalid")).toBe("true");
+    expect(document.activeElement).toBe(area());
+    // Said once: the line that asks for an area gives way to it.
+    expect(screen.queryByText("Add your area so players nearby can find you.")).toBeNull();
+
+    fireEvent.change(area(), { target: { value: " Brooklyn " } });
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(area().getAttribute("aria-invalid")).toBeNull();
+    expect(mocks.keepArea).not.toHaveBeenCalled();
+    post();
+    await waitFor(() => expect(onPosted).toHaveBeenCalled());
+    expect(mocks.createAvailability.mock.calls[0][0]).toMatchObject({ city: "Brooklyn" });
+    expect(mocks.keepArea.mock.calls).toEqual([[" Brooklyn "]]);
+  });
+
+  it("only spaces are no area", async () => {
+    open();
+    fireEvent.change(area(), { target: { value: "   " } });
+    post();
+    await settle();
+    expect(screen.getByRole("alert").textContent).toBe(MISSING);
+    expect(mocks.createAvailability).not.toHaveBeenCalled();
+  });
+
+  it("a post that failed keeps nothing", async () => {
+    mocks.createAvailability.mockRejectedValueOnce(new Error("network down"));
+    open();
+    fireEvent.change(area(), { target: { value: "Brooklyn" } });
+    fireEvent.click(screen.getByRole("button", { name: "Tomorrow" }));
+    post();
+    await waitFor(() => expect(mocks.toastError).toHaveBeenCalledTimes(1));
+    expect(mocks.keepArea).not.toHaveBeenCalled();
+  });
+
+  it("the level is asked for first, and a post stopped for its area has saved none", async () => {
+    asNewcomer([], "");
+    open();
+    post();
+    expect(screen.getByRole("alert").textContent).toBe("Add your basketball level to post.");
+    fireEvent.click(screen.getByRole("button", { name: "Basketball Rec League" }));
+    post();
+    await settle();
+    expect(screen.getByRole("alert").textContent).toBe(MISSING);
+    expect(mocks.save).not.toHaveBeenCalled();
+    expect(mocks.createAvailability).not.toHaveBeenCalled();
+  });
+
+  it("says when the area will become the city on the profile, and not before there is one", () => {
+    const LINE = "We'll save this as the city on your profile.";
+    mocks.area.becomesCity = true;
+    open();
+    expect(screen.queryByText(LINE)).toBeNull();
+    fireEvent.change(area(), { target: { value: "Brooklyn" } });
+    expect(screen.getByText(LINE)).toBeTruthy();
+    // The profile was read and has no city.
+    expect(mocks.profileCity).toBe("");
+  });
+
+  it("while the profile has not answered, whether it has a city is not known", () => {
+    mocks.profileLoaded = false;
+    open();
+    expect(mocks.profileCity).toBeNull();
+  });
+
+  it("a member who may be a minor is asked for nothing: the area stays optional, with no button to fill it in", async () => {
+    mocks.area.required = false;
+    const onPosted = open();
+    expect(area().value).toBe("");
+    expect(screen.getByText("Optional. It is shown on your post.")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Use my location" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Tomorrow" }));
+    post();
+    await waitFor(() => expect(onPosted).toHaveBeenCalled());
+    expect(mocks.createAvailability.mock.calls[0][0]).toMatchObject({ city: null });
+  });
+
+  it("a member whose location is hidden is asked for no area, told why, and their post is sent without one", async () => {
+    mocks.area.hidden = true;
+    mocks.area.required = false;
+    mocks.profile = LEVELED;
+    const onPosted = open();
+    expect(screen.queryByLabelText("Where can you play?")).toBeNull();
+    expect(screen.getByText(/Your location is hidden, so your post has no area/)).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Privacy settings" }).getAttribute("href")).toBe(
+      "/account/privacy",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Tomorrow" }));
+    post();
+    await waitFor(() => expect(onPosted).toHaveBeenCalled());
+    expect(mocks.createAvailability.mock.calls[0][0]).toMatchObject({ city: null });
+  });
+
+  it("a post says the distance the member chose on their profile", async () => {
+    mocks.profile = { ...LEVELED, searchRadiusMi: 10 };
+    open();
+    fireEvent.click(screen.getByRole("button", { name: "Tomorrow" }));
+    post();
+    await waitFor(() => expect(mocks.createAvailability).toHaveBeenCalled());
+    expect(mocks.createAvailability.mock.calls[0][0]).toMatchObject({ travel_radius_km: 16 });
+  });
+});
+
 describe("QuickAvailabilitySheet: the area, when the profile has not answered yet", () => {
   // Home mounts the sheet at its first opening, so the profile is read then. A member whose browser holds no area of
   // its own would see an empty Area for a moment, and a quick Post would go out with no area at all.
@@ -567,9 +710,8 @@ describe("QuickAvailabilitySheet: the area, when the profile has not answered ye
     expect(screen.queryByRole("status")).toBeNull();
   });
 
-  it("the wait has an end; a post made after it leaves the area open for the profile to fill in", async () => {
+  it("the wait has an end; a tap on Post after it leaves the area open for the profile to fill in", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    mocks.createAvailability.mockRejectedValueOnce(new Error("network down"));
     const view = render(sheet());
     act(() => void vi.advanceTimersByTime(AREA_ANSWER_MS - 1));
     expect(postButton()).toHaveProperty("disabled", true);
@@ -585,14 +727,18 @@ describe("QuickAvailabilitySheet: the area, when the profile has not answered ye
     fireEvent.click(screen.getByRole("button", { name: "Tomorrow" }));
     post();
     await settle();
-    expect(mocks.createAvailability.mock.calls[0][0]).toMatchObject({ city: null });
-    expect(mocks.toastError).toHaveBeenCalledTimes(1);
-    // The post failed, and the profile answers at last: the area it holds is there for the second try.
+    // A post needs an area. The refusal does not say that the profile has none either.
+    expect(mocks.createAvailability).not.toHaveBeenCalled();
+    expect(screen.getByRole("alert").textContent).toBe(
+      "Couldn't get your area from your profile. Where can you play? Add a city or neighborhood.",
+    );
+    // The profile answers at last: the area it holds is there for the second try, and nothing is missing any more.
     arrives(view);
     expect(area().value).toBe("Buford, GA");
+    expect(screen.queryByRole("alert")).toBeNull();
     post();
     await settle();
-    expect(mocks.createAvailability.mock.calls[1][0]).toMatchObject({ city: "Buford, GA" });
+    expect(mocks.createAvailability.mock.calls[0][0]).toMatchObject({ city: "Buford, GA" });
   });
 
   it("an area shown when Post was tapped stays for a second try, whatever the profile says later", async () => {
@@ -1390,6 +1536,7 @@ describe("QuickAvailabilitySheet: before the profile is known", () => {
       status: "ok",
       sports: [{ name: "Tennis", level: { system: "NTRP", tier: "3.5" } }],
     };
+    mocks.profile = { sports: [], city: "Buford, GA" };
     const onPosted = open();
     expect(sportChips()).toEqual(["Tennis"]);
     expect(screen.queryByRole("group", { name: /What's your/ })).toBeNull();
@@ -1471,7 +1618,7 @@ describe("QuickAvailabilitySheet: how others will see the post", () => {
     expect(notices).toHaveLength(1);
     expect(notices[0].getAttribute("data-context")).toBe("post");
     expect(notices[0].getAttribute("data-name")).toBe("Dana Lee");
-    expect(follows(screen.getByPlaceholderText("City, e.g. Buford"), notices[0])).toBe(true);
+    expect(follows(area(), notices[0])).toBe(true);
     expect(follows(notices[0], screen.getByRole("button", { name: "Post availability" }))).toBe(
       true,
     );

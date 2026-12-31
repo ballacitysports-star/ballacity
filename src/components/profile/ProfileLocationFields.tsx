@@ -1,20 +1,20 @@
-import { MapPin } from "lucide-react";
 import { LocationAutocomplete } from "@/components/LocationAutocomplete";
 import { Field } from "@/components/profile/ProfileFormPrimitives";
 import { useDistanceUnit } from "@/lib/user-prefs-store";
+import { useUserLocation } from "@/lib/geo";
 import { DistanceSlider } from "@/components/DistanceSlider";
-import { MAX_DISTANCE_MI, clampDistanceMi, maxDistanceInUnit, miToKm } from "@/lib/distance";
+import { MAX_DISTANCE_MI, clampDistanceMi } from "@/lib/distance";
 
 export type ProfileLocationValue = {
   /** City name, same field as the basics city. */
   city: string;
-  /** Saved search radius, canonical in miles. */
-  searchRadiusMi: number;
+  /** How far away games may be, in miles: MAX_DISTANCE_MI for any distance, null when it was never set. */
+  searchRadiusMi: number | null;
 };
 
 /**
- * Canonical "Location preference" fields (city + search radius). Rendered by
- * both onboarding and Edit profile so the two can never drift.
+ * Where a member plays: their city, and how far away games may be. Rendered by both setup and Edit profile (which has
+ * its city among the basics) so the two can never drift.
  */
 export function ProfileLocationFields({
   value,
@@ -26,9 +26,7 @@ export function ProfileLocationFields({
   showCity?: boolean;
 }) {
   const unit = useDistanceUnit();
-  const capInUnit = maxDistanceInUnit(unit);
-  const radiusMi = clampDistanceMi(value.searchRadiusMi || 25) as number;
-  const display = Math.round(unit === "km" ? miToKm(radiusMi) : radiusMi);
+  const { origin } = useUserLocation();
 
   return (
     <>
@@ -37,39 +35,33 @@ export function ProfileLocationFields({
           <LocationAutocomplete
             value={value.city}
             onChange={(v) => onChange({ city: v })}
-            placeholder="Your city"
+            placeholder="City, e.g. Brooklyn"
+            ariaLabel="City"
             mode="city"
+            bias={origin?.coords ?? null}
+            showCurrentButton={false}
           />
+          <p className="mt-1.5 text-[13px] text-muted-foreground">
+            Your city goes on your profile. Your exact location doesn&apos;t.
+          </p>
         </Field>
       )}
 
-      <Field label="Search radius">
-        <p className="mb-2 text-xs text-muted-foreground">
-          How far you&apos;re willing to travel — up to {capInUnit.toLocaleString("en-US")} {unit}.
+      <Field label="Distance">
+        <DistanceSlider
+          valueMi={value.searchRadiusMi}
+          onChange={(mi) =>
+            onChange({
+              searchRadiusMi: mi == null ? MAX_DISTANCE_MI : clampDistanceMi(Math.round(mi)),
+            })
+          }
+          unit={unit}
+          within="Show games within"
+          any="Show games at any distance"
+        />
+        <p className="mt-2 text-[13px] text-muted-foreground">
+          Your profile and your posts show it as how far you&apos;ll travel.
         </p>
-        <div className="flex items-center justify-between text-sm font-semibold">
-          <span className="inline-flex items-center gap-1.5 text-muted-foreground">
-            <MapPin className="h-3.5 w-3.5 text-lime" />
-            {value.city?.trim() || "Anywhere"}
-          </span>
-          <span>
-            up to {display.toLocaleString("en-US")} {unit}
-          </span>
-        </div>
-
-        <div className="mt-3">
-          <DistanceSlider
-            valueMi={radiusMi >= MAX_DISTANCE_MI ? null : radiusMi}
-            onChange={(mi) =>
-              onChange({
-                searchRadiusMi:
-                  mi == null ? MAX_DISTANCE_MI : (clampDistanceMi(Math.round(mi)) as number),
-              })
-            }
-            unit={unit}
-            label="Search radius"
-          />
-        </div>
       </Field>
     </>
   );

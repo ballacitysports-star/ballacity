@@ -43,7 +43,7 @@ export function ProfileBasicsFields({
   birthdayError?: string | null;
   /** True once a date of birth is on file: it can only change via a support-reviewed correction. */
   birthdayLocked?: boolean;
-  /** First-run setup: only what is needed to start. The rest is optional, on Edit profile. */
+  /** First-run setup: only what is needed to start. The city has a step of its own, the rest is on Edit profile. */
   compact?: boolean;
 }) {
   // Minor-safety checks derived from the entered birthday, so onboarding and
@@ -102,14 +102,16 @@ export function ProfileBasicsFields({
           <Input value={value.avatar} onChange={(v) => onChange({ avatar: v })} maxLength={3} />
         </Field>
       )}
-      <Field label="City">
-        <LocationAutocomplete
-          value={value.city}
-          onChange={(v) => onChange({ city: v })}
-          placeholder="Your city"
-          mode="city"
-        />
-      </Field>
+      {compact ? null : (
+        <Field label="City">
+          <LocationAutocomplete
+            value={value.city}
+            onChange={(v) => onChange({ city: v })}
+            placeholder="City, e.g. Brooklyn"
+            mode="city"
+          />
+        </Field>
+      )}
       {compact ? null : (
         <Field label="Bio">
           <textarea

@@ -415,8 +415,9 @@ describe("Home's games list (src/routes/_tabs.feed.tsx)", () => {
   });
 
   it("counts the filters for the badge with countActiveFilters, and the position and the day the page holds", () => {
-    expect(feed).toContain(
-      "const savedFilterCount = countActiveFilters(prefs) + (positionFilter ? 1 : 0);",
+    // A saved distance with nothing to measure it from hides nothing, so it is not counted.
+    expect(feed).toMatch(
+      /const from = origin\?\.coords \?\? null;[\s\S]*const savedFilterCount =\s*countActiveFilters\(from \? prefs : \{ \.\.\.prefs, maxDistanceMi: null \}\) \+ \(positionFilter \? 1 : 0\);/,
     );
     expect(feed).toContain("const activeFilterCount = savedFilterCount + (shownDay ? 1 : 0);");
     // The bar draws the badge from this prop alone.

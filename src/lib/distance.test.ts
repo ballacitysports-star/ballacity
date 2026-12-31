@@ -5,7 +5,9 @@ import {
   DISTANCE_SLIDER_STOPS,
   MAX_DISTANCE_MI,
   distanceFromSliderIndex,
+  distanceLimitMi,
   distanceSliderIndex,
+  placeAndReach,
 } from "./distance";
 
 describe("distance helpers", () => {
@@ -50,6 +52,40 @@ describe("distance helpers", () => {
         expect(kmToMi(miToKm(mi))).toBe(mi);
       }
     });
+  });
+});
+
+describe("distanceLimitMi", () => {
+  it.each([
+    [10, 10],
+    [0.5, 1],
+    [MAX_DISTANCE_MI - 1, MAX_DISTANCE_MI - 1],
+    // The far end of the slider is anywhere, which is no limit.
+    [MAX_DISTANCE_MI, null],
+    [MAX_DISTANCE_MI * 2, null],
+    [0, null],
+    [-3, null],
+    [Number.NaN, null],
+    [null, null],
+    [undefined, null],
+    ["10", null],
+  ])("%j is %j", (value, limit) => expect(distanceLimitMi(value)).toBe(limit));
+});
+
+describe("placeAndReach", () => {
+  it.each([
+    ["Brooklyn", 25, "Brooklyn · travels up to 25 mi"],
+    ["Brooklyn", MAX_DISTANCE_MI, "Brooklyn · travels any distance"],
+    ["Brooklyn", null, "Brooklyn"],
+    ["", 25, "Travels up to 25 mi"],
+    ["", MAX_DISTANCE_MI, "Travels any distance"],
+    ["", 0, ""],
+  ])("%j and %j mi read %j", (city, reach, line) => {
+    expect(placeAndReach(city, reach, "mi")).toBe(line);
+  });
+
+  it("is in the viewer's unit", () => {
+    expect(placeAndReach("Paris", 25, "km")).toBe("Paris · travels up to 40 km");
   });
 });
 

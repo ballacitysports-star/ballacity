@@ -43,14 +43,14 @@ function isRecordable(pathname: string): boolean {
 
 /**
  * The address without what these pages keep themselves. Restored with it, the page's own sports would count as a link's
- * (areLinkSports), and a link's would be back with every start of the app. The feed has its sports and its order in its
- * settings, where another device may have changed them since, and "Today" was about the day it was picked; the lists
- * restore all they show (usePersistedSearch) but an open post.
+ * (areLinkSports), and a link's would be back with every start of the app. The feed has its sports, its order and its
+ * distance in its settings, where another device may have changed them since, and "Today" was about the day it was
+ * picked; the lists restore all they show (usePersistedSearch) but an open post.
  */
 function withoutKeptState(path: string): string {
   const u = new URL(path, window.location.origin);
   if (u.pathname === "/feed")
-    for (const own of ["sport", "sort", "day"]) u.searchParams.delete(own);
+    for (const own of ["sport", "sort", "dist", "day"]) u.searchParams.delete(own);
   else if (["/players", "/teams", "/trainers"].includes(u.pathname)) {
     const post = u.searchParams.get("post");
     u.search = post ? `?${new URLSearchParams({ post })}` : "";

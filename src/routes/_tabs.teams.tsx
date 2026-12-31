@@ -29,6 +29,8 @@ import { useAuth } from "@/hooks/use-auth";
 import { usePersistedSearch } from "@/hooks/use-persisted-search";
 import { Distance } from "@/components/Distance";
 import { useUserLocation } from "@/lib/geo";
+import { PlaceButton } from "@/components/PlaceButton";
+import { useAreaOrigin } from "@/hooks/use-area-origin";
 import { orgDistance } from "@/lib/org-distance";
 import { SortSection, SortSummary } from "@/components/filters/SortSection";
 import { featuredRecruitingTeam, openSpotCount } from "@/lib/team-recruiting";
@@ -179,7 +181,8 @@ function TeamsPage() {
   const orgsSettled = useOrgsSettled();
   // Real follower counts for the cards and the "Most followers" order (P1-1).
   const followCounts = useOrgFollowCounts();
-  const { coords } = useUserLocation();
+  const { origin } = useUserLocation();
+  useAreaOrigin(profile?.city);
 
   const list = useMemo(() => {
     const isRecruiting = (o: (typeof orgs)[number]) => openSpotCount(o.positionsNeeded) > 0;
@@ -198,7 +201,7 @@ function TeamsPage() {
         return cadenceMatches(o, avail);
       })
       .filter((o) => matchesOrgQuery(o, q));
-    const withDist = filtered.map((o) => ({ o, dist: orgDistance(o, coords) }));
+    const withDist = filtered.map((o) => ({ o, dist: orgDistance(o, origin?.coords ?? null) }));
     withDist.sort((a, b) => {
       if (sortBy === "nearest") {
         // Teams we can't measure sort last, then alphabetically.
@@ -213,7 +216,7 @@ function TeamsPage() {
       return a.o.name.localeCompare(b.o.name);
     });
     return withDist;
-  }, [orgs, sports, q, sortBy, avail, coords, followCounts]);
+  }, [orgs, sports, q, sortBy, avail, origin, followCounts]);
 
   const featured = featuredRecruitingTeam(orgs);
   const featuredSpots = featured ? openSpotCount(featured.positionsNeeded) : 0;
@@ -222,25 +225,18 @@ function TeamsPage() {
     <div className="page-shell-content pt-6">
       <motion.div initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} className="mb-4">
         <h1 className="page-title">Teams & clubs.</h1>
-        <p className="text-muted-foreground text-sm inline-flex items-center gap-1">
-          {coords && sortBy === "nearest" ? (
+        <p className="text-muted-foreground text-sm flex flex-wrap items-center gap-x-1">
+          {origin && sortBy === "nearest" && (
             <>
-              <MapPin className="h-3.5 w-3.5 text-lime" /> Nearest to {profile?.city || "you"} ·{" "}
-              {list.length} {list.length === 1 ? "result" : "results"}
+              <MapPin className="h-3.5 w-3.5 text-lime" aria-hidden /> Nearest to{" "}
+              {origin.label ?? "you"} ·{" "}
             </>
-          ) : (
+          )}
+          {list.length} {list.length === 1 ? "result" : "results"}
+          {(!origin || sortBy === "nearest") && (
             <>
-              {list.length} {list.length === 1 ? "result" : "results"}
-              {!profile?.city && !coords ? (
-                <>
-                  {" "}
-                  ·{" "}
-                  <Link to="/profile/edit" className="text-lime font-semibold">
-                    Set your city
-                  </Link>{" "}
-                  for nearby
-                </>
-              ) : null}
+              {" "}
+              · <PlaceButton />
             </>
           )}
         </p>
@@ -336,7 +332,7 @@ function TeamsPage() {
               <DiscoverCardActions org={o} />
               {dist && (
                 <span className="pointer-events-none absolute top-3 right-3 rounded-full bg-background/70 backdrop-blur px-2 py-0.5 text-[10px] font-bold text-foreground">
-                  {dist.approx && "~"}
+                  {(dist.approx || origin?.approx) && "~"}
                   <Distance mi={dist.mi} decimals={dist.mi < 10 ? 1 : 0} />
                 </span>
               )}

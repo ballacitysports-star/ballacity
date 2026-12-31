@@ -10,6 +10,8 @@ import {
 import { useAvailabilityGate, availabilityGateMessage } from "@/lib/availability-gate";
 import { useStoredSportLevels } from "@/lib/profile-sport-level";
 import { useAuth } from "@/hooks/use-auth";
+import { usePostingArea } from "@/hooks/use-posting-area";
+import { postTravelKm } from "@/lib/quick-availability";
 import {
   AVAILABILITY_INTENTS,
   INTENT_BLURB,
@@ -21,6 +23,7 @@ import {
 } from "@/lib/availability-levels";
 import { AvailabilityRequiredNotice } from "@/components/availability/AvailabilityRequiredNotice";
 import { AvailabilitySchedulePicker } from "@/components/availability/AvailabilitySchedulePicker";
+import { AreaField } from "@/components/availability/AreaField";
 import { SeenAsNotice } from "@/components/profile/SeenAsNotice";
 import { AVAILABILITY_POST_RETURN } from "@/lib/profile-return";
 import { useMyBusyBlocks } from "@/lib/availability-conflicts";
@@ -34,7 +37,6 @@ import {
   DialogFooter,
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Label } from "@/components/ui/label";
 import { kmToMi, miToKm, maxDistanceInUnit } from "@/lib/distance";
@@ -83,7 +85,7 @@ export function PostAvailabilityDialog({
   onPosted: () => void;
 }) {
   const { user } = useAuth();
-  const { profile: myProfile, ownName } = useMyProfileState();
+  const { profile: myProfile, ownName, loaded, failed, rowRead } = useMyProfileState();
   const gate = useAvailabilityGate();
   const isEdit = !!initial;
   // "No sport with a level" is said only once the stored profile has been read and holds none. The check alone may
@@ -120,12 +122,15 @@ export function PostAvailabilityDialog({
     initial ? parseTimeSlots(initial.time_slots ?? []) : [],
   );
   const { data: busy = [] } = useMyBusyBlocks();
-  const [city, setCity] = useState(initial?.city ?? "");
+  // A new post starts from the profile's area and distance, until the member touches them; an edit from its own.
+  const [typedCity, setCity] = useState<string | null>(initial ? (initial.city ?? "") : null);
+  const city = typedCity ?? myProfile?.city ?? "";
+  const [areaRefusals, setAreaRefusals] = useState(0);
+  const area = usePostingArea(rowRead ? (myProfile?.city ?? "").trim() : null);
   const unit = useDistanceUnit();
-  const [radius, setRadius] = useState(() => {
-    const km = initial?.travel_radius_km ?? 40.2336;
-    return Math.round(unit === "km" ? km : kmToMi(km));
-  }); // in the viewer's unit
+  const startKm = initial?.travel_radius_km ?? postTravelKm(myProfile?.searchRadiusMi);
+  const [pickedRadius, setRadius] = useState<number | null>(null);
+  const radius = pickedRadius ?? Math.round(unit === "km" ? startKm : kmToMi(startKm)); // in the viewer's unit
   const [note, setNote] = useState(initial?.note ?? "");
   const [saving, setSaving] = useState(false);
   const toggle = (arr: string[], v: string) =>
@@ -141,6 +146,13 @@ export function PostAvailabilityDialog({
       toast.error("Pick at least one sport or add a note.");
       return;
     }
+    if (area.required && !city.trim()) {
+      setAreaRefusals((n) => n + 1);
+      return;
+    }
+    // An edit that leaves the area alone does not send it: the post keeps the point it was given, which another
+    // lookup of the same words could lose.
+    const sameArea = initial?.lat != null && city.trim() === (initial.city ?? "").trim();
     setSaving(true);
     try {
       const payload = {
@@ -150,12 +162,13 @@ export function PostAvailabilityDialog({
 
         // datetime-local gives "YYYY-MM-DDTHH:mm"; DB columns are DATE → store date portion only.
         time_slots: slots,
-        city,
+        ...(sameArea ? {} : { city: area.hidden ? null : city.trim() }),
         travel_radius_km: unit === "km" ? radius : miToKm(radius),
         note,
       };
       if (initial) await updateAvailability(initial.id, payload);
       else await createAvailability(payload);
+      area.keep(city);
       onPosted();
     } catch (e: unknown) {
       // createAvailability's own "Sign in to post availability." still shows; anything else is never raw text.
@@ -278,37 +291,37 @@ export function PostAvailabilityDialog({
             <Label className="mb-2 block">When are you free?</Label>
             <AvailabilitySchedulePicker value={slots} onChange={setSlots} busy={busy} />
           </div>
-          <div className="grid grid-cols-[1fr_110px] gap-2">
-            <div>
-              <Label htmlFor="city">City</Label>
-              <Input
-                id="city"
-                value={city}
-                onChange={(e) => setCity(e.target.value)}
-                placeholder="e.g. Austin"
-              />
-            </div>
-            <div>
-              <Label>Travel radius</Label>
-              <DistanceSlider
-                valueMi={
-                  radius >= maxDistanceInUnit(unit)
-                    ? null
-                    : unit === "km"
-                      ? radius / 1.609344
-                      : radius
-                }
-                onChange={(mi) =>
-                  setRadius(
-                    mi == null
-                      ? maxDistanceInUnit(unit)
-                      : Math.round(unit === "km" ? miToKm(mi) : mi),
-                  )
-                }
-                unit={unit}
-                label="Travel radius"
-              />
-            </div>
+          <AreaField
+            value={city}
+            onChange={setCity}
+            hidden={area.hidden}
+            required={area.required}
+            becomesCity={area.becomesCity(city)}
+            reading={typedCity === null && !city && !loaded && !failed}
+            unread={typedCity === null && !city && failed}
+            refusals={areaRefusals}
+            labelClassName="mb-2 text-sm font-medium leading-none"
+          />
+          <div>
+            <Label>Travel radius</Label>
+            <DistanceSlider
+              valueMi={
+                radius >= maxDistanceInUnit(unit)
+                  ? null
+                  : unit === "km"
+                    ? radius / 1.609344
+                    : radius
+              }
+              onChange={(mi) =>
+                setRadius(
+                  mi == null
+                    ? maxDistanceInUnit(unit)
+                    : Math.round(unit === "km" ? miToKm(mi) : mi),
+                )
+              }
+              unit={unit}
+              label="Travel radius"
+            />
           </div>
           <div>
             <Label htmlFor="note">Short note</Label>

@@ -26,7 +26,9 @@ const env = vi.hoisted(() => ({
   writes: [] as [string, Record<string, unknown>][],
   /** Holds back the answer to a write until it is released. */
   hold: null as Promise<void> | null,
-  radius: null as null | ((mi: number) => void),
+  radius: null as null | ((mi: number | null) => void),
+  /** The distance the slider shows. */
+  offered: null as number | null,
   basics: null as null | { value: Basics; onChange: (patch: Partial<Basics>) => void },
 }));
 
@@ -52,11 +54,13 @@ vi.mock("@/lib/account-type", () => ({
   useAccountType: () => ({ accountType: "player", loading: false, refetch: vi.fn() }),
 }));
 vi.mock("@/components/DistanceSlider", () => ({
-  DistanceSlider: ({ onChange }: { onChange: (mi: number) => void }) => {
-    env.radius = onChange;
+  DistanceSlider: (props: { valueMi: number | null; onChange: (mi: number | null) => void }) => {
+    env.radius = props.onChange;
+    env.offered = props.valueMi;
     return null;
   },
 }));
+vi.mock("@/components/LocationAutocomplete", () => ({ LocationAutocomplete: () => null }));
 vi.mock("@/components/profile/ProfileBasicsFields", () => ({
   ProfileBasicsFields: (props: NonNullable<typeof env.basics>) => {
     env.basics = props;
@@ -149,6 +153,7 @@ beforeEach(async () => {
     writes: [],
     hold: null,
     radius: null,
+    offered: null,
     basics: null,
   });
 });
@@ -197,7 +202,7 @@ describe("profile setup and the saved profile", () => {
 });
 
 describe("a save in profile setup", () => {
-  it("stores what the form shows a new member: name, initials, username, sport and radius", async () => {
+  it("stores what the form shows a new member: name, initials, username and sport", async () => {
     // As an account starts: a row with a name and initials only.
     env.row = Object.fromEntries(Object.keys(ROW).map((column) => [column, null]));
     Object.assign(env.row, { display_name: "sam.local", avatar_initials: "SA" });
@@ -206,12 +211,13 @@ describe("a save in profile setup", () => {
     expect(env.basics!.value).toMatchObject({ name: "sam.local", username: "@sam.local" });
     expect(env.writes).toEqual([]);
     await change({ city: "Austin" });
+    // No distance: nobody has chosen one yet, and it would hide games on Home.
     expect(env.writes).toEqual([
-      ["update", { username: "sam.local", city: "Austin", search_radius_mi: 9, sport: "Tennis" }],
+      ["update", { username: "sam.local", city: "Austin", sport: "Tennis" }],
     ]);
     expect(getFeedPrefsSnapshot()).toMatchObject({
       preferredSports: ["Tennis", "Volleyball"],
-      maxDistanceMi: 9,
+      maxDistanceMi: 7,
     });
   });
 
@@ -276,6 +282,54 @@ describe("a save in profile setup", () => {
       await advance(1000);
     }
     expect(env.writes).toEqual([]);
+  });
+
+  /** A member in setup for the first time: a row without sports, city or distance. */
+  const newcomer = () => {
+    env.row = { ...ROW, city: null, search_radius_mi: null, sport: null, sport_levels: {} };
+  };
+  const press = async (name: RegExp) => {
+    fireEvent.click(screen.getByRole("button", { name }));
+    await advance(0);
+  };
+  /** Past the sports, which ask for a level once, to "Where do you play?". */
+  const toLocation = async () => {
+    for (let step = 0; step < 3; step++) await press(/^Continue$/);
+    expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("Where do you play?");
+  };
+
+  it("takes the distance that is offered when the member goes on from there, on the profile and on Home", async () => {
+    newcomer();
+    await open();
+    await toLocation();
+    await advance(1000);
+    expect(env.offered).toBe(10);
+    expect(env.writes).toEqual([]);
+    await press(/^Continue to feed$/);
+    expect(env.writes).toEqual([["update", { search_radius_mi: 10 }]]);
+    expect(getFeedPrefsSnapshot().maxDistanceMi).toBe(10);
+  });
+
+  it("saves a distance as soon as the slider is moved, and any distance as no limit on Home", async () => {
+    newcomer();
+    await open();
+    await toLocation();
+    act(() => env.radius!(25));
+    await advance(1000);
+    expect(env.writes).toEqual([["update", { search_radius_mi: 25 }]]);
+    expect(getFeedPrefsSnapshot().maxDistanceMi).toBe(25);
+    act(() => env.radius!(null));
+    await advance(1000);
+    expect(env.writes.at(-1)).toEqual(["update", { search_radius_mi: 12500 }]);
+    expect(getFeedPrefsSnapshot().maxDistanceMi).toBeNull();
+  });
+
+  it("does not take the distance of whoever set up on this browser before", async () => {
+    window.localStorage.setItem("openrun.default_radius_km", "80");
+    newcomer();
+    await open();
+    await toLocation();
+    expect(env.offered).toBe(10);
   });
 
   it("sends a radius set while the save that Continue started was still out", async () => {

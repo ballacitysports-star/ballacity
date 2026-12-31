@@ -10,9 +10,11 @@ import {
   SheetHeader,
   SheetTitle,
 } from "@/components/ui/sheet";
+import { AreaField } from "@/components/availability/AreaField";
 import { SeenAsNotice, SeenAsPointer } from "@/components/profile/SeenAsNotice";
 import { TierChips } from "@/components/sports/TierChips";
 import { useAuth } from "@/hooks/use-auth";
+import { usePostingArea } from "@/hooks/use-posting-area";
 import { createAvailability } from "@/lib/availability";
 import { errorText, userErrorMessage } from "@/lib/user-error";
 import {
@@ -104,6 +106,9 @@ type SheetProps = {
  * A member whose profile has no sport with a level yet is asked for one here, in the same sheet, and it is saved to
  * the profile when they post. The rule has not changed (a post needs a name and one sport with a level); only where
  * the question is asked has. A member who can already post sees no question.
+ *
+ * An adult's post needs an area as well (use-posting-area.ts): the one on the profile is filled in, and a member who has
+ * none is asked "Where can you play?" here.
  */
 export function QuickAvailabilitySheet({
   open,
@@ -234,6 +239,8 @@ function QuickAvailabilityBody({
   // How many times Post was refused for want of a level: 0 shows no message, and each refusal says it afresh.
   const [refusals, setRefusals] = useState(0);
   const levelMissing = refusals > 0;
+  // The same for want of an area.
+  const [areaRefusals, setAreaRefusals] = useState(0);
   const [cameFrom] = useState<Sport | null>(() => readSportContext());
   // Raised by "Change" beside the Post button: the notice at the end of the form comes into view.
   const [noticeAttention, setNoticeAttention] = useState(0);
@@ -330,6 +337,9 @@ function QuickAvailabilityBody({
   // No read of the profile brought the stored area, and none will: an empty field does not mean the profile has
   // none. Not said while an answer can still come, nor of an area this browser held and the member has cleared.
   const areaNotRead = !!userId && !areaKnown && !localCity.trim() && (!areaComing || areaWaitOver);
+  const area = usePostingArea(
+    areaKnown ? (profileRowRead ? localCity : (lookedCity ?? "")).trim() : null,
+  );
 
   // After a refusal for want of a level: the question takes the keyboard and comes into view, once its message is
   // drawn. A question taller than the part of the sheet that scrolls is shown from its top, where it says what it
@@ -346,7 +356,8 @@ function QuickAvailabilityBody({
     });
   }, [refusals]);
 
-  const choice: QuickChoice = { ...base, sport, city };
+  // The database takes the area off a post of a member whose location is hidden: it is not sent in the first place.
+  const choice: QuickChoice = { ...base, sport, city: area.hidden ? "" : city };
   // What the profile holds for this sport, as far as the sheet knows.
   const knownLevel = known.find((s) => s.name === sport)?.level ?? null;
   const level = sport in picks ? picks[sport] : knownLevel;
@@ -368,16 +379,20 @@ function QuickAvailabilityBody({
       return;
     }
     // From here on the area is the member's: a profile that answers late must not swap it under a second try. An
-    // area that is empty only because the answer has not come is not one the member chose, so it stays open for
-    // that answer to fill in.
-    if (!areaPending) setTypedCity(city);
+    // empty one is not, so it stays open for that answer to fill in.
+    if (city.trim()) setTypedCity(city);
     if (mode === "loading" || mode === "failed") return;
     if (mode === "ask" && !level?.tier) {
       setRefusals((n) => n + 1);
       return;
     }
+    if (area.required && !city.trim()) {
+      setAreaRefusals((n) => n + 1);
+      return;
+    }
     // Checked before anything is saved: a time that has passed must not leave a level saved and no post.
-    const draft = buildQuickPost(choice, { sports: [{ name: sport, level }], city });
+    const { searchRadiusMi } = profile ?? {};
+    const draft = buildQuickPost(choice, { sports: [{ name: sport, level }], searchRadiusMi });
     if (!draft.ok) {
       toast.error(draft.error);
       return;
@@ -412,12 +427,16 @@ function QuickAvailabilityBody({
         setSavedLevels((all) => ({ ...all, [sport]: saved }));
         setPicks((all) => ({ ...all, [sport]: saved }));
       }
-      const built = buildQuickPost(choice, { sports: [{ name: sport, level: posted }], city });
+      const built = buildQuickPost(choice, {
+        sports: [{ name: sport, level: posted }],
+        searchRadiusMi,
+      });
       if (!built.ok) {
         toast.error(built.error);
         return;
       }
       await createAvailability(built.payload);
+      area.keep(city);
       onPosted(onScreen.current);
     } catch (e) {
       // createAvailability's own sign-in sentence still shows; anything else is never raw text (WP 4.0).
@@ -615,30 +634,17 @@ function QuickAvailabilityBody({
             </div>
           </fieldset>
 
-          <label className="block">
-            <span className="mb-2 block text-xs font-bold uppercase text-muted-foreground">
-              Area
-            </span>
-            <Input
-              value={city}
-              onChange={(e) => setTypedCity(e.target.value)}
-              placeholder="City, e.g. Buford"
-              maxLength={120}
-            />
-            {waitingForArea ? (
-              <span role="status" className="mt-1 block text-xs text-muted-foreground">
-                Getting your area from your profile…
-              </span>
-            ) : (
-              !city.trim() && (
-                <span className="mt-1 block text-xs text-muted-foreground">
-                  {areaNotRead
-                    ? "Couldn't get your area from your profile. Add it here so players nearby can find you."
-                    : "Add your area so players nearby can find you."}
-                </span>
-              )
-            )}
-          </label>
+          <AreaField
+            value={city}
+            onChange={setTypedCity}
+            hidden={area.hidden}
+            required={area.required}
+            becomesCity={area.becomesCity(city)}
+            reading={waitingForArea}
+            unread={areaNotRead}
+            refusals={areaRefusals}
+            labelClassName={legend}
+          />
 
           {/* How others will see this post: a hidden member is "Player" to them, and can choose here. */}
           <SeenAsNotice context="post" name={ownName} attention={noticeAttention} />
