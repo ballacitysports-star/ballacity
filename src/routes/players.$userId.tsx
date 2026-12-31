@@ -453,10 +453,7 @@ function PlayerProfilePage() {
         ? [{ name: profile.sport as any }]
         : [];
   const sportsList = showSports
-    ? sportsBase.map((s) => ({
-        ...s,
-        level: sportLevels[s.name] ?? null,
-      }))
+    ? sportsBase.map((s) => ({ ...s, level: sportLevels[s.name] ?? null }))
     : [];
 
   const links = Array.isArray(profile.links) ? (profile.links as any[]) : [];

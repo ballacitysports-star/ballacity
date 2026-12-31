@@ -10,8 +10,8 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
  * `returnTo` both go to the profile as before. Rendered, not read from source: Done after a successful save, Back
  * (with and without the unsaved-changes confirm), and a failed save that stays put.
  *
- * Also what the screen's save writes into the feed's copy, with the real store: its sports and distance, set on the copy
- * as it is when written, for the signed-in account and only while the browser client holds it.
+ * Also what the screen's save writes into the feed's copy, with the real store: the sports and the distance changed
+ * here, set on the copy as it is when written, for the signed-in account and only while the browser client holds it.
  */
 const env = vi.hoisted(() => ({
   search: {} as { returnTo?: string },
@@ -22,8 +22,10 @@ const env = vi.hoisted(() => ({
   user: { id: "me" },
   profile: {
     name: "Sam",
-    username: "@sam",
+    username: "sam",
     avatar: "S",
+    city: "",
+    bio: "",
     searchRadiusMi: 12,
     sports: [],
     links: [],
@@ -51,23 +53,20 @@ vi.mock("@/hooks/use-auth", () => ({
   useAuth: () => ({ user: env.user, loading: false }),
   getCurrentUser: async () => env.user,
 }));
-// The real store, feed copy included.
+// The real store, feed copy included, but for the profile itself.
 vi.mock("@/lib/user-prefs-store", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/user-prefs-store")>();
   return {
     ...actual,
+    useMyProfileState: () => ({ profile: env.profile, loaded: true, failed: false }),
+    setProfileOverrides: vi.fn(),
     setFeedPrefsWhileClientHolds: vi.fn(actual.setFeedPrefsWhileClientHolds),
   };
 });
-vi.mock("@/lib/my-profile", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/lib/my-profile")>()),
-  useProfileToEdit: () => ({ data: env.profile }),
-}));
 vi.mock("@/lib/profile-payload", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/profile-payload")>()),
-  saveProfileRow: vi.fn(async () => {
+  saveProfileChanges: vi.fn(async () => {
     env.duringProfileSave?.();
-    return env.profile;
   }),
 }));
 vi.mock("@/lib/availability-sync", () => ({ syncAvailabilitiesFromProfile: vi.fn(async () => 0) }));
@@ -76,9 +75,9 @@ vi.mock("@/lib/trainer-orgs.functions", () => ({ listTrainerOrgs: async () => []
 vi.mock("@/lib/account-profiles", () => ({
   useMyProfiles: () => env.profiles,
 }));
+vi.mock("@/lib/birthday-lock", () => ({ useMyBirthdayLock: () => ({ data: null }) }));
 vi.mock("@/lib/auth-return", () => ({ useAuthSearchHere: () => ({}) }));
-vi.mock("@/hooks/use-autosave", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/hooks/use-autosave")>()),
+vi.mock("@/hooks/use-autosave", () => ({
   useAutosave: (options: NonNullable<typeof env.autosave>) => {
     env.autosave = options;
     return { status: env.saveStatus, flush: env.flush };
@@ -86,10 +85,30 @@ vi.mock("@/hooks/use-autosave", async (importOriginal) => ({
 }));
 vi.mock("@/components/SaveStatus", () => ({ SaveStatus: () => null }));
 vi.mock("@/components/OrgCard", () => ({ OrgCard: () => null }));
-vi.mock("@/components/profile/ProfileBasicsFields", () => ({ ProfileBasicsFields: () => null }));
+vi.mock("@/components/profile/ProfileBasicsFields", () => ({
+  ProfileBasicsFields: ({
+    value,
+    onChange,
+  }: {
+    value: { name: string };
+    onChange: (patch: { bio: string }) => void;
+  }) => (
+    <button type="button" onClick={() => onChange({ bio: "New bio" })}>
+      Change bio of {value.name}
+    </button>
+  ),
+}));
 vi.mock("@/components/profile/ProfileSportsFields", () => ({ ProfileSportsFields: () => null }));
 vi.mock("@/components/profile/ProfileLocationFields", () => ({
-  ProfileLocationFields: () => null,
+  ProfileLocationFields: ({
+    onChange,
+  }: {
+    onChange: (patch: { searchRadiusMi: number }) => void;
+  }) => (
+    <button type="button" onClick={() => onChange({ searchRadiusMi: 14 })}>
+      Change radius
+    </button>
+  ),
 }));
 vi.mock("@/components/sports/SportPicker", () => ({ SportPicker: () => null }));
 vi.mock("@/components/profile/ProfileLinksFields", () => ({
@@ -120,8 +139,6 @@ vi.mock("@/integrations/supabase/client", () => ({
   },
 }));
 
-import { toast } from "sonner";
-import { AUTOSAVE_ERROR_FALLBACK } from "@/hooks/use-autosave";
 import { Route } from "@/routes/profile.edit";
 import { AVAILABILITY_POST_RETURN } from "@/lib/profile-return";
 import {
@@ -133,18 +150,18 @@ import {
   setFeedPrefsWhileClientHolds,
 } from "@/lib/user-prefs-store";
 import { syncAvailabilitiesFromProfile } from "@/lib/availability-sync";
+import { saveProfileChanges } from "@/lib/profile-payload";
 
 const EditProfile = (Route as unknown as { options: { component: () => ReactNode } }).options
   .component;
 
-function show() {
-  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  return render(
-    <QueryClientProvider client={qc}>
-      <EditProfile />
-    </QueryClientProvider>,
-  );
-}
+const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+const page = () => (
+  <QueryClientProvider client={qc}>
+    <EditProfile />
+  </QueryClientProvider>
+);
+const show = () => render(page());
 
 const doneButton = () => screen.getAllByRole("button", { name: /Done/ })[0];
 
@@ -211,8 +228,6 @@ describe("profile edit: leaving", () => {
     fireEvent.click(doneButton());
     await waitFor(() => expect(env.flush).toHaveBeenCalled());
     expect(env.navigate).not.toHaveBeenCalled();
-    // Says so, also when the save gave no reason of its own.
-    await waitFor(() => expect(toast.error).toHaveBeenCalledWith(AUTOSAVE_ERROR_FALLBACK));
   });
 
   it("without returnTo, Done and Back go to the profile as before", async () => {
@@ -272,12 +287,13 @@ async function pickTennisAndSave() {
 }
 
 describe("profile edit: what the save writes into the feed's copy", () => {
-  it("sets the sports picked here and this distance on the copy as it is when written, for the signed-in account", async () => {
+  it("sets the sports picked and the distance changed here on the copy as it is when written, for the signed-in account", async () => {
     // When the screen opened, the copy was C's. While the profile row's save is out (as when the save runs as the
     // screen closes), the feed's first read for this account answers with this account's row.
     setFeedPrefsFor("C", C_COPY);
     env.duringProfileSave = () => setFeedPrefsFor("me", MY_COPY);
     show();
+    fireEvent.click(screen.getByRole("button", { name: "Change radius" }));
     await pickTennisAndSave();
     expect(setFeedPrefsWhileClientHolds).toHaveBeenCalledTimes(1);
     expect(setFeedPrefsWhileClientHolds).toHaveBeenCalledWith("me", expect.any(Function));
@@ -288,23 +304,54 @@ describe("profile edit: what the save writes into the feed's copy", () => {
       ...MY_COPY,
       preferredSports: ["Tennis"],
       sportsPicked: true,
-      maxDistanceMi: 12,
+      maxDistanceMi: 14,
       syncedFor: "me",
     });
     expect(normalizeFeedPrefs(getFeedPrefsSnapshot())).toEqual({
       ...MY_COPY,
       preferredSports: ["Tennis"],
       sportsPicked: true,
-      maxDistanceMi: 12,
+      maxDistanceMi: 14,
     });
     expect(JSON.stringify(getFeedPrefsSnapshot())).not.toContain("c-view");
   });
 
-  it("does not call the feed's sports picked when they were not touched here", async () => {
+  it("changes only the distance when only the radius changed here", async () => {
+    show();
+    // Another list than the one this screen was filled with: this save does not bring the older one back.
+    setFeedPrefsFor("me", MY_COPY);
+    fireEvent.click(screen.getByRole("button", { name: "Change radius" }));
+    await save();
+    expect(normalizeFeedPrefs(getFeedPrefsSnapshot())).toEqual({ ...MY_COPY, maxDistanceMi: 14 });
+  });
+
+  it("changes only the sports when only they were picked here, and nothing on the next save", async () => {
     setFeedPrefsFor("me", MY_COPY);
     show();
+    await pickTennisAndSave();
+    expect(getFeedPrefsSnapshot()).toMatchObject({
+      preferredSports: ["Soccer", "Tennis"],
+      maxDistanceMi: 10,
+    });
+    // Only the feed's sports changed: no profile is saved, so nothing else is.
+    expect(saveProfileChanges).not.toHaveBeenCalled();
+    expect(syncAvailabilitiesFromProfile).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: /Change bio/ }));
     await save();
-    expect(normalizeFeedPrefs(getFeedPrefsSnapshot())).toEqual({ ...MY_COPY, maxDistanceMi: 12 });
+    expect(saveProfileChanges).toHaveBeenCalledTimes(1);
+    expect(setFeedPrefsWhileClientHolds).toHaveBeenCalledTimes(1);
+  });
+
+  it("writes nothing when only the bio changed", async () => {
+    setFeedPrefsFor("me", MY_COPY);
+    show();
+    fireEvent.click(screen.getByRole("button", { name: /Change bio/ }));
+    await save();
+    expect(saveProfileChanges).toHaveBeenCalledTimes(1);
+    expect(setFeedPrefsWhileClientHolds).not.toHaveBeenCalled();
+    expect(syncAvailabilitiesFromProfile).not.toHaveBeenCalled();
+    expect(normalizeFeedPrefs(getFeedPrefsSnapshot())).toEqual(MY_COPY);
   });
 
   it("Reset picks every sport", async () => {
@@ -319,10 +366,36 @@ describe("profile edit: what the save writes into the feed's copy", () => {
     setFeedPrefsFor("C", C_COPY);
     env.clientUserId = "other";
     show();
+    fireEvent.click(screen.getByRole("button", { name: "Change radius" }));
     await pickTennisAndSave();
     expect(setFeedPrefsWhileClientHolds).toHaveBeenCalledWith("me", expect.any(Function));
     expect(getFeedPrefsOwner()).toBe("C");
     expect(normalizeFeedPrefs(getFeedPrefsSnapshot())).toEqual(C_COPY);
     expect(syncAvailabilitiesFromProfile).toHaveBeenCalledTimes(1);
+    expect(syncAvailabilitiesFromProfile).toHaveBeenCalledWith("me", { searchRadiusMi: 14 });
+
+    // The next save writes what this one could not, though it only changed the bio, and the one after it nothing.
+    setFeedPrefsFor("me", MY_COPY);
+    env.clientUserId = "me";
+    fireEvent.click(screen.getByRole("button", { name: /Change bio/ }));
+    await save();
+    expect(normalizeFeedPrefs(getFeedPrefsSnapshot())).toEqual({
+      ...MY_COPY,
+      preferredSports: ["Tennis"],
+      sportsPicked: true,
+      maxDistanceMi: 14,
+    });
+    await save();
+    expect(setFeedPrefsWhileClientHolds).toHaveBeenCalledTimes(2);
   });
+});
+
+it("opens a new form when another account's profile takes the place of this one", () => {
+  const { rerender } = show();
+  screen.getByRole("button", { name: "Change bio of Sam" });
+  const before = { user: env.user, profile: env.profile };
+  Object.assign(env, { user: { id: "kid" }, profile: { ...env.profile, name: "Kid" } });
+  rerender(page());
+  Object.assign(env, before);
+  screen.getByRole("button", { name: "Change bio of Kid" });
 });

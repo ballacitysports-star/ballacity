@@ -31,6 +31,8 @@ export type ResolvedGameStatus = {
 
 export type GameStatusInput = Pick<Game, "date" | "duration"> & {
   endsAt?: string | null;
+  allDay?: boolean | null;
+  timezone?: string | null;
   status?: string | null;
   joinsClosed?: boolean;
   signupCutoffMin?: number;
@@ -83,7 +85,8 @@ export function resolveGameStatus(
   }
 
   const live = computeLiveStatus(game as Game, now);
-  if (live === "in_progress") {
+  // As the join gate (live-status.ts): an all-day game stays open on its day, unless the host started it.
+  if (live === "in_progress" && !(game.allDay && game.status !== "in_progress")) {
     return {
       status: "in_progress",
       label: "In progress",
@@ -122,7 +125,8 @@ export function resolveGameStatus(
     };
   }
 
-  if (Number.isFinite(start) && start - now <= STARTING_SOON_MIN * 60_000) {
+  // Not an all-day game, which starts at midnight.
+  if (!game.allDay && Number.isFinite(start) && start - now <= STARTING_SOON_MIN * 60_000) {
     return {
       status: "starting_soon",
       label: "Starting soon",

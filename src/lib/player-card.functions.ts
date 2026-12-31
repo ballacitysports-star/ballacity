@@ -2,6 +2,7 @@ import { createServerFn } from "@tanstack/react-start";
 import type { PublicXp } from "@/lib/athlete-xp";
 import { FEED_GAME_COLUMNS, publicFeedGame, type FeedGameRow } from "@/lib/highlight-feed-game";
 import { errorInsteadOf } from "@/lib/error-report";
+import { gameEndsAt } from "@/lib/game-time";
 import { isConfirmedMinorCohort, keepsMinorPrivacyFloor } from "@/lib/minor-privacy-floor";
 
 export type PlayerCardGame = {
@@ -46,6 +47,23 @@ export type PlayerCardData = {
  */
 const CARD_READ_FAILED = "Couldn't load this player card. Please try again.";
 
+type GameEndRow = {
+  duration?: string | null;
+  ends_at?: string | null;
+  all_day?: boolean | null;
+  timezone?: string | null;
+};
+
+/** When a listed game is over (ms), timed or all-day. A game with no date is never over. */
+const endOf = (g: FeedGameRow & GameEndRow) =>
+  gameEndsAt({
+    date: g.date ?? "",
+    duration: g.duration ?? "",
+    endsAt: g.ends_at,
+    allDay: g.all_day,
+    timezone: g.timezone,
+  });
+
 /**
  * Public, read-only summary used by the mobile player card page: profile
  * basics, recent/upcoming games (hosted + joined) and aggregate stats.
@@ -60,8 +78,8 @@ export const getPlayerCard = createServerFn({ method: "GET" })
   })
   .handler(async ({ data }): Promise<PlayerCardData> => {
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-    // Everything isPublicGame needs, so a game is listed only if it is public to everyone.
-    const cols = `${FEED_GAME_COLUMNS},host_id`;
+    // Everything isPublicGame needs, so a game is listed only if it is public to everyone, and what says when it ends.
+    const cols = `${FEED_GAME_COLUMNS},host_id,duration,ends_at,all_day,timezone`;
 
     const empty: PlayerCardData = {
       profile: null,
@@ -136,9 +154,9 @@ export const getPlayerCard = createServerFn({ method: "GET" })
     const publicGames = (rows: unknown, error: unknown, role: "host" | "player") =>
       error
         ? []
-        : ((rows ?? []) as FeedGameRow[]).flatMap((g) => {
+        : ((rows ?? []) as (FeedGameRow & GameEndRow)[]).flatMap((g) => {
             const visible = publicFeedGame(g);
-            return visible ? [{ ...visible, role }] : [];
+            return visible ? [{ ...visible, role, over: endOf(g) }] : [];
           });
 
     const hosted = showGames ? publicGames(hostedRes.data, hostedRes.error, "host") : [];
@@ -163,6 +181,9 @@ export const getPlayerCard = createServerFn({ method: "GET" })
 
     const now = Date.now();
     const games: PlayerCardGame[] = [...hosted, ...joined]
+      // Minors, and anyone not confirmed adult: never publish where they are or will be. Only games that are over, and
+      // no venue.
+      .filter((g) => !hideSchedule || g.over <= now)
       .map((g) => ({
         id: g.id as string,
         title: (g.title as string) ?? "Game",
@@ -171,8 +192,6 @@ export const getPlayerCard = createServerFn({ method: "GET" })
         location: (g.location as string) ?? null,
         role: g.role as "host" | "player",
       }))
-      // Minors, and anyone not confirmed adult: never publish where they will be — past games only, no venue.
-      .filter((g) => !hideSchedule || new Date(g.date ?? 0).getTime() <= Date.now())
       .map((g) => (hideSchedule ? { ...g, location: null } : g))
       .sort((a, b) => new Date(b.date ?? 0).getTime() - new Date(a.date ?? 0).getTime())
       .slice(0, 30);

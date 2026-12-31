@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { APP_TIME_ZONE } from "@/lib/all-day";
 import { fetchWaiverRequirement, type TeamWaiver } from "@/lib/team-waivers";
 import { SignWaiverDialog } from "@/components/team/SignWaiverDialog";
 import { toast } from "sonner";
@@ -146,7 +147,11 @@ export function GuardianApprovalsDashboard() {
                     icon={<CalendarDays className="h-4 w-4" aria-hidden />}
                     title={`${r.childName} wants to join ${r.gameTitle}`}
                     lines={[
-                      r.gameDate ? new Date(r.gameDate).toLocaleDateString() : null,
+                      r.gameDate
+                        ? new Date(r.gameDate).toLocaleDateString(undefined, {
+                            timeZone: APP_TIME_ZONE,
+                          })
+                        : null,
                       r.hostApproved
                         ? "The host already said yes. It's up to you."
                         : r.removedByHost

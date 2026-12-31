@@ -2,24 +2,26 @@ import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { pageHead } from "@/lib/seo";
 import { ArrowLeft, Check, Plus, Users, Trophy, BarChart3, CreditCard } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { flushSync } from "react-dom";
 
 import type { User } from "@supabase/supabase-js";
 import { toast } from "sonner";
 import { SPORTS, type Sport } from "@/lib/sample-data";
-import { useProfileToEdit, type StoredProfile } from "@/lib/my-profile";
+import { validateProfileSafety } from "@/lib/profile-payload";
 import {
-  buildProfileRow,
-  saveProfileRow,
-  storedProfileRow,
-  validateProfileSafety,
-} from "@/lib/profile-payload";
+  graduatingYear,
+  profileRowFromForm,
+  savedProfileFrom,
+  saveProfileForm,
+  type SavedProfile,
+} from "@/lib/profile-form-save";
 
+import type { ProfileSyncInput } from "@/lib/availability-sync";
 import {
-  profileDetails,
+  useMyProfileState,
   useFeedPrefs,
   setFeedPrefsWhileClientHolds,
   DEFAULT_PREFS,
+  type MyProfile,
   type ProfileLink,
 } from "@/lib/user-prefs-store";
 import { useMyOrgs } from "@/lib/org-store";
@@ -40,21 +42,16 @@ import { ProfileBasicsFields } from "@/components/profile/ProfileBasicsFields";
 import { ProfileSportsFields } from "@/components/profile/ProfileSportsFields";
 import { SportPicker } from "@/components/sports/SportPicker";
 import { ProfileLocationFields } from "@/components/profile/ProfileLocationFields";
-import {
-  ProfileLinksFields,
-  cleanProfileLinks,
-  validateProfileUrl,
-} from "@/components/profile/ProfileLinksFields";
+import { ProfileLinksFields, validateProfileUrl } from "@/components/profile/ProfileLinksFields";
 
-import { AUTOSAVE_ERROR_FALLBACK, useAutosave } from "@/hooks/use-autosave";
+import { useAutosave } from "@/hooks/use-autosave";
 import { useMyProfiles } from "@/lib/account-profiles";
 import { SaveStatus } from "@/components/SaveStatus";
-import { FALLBACK_ACTION_CLASS, RouteFallback } from "@/components/layout/RouteFallback";
+import { useMyBirthdayLock } from "@/lib/birthday-lock";
+import { ErrorState } from "@/components/ui/error-state";
 import { LoadingState } from "@/components/ui/loading-state";
 import { useAuthSearchHere } from "@/lib/auth-return";
 import { validateProfileEditSearch } from "@/lib/profile-return";
-import { userErrorMessage } from "@/lib/user-error";
-import { registerWrite } from "@/lib/writes-under-way";
 
 export const Route = createFileRoute("/profile/edit")({
   head: () =>
@@ -75,7 +72,11 @@ function EditProfile() {
   const authSearch = useAuthSearchHere();
   const [confirmedUser, setConfirmedUser] = useState<User | null>(null);
   const profileUser = user ?? confirmedUser;
-  const stored = useProfileToEdit("/profile/edit", profileUser?.id);
+  const { profile, saved, loaded, failed, retry } = useMyProfileState(profileUser);
+  const nav = useNavigate();
+  const { returnTo } = Route.useSearch();
+  // Back to where the member came from (already checked by validateSearch), else the profile.
+  const leave = () => (returnTo ? nav({ href: returnTo }) : nav({ to: "/profile" }));
 
   useEffect(() => {
     if (user) setConfirmedUser(user);
@@ -91,9 +92,16 @@ function EditProfile() {
     return () => {
       cancelled = true;
     };
-  }, [loading, profileUser]);
+  }, [loading, profileUser, nav]);
 
-  if (!loading && !profileUser) {
+  if (loading || (profileUser && !loaded && !failed)) {
+    return (
+      <div className="grid min-h-dvh place-items-center">
+        <LoadingState label="Loading your profile…" />
+      </div>
+    );
+  }
+  if (!profileUser) {
     return (
       <div className="page-shell-content flex min-h-dvh flex-col items-center justify-center text-center">
         <h1 className="page-title">Sign in to edit your profile</h1>
@@ -108,31 +116,50 @@ function EditProfile() {
       </div>
     );
   }
-  if (profileUser && stored.data) {
-    return <EditProfileForm key={profileUser.id} profileUser={profileUser} stored={stored.data} />;
-  }
-  if (stored.isError || stored.isPaused) {
+  // Without the saved profile there is nothing to edit: a form filled from anything else would be saved over it.
+  if (!loaded || !profile) {
     return (
-      <RouteFallback
-        title="Couldn't open your profile for editing"
-        message={userErrorMessage(stored.error, "Couldn't open your profile. Please try again.")}
-        onRetry={() => stored.refetch()}
-        action={
-          <Link to="/profile" className={FALLBACK_ACTION_CLASS}>
-            Back to profile
-          </Link>
-        }
-      />
+      <div className="page-shell-content flex min-h-dvh flex-col justify-center">
+        <ErrorState
+          title="Couldn't load your profile."
+          onRetry={retry}
+          secondaryAction={
+            <button
+              type="button"
+              onClick={() => void leave()}
+              className="rounded-full border border-border px-5 py-2.5 text-sm font-bold"
+            >
+              Go back
+            </button>
+          }
+        />
+      </div>
     );
   }
   return (
-    <div className="grid min-h-dvh place-items-center">
-      <LoadingState label="Loading your profile…" />
-    </div>
+    <EditProfileForm
+      key={profileUser.id}
+      profileUser={profileUser}
+      profile={profile}
+      isNew={Object.keys(saved ?? {}).length === 0}
+      leave={leave}
+    />
   );
 }
 
-function EditProfileForm({ profileUser, stored }: { profileUser: User; stored: StoredProfile }) {
+/** The form, filled once from the saved profile: from then on it holds what the member sees and changes. */
+function EditProfileForm({
+  profileUser,
+  profile,
+  isNew,
+  leave,
+}: {
+  profileUser: User;
+  profile: MyProfile;
+  /** The member has no saved profile yet. */
+  isNew: boolean;
+  leave: () => Promise<void>;
+}) {
   const queryClient = useQueryClient();
   const myOrgs = useMyOrgs();
 
@@ -141,26 +168,21 @@ function EditProfileForm({ profileUser, stored }: { profileUser: User; stored: S
     queryFn: () => listTrainerOrgs({ data: {} }),
     staleTime: 30_000,
   });
-  const [profile] = useState(() => profileDetails(profileUser, stored));
-  /** What this form knows to be stored. A save sends only what differs from it. */
-  const [known] = useState(() => storedProfileRow(profileUser.id, stored));
   const prefs = useFeedPrefs();
   const { active: activeProfile, loading: accountTypeLoading } = useMyProfiles();
+  // Date of birth is locked once saved; corrections go through support review.
+  const { data: birthdayLock } = useMyBirthdayLock();
   const showOrgs = !accountTypeLoading && !!activeProfile && activeProfile.kind !== "player";
-  const nav = useNavigate();
-  const { returnTo } = Route.useSearch();
-  // Back to where the member came from (already checked by validateSearch), else the profile.
-  const leave = () => (returnTo ? nav({ href: returnTo }) : nav({ to: "/profile" }));
 
   const [name, setName] = useState(profile.name);
   const [username, setUsername] = useState(profile.username);
   const [avatar, setAvatar] = useState(profile.avatar);
-  const [avatarUrl, setAvatarUrl] = useState(profile.avatarUrl);
-  const [coverUrl, setCoverUrl] = useState(profile.coverUrl);
+  const [avatarUrl, setAvatarUrl] = useState<string | undefined>(profile.avatarUrl);
+  const [coverUrl, setCoverUrl] = useState<string | undefined>(profile.coverUrl);
   const [city, setCity] = useState(profile.city);
   const [bio, setBio] = useState(profile.bio);
-  const [birthday, setBirthday] = useState(profile.birthday ?? "");
-  const [graduatingClass, setGraduatingClass] = useState(
+  const [birthday, setBirthday] = useState<string>(profile.birthday ?? "");
+  const [graduatingClass, setGraduatingClass] = useState<string>(
     profile.graduatingClass != null ? String(profile.graduatingClass) : "",
   );
   const [birthdayError, setBirthdayError] = useState<string | null>(null);
@@ -171,96 +193,133 @@ function EditProfileForm({ profileUser, stored }: { profileUser: User; stored: S
   const [sports, setSports] = useState(profile.sports);
   const [links, setLinks] = useState<ProfileLink[]>(profile.links);
   const syncToastShownRef = useRef(false);
-
   const [preferredSports, setPreferredSports] = useState<Sport[]>(prefs.preferredSports);
-  /** The feed's sports were changed on this screen, so they are the person's own from the next save on. */
-  const feedSportsPicked = useRef(false);
+  /** The feed's sports as last saved: another list was picked on this screen, and is the person's own. */
+  const savedFeedSports = useRef(preferredSports);
+  // What accepted saves changed, until the feed's copy and the open posts really have it: the next save, or Try again,
+  // sends again what failed.
+  const feedRadiusOwed = useRef(false);
+  const owedToPosts = useRef<ProfileSyncInput>({});
 
   const toggleSport = (s: Sport) => {
-    feedSportsPicked.current = true;
     setPreferredSports((prev) => (prev.includes(s) ? prev.filter((x) => x !== s) : [...prev, s]));
   };
 
   const linkErrors = links.map((l) => validateProfileUrl(l.url));
-
-  const gradNum = graduatingClass.trim() ? parseInt(graduatingClass, 10) : NaN;
-  const currentYear = new Date().getFullYear();
-  const gradClean =
-    Number.isFinite(gradNum) && gradNum >= 1950 && gradNum <= currentYear + 15
-      ? gradNum
-      : undefined;
 
   const validate = (): string | null => {
     if (!name.trim()) return "name is required";
     if (linkErrors.some((e) => e !== null)) return "fix your profile links";
     const birthdayErr = validateBirthday(birthday);
     if (birthdayErr) return birthdayErr.toLowerCase();
-    if (graduatingClass.trim() && gradClean === undefined) return "graduating class must be a year";
+    if (graduatingClass.trim() && !graduatingYear(graduatingClass))
+      return "graduating class must be a year";
     return null;
   };
 
+  const buildRow = () =>
+    profileRowFromForm(profileUser.id, {
+      name,
+      username,
+      avatar,
+      avatarUrl,
+      coverUrl,
+      city,
+      bio,
+      birthday,
+      graduatingClass,
+      searchRadiusMi,
+      sports,
+      links,
+    });
+  // The form as it was filled: opening it saves nothing.
+  const savedProfile = useRef<SavedProfile | null>(null);
+  savedProfile.current ??= savedProfileFrom(buildRow(), sports, isNew);
+
   const persist = async () => {
-    const trimmedName = name.trim().slice(0, 60);
-    const birthdayClean = birthday && /^\d{4}-\d{2}-\d{2}$/.test(birthday) ? birthday : undefined;
-    const initials = (avatar.trim() || trimmedName.slice(0, 2)).toUpperCase().slice(0, 3);
+    const row = buildRow();
 
     // Minor-safety: refuse identifying usernames before hitting the database.
     const safetyErr = validateProfileSafety({
       username,
-      name: trimmedName,
-      birthday: birthdayClean,
+      name: row.display_name,
+      birthday: row.birthday,
     });
     if (safetyErr) {
       toast.error(safetyErr);
       throw new Error(safetyErr);
     }
 
-    const row = buildProfileRow({
-      userId: profileUser.id,
-      name: trimmedName,
-      username,
-      avatarInitials: initials,
-      bio,
-      city,
-      avatarUrl,
-      coverUrl,
-      birthday: birthdayClean,
-      graduatingClass: gradClean,
-      searchRadiusMi,
-      sports,
-      links: cleanProfileLinks(links),
+    const saved = await saveProfileForm(savedProfile.current!, row, sports);
+    const { columns } = saved;
+
+    // The open availability posts follow the sports, levels and location, again only what was changed here.
+    const owed = owedToPosts.current;
+    if ("city" in columns) owed.city = columns.city;
+    if ("search_radius_mi" in columns) owed.searchRadiusMi = searchRadiusMi;
+    if (saved.removedSports.length > 0 || saved.changedLevels.length > 0 || owed.sports) {
+      owed.sports = saved.sports;
+      // A sport that is back by now stays on the posts.
+      owed.removedSports = [...(owed.removedSports ?? []), ...saved.removedSports].filter(
+        (name) => !saved.sports.some((s) => s.name === name),
+      );
+      owed.changedLevels = [...(owed.changedLevels ?? []), ...saved.changedLevels];
+    }
+
+    // The feed's copy gets only what was changed here: the distance when the radius changed, and the sports when they
+    // were picked on this screen. This screen does not run the feed's sync. Everything else in the copy (saved views,
+    // active view, other filters) stays as it is at the time of the write.
+    // That happens only while the browser client still holds the account this save was made for: a save that resumes
+    // after a sign-out or an account switch leaves the copy and its owner as they are, and the rest of the save goes on
+    // as before. When the client holds it, the copy is first claimed for this account: a copy never synced becomes this
+    // account's, and one last synced for another account becomes one whose owner cannot be read. So a no-row first read
+    // sent after this adopts what was set here only when it is this account's and the copy was never synced or already
+    // this account's. A first read of this account's that is out when this lands, and was sent on another account's copy
+    // or on one whose owner cannot be read, keeps none of it: the account gets its row exactly, or the defaults when it
+    // has none (src/hooks/use-feed-prefs-sync.ts).
+    const feedSportsPicked = preferredSports !== savedFeedSports.current;
+    if ("search_radius_mi" in columns) feedRadiusOwed.current = true;
+    if (feedSportsPicked || feedRadiusOwed.current) {
+      const written = await setFeedPrefsWhileClientHolds(profileUser.id, (current) => ({
+        ...current,
+        ...(feedSportsPicked ? { preferredSports, sportsPicked: true as const } : {}),
+        ...(feedRadiusOwed.current ? { maxDistanceMi: searchRadiusMi } : {}),
+      }));
+      if (written) {
+        savedFeedSports.current = preferredSports;
+        feedRadiusOwed.current = false;
+      }
+    }
+
+    // The chats and lists that show this member keep their name and photo for hours.
+    if ("display_name" in columns || "avatar_initials" in columns || "avatar_url" in columns) {
+      const { invalidateUserAvatar } = await import("@/lib/user-avatars");
+      invalidateUserAvatar(profileUser.id);
+    }
+    // A stored birthday is locked from now on.
+    if (columns.birthday) {
+      await queryClient.invalidateQueries({ queryKey: ["birthday-lock"] });
+    }
+    // Same keys onboarding invalidates, so either screen sees fresh values.
+    await queryClient.invalidateQueries({
+      predicate: (q) => {
+        const k = q.queryKey?.[0];
+        return (
+          typeof k === "string" &&
+          (k.startsWith("feed") || k.startsWith("games") || k === "profile" || k === "me")
+        );
+      },
     });
-    const saved = await saveProfileRow(queryClient, known, row, sports);
 
-    // Keep the feed's distance filter aligned with the profile preference. This screen does not run the feed's sync.
-    // What is written is the feed's copy as it is at the time of the write, with the sports shown on this screen
-    // (filled from the copy when it opened) and the saved distance; everything else in it (saved views, active view,
-    // other filters) stays as it is then. That happens only while the browser client still holds the account this save was
-    // made for: a save that resumes after a sign-out or an account switch leaves the copy and its owner as they are,
-    // and the rest of the save goes on as before. When the client holds it, the copy is first claimed for this account:
-    // a copy never synced becomes this account's, and one last synced for another account becomes one whose owner
-    // cannot be read. So a no-row first read sent after this adopts these sports and this distance only when it is this
-    // account's and the copy was never synced or already this account's. A first read of this account's that is out
-    // when this lands, and was sent on another account's copy or on one whose owner cannot be read, keeps none of
-    // them: the account gets its row exactly, or the defaults when it has none (src/hooks/use-feed-prefs-sync.ts).
-    await setFeedPrefsWhileClientHolds(profileUser.id, (current) => ({
-      ...current,
-      preferredSports,
-      ...(feedSportsPicked.current ? { sportsPicked: true as const } : {}),
-      maxDistanceMi: saved.searchRadiusMi ?? searchRadiusMi,
-    }));
-
-    // Mirror sports / skill level / location onto my open availability posts, as they are stored now: another device may
-    // have changed them since this screen was opened.
+    // Mirror them onto my open availability posts.
+    if (Object.keys(owed).length === 0) return;
     const { syncAvailabilitiesFromProfile } = await import("@/lib/availability-sync");
-    const syncedPosts = await syncAvailabilitiesFromProfile({
-      sports: saved.sports ?? [],
-      city: saved.city,
-      searchRadiusMi: saved.searchRadiusMi,
-    });
+    const syncedPosts = await syncAvailabilitiesFromProfile(profileUser.id, owed);
+    if (syncedPosts === null) return;
+    owedToPosts.current = {};
     if (syncedPosts > 0) {
-      void queryClient.invalidateQueries({ queryKey: ["my-availabilities"] });
-      void queryClient.invalidateQueries({ queryKey: ["availabilities"] });
+      await queryClient.invalidateQueries({ queryKey: ["my-availabilities"] });
+      await queryClient.invalidateQueries({ queryKey: ["availabilities"] });
       // Autosave can sync on every pause in typing; say it once, not each time.
       if (!syncToastShownRef.current) {
         syncToastShownRef.current = true;
@@ -271,26 +330,8 @@ function EditProfileForm({ profileUser, stored }: { profileUser: User; stored: S
         );
       }
     }
-
-    // Same keys onboarding invalidates, so either screen sees fresh values. The save doesn't wait until they are loaded.
-    void queryClient.invalidateQueries({
-      predicate: (q) => {
-        const k = q.queryKey?.[0];
-        return (
-          typeof k === "string" &&
-          (k.startsWith("feed") || k.startsWith("games") || k === "profile" || k === "me")
-        );
-      },
-    });
   };
 
-  /** Why the last save failed, in the words the screen shows. */
-  const failure = useRef(AUTOSAVE_ERROR_FALLBACK);
-  /** The check on what the form holds now, for whoever is answered later than they asked. */
-  const check = useRef(validate);
-  check.current = validate;
-  /** "Done" was pressed by someone who never saved a form: what they are shown is not stored yet, and now has to be. */
-  const [confirmed, setConfirmed] = useState(false);
   const autosave = useAutosave({
     value: {
       name,
@@ -306,28 +347,20 @@ function EditProfileForm({ profileUser, stored }: { profileUser: User; stored: S
       sports,
       links,
       preferredSports,
-      confirmed,
     },
     validate,
-    // The next visit waits for this before it reads the profile.
-    save: () => registerWrite(profileUser.id, persist()),
-    errorMessage: (e) => {
-      failure.current = userErrorMessage(e, AUTOSAVE_ERROR_FALLBACK);
-      return failure.current;
-    },
+    save: persist,
   });
 
   const done = async () => {
-    // Someone who never saved a form is shown a suggested username and distance. "Done" stores them as they are shown;
-    // just looking stores nothing. Null: the form knows that no distance is stored. While a save is on its way, it
-    // doesn't know, and that save takes them along.
-    if (known.search_radius_mi === null) flushSync(() => setConfirmed(true));
     // Leaving with a refused or failed save would drop the edit without a word.
     const ok = await autosave.flush();
     if (!ok) {
-      // A save that was under way is answered first, and the form may have changed by then.
-      const refused = check.current();
-      toast.error(refused ? `Not saved: ${refused}.` : failure.current);
+      toast.error(
+        validate()
+          ? `Not saved: ${validate()}.`
+          : "Your changes couldn't be saved. Check your connection and try again.",
+      );
       return;
     }
     void leave();
@@ -344,7 +377,6 @@ function EditProfileForm({ profileUser, stored }: { profileUser: User; stored: S
   };
 
   const reset = () => {
-    feedSportsPicked.current = true;
     setPreferredSports(DEFAULT_PREFS.preferredSports);
   };
 
@@ -386,8 +418,7 @@ function EditProfileForm({ profileUser, stored }: { profileUser: User; stored: S
             graduatingClass,
           }}
           birthdayError={birthdayError}
-          // Locked once it is on file; corrections go through support review.
-          birthdayLocked={!!stored.birthday}
+          birthdayLocked={birthdayLock?.locked === true}
           onChange={(patch) => {
             if ("name" in patch) setName(patch.name!);
             if ("username" in patch) setUsername(patch.username!);
@@ -417,14 +448,31 @@ function EditProfileForm({ profileUser, stored }: { profileUser: User; stored: S
       </Section>
 
       <Section title="Sports">
-        <SportPicker sports={sports} confirmRemoveWithDetails onChange={setSports} />
+        <SportPicker
+          sports={sports}
+          confirmRemoveWithDetails
+          onChange={(next) => {
+            setSports(next);
+          }}
+        />
         <div className="mt-5">
-          <ProfileSportsFields sports={sports} hideAdd onChange={setSports} />
+          <ProfileSportsFields
+            sports={sports}
+            hideAdd
+            onChange={(next) => {
+              setSports(next);
+            }}
+          />
         </div>
       </Section>
 
       <Section title="Profile links">
-        <ProfileLinksFields links={links} onChange={setLinks} />
+        <ProfileLinksFields
+          links={links}
+          onChange={(next) => {
+            setLinks(next);
+          }}
+        />
       </Section>
 
       {showOrgs && (

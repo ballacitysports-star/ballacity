@@ -4,7 +4,7 @@ import { useServerFn } from "@tanstack/react-start";
 import { CalendarDays, ChevronRight } from "lucide-react";
 import { useParentMode } from "@/hooks/use-parent-mode";
 import { listChildrenActivity } from "@/lib/guardian-activity.functions";
-import { formatWhen } from "@/lib/format";
+import { formatGameWhen } from "@/lib/format";
 import { KID_GAME_STATUS_LABEL, nextKidsGames } from "@/lib/kids-upcoming";
 
 /**
@@ -45,7 +45,7 @@ function KidsUpcoming({ className }: { className: string }) {
                 <span className="block truncate text-sm font-bold">{game.title}</span>
                 <span className="block truncate text-xs text-muted-foreground">
                   {multi ? `${child} · ` : ""}
-                  {formatWhen(game.date)}
+                  {formatGameWhen(game)}
                 </span>
               </span>
               <span className="shrink-0 rounded-full bg-muted px-2 py-0.5 text-[10px] font-bold uppercase text-muted-foreground">

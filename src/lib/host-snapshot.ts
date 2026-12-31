@@ -4,7 +4,7 @@
  * Resolution priority for `name`:
  *   1. `profiles.display_name` from the database (freshest source of truth)
  *   2. `user_metadata.display_name` / `full_name` / `name` (already preferred
- *      by `profileDetails` in `user-prefs-store`, exposed via `fallback.name`)
+ *      by `defaultsFromUser` in `user-prefs-store`, exposed via `fallback.name`)
  *   3. `email` local-part fallback (only as a last resort)
  *
  * This helper is intentionally pure so it can be unit-tested with a stubbed
@@ -50,12 +50,11 @@ export async function resolveHostSnapshot(input: HostSnapshotInput): Promise<Hos
     emailLocal ||
     "Player";
 
-  const usernameRaw =
-    db?.username ||
-    stripLeadingAt(input.fallback?.username) ||
-    emailLocal ||
-    input.userId.slice(0, 6);
-  const username = `@${stripLeadingAt(usernameRaw) ?? ""}`;
+  // A profile without a username has none on the game either. The email's first part stands in only when the profile
+  // is not known at all.
+  const known = db ? (db.username ?? "") : input.fallback?.username;
+  const handle = (known ?? emailLocal ?? input.userId.slice(0, 6)).replace(/^@/, "");
+  const username = handle ? `@${handle}` : "";
 
   const avatar = db?.avatar_initials || input.fallback?.avatar || initialsFrom(name);
 
@@ -68,11 +67,6 @@ async function safeFetch(input: HostSnapshotInput) {
   } catch {
     return null;
   }
-}
-
-function stripLeadingAt(value: string | null | undefined): string | undefined {
-  if (!value) return undefined;
-  return value.replace(/^@/, "");
 }
 
 function initialsFrom(name: string): string {

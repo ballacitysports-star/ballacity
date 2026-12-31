@@ -48,7 +48,7 @@ describe("resolveHostSnapshot — host name under slow profile loading", () => {
   });
 
   it("falls back to user_metadata.display_name (not email prefix) when DB returns null", async () => {
-    // `profileDetails` prefers `user_metadata.display_name`, so this is what
+    // `defaultsFromUser` prefers `user_metadata.display_name`, so this is what
     // `useMyProfile` exposes once the auth user is hydrated, even if the
     // `profiles` row hasn't been inserted yet.
     const fallbackFromUserMetadata = {
@@ -106,6 +106,27 @@ describe("resolveHostSnapshot — host name under slow profile loading", () => {
     });
 
     expect(snap.name).toBe(META_DISPLAY_NAME);
+  });
+});
+
+describe("resolveHostSnapshot — a host without a username", () => {
+  const snapshot = (db: object | null, username: string | undefined) =>
+    resolveHostSnapshot({
+      userId: USER_ID,
+      userEmail: EMAIL,
+      fallback: { name: META_DISPLAY_NAME, username, avatar: "AS" },
+      fetchDbProfile: async () => db,
+    });
+
+  it("has none on the game, never the email's first part", async () => {
+    const row = { display_name: META_DISPLAY_NAME, username: null, avatar_initials: "AS" };
+    expect((await snapshot(row, `@${EMAIL_PREFIX}`)).username).toBe("");
+    // The row could not be read, and this device knows the username is empty.
+    expect((await snapshot(null, "")).username).toBe("");
+  });
+
+  it("falls back to the email's first part only when nothing is known", async () => {
+    expect((await snapshot(null, undefined)).username).toBe(`@${EMAIL_PREFIX}`);
   });
 });
 

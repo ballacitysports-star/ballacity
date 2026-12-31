@@ -224,7 +224,7 @@ export function whenBounds(when: EventWhen): { start: Date; end: Date } {
 }
 
 /** The last day of an all-day event, as a date key in `tz` (allDayLastDay). */
-function allDayLastKey(start: Date, end: Date, tz?: string | null): string {
+export function allDayLastKey(start: Date, end: Date, tz?: string | null): string {
   const first = dateKeyInZone(start, tz);
   const dayOf = (at: number) => daysBetweenKeys(first, dateKeyInZone(at, tz));
   return addDaysToKey(first, allDayLastDay(start.getTime(), end.getTime(), dayOf));

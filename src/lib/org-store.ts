@@ -20,7 +20,7 @@ import {
 } from "./teams.functions";
 import { normalizeCutoff } from "@/lib/cancel-window";
 import { readWithin } from "@/lib/read-within";
-import { isWriteUnderWay, registerWrite, waitForWrites } from "@/lib/writes-under-way";
+import { FEATURE_ERROR_MESSAGES } from "@/lib/user-error";
 
 type TeamRow = {
   id: string;
@@ -84,10 +84,14 @@ let version = 0;
 let hydratePromise: Promise<void> | null = null;
 let currentUserId: string | null = null;
 let joinLiveTeams: ((token: string) => void) | null = null;
+/** Each page's writes that still wait for an answer: its creation, its saves, its deletion. */
+const writesUnderWay = new Map<string, Promise<void>>();
 /**
- * How long an editor waits for the page itself: a lost answer never comes. A read that is given up starts over the next
- * time, so it gets long enough to bring several large photos over a slow connection.
+ * How long an editor waits for the answer to a write, and then for the page itself: a lost answer never comes. The write
+ * goes on after that, but a read that is given up starts over the next time. So it gets long enough to bring several
+ * large photos over a slow connection.
  */
+const WRITE_WAIT_MS = 30_000;
 const READ_WAIT_MS = 300_000;
 /**
  * The row each page here was made from. `updated_at` is only in it while the page is that stored row exactly. A page
@@ -381,7 +385,7 @@ if (typeof window !== "undefined") {
       if (payload.errors?.length || !("owner_id" in row)) {
         const page = getOrgById(row.id);
         const held = page && rowOf.get(page);
-        if (isWriteUnderWay(row.id) || held?.updated_at === row.updated_at) return;
+        if (writesUnderWay.has(row.id) || held?.updated_at === row.updated_at) return;
         row = { ...held, ...row, updated_at: undefined };
       }
       mergeRow(row);
@@ -408,6 +412,15 @@ if (typeof window !== "undefined") {
       }),
     );
   };
+}
+
+/** Lets the page's editor wait until `write` is answered. */
+function registerWrite<T>(id: string, write: Promise<T>): Promise<T> {
+  const answered: Promise<void> = Promise.allSettled([writesUnderWay.get(id), write]).then(() => {
+    if (writesUnderWay.get(id) === answered) writesUnderWay.delete(id);
+  });
+  writesUnderWay.set(id, answered);
+  return write;
 }
 
 export function addOrg(org: Org): Promise<Org> {
@@ -597,7 +610,15 @@ export async function ensureOrgById(id: string): Promise<Org | undefined> {
  * change that got lost for example, and the editor would store it again: every save sends nearly all fields.
  */
 export async function ensureOrgForEditing(id: string): Promise<Org | undefined> {
-  await waitForWrites(id);
+  // Nothing cuts the waits below short: a page that was read is still good for the next visit.
+  const { signal } = new AbortController();
+  while (writesUnderWay.has(id)) {
+    await readWithin(() => writesUnderWay.get(id)!, signal, WRITE_WAIT_MS).catch(() => {
+      throw new Error(FEATURE_ERROR_MESSAGES.pageStillSaving);
+    });
+    // What was typed during that save goes out right after it. Look again once that save has started.
+    await new Promise((resolve) => setTimeout(resolve));
+  }
   const page = await ensureOrgById(id);
   // A signed-out visitor may not read whole rows.
   if (!currentUserId) return page;
@@ -608,8 +629,7 @@ export async function ensureOrgForEditing(id: string): Promise<Org | undefined> 
   if (held) stored = stored.neq("updated_at", held);
   const { data: row, error } = await readWithin(
     (late) => stored.abortSignal(late).maybeSingle(),
-    // Leaving doesn't cut it short: a page that was read is still good for the next visit.
-    new AbortController().signal,
+    signal,
     READ_WAIT_MS,
   );
   if (error) throw new Error(error.message);

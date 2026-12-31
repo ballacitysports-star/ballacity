@@ -2,7 +2,7 @@ import { Link } from "@tanstack/react-router";
 import { BackHeader } from "@/components/layout/BackHeader";
 import { PolicyLinks } from "@/components/PolicyLinks";
 import { SampleImage } from "@/components/public/SampleImage";
-import { formatWhen } from "@/lib/format";
+import { formatGameWhen } from "@/lib/format";
 import { listingCount, type CityListings } from "@/lib/city-seo";
 import { cityLabel, type LaunchCity } from "@/lib/launch-cities";
 import { SPORT_GUIDES } from "@/lib/sports-guide";
@@ -74,7 +74,7 @@ export function CityListingsView({
                     <span className="min-w-0 flex-1">
                       <span className="block text-base font-bold">{g.title}</span>
                       <span className="mt-1 block text-sm text-muted-foreground">
-                        {g.sport} · {formatWhen(g.date)}
+                        {g.sport} · {formatGameWhen({ date: g.date, allDay: g.all_day })}
                       </span>
                       <span className="mt-1 block text-xs text-muted-foreground">
                         {[g.location, g.neighborhood].filter(Boolean).join(" · ")} ·{" "}

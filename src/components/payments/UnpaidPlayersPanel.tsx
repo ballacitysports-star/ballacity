@@ -14,6 +14,7 @@ type Row = {
   gameId: string;
   title: string;
   date: string;
+  allDay: boolean;
   price: number;
   players: {
     id: string;
@@ -43,7 +44,7 @@ export function UnpaidPlayersPanel() {
       const since = new Date(Date.now() - 14 * 864e5).toISOString().slice(0, 10);
       const { data: games, error: gamesErr } = await supabase
         .from("hosted_games")
-        .select("id, title, date, price, cancelled_at")
+        .select("id, title, date, all_day, price, cancelled_at")
         .eq("host_id", me)
         .gt("price", 0)
         .is("cancelled_at", null)
@@ -101,6 +102,7 @@ export function UnpaidPlayersPanel() {
           gameId: g.id,
           title: g.title,
           date: g.date,
+          allDay: !!g.all_day,
           price: Number(g.price),
           players: owed
             .filter((p) => p.game_id === g.id)
@@ -208,7 +210,7 @@ export function UnpaidPlayersPanel() {
             <Link to="/games/$gameId" params={{ gameId: r.gameId }} className="min-w-0">
               <div className="truncate text-sm font-semibold">{r.title}</div>
               <div className="text-xs text-muted-foreground">
-                {formatGameWhen({ date: r.date })} · ${r.price} each
+                {formatGameWhen(r)} · ${r.price} each
               </div>
             </Link>
             <button

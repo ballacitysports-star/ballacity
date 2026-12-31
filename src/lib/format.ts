@@ -1,8 +1,8 @@
-import { allDayLastDay } from "@/lib/all-day";
+import { APP_TIME_ZONE, allDayLastDay } from "@/lib/all-day";
 
 // Use a fixed timezone so SSR and client hydration render identically.
 // The app is NYC-centric, so we display everything in America/New_York.
-const TZ = "America/New_York";
+const TZ = APP_TIME_ZONE;
 const HOUR_MS = 3600_000;
 
 /** Built once: building a formatter costs far more than using it, and long lists make a label per row. */
@@ -63,6 +63,12 @@ export type WhenLike = { date: string; allDay?: boolean | null };
  */
 export function formatGameWhen(game: WhenLike): string {
   return game.allDay ? `${formatWhenDate(game.date)} · All day` : formatWhen(game.date);
+}
+
+/** When a game starts, for structured data: an all-day game's day alone ("2026-12-19"), else the instant. */
+export function gameStartDate(game: WhenLike): string {
+  const day = game.allDay ? dayNumber(new Date(game.date)) : Number.NaN;
+  return Number.isNaN(day) ? game.date : new Date(day * 24 * HOUR_MS).toISOString().slice(0, 10);
 }
 
 /** Minimal shape needed to format an event's "ends" line. */

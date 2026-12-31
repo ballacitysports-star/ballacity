@@ -691,6 +691,9 @@ SELECT t.eq((SELECT md5(string_agg(p.policyname || ':' || p.cmd || ':' || array_
 -- ================= 12. the migration file itself, and its guard =================
 -- Each case starts from the state before 20261207110000 (its objects dropped), makes at most one change and runs the
 -- file (\ir). A refused run stops at the guard and is rolled back to the savepoint. Not the rollback file: it commits.
+-- Its guard expects validate_join_request from before 20261228180000.
+\ir support/before_20261228180000.sql
+DO $$ BEGIN EXECUTE pg_temp.before_all_day('public.validate_join_request()'); END $$;
 CREATE FUNCTION pg_temp.drop_ours() RETURNS void LANGUAGE plpgsql AS $$
 BEGIN
   DROP FUNCTION IF EXISTS public.host_ask_limited_players(text);

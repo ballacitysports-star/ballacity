@@ -653,14 +653,16 @@ function PlayerProfile() {
             <p className="whitespace-pre-wrap">{me.bio}</p>
           </AboutBlock>
         )}
-        <AboutBlock label="Details">
-          <ul className="space-y-1 text-sm text-muted-foreground">
-            {me.username && <li>{me.username}</li>}
-            {me.city && <li>{me.city}</li>}
-            {me.birthday && <li>Born {formatBirthday(me.birthday)}</li>}
-            {me.graduatingClass && <li>Class of {me.graduatingClass}</li>}
-          </ul>
-        </AboutBlock>
+        {(me.username || me.city || me.birthday || me.graduatingClass) && (
+          <AboutBlock label="Details">
+            <ul className="space-y-1 text-sm text-muted-foreground">
+              {me.username && <li>{me.username}</li>}
+              {me.city && <li>{me.city}</li>}
+              {me.birthday && <li>Born {formatBirthday(me.birthday)}</li>}
+              {me.graduatingClass && <li>Class of {me.graduatingClass}</li>}
+            </ul>
+          </AboutBlock>
+        )}
         <AboutBlock label="Stats">
           <AboutStats
             items={[

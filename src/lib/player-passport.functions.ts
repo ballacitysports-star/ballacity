@@ -6,6 +6,7 @@ import { errorInsteadOf } from "@/lib/error-report";
 import { teamAvatarDisplay } from "@/lib/team-avatar";
 import { keepsMinorPrivacyFloor } from "@/lib/minor-privacy-floor";
 import { readByIds } from "@/lib/read-by-ids";
+import { isRunningAllDay, mayBeRunningAllDay, type RunningGameRow } from "@/lib/running-games";
 
 export type PassportTeam = {
   id: string;
@@ -30,6 +31,7 @@ export type PassportRun = {
   title: string;
   sport: string | null;
   date: string;
+  allDay?: boolean | null;
   location: string | null;
   orgId: string | null;
 };
@@ -186,27 +188,41 @@ export const getPlayerPassport = createServerFn({ method: "GET" })
     let upcomingRuns: PassportRun[] = [];
     const gameIds = (joinRes.data ?? []).map((r) => r.game_id).filter(Boolean);
     if (gameIds.length > 0) {
-      // The soonest five of each part hold the soonest five of all.
-      const games = await readByIds<Omit<PassportRun, "orgId"> & { org_id: string | null }>(
-        gameIds,
-        (part) =>
-          supabaseAdmin
-            .from("hosted_games")
-            .select("id, title, sport, date, location, org_id")
-            .in("id", part)
-            .eq("is_private", false)
-            .is("hidden_at", null)
-            .is("cancelled_at", null)
-            .gte("date", new Date().toISOString())
+      const now = Date.now();
+      type Run = Omit<PassportRun, "orgId" | "allDay"> & RunningGameRow & { org_id: string | null };
+      const publicRuns = (part: string[]) =>
+        supabaseAdmin
+          .from("hosted_games")
+          .select(
+            "id, title, sport, date, all_day, duration, ends_at, timezone, status, completed_at, location, org_id",
+          )
+          .in("id", part)
+          .eq("is_private", false)
+          .is("hidden_at", null)
+          .is("cancelled_at", null);
+      const [running, games] = await Promise.all([
+        // The newest fifty of each part hold the newest fifty of all.
+        readByIds<Run>(gameIds, (part) => mayBeRunningAllDay(publicRuns(part), now).limit(50)),
+        // The soonest five of each part hold the soonest five of all.
+        readByIds<Run>(gameIds, (part) =>
+          publicRuns(part)
+            .gte("date", new Date(now).toISOString())
             .order("date", { ascending: true })
             .limit(5),
-      );
+        ),
+      ]);
+      running.sort((a, b) => +new Date(b.date) - +new Date(a.date));
       games.sort((a, b) => +new Date(a.date) - +new Date(b.date));
-      upcomingRuns = games.slice(0, 5).map((g) => ({
+      const on = running
+        .filter((g) => isRunningAllDay(g, now))
+        .slice(0, 5)
+        .reverse();
+      upcomingRuns = [...on, ...games.slice(0, 5)].map((g) => ({
         id: g.id,
         title: g.title,
         sport: g.sport,
         date: g.date,
+        allDay: g.all_day,
         location: g.location,
         orgId: g.org_id,
       }));

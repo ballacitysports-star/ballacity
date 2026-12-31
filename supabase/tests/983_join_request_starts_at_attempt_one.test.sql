@@ -388,7 +388,9 @@ SELECT t.eq((SELECT string_agg(t.tgname, ',' ORDER BY t.tgname) FROM pg_trigger 
   || 'zzz_join_request_attempt_from_asks after it, which sets a counted ask''s number from the player''s ask record');
 SELECT t.eq((SELECT md5(pg_get_functiondef('public.enforce_join_request_resubmit_rules()'::regprocedure))),
   'fdb952aee7902dcfc719ff3728914839', 'PINNED: the resend''s count and cap, which this relies on, are unchanged');
-SELECT t.eq((SELECT md5(pg_get_functiondef('public.validate_join_request()'::regprocedure))),
+-- 20261228180000 changed only its signup window; before_all_day undoes that first.
+\ir support/before_20261228180000.sql
+SELECT t.eq(md5(pg_temp.before_all_day('public.validate_join_request()')),
   '360371fe6b5b898d64af524f45ca563c', 'PINNED: the insert''s own-request check, which this relies on, is unchanged');
 SELECT t.eq((SELECT md5(string_agg(p.policyname || ':' || p.cmd || ':' || array_to_string(p.roles, ',') || ':'
                                    || coalesce(p.qual, '') || ':' || coalesce(p.with_check, ''), E'\n' ORDER BY p.policyname))
@@ -410,6 +412,8 @@ SELECT t.eq((SELECT format_type(a.atttypid, a.atttypmod) || ':' || a.attnotnull:
 -- could change the count again; it does, on purpose). Main's state before this migration had no such trigger, so it is
 -- dropped here for the rest of the file (it is the last section, and the file rolls back).
 DROP TRIGGER IF EXISTS zzz_join_request_attempt_from_asks ON public.join_requests;
+-- Its guard also expects the own-request check from before 20261228180000.
+DO $$ BEGIN EXECUTE pg_temp.before_all_day('public.validate_join_request()'); END $$;
 -- This migration's function and trigger, as md5s: 'function/trigger/enabled', or 'none'.
 CREATE FUNCTION pg_temp.ours() RETURNS text LANGUAGE sql AS $$
   SELECT coalesce((SELECT md5(pg_get_functiondef(p.oid)) FROM pg_proc p

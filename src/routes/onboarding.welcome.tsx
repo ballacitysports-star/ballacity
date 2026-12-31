@@ -5,23 +5,25 @@ import { trackEvent } from "@/lib/analytics";
 import { z } from "zod";
 import { toast } from "sonner";
 import { useQueryClient } from "@tanstack/react-query";
-import type { User } from "@supabase/supabase-js";
 import { useAuth } from "@/hooks/use-auth";
-import { useProfileToEdit, type StoredProfile } from "@/lib/my-profile";
-import {
-  buildProfileRow,
-  saveProfileRow,
-  storedProfileRow,
-  validateProfileSafety,
-} from "@/lib/profile-payload";
+import { useMyBirthdayLock } from "@/lib/birthday-lock";
 import { useIsGuardianAccount } from "@/components/child/GuardianProfileCard";
 import { useAccountType, type AccountType } from "@/lib/account-type";
 import {
-  profileDetails,
   setFeedPrefsWhileClientHolds,
-  useDistanceUnit,
+  suggestedUsername,
+  useMyProfileState,
   type ProfileLink,
+  type ProfileOverrides,
 } from "@/lib/user-prefs-store";
+import { validateProfileSafety } from "@/lib/profile-payload";
+import {
+  graduatingYear,
+  profileRowFromForm,
+  savedProfileFrom,
+  saveProfileForm,
+  type SavedProfile,
+} from "@/lib/profile-form-save";
 import { clampDistanceMi, kmToMi, miToKm } from "@/lib/distance";
 import { ProfileLocationFields } from "@/components/profile/ProfileLocationFields";
 import { Section, validateBirthday } from "@/components/profile/ProfileFormPrimitives";
@@ -32,19 +34,15 @@ import {
 } from "@/components/profile/ProfileBasicsFields";
 import { ProfileSportsFields, type SportEntry } from "@/components/profile/ProfileSportsFields";
 import { SportPicker } from "@/components/sports/SportPicker";
-import {
-  ProfileLinksFields,
-  cleanProfileLinks,
-  validateProfileUrl,
-} from "@/components/profile/ProfileLinksFields";
+import { ProfileLinksFields, validateProfileUrl } from "@/components/profile/ProfileLinksFields";
 import { useAutosave } from "@/hooks/use-autosave";
 import { SaveStatus } from "@/components/SaveStatus";
 import { clearSportContext, readSportContext } from "@/lib/sport-hubs";
 import { OnboardingShell } from "@/components/onboarding/OnboardingShell";
 import { PrimaryCTA } from "@/components/PrimaryCTA";
+import { ErrorState } from "@/components/ui/error-state";
 import { LoadingState } from "@/components/ui/loading-state";
 import { userErrorMessage } from "@/lib/user-error";
-import { registerWrite } from "@/lib/writes-under-way";
 
 const searchSchema = z.object({
   type: z.enum(["player", "team", "trainer", "gym"]).optional(),
@@ -150,72 +148,46 @@ function OnboardingWelcomePage() {
     }
   }, [sendGuardianAway, nav]);
 
-  if (
-    authLoading ||
-    !user ||
-    typeLoading ||
-    (playerSetup && guardian.loading) ||
-    sendGuardianAway
-  ) {
-    return <LoadingAccount />;
+  if (authLoading || typeLoading || (playerSetup && guardian.loading) || sendGuardianAway) {
+    return (
+      <div className="grid min-h-dvh place-items-center bg-background">
+        <LoadingState label="Loading your account…" />
+      </div>
+    );
   }
   // The lookup finished without an answer (offline, or the request failed): say
   // so and offer a way on, instead of leaving a blank page. The same when the
   // guardian check failed for a player setup.
   if (!type || guardianUnknown) {
     return (
-      <AccountNotLoaded
-        onRetry={() => {
-          if (!type) refetchType();
-          if (guardian.isError) guardian.refetch();
-        }}
-      />
+      <OnboardingShell
+        title="We couldn't load your account"
+        description="Check your connection and try again. Nothing you entered has been lost."
+      >
+        <div className="space-y-2">
+          <PrimaryCTA
+            type="button"
+            onClick={() => {
+              if (!type) refetchType();
+              if (guardian.isError) guardian.refetch();
+            }}
+          >
+            Try again
+          </PrimaryCTA>
+          <button
+            type="button"
+            onClick={() => nav({ to: "/feed" })}
+            className="w-full rounded-full border border-border bg-surface px-4 py-2.5 text-sm font-semibold"
+          >
+            Skip to the feed
+          </button>
+        </div>
+      </OnboardingShell>
     );
   }
 
-  return <ProfileSetup key={user.id} type={type} user={user} />;
-}
-
-function LoadingAccount() {
-  return (
-    <div className="grid min-h-dvh place-items-center bg-background">
-      <LoadingState label="Loading your account…" />
-    </div>
-  );
-}
-
-function AccountNotLoaded({ onRetry }: { onRetry: () => void }) {
-  const nav = useNavigate();
-  return (
-    <OnboardingShell
-      title="We couldn't load your account"
-      description="Check your connection and try again. What you saved is still there."
-    >
-      <div className="space-y-2">
-        <PrimaryCTA type="button" onClick={onRetry}>
-          Try again
-        </PrimaryCTA>
-        <button
-          type="button"
-          onClick={() => nav({ to: "/feed" })}
-          className="w-full rounded-full border border-border bg-surface px-4 py-2.5 text-sm font-semibold"
-        >
-          Skip to the feed
-        </button>
-      </div>
-    </OnboardingShell>
-  );
-}
-
-/** Opens the setup with the profile as it is stored at that moment. */
-function ProfileSetup({ type, user }: { type: AccountType; user: User }) {
-  const profile = useProfileToEdit("/onboarding/welcome", user.id);
-  if (profile.data) return <OnboardingWizard type={type} user={user} stored={profile.data} />;
-  // A profile that couldn't be read is not an empty one: the setup would save its first guesses over it.
-  if (profile.isError || profile.isPaused) {
-    return <AccountNotLoaded onRetry={() => void profile.refetch()} />;
-  }
-  return <LoadingAccount />;
+  // Per account: what one member typed is never saved for the next.
+  return <OnboardingWizard key={user?.id} type={type} />;
 }
 
 type GeoState =
@@ -225,22 +197,47 @@ type GeoState =
   | { kind: "denied"; message: string; canRetry: boolean }
   | { kind: "unavailable"; message: string };
 
-function OnboardingWizard({
-  type,
-  user,
-  stored,
-}: {
-  type: AccountType;
-  user: User;
-  stored: StoredProfile;
-}) {
+/** The Basics fields for a stored profile; what it does not have is empty. */
+function basicsOf(profile: ProfileOverrides): ProfileBasicsValue {
+  return {
+    name: profile.name ?? "",
+    username: profile.username ?? "",
+    avatar: profile.avatar ?? "",
+    avatarUrl: profile.avatarUrl,
+    coverUrl: profile.coverUrl,
+    city: profile.city ?? "",
+    bio: profile.bio ?? "",
+    birthday: profile.birthday ?? "",
+    graduatingClass: profile.graduatingClass != null ? String(profile.graduatingClass) : "",
+  };
+}
+
+/** The miles a radius in kilometers is saved as. Radius controls share the app-wide 12,500 mi ceiling. */
+const radiusInMi = (km: number) => clampDistanceMi(Math.max(1, kmToMi(km)));
+
+/** What the server holds, in the form's own terms, so that only what the form shows differently is saved. */
+function savedProfileOf(userId: string, saved: ProfileOverrides): SavedProfile {
+  const sports = (saved.sports ?? []) as SportEntry[];
+  const row = profileRowFromForm(userId, {
+    ...basicsOf(saved),
+    searchRadiusMi: saved.searchRadiusMi == null ? null : radiusInMi(miToKm(saved.searchRadiusMi)),
+    sports,
+    links: saved.links ?? [],
+  });
+  // Without initials of its own, the row makes none from the name.
+  return savedProfileFrom(
+    saved.avatar ? row : { ...row, avatar_initials: "" },
+    sports,
+    Object.keys(saved).length === 0,
+  );
+}
+
+function OnboardingWizard({ type }: { type: AccountType }) {
   const nav = useNavigate();
   const { next } = Route.useSearch();
   const returnTo = safeNext(next) ?? "/feed";
-  // Returning members edit what is stored, rather than enter it again.
-  const [profile] = useState(() => profileDetails(user, stored));
-  /** What this form knows to be stored. A save sends only what differs from it. */
-  const [known] = useState(() => storedProfileRow(user.id, stored));
+  const { user } = useAuth();
+  const { profile, saved, failed: profileFailed, retry: retryProfile } = useMyProfileState(user);
   const queryClient = useQueryClient();
 
   const isPlayer = type === "player";
@@ -253,51 +250,62 @@ function OnboardingWizard({
     : ["Basics", "Sports", "Location", "Next steps"];
   const locationStep = stepLabels.indexOf("Location");
 
+  const { data: birthdayLock } = useMyBirthdayLock(Boolean(user));
   const [step, setStep] = useState(0);
   const [saving, setSaving] = useState(false);
+  const [prefilled, setPrefilled] = useState(false);
   const [birthdayError, setBirthdayError] = useState<string | null>(null);
   // Links sit behind a disclosure on the Basics step; a bad one must open it.
-  const [linksOpen, setLinksOpen] = useState(profile.links.length > 0);
+  const [linksOpen, setLinksOpen] = useState(false);
 
-  const [basics, setBasics] = useState<ProfileBasicsValue>({
-    name: profile.name,
-    username: profile.username,
-    avatar: profile.avatar,
-    avatarUrl: profile.avatarUrl,
-    coverUrl: profile.coverUrl,
-    city: profile.city,
-    bio: profile.bio,
-    birthday: profile.birthday ?? "",
-    graduatingClass: profile.graduatingClass != null ? String(profile.graduatingClass) : "",
-  });
-  const [sports, setSports] = useState<SportEntry[]>(() => {
-    // A new account that arrived through a sport hub starts with that sport;
-    // existing sports are never replaced.
-    const arrived = profile.sports.length === 0 ? readSportContext() : null;
-    return arrived ? [{ name: arrived }] : profile.sports;
-  });
-  useEffect(clearSportContext, []);
-  const [links, setLinks] = useState<ProfileLink[]>(profile.links);
-  // Kilometers (canonical).
-  const [radius, setRadius] = useState(() => {
-    // Saved profile radius wins over the local default from a previous device.
-    if (profile.searchRadiusMi != null) return miToKm(profile.searchRadiusMi);
-    try {
-      const r = Number(localStorage.getItem("openrun.default_radius_km"));
-      if (Number.isFinite(r) && r > 0) return r;
-    } catch {
-      /* ignore */
-    }
-    return 15;
-  });
-  const unit = useDistanceUnit();
-  // Radius controls share the app-wide 12,500 mi ceiling.
-  const radiusMi = clampDistanceMi(Math.max(1, kmToMi(radius))) as number;
+  const [basics, setBasics] = useState<ProfileBasicsValue>(() => basicsOf({}));
+  const [sports, setSports] = useState<SportEntry[]>([]);
+  const [links, setLinks] = useState<ProfileLink[]>([]);
+  const [radius, setRadius] = useState(15); // kilometers (canonical)
+  const radiusMi = radiusInMi(radius);
   const [geo, setGeo] = useState<GeoState>({ kind: "idle" });
   const [attempt, setAttempt] = useState(0);
 
-  // One in-flight save at a time.
+  // One save at a time, and each sends only what differs from what the server holds.
   const inFlightRef = useRef<Promise<boolean> | null>(null);
+  const savedProfile = useRef<SavedProfile | null>(null);
+  // What accepted saves changed, until the feed's copy has it.
+  const owedToFeed = useRef({ sports: [] as SportEntry["name"][], radius: false });
+
+  // Prefill from the same profile store Edit profile uses so returning users edit
+  // rather than re-enter. We wait for `saved` because until the saved row
+  // resolves the store returns auth-derived fallbacks (email local-part as name,
+  // no sports) that would overwrite real data.
+  useEffect(() => {
+    if (!user || !profile || !saved || prefilled) return;
+    // What the form suggests below (a name, a username, a sport, a radius) is not in here, so the first save sends it.
+    savedProfile.current = savedProfileOf(user.id, saved);
+    setBasics({ ...basicsOf(profile), username: profile.username || suggestedUsername(user) });
+    // A new account that arrived through a sport hub starts with that sport;
+    // existing sports are never replaced.
+    const arrived = readSportContext();
+    setSports(
+      (profile.sports ?? []).length === 0 && arrived
+        ? [{ name: arrived }]
+        : ((profile.sports ?? []) as SportEntry[]),
+    );
+    clearSportContext();
+    setLinks(profile.links ?? []);
+    if ((profile.links ?? []).length > 0) setLinksOpen(true);
+    // Saved profile radius wins over the local default from a previous device.
+    if (profile.searchRadiusMi != null) {
+      setRadius(miToKm(profile.searchRadiusMi));
+    } else {
+      try {
+        const r = Number(localStorage.getItem("openrun.default_radius_km"));
+        if (Number.isFinite(r) && r > 0) setRadius(r);
+      } catch {
+        /* ignore */
+      }
+    }
+
+    setPrefilled(true);
+  }, [user, profile, saved, prefilled]);
 
   const requestLocation = () => {
     if (typeof navigator === "undefined" || !navigator.geolocation) {
@@ -364,8 +372,11 @@ function OnboardingWizard({
   }, [geo]);
 
   const runSave = async () => {
-    const trimmedName = basics.name.trim().slice(0, 60);
-    if (!trimmedName) {
+    if (!user || !savedProfile.current) {
+      toast.error("Sign in to save");
+      return false;
+    }
+    if (!basics.name.trim()) {
       toast.error("Name is required");
       setStep(0);
       return false;
@@ -377,30 +388,22 @@ function OnboardingWizard({
       setStep(0);
       return false;
     }
-    const birthdayClean =
-      basics.birthday && /^\d{4}-\d{2}-\d{2}$/.test(basics.birthday) ? basics.birthday : undefined;
-    const gradNum = basics.graduatingClass.trim() ? parseInt(basics.graduatingClass, 10) : NaN;
-    const currentYear = new Date().getFullYear();
-    const gradClean =
-      Number.isFinite(gradNum) && gradNum >= 1950 && gradNum <= currentYear + 15
-        ? gradNum
-        : undefined;
-    if (basics.graduatingClass.trim() && gradClean === undefined) {
+    if (basics.graduatingClass.trim() && !graduatingYear(basics.graduatingClass)) {
       toast.error("Graduating class must be a valid year");
       setStep(0);
       return false;
     }
+    const row = profileRowFromForm(user.id, { ...basics, searchRadiusMi: radiusMi, sports, links });
     const safetyErr = validateProfileSafety({
       username: basics.username,
-      name: trimmedName,
-      birthday: birthdayClean,
+      name: row.display_name,
+      birthday: row.birthday,
     });
     if (safetyErr) {
       toast.error(safetyErr);
       setStep(0);
       return false;
     }
-    const initials = (basics.avatar.trim() || trimmedName.slice(0, 2)).toUpperCase().slice(0, 3);
     if (links.some((l) => validateProfileUrl(l.url) !== null)) {
       toast.error("Fix your profile links");
       setLinksOpen(true);
@@ -410,53 +413,48 @@ function OnboardingWizard({
 
     setSaving(true);
     try {
-      const row = buildProfileRow({
-        userId: user.id,
-        name: trimmedName,
-        username: basics.username,
-        avatarInitials: initials,
-        bio: basics.bio,
-        city: basics.city,
-        avatarUrl: basics.avatarUrl,
-        coverUrl: basics.coverUrl,
-        birthday: birthdayClean,
-        graduatingClass: gradClean,
-        searchRadiusMi: radiusMi,
-        sports,
-        links: cleanProfileLinks(links),
-      });
-      await saveProfileRow(queryClient, known, row, sports);
+      const { columns, addedSports } = await saveProfileForm(savedProfile.current, row, sports);
 
-      try {
-        localStorage.setItem("openrun.default_radius_km", String(radius));
-      } catch {
-        /* ignore */
+      const radiusChanged = "search_radius_mi" in columns;
+      if (radiusChanged) {
+        try {
+          localStorage.setItem("openrun.default_radius_km", String(radius));
+        } catch {
+          /* ignore */
+        }
       }
 
-      // This screen does not run the feed's sync. These sports and this radius go into the feed's copy only while the
-      // browser client still holds the account this save was made for: a save that resumes after a sign-out or an
-      // account switch leaves the copy and its owner as they are, and the rest of the save goes on as before. When the
-      // client holds it, the copy is first claimed for this account: a copy never synced becomes this account's, and
-      // one last synced for another account becomes one whose owner cannot be read. So a no-row first read sent after
-      // this adopts these sports and this radius only when it is this account's and the copy was never synced or
-      // already this account's. A first read of this account's that is out when this lands, and was sent on another
-      // account's copy or on one whose owner cannot be read, keeps none of them: the account gets its row exactly, or
-      // the defaults when it has none (src/hooks/use-feed-prefs-sync.ts).
-      await setFeedPrefsWhileClientHolds(user.id, (current) => ({
-        ...current,
-        // A stored sports value that is not a list counts as none, so it is never spread into letters.
-        preferredSports: Array.from(
-          new Set([
-            ...sports.map((s) => s.name),
-            ...(Array.isArray(current.preferredSports) ? current.preferredSports : []),
-          ]),
-        ),
-        // `maxDistanceMi` is always stored in miles; `radius` is kilometers.
-        maxDistanceMi: radiusMi,
-      }));
+      // The feed's copy gets only what was changed here: the sports added and the radius. This screen does not run
+      // the feed's sync. They go into the copy only while the browser client still holds the account this save was made
+      // for: a save that resumes after a sign-out or an account switch leaves the copy and its owner as they are, and
+      // the rest of the save goes on as before. When the client holds it, the copy is first claimed for this account: a
+      // copy never synced becomes this account's, and one last synced for another account becomes one whose owner cannot
+      // be read. So a no-row first read sent after this adopts these sports and this radius only when it is this
+      // account's and the copy was never synced or already this account's. A first read of this account's that is out
+      // when this lands, and was sent on another account's copy or on one whose owner cannot be read, keeps none of
+      // them: the account gets its row exactly, or the defaults when it has none (src/hooks/use-feed-prefs-sync.ts).
+      const owed = owedToFeed.current;
+      owed.radius ||= radiusChanged;
+      owed.sports = [...owed.sports, ...addedSports].filter((name) =>
+        sports.some((s) => s.name === name),
+      );
+      if (owed.sports.length > 0 || owed.radius) {
+        const written = await setFeedPrefsWhileClientHolds(user.id, (current) => ({
+          ...current,
+          // A stored sports value that is not a list counts as none, so it is never spread into letters.
+          preferredSports: Array.from(
+            new Set([
+              ...owed.sports,
+              ...(Array.isArray(current.preferredSports) ? current.preferredSports : []),
+            ]),
+          ),
+          // `maxDistanceMi` is always stored in miles; `radius` is kilometers.
+          ...(owed.radius ? { maxDistanceMi: radiusMi } : {}),
+        }));
+        if (written) owedToFeed.current = { sports: [], radius: false };
+      }
 
-      // The save doesn't wait until they are loaded.
-      void queryClient.invalidateQueries({
+      await queryClient.invalidateQueries({
         predicate: (q) => {
           const k = q.queryKey?.[0];
           return (
@@ -491,12 +489,14 @@ function OnboardingWizard({
       inFlightRef.current = null;
     });
     inFlightRef.current = p;
-    // The next visit waits for this before it reads the profile.
-    return registerWrite(user.id, p);
+    return p;
   };
 
   const autosave = useAutosave({
     value: { basics, sports, links, radius },
+    // Only after prefill so the debounce can't write placeholder values back
+    // over the saved profile row.
+    enabled: !!user && prefilled,
     validate: () => {
       if (!basics.name.trim()) return "name is required";
       const err = validateBirthday(basics.birthday);
@@ -505,9 +505,8 @@ function OnboardingWizard({
       return null;
     },
     save: async () => {
-      // A save that "Continue" started holds what the form showed then. This one is for what it shows now, so it
-      // goes after that one instead of counting as it.
-      await inFlightRef.current;
+      // A save that Continue started may have sent an older value: this one waits for it, then goes too.
+      while (inFlightRef.current) await inFlightRef.current;
       const ok = await save();
       if (!ok) throw new Error("Couldn't save your profile");
     },
@@ -516,9 +515,8 @@ function OnboardingWizard({
   const isLast = step === stepLabels.length - 1;
 
   const onNext = async () => {
-    // Save once the profile steps are complete (before location/next-steps handoff). What the pill calls saved is stored
-    // as it is shown, so there is nothing to send: without a connection that would keep the member here for nothing.
-    if (step === locationStep && autosave.status !== "saved") {
+    // Save once the profile steps are complete (before location/next-steps handoff).
+    if (step === locationStep) {
       const ok = await save();
       if (!ok) return;
     }
@@ -555,160 +553,168 @@ function OnboardingWizard({
         </button>
       }
     >
-      <div>
-        <div className="flex items-center justify-between gap-3">
-          <span className="text-xs font-semibold text-muted-foreground">{stepLabels[step]}</span>
-          <SaveStatus {...autosave} variant="pill" />
-        </div>
+      {/* Until the saved profile is read there is no form: an empty one would be saved over it. */}
+      {!prefilled ? (
+        profileFailed ? (
+          <ErrorState title="Couldn't load your profile." onRetry={retryProfile} />
+        ) : (
+          <LoadingState label="Loading your profile…" />
+        )
+      ) : (
+        <div>
+          <div className="flex items-center justify-between gap-3">
+            <span className="text-xs font-semibold text-muted-foreground">{stepLabels[step]}</span>
+            <SaveStatus {...autosave} variant="pill" />
+          </div>
 
-        {step === 0 && (
-          <Section title="Basics">
-            <ProfileBasicsFields
-              userId={user.id}
-              value={basics}
-              birthdayError={birthdayError}
-              // Locked once it is on file; corrections go through support review.
-              birthdayLocked={!!stored.birthday}
-              compact
-              onChange={(patch) => {
-                setBasics((b) => ({ ...b, ...patch }));
-                if ("birthday" in patch) setBirthdayError(validateBirthday(patch.birthday ?? ""));
-              }}
-            />
-            <details
-              open={linksOpen}
-              onToggle={(e) => setLinksOpen(e.currentTarget.open)}
-              className="mt-4 rounded-2xl border border-border bg-surface p-3"
-            >
-              <summary className="cursor-pointer text-sm font-semibold">
-                Add links (optional)
-              </summary>
-              <div className="mt-3">
-                <ProfileLinksFields links={links} onChange={setLinks} />
-              </div>
-            </details>
-          </Section>
-        )}
-
-        {step === 1 && (
-          <Section title="Sports">
-            <SportPicker sports={sports} onChange={setSports} />
-            <div className="mt-5">
-              <ProfileSportsFields sports={sports} onChange={setSports} hideAdd />
-            </div>
-          </Section>
-        )}
-
-        {step === locationStep && (
-          <Section title="Location">
-            <p className="mb-3 text-xs text-muted-foreground">
-              We use your location to show nearby games. You can also skip and set a radius
-              manually.
-            </p>
-
-            {geo.kind === "granted" ? (
-              <div className="rounded-xl border border-border/60 bg-surface p-3">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 text-sm">
-                    <span className="flex h-6 w-6 items-center justify-center rounded-full bg-lime-gradient text-[11px] font-bold text-primary-foreground">
-                      ✓
-                    </span>
-                    <div>
-                      <div className="font-medium text-foreground">Location shared</div>
-                      <div className="text-xs text-muted-foreground">
-                        Accurate to ~{Math.round(geo.accuracy)} m
-                      </div>
-                    </div>
-                  </div>
-                  <button
-                    onClick={requestLocation}
-                    className="rounded-full border border-border/60 px-3 py-1.5 text-xs font-medium"
-                  >
-                    Refresh
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <div className="space-y-2">
-                <button
-                  onClick={requestLocation}
-                  disabled={geo.kind === "requesting"}
-                  className="w-full rounded-full border border-border/60 bg-surface px-4 py-2.5 text-sm font-medium disabled:opacity-60"
-                >
-                  {geo.kind === "requesting"
-                    ? "Requesting location…"
-                    : attempt === 0
-                      ? "Use my location"
-                      : "Try again"}
-                </button>
-
-                {geo.kind === "denied" || geo.kind === "unavailable" ? (
-                  <div className="rounded-xl border border-destructive/40 bg-destructive/5 p-3 text-xs">
-                    <div className="font-semibold text-destructive">Location unavailable</div>
-                    <p className="mt-1 text-muted-foreground">{geo.message}</p>
-                    {geo.kind === "denied" && geo.canRetry ? (
-                      <button
-                        onClick={requestLocation}
-                        className="mt-2 rounded-full border border-border/60 bg-background px-3 py-1 text-xs font-medium"
-                      >
-                        Retry
-                      </button>
-                    ) : null}
-                  </div>
-                ) : null}
-              </div>
-            )}
-
-            <div className="mt-5">
-              <ProfileLocationFields
-                showCity={false}
-                value={{ city: basics.city, searchRadiusMi: radiusMi }}
+          {step === 0 && (
+            <Section title="Basics">
+              <ProfileBasicsFields
+                userId={user?.id}
+                value={basics}
+                birthdayError={birthdayError}
+                birthdayLocked={birthdayLock?.locked === true}
+                compact
                 onChange={(patch) => {
-                  if (patch.searchRadiusMi != null) setRadius(miToKm(patch.searchRadiusMi));
+                  setBasics((b) => ({ ...b, ...patch }));
+                  if ("birthday" in patch) setBirthdayError(validateBirthday(patch.birthday ?? ""));
                 }}
               />
-            </div>
-          </Section>
-        )}
+              <details
+                open={linksOpen}
+                onToggle={(e) => setLinksOpen(e.currentTarget.open)}
+                className="mt-4 rounded-2xl border border-border bg-surface p-3"
+              >
+                <summary className="cursor-pointer text-sm font-semibold">
+                  Add links (optional)
+                </summary>
+                <div className="mt-3">
+                  <ProfileLinksFields links={links} onChange={setLinks} />
+                </div>
+              </details>
+            </Section>
+          )}
 
-        {step === 3 && nextCfg && (
-          <Section title={nextCfg.title}>
-            <ol className="space-y-2">
-              {nextCfg.steps.map((s, i) => (
-                <li
-                  key={s.title}
-                  className="flex items-start gap-3 rounded-2xl border border-border/60 bg-surface p-4"
-                >
-                  <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-lime-gradient text-xs font-bold text-primary-foreground">
-                    {i + 1}
-                  </div>
-                  <div>
-                    <div className="text-sm font-semibold">{s.title}</div>
-                    <div className="mt-1 text-xs text-muted-foreground">{s.body}</div>
-                  </div>
-                </li>
-              ))}
-            </ol>
-          </Section>
-        )}
+          {step === 1 && (
+            <Section title="Sports">
+              <SportPicker sports={sports} onChange={setSports} />
+              <div className="mt-5">
+                <ProfileSportsFields sports={sports} onChange={setSports} hideAdd />
+              </div>
+            </Section>
+          )}
 
-        <div className="mt-6 space-y-2">
-          <PrimaryCTA type="button" onClick={onNext} loading={saving}>
-            {isLast ? (nextCfg ? nextCfg.cta : "Continue to feed") : "Continue"}
-          </PrimaryCTA>
-          {/* The first step is where setup starts: the role was chosen before it. */}
-          {step > 0 ? (
-            <button
-              type="button"
-              onClick={() => setStep((s) => Math.max(0, s - 1))}
-              disabled={saving}
-              className="w-full rounded-full border border-border bg-surface px-4 py-2.5 text-sm font-semibold disabled:opacity-40"
-            >
-              Back
-            </button>
-          ) : null}
+          {step === locationStep && (
+            <Section title="Location">
+              <p className="mb-3 text-xs text-muted-foreground">
+                We use your location to show nearby games. You can also skip and set a radius
+                manually.
+              </p>
+
+              {geo.kind === "granted" ? (
+                <div className="rounded-xl border border-border/60 bg-surface p-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-sm">
+                      <span className="flex h-6 w-6 items-center justify-center rounded-full bg-lime-gradient text-[11px] font-bold text-primary-foreground">
+                        ✓
+                      </span>
+                      <div>
+                        <div className="font-medium text-foreground">Location shared</div>
+                        <div className="text-xs text-muted-foreground">
+                          Accurate to ~{Math.round(geo.accuracy)} m
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      onClick={requestLocation}
+                      className="rounded-full border border-border/60 px-3 py-1.5 text-xs font-medium"
+                    >
+                      Refresh
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  <button
+                    onClick={requestLocation}
+                    disabled={geo.kind === "requesting"}
+                    className="w-full rounded-full border border-border/60 bg-surface px-4 py-2.5 text-sm font-medium disabled:opacity-60"
+                  >
+                    {geo.kind === "requesting"
+                      ? "Requesting location…"
+                      : attempt === 0
+                        ? "Use my location"
+                        : "Try again"}
+                  </button>
+
+                  {geo.kind === "denied" || geo.kind === "unavailable" ? (
+                    <div className="rounded-xl border border-destructive/40 bg-destructive/5 p-3 text-xs">
+                      <div className="font-semibold text-destructive">Location unavailable</div>
+                      <p className="mt-1 text-muted-foreground">{geo.message}</p>
+                      {geo.kind === "denied" && geo.canRetry ? (
+                        <button
+                          onClick={requestLocation}
+                          className="mt-2 rounded-full border border-border/60 bg-background px-3 py-1 text-xs font-medium"
+                        >
+                          Retry
+                        </button>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </div>
+              )}
+
+              <div className="mt-5">
+                <ProfileLocationFields
+                  showCity={false}
+                  value={{ city: basics.city, searchRadiusMi: radiusMi }}
+                  onChange={(patch) => {
+                    if (patch.searchRadiusMi != null) setRadius(miToKm(patch.searchRadiusMi));
+                  }}
+                />
+              </div>
+            </Section>
+          )}
+
+          {step === 3 && nextCfg && (
+            <Section title={nextCfg.title}>
+              <ol className="space-y-2">
+                {nextCfg.steps.map((s, i) => (
+                  <li
+                    key={s.title}
+                    className="flex items-start gap-3 rounded-2xl border border-border/60 bg-surface p-4"
+                  >
+                    <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-lime-gradient text-xs font-bold text-primary-foreground">
+                      {i + 1}
+                    </div>
+                    <div>
+                      <div className="text-sm font-semibold">{s.title}</div>
+                      <div className="mt-1 text-xs text-muted-foreground">{s.body}</div>
+                    </div>
+                  </li>
+                ))}
+              </ol>
+            </Section>
+          )}
+
+          <div className="mt-6 space-y-2">
+            <PrimaryCTA type="button" onClick={onNext} loading={saving}>
+              {isLast ? (nextCfg ? nextCfg.cta : "Continue to feed") : "Continue"}
+            </PrimaryCTA>
+            {/* The first step is where setup starts: the role was chosen before it. */}
+            {step > 0 ? (
+              <button
+                type="button"
+                onClick={() => setStep((s) => Math.max(0, s - 1))}
+                disabled={saving}
+                className="w-full rounded-full border border-border bg-surface px-4 py-2.5 text-sm font-semibold disabled:opacity-40"
+              >
+                Back
+              </button>
+            ) : null}
+          </div>
         </div>
-      </div>
+      )}
     </OnboardingShell>
   );
 }
