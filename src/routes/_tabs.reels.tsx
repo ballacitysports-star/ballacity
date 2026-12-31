@@ -1,6 +1,7 @@
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { ReelShareButton } from "@/components/reels/ReelShareButton";
 import { RecapShareButton } from "@/components/RecapShareButton";
+import { APP_TIME_ZONE } from "@/lib/all-day";
 import { pageHead } from "@/lib/seo";
 import { useEffect, useRef, useState } from "react";
 import {
@@ -1408,6 +1409,7 @@ function ReelsPage() {
                   autoGame.sport,
                   autoGame.date
                     ? new Date(autoGame.date).toLocaleDateString(undefined, {
+                        timeZone: APP_TIME_ZONE,
                         weekday: "short",
                         month: "short",
                         day: "numeric",

@@ -57,6 +57,7 @@ import {
   INVITE_EXPIRED_MESSAGE,
   INVITE_TAMPERED_MESSAGE,
   NO_REQUEST_HOST_MESSAGE,
+  inviteLinkExpired,
   joinPreflightRefusal,
   joinTapStep,
   type JoinPreflightInput,
@@ -128,6 +129,7 @@ import { loadGameViewerStatus } from "@/lib/game-viewer-status";
 import {
   formatHoldRemaining,
   holdExpiresAt,
+  holdsReleaseUntil,
   useNow,
   usePaymentHoldSweep,
 } from "@/lib/payment-hold";
@@ -360,8 +362,6 @@ function GameDetail() {
     expInvalid,
     inv: inviteId,
   } = Route.useSearch();
-  const inviteExpired = !!(isInvite && ((inviteExp && inviteExp < Date.now()) || expInvalid));
-
   const hosted = useHostedGames();
   // Whether the live list still has this game. When the host hides it the list
   // drops it (a hidden game is not in the feed), but the host and anyone who
@@ -377,6 +377,7 @@ function GameDetail() {
     () => hosted.find((g) => g.id === gameId) ?? remoteGame ?? GAMES.find((g) => g.id === gameId),
     [hosted, remoteGame, gameId],
   );
+  const inviteExpired = !!isInvite && inviteLinkExpired({ exp: inviteExp, expInvalid }, game);
   const {
     invite: _iv,
     from: _fr,
@@ -1044,7 +1045,7 @@ function GameDetail() {
   const myHoldExpiresAt = holdExpiresAt({
     approvedAt: myReq?.status === "approved" ? myReq.reviewed_at : null,
     holdMinutes,
-    gameStartsAt: game.date,
+    gameStartsAt: holdsReleaseUntil(game),
   });
   const myHoldLabel = myHoldExpiresAt ? formatHoldRemaining(myHoldExpiresAt.getTime() - now) : null;
   // Host approval is the default. A game whose host hasn't saved settings yet
@@ -3044,7 +3045,7 @@ function GameDetail() {
                             feeRequired={isPaid}
                             fee={fee}
                             holdMinutes={settings?.payment_hold_minutes ?? null}
-                            gameStartsAt={game.date}
+                            gameStartsAt={holdsReleaseUntil(game)}
                             onOptimistic={applyOptimisticReview}
                           />
                         ))}
@@ -3138,7 +3139,7 @@ function GameDetail() {
                             feeRequired={isPaid}
                             fee={fee}
                             holdMinutes={settings?.payment_hold_minutes ?? null}
-                            gameStartsAt={game.date}
+                            gameStartsAt={holdsReleaseUntil(game)}
                             onOptimistic={applyOptimisticReview}
                           />
                         ))}

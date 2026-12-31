@@ -110,8 +110,12 @@ BEGIN
   RETURN n;
 END $$;
 -- A join request written by the player, then (optionally) approved by the host.
+-- Sent before the game closed: the database takes no new request after that (20261228180000).
 CREATE FUNCTION pg_temp.request(_who text, _game text, _approve boolean) RETURNS void LANGUAGE plpgsql AS $$
+DECLARE g public.hosted_games;
 BEGIN
+  SELECT * INTO g FROM public.hosted_games WHERE id = _game;
+  UPDATE public.hosted_games SET date = now() + interval '9 days', joins_closed = false, signup_cutoff_min = 0 WHERE id = _game;
   PERFORM t.as_user(t.id(_who));
   INSERT INTO public.join_requests (id, game_id, player_id, host_id, idempotency_key)
   VALUES (t.id('req-' || _who || _game), _game, t.id(_who), t.id('host'), 'k-' || _who || _game);
@@ -120,6 +124,8 @@ BEGIN
     UPDATE public.join_requests SET status = 'approved', reviewed_at = now() WHERE id = t.id('req-' || _who || _game);
   END IF;
   PERFORM t.reset();
+  UPDATE public.hosted_games SET date = g.date, joins_closed = g.joins_closed, signup_cutoff_min = g.signup_cutoff_min
+   WHERE id = _game;
 END $$;
 -- The words a prospective player must never be told: every handle, label, link, contact and instruction above, and
 -- the host's general payment instructions.

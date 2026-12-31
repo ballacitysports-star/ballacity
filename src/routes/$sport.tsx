@@ -6,7 +6,7 @@ import { SampleImage } from "@/components/public/SampleImage";
 import { useAuth } from "@/hooks/use-auth";
 import { trackEvent } from "@/lib/analytics";
 import { getSportHubListings } from "@/lib/city-pages.functions";
-import { formatWhen } from "@/lib/format";
+import { formatGameWhen } from "@/lib/format";
 import { pageHead } from "@/lib/seo";
 import { SPORT_HUBS, hubBySlug, rememberSportContext } from "@/lib/sport-hubs";
 
@@ -133,7 +133,7 @@ function SportHubPage() {
                     <span className="min-w-0 flex-1">
                       <span className="block text-base font-bold">{g.title}</span>
                       <span className="mt-1 block text-sm text-muted-foreground">
-                        {formatWhen(g.date)} ·{" "}
+                        {formatGameWhen({ date: g.date, allDay: g.all_day })} ·{" "}
                         {[g.location, g.neighborhood].filter(Boolean).join(" · ")} ·{" "}
                         {g.price ? `$${g.price}` : "Free"}
                       </span>
