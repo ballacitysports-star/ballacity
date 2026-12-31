@@ -17,11 +17,14 @@ export function GamePolicySummary({
   policy,
   className = "",
   defaultOpen = false,
+  heading = "Before you join",
   paymentTerms = null,
 }: {
   policy: GamePolicy;
   className?: string;
   defaultOpen?: boolean;
+  /** For a player who is in, "Before you join" is over. */
+  heading?: string;
   /** The deadline and accepted apps a viewer who cannot read the host's settings may know (payTermsView). */
   paymentTerms?: { deadline: string | null; methodNames: string[] } | null;
 }) {
@@ -38,7 +41,7 @@ export function GamePolicySummary({
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
           <h3 className="flex items-center gap-2 text-sm font-semibold">
-            <ShieldQuestion className="h-4 w-4 text-lime" aria-hidden /> Before you join
+            <ShieldQuestion className="h-4 w-4 text-lime" aria-hidden /> {heading}
           </h3>
           <p className="mt-0.5 text-[11px] text-muted-foreground">{gamePolicyTeaser(policy)}</p>
         </div>

@@ -23,7 +23,6 @@ const base = {
   game: { id: "g1", title: "Run" } as never,
   isHost: false,
   isPaid: false,
-  isPaymentVerified: false,
   myFlowStatus: "none" as never,
   myHoldLabel: null,
   myReq: null,
@@ -86,7 +85,6 @@ describe("GameApprovalBanner on a paid approval game with a verified payment", (
     ...base,
     fee: 10,
     isPaid: true,
-    isPaymentVerified: true,
     requiresApproval: true,
     myReq: { status: "approved" } as never,
     myFlowStatus: "payment_verified" as never,
@@ -118,25 +116,42 @@ describe("GameApprovalBanner on a paid approval game with a verified payment", (
       expect(banner.textContent).not.toMatch(/you're in|all set|see you|roster/i);
     },
   );
+});
 
-  // A control that the place changes only payment_verified's words. An approved player off the roster (the game page
-  // has not joined them yet) still reads "You're on the roster.": that wording is a known follow-up outside this
-  // change, so it is not pinned here.
-  it.each([true, null])(
-    "a free approval game's approved copy does not follow the place (%s)",
-    (onRoster) => {
-      render(
-        <GameApprovalBanner
-          {...base}
-          requiresApproval
-          myReq={{ status: "approved" } as never}
-          myFlowStatus={"confirmed" as never}
-          onRoster={onRoster}
-        />,
-      );
-      const banner = screen.getByRole("status");
-      expect(banner.textContent).toContain("You're approved — see you there!");
-      expect(banner.textContent).toContain("The host approved your request. You're on the roster.");
-    },
-  );
+// The host's approval places nobody: the page joins the player on their next visit, and the server can refuse.
+describe("GameApprovalBanner on a free approval game with an approved request", () => {
+  const approved = {
+    ...base,
+    requiresApproval: true,
+    myReq: { status: "approved" } as never,
+    myFlowStatus: "confirmed" as never,
+  };
+
+  it("a player who is in: nothing, the block at the top says so", () => {
+    const { container } = render(<GameApprovalBanner {...approved} onRoster isIn />);
+    expect(container.textContent).toBe("");
+  });
+
+  it("a player not on the roster reads that, and not that they are", () => {
+    render(<GameApprovalBanner {...approved} onRoster={false} />);
+    const banner = screen.getByRole("status");
+    expect(banner.querySelector(".font-display")!.textContent).toBe("Approved · Not on the roster");
+    expect(banner.textContent).toContain(
+      "The host approved your request, but you don't have a spot on the roster.",
+    );
+  });
+
+  it.each([undefined, null])("a place not known (%s) claims neither", (onRoster) => {
+    render(<GameApprovalBanner {...approved} onRoster={onRoster} />);
+    const banner = screen.getByRole("status");
+    expect(banner.textContent).toBe("You're approvedThe host approved your request.");
+  });
+
+  it("a request still waiting, or declined, keeps its banner", () => {
+    render(<GameApprovalBanner {...approved} myReq={{ status: "pending" } as never} isIn />);
+    expect(screen.getByRole("status").textContent).toContain("Waiting for host approval");
+    cleanup();
+    render(<GameApprovalBanner {...approved} myReq={{ status: "rejected" } as never} />);
+    expect(screen.getByRole("status").textContent).toContain("Request declined");
+  });
 });

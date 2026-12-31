@@ -80,12 +80,15 @@ describe("useLiveParticipants", () => {
     await act(async () => db.status?.("SUBSCRIBED"));
     await waitFor(() => expect(result.current.loading).toBe(false));
     expect(result.current.participants).toHaveLength(0); // a stranger reads nothing
+    expect(result.current.answerIds).toEqual(new Set());
     const loadsBefore = db.loads;
 
     // Someone else joins: delivered as one row, no reload needed.
     db.rows.push(row("p4"));
     await act(async () => db.inserts.forEach((h) => h({ new: row("p4") })));
     expect(db.loads).toBe(loadsBefore);
+    // One row at a time is not an answer about the roster: only a full read is.
+    expect(result.current.answerIds).toEqual(new Set());
 
     // The viewer joins: their row arrives, and now the whole roster is readable.
     db.rows.push(row("viewer"));
@@ -93,6 +96,7 @@ describe("useLiveParticipants", () => {
     await act(async () => db.inserts.forEach((h) => h({ new: row("viewer") })));
     await waitFor(() => expect(result.current.participants).toHaveLength(5));
     expect(db.loads).toBe(loadsBefore + 1);
+    expect(result.current.answerIds).toEqual(new Set(["p1", "p2", "p3", "p4", "viewer"]));
   });
 
   it("opens its channel holding SUBSCRIBED until the server streams the changes", () => {
@@ -188,9 +192,11 @@ describe("useLiveParticipants", () => {
       expect(db.loads).toBe(1);
       // Still loading: the page keeps its placeholders rather than an empty roster.
       expect(result.current.loading).toBe(true);
+      expect(result.current.answerIds).toBeNull();
       await wait(ROSTER_RETRY_MS);
       expect(db.loads).toBe(2);
       expect(result.current.participants.map((p) => p.userId)).toEqual(["p1"]);
+      expect(result.current.answerIds).toEqual(new Set(["p1"]));
       expect(result.current.loading).toBe(false);
     });
 
@@ -240,6 +246,7 @@ describe("useLiveParticipants", () => {
       await act(async () => refetched);
       expect(done).toBe(true);
       expect(result.current.participants.map((p) => p.userId)).toEqual(["p1"]);
+      expect(result.current.answerIds).toEqual(new Set(["p1"]));
       expect(result.current.loading).toBe(false);
     });
 
@@ -251,6 +258,7 @@ describe("useLiveParticipants", () => {
       await wait(ROSTER_RETRY_MS);
       expect(db.loads).toBe(2);
       expect(result.current.participants).toEqual([]);
+      expect(result.current.answerIds).toBeNull(); // the list is empty, and nothing has said that the game is
       expect(result.current.loading).toBe(false);
     });
   });

@@ -993,6 +993,7 @@ function PayPage() {
           if (!v) setRiskAckDismissedFor(gameId);
         }}
         gameTitle={game.title}
+        outcome="pay"
         submitting={riskAckSubmitting}
         onConfirm={() => void confirmRiskAck()}
       />

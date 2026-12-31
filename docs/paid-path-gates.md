@@ -612,7 +612,8 @@ link and then the pay page's block card, as guardedOpenJoin intends).
 holdsPlace)` and draws nothing on a cancelled game, or an ended one for a viewer without a place (it used to say
   "Pay $X now"). A player on the roster of a cancelled paid game whose payment was never verified no longer gets
   "Pay Host": `unpaidOnGameTakingNoPayment` puts them under `lockedForNewJoin`, so the button is the disabled
-  "Cancelled". A pending request or payment keeps its cancel/withdraw button; a confirmed player keeps "Tap to leave".
+  "Cancelled". A pending request or payment keeps its cancel/withdraw button; a confirmed player keeps "Leave game"
+  (since 2026-12-31 in the summary block under the title, not on the bar's button).
 - **Booking sheet (#428 owner question).** `BookPrefill.venue` and its producers (TrainerActions' `defaultVenue`, the
   trainer profile's slot pick and "Book session") are removed: the sheet has no venue field. No behaviour change.
 
@@ -1009,6 +1010,12 @@ guardian rule unchanged, (e) a full game blocked on the pay page on branch claud
 **Decision (owner, 2026-11-18): Option B**, built in round 5 (section 5e). The pay page asks it before any payment
 option, for every entry (the game page's Pay Host link, an invite, a bookmark). Option C (server enforcement) is not
 built: nothing on the server requires the acknowledgment yet.
+
+Since 2026-12-31 the dialog's main button names what it does (`joinActionLabel`, src/lib/join-dialog.ts): "Agree &
+continue" here, because the player still has to pay; "Agree & request spot" where the host approves; "Agree & ask
+parent" where a parent does; "Agree & join" only where the player gets the place at once. The checkbox still starts
+unticked. A tap on the button without the tick records nothing and says "Tick the box to continue" at the box, where
+the button used to be greyed out. The acknowledgment's wording, version and "legal review required" tag are unchanged.
 
 Today: free joins and request-to-join show it (handleJoin). A paid open game never shows it. A paid approval game
 shows it at request time only. Nothing on the server requires it anywhere.

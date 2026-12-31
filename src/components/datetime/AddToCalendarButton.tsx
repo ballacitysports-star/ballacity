@@ -11,9 +11,12 @@ import {
 export function AddToCalendarButton({
   event,
   className = "",
+  align = "right",
 }: {
   event: CalendarEvent;
   className?: string;
+  /** The side of the button the menu lines up with: "left" where the button stands at the left of the screen. */
+  align?: "left" | "right";
 }) {
   const [open, setOpen] = useState(false);
   const slug = event.title
@@ -33,7 +36,9 @@ export function AddToCalendarButton({
         Add to calendar
       </button>
       {open && (
-        <div className="absolute right-0 z-30 mt-1 w-44 overflow-hidden rounded-2xl border border-border bg-surface shadow-lg">
+        <div
+          className={`absolute z-30 mt-1 w-44 overflow-hidden rounded-2xl border border-border bg-surface shadow-lg ${align === "left" ? "left-0" : "right-0"}`}
+        >
           <a
             href={googleCalendarUrl(event)}
             target="_blank"

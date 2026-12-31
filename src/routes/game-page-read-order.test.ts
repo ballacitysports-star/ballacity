@@ -59,8 +59,9 @@ describe("game page read order", () => {
 
   it("undoes only the tapped row and leaves the tap's claim in force", () => {
     const body = optimisticReviewBody();
+    // Before the row is put back, the undo only takes back what the tap told the roster's messages (use-roster-news).
     expect(body).toMatch(
-      /return \(\) => \{\s*setHostRequests\(\(prev\) => undoReview\(prev, before, reviewedAt\)\);/,
+      /return \(\) => \{\s*if \(removes\) expectRosterChange\(playerId, "stay"\);\s*setHostRequests\(\(prev\) => undoReview\(prev, before, reviewedAt\)\);/,
     );
     expect(body).not.toMatch(/setHostRequests\(snapshot\)/);
     // One claim, by the tap: the undo takes no number of its own.

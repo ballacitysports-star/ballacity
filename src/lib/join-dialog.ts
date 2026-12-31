@@ -1,22 +1,69 @@
 import type { JoinRefusal, JoinTapStep } from "@/lib/join-preflight";
 
 /**
- * Copy and rules for the one dialog that joins a free game
- * (src/components/game-detail/JoinGameDialog.tsx).
+ * Copy and rules for the two dialogs a player confirms in before a game: "Join this game?"
+ * (src/components/game-detail/JoinGameDialog.tsx) and "Before you join"
+ * (src/components/safety/RiskAcknowledgmentDialog.tsx).
  */
 
-export const JOIN_GAME_TITLE = "Join this game?";
-export const JOIN_GAME_ACTION = "Join game";
-/** The standalone "Before you join" dialog's own button wording. */
-export const AGREE_AND_JOIN_ACTION = "Agree & join";
-
-/** The confirm button's label: the acknowledgment's own wording when it is due. */
-export function joinGameActionLabel(needsAck: boolean): string {
-  return needsAck ? AGREE_AND_JOIN_ACTION : JOIN_GAME_ACTION;
-}
+/** What a new join sends: a place at once, a request to the host, a request to a parent, or the player to the fee. */
+export type JoinOutcome = "join" | "request" | "parent" | "pay";
 
 /**
- * Whether the confirm button may be pressed: never while submitting, and,
+ * What this viewer's join sends, in the order the game page's join path asks (executeJoinAction): the parent, the host,
+ * the fee. The page works it out on every render, so a host who turns approval on while a dialog is open changes the
+ * dialog's words with what its button does.
+ */
+export function joinOutcome(input: {
+  asksParent: boolean;
+  asksHost: boolean;
+  isPaid: boolean;
+}): JoinOutcome {
+  if (input.asksParent) return "parent";
+  if (input.asksHost) return "request";
+  return input.isPaid ? "pay" : "join";
+}
+
+export const JOIN_GAME_TITLE = "Join this game?";
+
+/** The merged dialog's title. It opens only for "join"; the others are for a rule that changed while it was open. */
+export const JOIN_DIALOG_TITLE: Record<JoinOutcome, string> = {
+  join: JOIN_GAME_TITLE,
+  request: "Request a spot?",
+  parent: "Ask your parent?",
+  pay: JOIN_GAME_TITLE,
+};
+
+/** The main button with the risk text above it. It says "join" only where the player gets the place at once. */
+const AGREE_ACTION: Record<JoinOutcome, string> = {
+  join: "Agree & join",
+  request: "Agree & request spot",
+  parent: "Agree & ask parent",
+  pay: "Agree & continue",
+};
+/** The main button when the acknowledgment is already on file. */
+const PLAIN_ACTION: Record<JoinOutcome, string> = {
+  join: "Join game",
+  request: "Request spot",
+  parent: "Ask parent",
+  pay: "Continue",
+};
+
+/** The confirm button's label: what the tap does, with "Agree" when the acknowledgment is due. */
+export function joinActionLabel(outcome: JoinOutcome, needsAck: boolean): string {
+  return needsAck ? AGREE_ACTION[outcome] : PLAIN_ACTION[outcome];
+}
+
+/** Said under the checkbox when the button is tapped without a tick. */
+export const TICK_THE_BOX: Record<JoinOutcome, string> = {
+  join: "Tick the box to join",
+  request: "Tick the box to request a spot",
+  parent: "Tick the box to ask your parent",
+  pay: "Tick the box to continue",
+};
+
+/**
+ * Whether a tap on the confirm button goes through: never while submitting, and,
  * when the risk acknowledgment is due, not until its checkbox is ticked.
  */
 export function canConfirmJoin(input: {
@@ -54,7 +101,7 @@ export type JoinTapRoute =
  * Where a join tap goes once joinTapStep has decided it. Refusals stay first,
  * and a due acknowledgment is never skipped: it is either the merged dialog's
  * checkbox or the standalone dialog. `confirm` is the sticky CTA's free join,
- * which always asks "Join this game?" (with the reminder picker) first.
+ * which always asks "Join this game?" first.
  */
 export function joinTapRoute(
   step: JoinTapStep,

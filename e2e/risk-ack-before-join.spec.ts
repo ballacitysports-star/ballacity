@@ -17,16 +17,17 @@ import { answerEmptyRosters, inviteG1GameRow } from "./helpers/invite-fixtures";
  *   - request-to-join (g2, approval-gated): "Request Spot" opens the
  *     standalone "Before you join" dialog;
  *   - free game (g1): "Join Game" opens ONE dialog, "Join this game?", that
- *     holds the reminder picker and the same "Before you join"
+ *     holds when, where and for how much, and the same "Before you join"
  *     acknowledgment (no separate confirmation before or after it).
  *
  * On each:
  *
- *   - the checkbox starts clear and "Agree & join" is disabled;
+ *   - the checkbox starts clear, and the main button ("Agree & request spot",
+ *     "Agree & join") does nothing until it is ticked but say to tick it;
  *   - nothing is joined or requested (no join_requests or game_participants
  *     write) while the dialog is open, nor after Cancel;
  *   - Cancel closes it and records nothing; the next tap asks again;
- *   - ticking the checkbox and "Agree & join" records the participant_risk
+ *   - ticking the checkbox and tapping that button records the participant_risk
  *     acknowledgment for the current version, and only then does the join go
  *     out (the join request, landing on the pending UI; or the roster insert).
  *
@@ -198,14 +199,18 @@ test("join waits for the Before you join acknowledgment, and Cancel joins nothin
   const cta = page.getByRole("button", { name: /^request spot/i }).first();
   const dialog = page.getByRole("dialog", { name: /before you join/i });
   const checkbox = dialog.getByRole("checkbox");
-  const agree = dialog.getByRole("button", { name: /^agree & join$/i });
+  // This game's host approves requests, so the button does not say "join".
+  const agree = dialog.getByRole("button", { name: /^agree & request spot$/i });
 
-  // 1. The tap opens the dialog, unticked, and joins nothing.
+  // 1. The tap opens the dialog, unticked, and joins nothing. Neither does the button before the box is ticked.
   await expect(cta).toBeVisible({ timeout: 15_000 });
   await cta.click();
   await expect(dialog).toBeVisible({ timeout: 10_000 });
+  await expect(dialog.getByTestId("join-summary")).toContainText(/host approves first/i);
   await expect(checkbox).toHaveAttribute("aria-checked", "false");
-  await expect(agree).toBeDisabled();
+  await agree.click();
+  await expect(dialog).toContainText(/tick the box to request a spot/i);
+  await expect(checkbox).toHaveAttribute("aria-checked", "false");
   await page.waitForTimeout(500);
   expect(joinWrites, "nothing may be joined while the dialog is open").toEqual([]);
   expect(riskAck.writes, "nothing is acknowledged by opening the dialog").toEqual([]);
@@ -218,17 +223,16 @@ test("join waits for the Before you join acknowledgment, and Cancel joins nothin
   expect(riskAck.writes, "Cancel must not record an acknowledgment").toEqual([]);
   await expect(cta).toBeVisible();
 
-  // 3. Still not acknowledged: the next tap asks again, unticked.
+  // 3. Still not acknowledged: the next tap asks again, unticked, with last time's reminder to tick gone.
   await cta.click();
   await expect(dialog).toBeVisible({ timeout: 10_000 });
   await expect(checkbox).toHaveAttribute("aria-checked", "false");
-  await expect(agree).toBeDisabled();
+  await expect(dialog).not.toContainText(/tick the box/i);
   expect(joinWrites).toEqual([]);
 
   // 4. Tick and agree: the acknowledgment is recorded, then the request goes out.
   await checkbox.click();
   await expect(checkbox).toHaveAttribute("aria-checked", "true");
-  await expect(agree).toBeEnabled();
   await agree.click();
 
   await expect
@@ -386,7 +390,7 @@ test("free game: one Join this game? dialog holds the acknowledgment, recorded b
   const checkbox = dialog.getByRole("checkbox");
   const agree = dialog.getByRole("button", { name: /^agree & join$/i });
 
-  // 1. One dialog: the reminder picker and the acknowledgment together,
+  // 1. One dialog: when, where and how much, and the acknowledgment, together,
   //    unticked, and nothing joined.
   await expect(cta).toBeVisible({ timeout: 15_000 });
   await cta.click();
@@ -394,7 +398,9 @@ test("free game: one Join this game? dialog holds the acknowledgment, recorded b
   await expect(page.getByRole("dialog")).toHaveCount(1);
   await expect(page.getByRole("alertdialog")).toHaveCount(0);
   await expect(dialog).toContainText(/before you join/i);
-  await expect(dialog).toContainText(/remind me before it starts/i);
+  await expect(dialog.getByTestId("join-summary")).toContainText(/free · joins instantly/i);
+  // Reminders are set on the game page, once the player is in.
+  await expect(dialog).not.toContainText(/remind/i);
   // The draft-copy tag shows until counsel signs the acknowledgments off (src/lib/legal-review.ts).
   if (isLegalReviewed("safetyAcknowledgments")) {
     await expect(dialog).not.toContainText(/legal review required/i);
@@ -402,7 +408,9 @@ test("free game: one Join this game? dialog holds the acknowledgment, recorded b
     await expect(dialog).toContainText(/legal review required/i);
   }
   await expect(checkbox).toHaveAttribute("aria-checked", "false");
-  await expect(agree).toBeDisabled();
+  await agree.click();
+  await expect(dialog).toContainText(/tick the box to join/i);
+  await expect(checkbox).toHaveAttribute("aria-checked", "false");
   await page.waitForTimeout(500);
   expect(joinWrites, "nothing may be joined while the dialog is open").toEqual([]);
   expect(riskAck.writes, "nothing is acknowledged by opening the dialog").toEqual([]);
@@ -418,14 +426,13 @@ test("free game: one Join this game? dialog holds the acknowledgment, recorded b
   await cta.click();
   await expect(dialog).toBeVisible({ timeout: 10_000 });
   await expect(checkbox).toHaveAttribute("aria-checked", "false");
-  await expect(agree).toBeDisabled();
+  await expect(dialog).not.toContainText(/tick the box/i);
   expect(joinWrites).toEqual([]);
 
   // 4. Tick and agree: the acknowledgment is recorded for the current version,
   //    then the player is added to the roster. No second dialog opens.
   await checkbox.click();
   await expect(checkbox).toHaveAttribute("aria-checked", "true");
-  await expect(agree).toBeEnabled();
   await agree.click();
 
   await expect

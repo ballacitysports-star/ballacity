@@ -15,8 +15,9 @@ import { answerSessionChecks } from "./helpers/signed-in";
  *   3. The only method (Venmo) opens directly; "I have paid" → payment_submissions POST.
  *   4. Flip the mocked submission row from `pending` to `verified` (host approves).
  *   5. Navigate back to /games/$gameId?invite=1&from=<hostId>.
- *   6. Assert the join CTA reads "Confirmed · Tap to leave" AND both invite
- *      params are still on the URL.
+ *   6. Assert the bar reads the viewer's place ("You're in", or "Paid" while the
+ *      roster has not been read) in the button's place, AND both invite params are
+ *      still on the URL.
  */
 
 const SESSION_JSON = process.env.LOVABLE_BROWSER_SUPABASE_SESSION_JSON;
@@ -269,9 +270,10 @@ test("invite → Pay & join → host-verified → Confirmed on game page (invite
     waitUntil: "domcontentloaded",
   });
 
-  // Confirmed CTA renders — user is marked as joined via host-verified payment.
-  const confirmedCta = page.getByRole("button", { name: /confirmed.*tap to leave/i });
-  await expect(confirmedCta).toBeVisible({ timeout: 15_000 });
+  // The viewer's place renders in the button's place — the host has verified the payment.
+  const place = page.getByTestId("viewer-spot");
+  await expect(place).toBeVisible({ timeout: 15_000 });
+  await expect(place).toHaveText(/^\s*(you're in|paid( · not on the roster)?)\s*$/i);
 
   // Invite params still preserved on the game page URL.
   const finalUrl = new URL(page.url());

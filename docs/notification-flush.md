@@ -83,7 +83,10 @@ seconds for the answer.
    (2 hours 40 minutes for 1 day, as far as "starts in 1 day" still reads true). A player who joins 125 minutes before that game gets
    "starts in 2 hours" once, not again 5 minutes later when the 2-hour window opens; one who
    joins 25 hours before a game with 1 week and 1 day gets "starts in 1 day" once. Nothing is
-   sent before a window has opened.
+   sent before a window has opened. The app saves and offers only the lead times still ahead
+   (`remindersAhead`, `src/lib/game-reminders.ts`), so a player who joins 100 minutes before a
+   game no longer has a window that had passed before they joined; this rule covers rows saved
+   earlier, and windows that pass while a request waits.
 3. Takes on at most 100 due reminders, soonest game first, and reads with one query each: the
    games' roster (`game_participants`), their open join requests (`join_requests` with status
    `pending` or `approved`), the games' payment settings (`game_payment_settings`), the players'

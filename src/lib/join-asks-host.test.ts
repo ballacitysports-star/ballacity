@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { viewerSpot } from "./game-summary";
 import { joinButtonAsksHost } from "./join-asks-host";
 
 type Input = Parameters<typeof joinButtonAsksHost>[0];
@@ -30,7 +31,7 @@ describe("joinButtonAsksHost", () => {
     ["a guardian acting for a child (no button)", { isParentMode: true }],
     ["the host", { isHost: true }],
     ["a player waiting for their parent", { waitingOnParent: true }],
-    ["a confirmed player (Tap to leave)", { isConfirmed: true }],
+    ["a confirmed player (You're in)", { isConfirmed: true }],
     ["a request already pending (Tap to cancel)", { isPending: true }],
     ["a player on the roster (You're in)", { joined: true }],
     ["an account that needs a parent's approval first", { consentBlocked: true }],
@@ -98,9 +99,9 @@ function buttonLabel(p: Page): string {
     p.payLinkOtherwise && approvalCleared && !lockedForNewJoin && !consentBlocksNewJoin;
   if (p.waitingOnParent) return "Waiting for your parent";
   if (paymentAction) return "Pay Host (link)";
-  if (p.isConfirmed) return "Confirmed · Tap to leave";
+  // The page's own answer to "am I in?"; what the roster says of an approved player changes only its words.
+  if (viewerSpot({ ...p, onRoster: null })) return "(a spot, no button)";
   if (p.isPending) return "pending · Tap to cancel";
-  if (p.joined && !p.isPaid) return "You're in · Tap to leave";
   if (consentBlocksNewJoin) return "Parent approval needed";
   if (lockedForNewJoin) return "(locked)";
   if (p.spotsLeft <= 0 && !policyPendingForNewJoin) return "Join Waitlist";

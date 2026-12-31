@@ -622,16 +622,20 @@ function withSpotsLeft(label: string): FixedText[] {
 }
 
 /**
- * The game page's sticky CTA labels (src/routes/games.$gameId.index.tsx), as HEADING_TEXTS: the
- * spots left keep their digits, the fee is not printed. Any other button or link is only counted.
+ * The game page's sticky CTA labels (src/routes/games.$gameId.index.tsx), and what the bar says in
+ * the button's place to a player who is in (src/lib/game-summary.ts), as HEADING_TEXTS: the spots
+ * left keep their digits, the fee is not printed. Any other button or link is only counted.
  */
 export const CTA_TEXTS: readonly FixedText[] = [
   ...withSpotsLeft("Join Game"),
   ...withSpotsLeft("Request Spot"),
   ...withSpotsLeft("Ask your parent"),
   ...withSpotsLeft("Ask your parent again"),
-  [/^You're in · Tap to leave$/, "You're in · Tap to leave"],
-  [/^Confirmed · Tap to leave$/, "Confirmed · Tap to leave"],
+  [/^You're in$/, "You're in"],
+  [/^Approved$/, "Approved"],
+  [/^Approved · Not on the roster$/, "Approved · Not on the roster"],
+  [/^Paid$/, "Paid"],
+  [/^Paid · Not on the roster$/, "Paid · Not on the roster"],
   [/^Request pending · Tap to cancel$/, "Request pending · Tap to cancel"],
   [/^Payment pending · Tap to withdraw$/, "Payment pending · Tap to withdraw"],
   [/^Payment pending · View status$/, "Payment pending · View status"],
@@ -656,6 +660,8 @@ export const CTA_TEXTS: readonly FixedText[] = [
  */
 export const DIALOG_TEXTS: readonly FixedText[] = [
   [/^Join this game\?$/, "Join this game?"],
+  [/^Request a spot\?$/, "Request a spot?"],
+  [/^Ask your parent\?$/, "Ask your parent?"],
   [/^Before you join$/, "Before you join"],
   [/^Leave this game\?$/, "Leave this game?"],
   [/^Cancel your request\?$/, "Cancel your request?"],

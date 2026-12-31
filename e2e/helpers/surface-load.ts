@@ -213,12 +213,17 @@ export async function describeGamePageState(page: Page, ctaSource: string): Prom
         const cta = new RegExp(source, "i");
         const text = (el: Element) => (el.textContent ?? "").replace(/\s+/g, " ").trim();
         return {
-          ctas: Array.from(document.querySelectorAll("button, a[href]"))
+          ctas: Array.from(
+            document.querySelectorAll('button, a[href], [data-testid="viewer-spot"]'),
+          )
             .map((b) => ({
               label: text(b).slice(0, max),
               hidden: !!b.closest('[aria-hidden="true"]'),
+              // The line in the button's place, for a player who is in.
+              spot: b.matches('[data-testid="viewer-spot"]'),
             }))
-            .filter((b) => cta.test(b.label))
+            .filter((b) => b.spot || cta.test(b.label))
+            .map(({ label, hidden }) => ({ label, hidden }))
             .slice(0, 20),
           dialogs: Array.from(document.querySelectorAll('[role="dialog"], [role="alertdialog"]'))
             .map((d) => text(d.querySelector("h1, h2, h3") ?? d).slice(0, max))

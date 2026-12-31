@@ -10,9 +10,12 @@ import { describe, expect, it } from "vitest";
 const page = readFileSync("src/routes/games.$gameId.index.tsx", "utf8");
 const flat = (s: string) => s.replace(/\s+/g, " ");
 
+/** The bar's own condition for its main button. */
+const MAIN_BUTTON = "{!isParentMode && !isHost && (";
+
 /** Where the main button starts: it is drawn by a function called in place, inside the bar at the foot of the page. */
 function mainButtonStart(): number {
-  const start = flatIndexOf("{!isParentMode && !isHost && (() => {");
+  const start = flatIndexOf(MAIN_BUTTON);
   expect(start).toBeGreaterThan(-1);
   return start;
 }
@@ -44,9 +47,8 @@ describe("game page: the main button's order of labels", () => {
     const order = [
       "if (myWait?.onParent && !myWait.onHost) {",
       "if (paymentAction) {",
-      "{isConfirmed ? (",
-      ") : isPending ? (",
-      ") : joined && !isPaid ? (",
+      "if (spot) {",
+      "{isPending ? (",
       ") : consentBlocksNewJoin ? (",
       ") : lockedForNewJoin ? (",
       ") : spotsLeft <= 0 && !policyPendingForNewJoin ? (",
@@ -66,9 +68,12 @@ describe("game page: the main button's order of labels", () => {
   });
 
   it("is only drawn for a viewer who is neither the host nor a guardian acting for a child", () => {
-    expect(flat(page)).toContain("{!isParentMode && !isHost && (() => {");
     // Once: the place the copy describes is the only one.
-    expect(flat(page).split("{!isParentMode && !isHost && (() => {")).toHaveLength(2);
+    expect(flat(page).split(MAIN_BUTTON)).toHaveLength(2);
+    // Under that condition comes the one region that is read aloud, and in it the function that draws the button.
+    expect(flat(page)).toMatch(
+      /\{!isParentMode && !isHost && \( (?:\/\/[^<]*)?<div className="flex min-w-0 flex-1" aria-live="polite"> \{\(\(\) => \{/,
+    );
   });
 
   it("derives its locks the way the copy does", () => {

@@ -1,9 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 /**
- * WP 5.4: once a player accepts an invitation, they get the game page's default reminder lead times for that game, the
- * same ones the RSVP picker starts from, unless they already chose some for it (an empty choice, "no reminders", counts).
- * Best-effort: a failed save never throws into the accept.
+ * WP 5.4: once a player accepts an invitation, they get the game page's default reminder lead times for that game that
+ * are still ahead, unless they already chose some for it (an empty choice, "no reminders", counts). Best-effort: a
+ * failed save never throws into the accept.
  */
 const db = vi.hoisted(() => ({
   rows: new Map<string, { offsets: number[]; last_sent_offset: number | null }>(),
@@ -11,6 +11,9 @@ const db = vi.hoisted(() => ({
   uid: "me" as string | null,
   upsertError: null as { message: string } | null,
   upsertThrows: false,
+  // The game's stored start; null when the game cannot be read.
+  gameDate: null as string | null,
+  gameReadThrows: false,
 }));
 
 vi.mock("@/integrations/supabase/client", () => ({
@@ -22,6 +25,17 @@ vi.mock("@/integrations/supabase/client", () => ({
       }),
     },
     from: (table: string) => {
+      if (table === "hosted_games") {
+        const b = {
+          select: () => b,
+          eq: () => b,
+          maybeSingle: async () => {
+            if (db.gameReadThrows) throw new Error("network down");
+            return { data: db.gameDate ? { date: db.gameDate } : null, error: null };
+          },
+        };
+        return b;
+      }
       if (table !== "game_reminders") throw new Error(`unexpected table ${table}`);
       return {
         upsert: async (
@@ -45,12 +59,16 @@ vi.mock("@/hooks/use-auth", () => ({ useAuth: () => ({ user: null }) }));
 const { saveDefaultRemindersOnAccept } = await import("./game-invites");
 const { DEFAULT_GAME_REMINDER_OFFSETS } = await import("./game-reminders");
 
+const inHours = (h: number) => new Date(Date.now() + h * 3_600_000).toISOString();
+
 beforeEach(() => {
   db.rows.clear();
   db.upserts = [];
   db.uid = "me";
   db.upsertError = null;
   db.upsertThrows = false;
+  db.gameDate = inHours(72);
+  db.gameReadThrows = false;
   vi.spyOn(console, "warn").mockImplementation(() => {});
 });
 
@@ -59,6 +77,28 @@ describe("saveDefaultRemindersOnAccept", () => {
     await saveDefaultRemindersOnAccept("g1");
     expect(db.rows.get("g1:me")?.offsets).toEqual([1440, 120]);
     expect(db.rows.get("g1:me")?.offsets).toEqual([...DEFAULT_GAME_REMINDER_OFFSETS]);
+  });
+
+  it("saves only the lead times still ahead, so no alert comes for a time that had passed", async () => {
+    db.gameDate = inHours(5);
+    await saveDefaultRemindersOnAccept("g1");
+    expect(db.rows.get("g1:me")?.offsets).toEqual([120]);
+  });
+
+  it("saves nothing for a game that starts within the shortest of them", async () => {
+    db.gameDate = inHours(1);
+    await saveDefaultRemindersOnAccept("g1");
+    // Not an empty choice, which would read as "no reminders" if the host moved the game to another day.
+    expect(db.upserts).toEqual([]);
+  });
+
+  it("a start that cannot be read keeps the defaults", async () => {
+    db.gameDate = null;
+    await saveDefaultRemindersOnAccept("g1");
+    expect(db.rows.get("g1:me")?.offsets).toEqual([1440, 120]);
+    db.gameReadThrows = true;
+    await saveDefaultRemindersOnAccept("g2");
+    expect(db.rows.get("g2:me")?.offsets).toEqual([1440, 120]);
   });
 
   it("keeps lead times the player already chose for that game", async () => {

@@ -16,8 +16,9 @@ import { PAY_FIXTURE_HOST_ID, payFixtureGameRow, serveFixtureGame } from "./help
  *  3. Flip the join_requests GET mock to "approved" and dispatch a
  *     `postgres_changes` UPDATE frame to the `join_requests:me:<gameId>:<userId>`
  *     realtime channel — exactly what supabase-js does on a live frame.
- *  4. Assert the status strip flips to "You're approved — see you there!"
- *     and the sticky CTA no longer says "Request pending".
+ *  4. Assert the bar flips to the viewer's place ("Approved", or "You're in"
+ *     once the page has put them on the roster) and no longer says
+ *     "Request pending".
  *
  * Auto-skips without a restored Supabase session.
  */
@@ -273,9 +274,9 @@ test("join request → host approval arrives via realtime and status flips live"
 
   expect(invoked, "at least one postgres_changes binding must be invoked").toBeGreaterThan(0);
 
-  // Live flip: status strip switches to "approved" copy without reload.
+  // Live flip: the bar switches to the viewer's place without reload.
   const t0 = Date.now();
-  await expect(page.getByText(/you're approved — see you there/i).first()).toBeVisible({
+  await expect(page.getByTestId("viewer-spot")).toHaveText(/^\s*(approved|you're in)/i, {
     timeout: 5_000,
   });
   await expect(page.getByText(/request pending · tap to cancel/i)).toHaveCount(0);

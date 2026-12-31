@@ -756,6 +756,7 @@ describe("formatGamePage", () => {
     const read = (...files: string[]) => files.map((f) => readFileSync(f, "utf8")).join("\n");
     const ctaSource = read(
       "src/routes/games.$gameId.index.tsx",
+      "src/lib/game-summary.ts",
       "src/lib/guarded-open-join.ts",
       "src/lib/host-removal.ts",
     );
