@@ -1,5 +1,6 @@
 import type { GamePaymentSettings, GamePaymentTerms, PaymentMethod } from "@/lib/payments";
 import { payMethodsHeldForApproval, paySetupFrom, type PaySetup } from "@/lib/pay-entry-gate";
+import { noticePastDeadline } from "@/lib/past-deadline";
 
 /**
  * How long each of the pay page's entry reads may take before the page shows its Retry: the host's payment settings,
@@ -8,34 +9,6 @@ import { payMethodsHeldForApproval, paySetupFrom, type PaySetup } from "@/lib/pa
  * the roster count (ROSTER_COUNT_DEADLINE_MS) and the PayPal config (PAYPAL_CONFIG_DEADLINE_MS).
  */
 export const PAY_ENTRY_READ_DEADLINE_MS = 6000;
-
-/**
- * Waits for `read`, calling `onPastDeadline` once if it is still out after `deadlineMs`. The read is not given up: the
- * promise returned settles with the read's own answer or failure, however late. Aborting `signal` clears the timer
- * (the reads here take no signal of their own, so the read itself runs on; the caller ignores its answer).
- */
-export function noticePastDeadline<T>(
-  read: Promise<T>,
-  deadlineMs: number,
-  onPastDeadline: () => void,
-  signal?: AbortSignal,
-): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const clear = () => {
-    if (timer !== undefined) clearTimeout(timer);
-    timer = undefined;
-    signal?.removeEventListener("abort", clear);
-  };
-  if (!signal?.aborted) {
-    timer = setTimeout(() => {
-      timer = undefined;
-      signal?.removeEventListener("abort", clear);
-      onPastDeadline();
-    }, deadlineMs);
-    signal?.addEventListener("abort", clear);
-  }
-  return read.finally(clear);
-}
 
 /** What `readPastDeadline` passes to `onFailure` when the deadline passed before the read settled. */
 export class PastDeadline extends Error {
