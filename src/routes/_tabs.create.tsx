@@ -236,7 +236,8 @@ function Create() {
   const [sport, setSport] = useState<Sport>("Basketball");
   // Default to the viewer's first favorite sport once the profile has loaded,
   // unless they already picked one themselves.
-  const { sports: profileSports, loaded: profileSportsLoaded } = useDefaultSports();
+  const { sports: profileSports, loaded, failed } = useDefaultSports();
+  const profileSportsLoaded = loaded || failed;
   const sportTouchedRef = useRef(false);
   useEffect(() => {
     if (sportTouchedRef.current || !profileSportsLoaded) return;

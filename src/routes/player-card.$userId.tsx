@@ -1,6 +1,7 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, Calendar, Clapperboard, MapPin, BarChart3, ExternalLink } from "lucide-react";
+import { APP_TIME_ZONE } from "@/lib/all-day";
 import { pageHead, ogImageUrl } from "@/lib/seo";
 import { InlineVideoPlayer } from "@/components/InlineVideoPlayer";
 import { PublicXpCard } from "@/components/players/PublicXpCard";
@@ -53,6 +54,7 @@ function formatGameDate(iso: string | null) {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return "Date TBD";
   return d.toLocaleDateString(undefined, {
+    timeZone: APP_TIME_ZONE,
     weekday: "short",
     month: "short",
     day: "numeric",

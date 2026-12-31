@@ -4,6 +4,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useServerFn } from "@tanstack/react-start";
 import { CalendarDays, Users } from "lucide-react";
 import { toast } from "sonner";
+import { formatGameWhen } from "@/lib/format";
 import { userErrorMessage } from "@/lib/user-error";
 import { useAuth } from "@/hooks/use-auth";
 import {
@@ -48,7 +49,9 @@ function GameRow({
   const cancelFn = useServerFn(cancelChildGame);
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
-  const canCancel = !!childUserId && new Date(g.date).getTime() > Date.now();
+  // As guardian_cancel_child_game: an all-day game until it is over, which is while it is listed as upcoming.
+  const canCancel =
+    !!childUserId && (g.allDay ? !g.underWay : new Date(g.date).getTime() > Date.now());
   const holds = g.status !== "requested";
   const run = async () => {
     if (!childUserId) return;
@@ -83,7 +86,7 @@ function GameRow({
           <p className="truncate text-sm font-semibold">{g.title}</p>
           <p className="truncate text-xs text-muted-foreground">
             {child ? `${child} · ` : ""}
-            {fmt(g.date)}
+            {g.allDay ? formatGameWhen(g) : fmt(g.date)}
             {g.location ? ` · ${g.location}` : ""}
           </p>
         </div>

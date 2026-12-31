@@ -321,7 +321,9 @@ function AccountIdentityRow() {
         </span>
         <span className="min-w-0 flex-1">
           <span className="block truncate text-base font-medium">{me.name}</span>
-          <span className="block truncate text-sm text-muted-foreground">{me.username}</span>
+          {me.username && (
+            <span className="block truncate text-sm text-muted-foreground">{me.username}</span>
+          )}
         </span>
         <ChevronRight className="h-5 w-5 shrink-0 text-muted-foreground" aria-hidden />
       </Link>

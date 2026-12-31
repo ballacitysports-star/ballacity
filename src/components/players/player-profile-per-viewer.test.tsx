@@ -124,7 +124,6 @@ vi.mock("@/lib/follows", () => ({ useFollow: () => ({ followers: 0, following: 0
 vi.mock("@/lib/reviews-db", () => ({ useReviewsFor: () => [] }));
 vi.mock("@/lib/review-subject", () => ({ useReviewSubjectIsAdult: () => null }));
 vi.mock("@/lib/user-prefs-store", () => ({
-  useProfileOverrides: () => ({}),
   useDistanceUnit: () => "mi",
 }));
 vi.mock("@/components/messages/useMessageOrGuardian", () => ({

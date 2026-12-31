@@ -9,6 +9,7 @@ import {
 } from "./city-seo";
 import { CITY_GAME_COLUMNS, CITY_GYM_COLUMNS, CITY_ORG_COLUMNS } from "./city-pages.functions";
 import { LAUNCH_CITIES } from "./launch-cities";
+import { mayBeRunningAllDay } from "./running-games";
 
 /** The server answers at most this many rows per request and does not say that there are more. */
 const PAGE_ROWS = 1000;
@@ -44,21 +45,24 @@ export async function allRows<T extends { id: string }>(query: () => PagedQuery)
  * `city-seo` rather than relying on RLS.
  */
 export async function loadCitySitemapEntries() {
-  const nowIso = new Date().toISOString();
-  const [games, orgs, gyms] = await Promise.all([
-    allRows<CityGameRow>(() =>
-      supabaseAdmin
-        .from("hosted_games")
-        .select(CITY_GAME_COLUMNS)
-        .eq("is_private", false)
-        .is("hidden_at", null)
-        .is("org_hidden_at", null)
-        .is("cancelled_at", null)
-        // Service role bypasses RLS, so ask for adult-only games here; the full range rule is
-        // re-applied in city-seo.
-        .gte("min_age", 18)
-        .gte("date", nowIso),
-    ),
+  const now = new Date();
+  const listableGames = () =>
+    supabaseAdmin
+      .from("hosted_games")
+      .select(CITY_GAME_COLUMNS)
+      .eq("is_private", false)
+      .is("hidden_at", null)
+      .is("org_hidden_at", null)
+      .is("cancelled_at", null)
+      // Service role bypasses RLS, so ask for adult-only games here (it also stops ineligible
+      // rows using up the running read's limit); the full range rule is re-applied in city-seo.
+      .gte("min_age", 18);
+  const [running, games, orgs, gyms] = await Promise.all([
+    // One request, newest first: the page loop below reads in id order, and this read goes by date.
+    // The server answers at most 1,000 rows whatever the limit: more all-day games running at once
+    // than that would be cut here.
+    mayBeRunningAllDay(listableGames(), now.getTime()).limit(5000),
+    allRows<CityGameRow>(() => listableGames().gte("date", now.toISOString())),
     allRows<CityOrgRow>(() =>
       supabaseAdmin.from("teams").select(CITY_ORG_COLUMNS).is("hidden_at", null),
     ),
@@ -66,6 +70,10 @@ export async function loadCitySitemapEntries() {
       supabaseAdmin.from("trainer_orgs").select(CITY_GYM_COLUMNS).is("hidden_at", null),
     ),
   ]);
-  const rows = { games, orgs, gyms };
+  const rows = {
+    games: [...((running.data ?? []) as CityGameRow[]).reverse(), ...games],
+    orgs,
+    gyms,
+  };
   return [...citySitemapEntries(LAUNCH_CITIES, bucketByCity(rows)), ...entitySitemapEntries(rows)];
 }

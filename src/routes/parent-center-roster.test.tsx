@@ -143,6 +143,26 @@ afterEach(() => {
 });
 
 describe("Parent Center roster", () => {
+  it("names the day of a child's next game as every other screen does, wherever the parent is", async () => {
+    const tz = process.env.TZ;
+    process.env.TZ = "America/Los_Angeles";
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-16T20:00:00Z"));
+    try {
+      // All day on Saturday, December 19, from midnight in New York: Friday evening in Los Angeles.
+      const nextGame = { title: "Open run", at: "2026-12-19T05:00:00.000Z" };
+      env.listMyChildren.mockResolvedValue([{ ...sam, upcomingGames: 1, nextGame }]);
+      show();
+      const panel = await screen.findByText(/Next up:/);
+      expect(panel.textContent).toBe("Next up: Open run Saturday");
+      expect(screen.getByText(/Next:/).textContent).toBe("Next: Open run Saturday");
+    } finally {
+      vi.useRealTimers();
+      if (tz === undefined) delete process.env.TZ;
+      else process.env.TZ = tz;
+    }
+  });
+
   it("shows an error with a retry, not 'No children yet', when the roster read fails", async () => {
     env.listMyChildren.mockRejectedValue(new Error("network down"));
     show();

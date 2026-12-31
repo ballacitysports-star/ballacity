@@ -535,14 +535,15 @@ SELECT t.eq(pg_temp.take('rio', 'gfix'), 'GUARDIAN_APPROVAL_REQUIRED',
   'and cannot take the place again on the approval left on his declined request');
 
 -- ================= 10. the functions and the trigger =================
-SELECT t.eq((SELECT md5(replace(replace(pg_get_functiondef(p.oid), ' AND status <> ''rejected''', ''),
+-- 20261228180000 changed the clock rule in guardian_cancel_child_game; before_all_day undoes that first.
+\ir support/before_20261228180000.sql
+SELECT t.eq((SELECT md5(replace(replace(pg_temp.before_all_day('public.guardian_cancel_child_game(uuid,text)'), ' AND status <> ''rejected''', ''),
                                 E'  UPDATE public.join_requests SET guardian_approved_at = NULL, guardian_approved_by = NULL\n'
                                 || E'   WHERE game_id = _game AND player_id = _child AND status = ''rejected''\n'
-                                || E'     AND (guardian_approved_at IS NOT NULL OR guardian_approved_by IS NOT NULL);\n', ''))
-               FROM pg_proc p WHERE p.oid = 'public.guardian_cancel_child_game(uuid,text)'::regprocedure),
+                                || E'     AND (guardian_approved_at IS NOT NULL OR guardian_approved_by IS NOT NULL);\n', ''))),
   'db2a64a1cda58c6180ba3080a3b1ede0',
   'apart from the predicate and the update that takes back a guardian''s approval, the definition is 20261008160000''s character for character');
-SELECT t.eq((SELECT md5(pg_get_functiondef('public.guardian_cancel_child_game(uuid,text)'::regprocedure))),
+SELECT t.eq((SELECT md5(pg_temp.before_all_day('public.guardian_cancel_child_game(uuid,text)'))),
   '791f8fe8e4412acd7fe80b34a516809a', 'KEPT: the definition is the one 20261130110000 created (the rollback guard expects it)');
 SELECT t.eq((SELECT proowner::regrole::text || '/' || prosecdef::text || '/' || proconfig::text || '/' || prorettype::regtype::text
                FROM pg_proc WHERE oid = 'public.guardian_cancel_child_game(uuid,text)'::regprocedure),

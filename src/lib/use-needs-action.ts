@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/hooks/use-auth";
 import { listMyConversations } from "@/lib/messages";
+import { ALL_DAY_LOOKBACK_MS, gameEndsAt } from "@/lib/game-time";
 import { withoutGuardianOnly } from "@/lib/payments";
 import { buildNeedsAction, type NeedsActionItem, type TodayGame } from "@/lib/needs-action";
 import { readByIds } from "@/lib/read-by-ids";
@@ -14,25 +15,39 @@ type GameRow = {
   id: string;
   title: string | null;
   date: string;
-  cancelled_at: string | null;
-  completed_at: string | null;
+  duration: string;
+  ends_at: string | null;
+  all_day: boolean | null;
+  timezone: string | null;
 };
 
-/** Hosted games by id, keeping only ones that are still on. */
-async function liveGames(ids: string[], fromIso: string, toIso: string): Promise<GameRow[]> {
+/**
+ * Hosted games by id that are not called off or closed out and start from `from` on, soonest first. An all-day game
+ * started at midnight and may last for days, so it counts until it is over.
+ */
+async function liveGames(ids: string[], from: number, to?: number): Promise<GameRow[]> {
+  const now = Date.now();
   // `ids` holds every game the member ever joined.
-  const games = await readByIds<GameRow>(ids, (part) =>
-    supabase
+  const games = await readByIds<GameRow>(ids, (part) => {
+    let read = supabase
       .from("hosted_games")
-      .select("id, title, date, cancelled_at, completed_at")
+      .select("id, title, date, duration, ends_at, all_day, timezone")
       .in("id", part)
-      .gte("date", fromIso)
-      .lte("date", toIso)
+      .gte("date", new Date(now - ALL_DAY_LOOKBACK_MS).toISOString())
+      .or(`date.gte.${new Date(from).toISOString()},all_day.is.true`);
+    if (to) read = read.lte("date", new Date(to).toISOString());
+    return read
       .is("cancelled_at", null)
       .is("completed_at", null)
-      .order("date", { ascending: true }),
-  );
-  return games.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+      .order("date", { ascending: true });
+  });
+  return games
+    .filter(
+      (g) =>
+        Date.parse(g.date) >= from ||
+        gameEndsAt({ ...g, endsAt: g.ends_at, allDay: g.all_day }) > now,
+    )
+    .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
 }
 
 /**
@@ -69,17 +84,8 @@ export function useNeedsAction(): { items: NeedsActionItem[]; isLoading: boolean
       const ids = [...new Set(rows.map((r) => r.game_id))];
       if (ids.length === 0) return { count: 0, oldestGameId: null, oldestGameTitle: null };
       // A request on a game that is over or cancelled needs no answer.
-      const since = new Date(Date.now() - DAY_MS).toISOString();
-      const { data: games } = await supabase
-        .from("hosted_games")
-        .select("id, title")
-        .in("id", ids)
-        .gte("date", since)
-        .is("cancelled_at", null)
-        .is("completed_at", null);
-      const live = new Map(
-        ((games ?? []) as { id: string; title: string | null }[]).map((g) => [g.id, g.title]),
-      );
+      const games = await liveGames(ids, Date.now() - DAY_MS);
+      const live = new Map(games.map((g) => [g.id, g.title]));
       const open = rows.filter((r) => live.has(r.game_id));
       const oldest = open[0];
       return {
@@ -111,15 +117,16 @@ export function useNeedsAction(): { items: NeedsActionItem[]; isLoading: boolean
     retry: false,
     queryFn: async (): Promise<TodayGame[]> => {
       // From a little before now (a game already under way) to a day ahead.
-      const from = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
-      const to = new Date(Date.now() + DAY_MS).toISOString();
+      const now = Date.now();
+      const from = now - 2 * 60 * 60 * 1000;
+      const to = now + DAY_MS;
       const [{ data: hosted }, { data: joined }] = await Promise.all([
         supabase
           .from("hosted_games")
           .select("id")
           .eq("host_id", uid!)
-          .gte("date", from)
-          .lte("date", to),
+          .gte("date", new Date(now - ALL_DAY_LOOKBACK_MS).toISOString())
+          .lte("date", new Date(to).toISOString()),
         supabase.from("game_participants").select("game_id").eq("user_id", uid!),
       ]);
       const hostedIds = new Set(((hosted ?? []) as { id: string }[]).map((g) => g.id));
@@ -130,6 +137,7 @@ export function useNeedsAction(): { items: NeedsActionItem[]; isLoading: boolean
         id: g.id,
         title: g.title || "Your game",
         startsAt: g.date,
+        allDay: !!g.all_day,
         role: hostedIds.has(g.id) ? ("host" as const) : ("player" as const),
       }));
     },

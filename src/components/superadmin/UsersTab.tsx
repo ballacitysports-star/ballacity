@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { APP_TIME_ZONE } from "@/lib/all-day";
 import { displayEmail } from "@/lib/managed-children";
 import { useServerFn } from "@tanstack/react-start";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -418,7 +419,9 @@ export function UsersTab({ currentUserId }: { currentUserId: string }) {
                   <Section
                     title="Hosted games"
                     rows={userDetail.data.games}
-                    render={(g: any) => `${g.title} · ${new Date(g.date).toLocaleDateString()}`}
+                    render={(g: any) =>
+                      `${g.title} · ${new Date(g.date).toLocaleDateString(undefined, { timeZone: APP_TIME_ZONE })}`
+                    }
                   />
                   <Section
                     title="Availability"

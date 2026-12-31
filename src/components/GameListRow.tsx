@@ -33,32 +33,32 @@ export function GameListRow({ game, index = 0 }: { game: Game; index?: number })
   );
   const spotsLeft = game.maxPlayers - joinedCount;
   const gate = useJoinGate(game, { spotsLeft });
-  const liveStatus = gate.liveStatus;
+  // By the join state: an all-day game that still takes players on its day shows its price, not "In progress".
+  const inProgress = gate.joinState === "in_progress";
+  const over = gate.liveStatus === "completed";
 
-  const statusLabel =
-    liveStatus === "in_progress"
-      ? "In progress"
-      : liveStatus === "completed"
-        ? "Done"
-        : joinedByMe
-          ? "Joined"
-          : gate.locked
-            ? gate.label
-            : game.price > 0
-              ? `$${game.price}`
-              : "Free";
-  const statusTone =
-    liveStatus === "in_progress"
-      ? "bg-coral-strong text-white"
-      : liveStatus === "completed"
-        ? "bg-surface border border-border text-muted-foreground"
-        : joinedByMe
-          ? "bg-lime/15 text-lime border border-lime/40"
-          : gate.locked || spotsLeft <= 0
-            ? "bg-surface border border-border text-muted-foreground"
-            : game.price > 0
-              ? "bg-lime-gradient text-primary-foreground"
-              : "bg-lime text-primary-foreground";
+  const statusLabel = inProgress
+    ? "In progress"
+    : over
+      ? "Done"
+      : joinedByMe
+        ? "Joined"
+        : gate.locked
+          ? gate.label
+          : game.price > 0
+            ? `$${game.price}`
+            : "Free";
+  const statusTone = inProgress
+    ? "bg-coral-strong text-white"
+    : over
+      ? "bg-surface border border-border text-muted-foreground"
+      : joinedByMe
+        ? "bg-lime/15 text-lime border border-lime/40"
+        : gate.locked || spotsLeft <= 0
+          ? "bg-surface border border-border text-muted-foreground"
+          : game.price > 0
+            ? "bg-lime-gradient text-primary-foreground"
+            : "bg-lime text-primary-foreground";
 
   return (
     <motion.div

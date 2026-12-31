@@ -72,7 +72,8 @@ export function RosterPlayerRow({
   feeRequired: boolean;
   fee: number;
   holdMinutes: number | null;
-  gameStartsAt: string;
+  /** holdsReleaseUntil: a hold that would run out later is not counted down. */
+  gameStartsAt: string | number;
   onOptimistic: (reqId: string, status: "approved" | "rejected") => () => void;
 }) {
   const qc = useQueryClient();

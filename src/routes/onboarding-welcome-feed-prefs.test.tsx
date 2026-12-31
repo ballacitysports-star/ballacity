@@ -5,8 +5,9 @@ import { act, cleanup, render } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
 /**
- * What onboarding's save writes into the feed's copy, rendered with the real store: the save's sports added to the
- * copy's sports and its radius as the copy's distance, on the copy as it is when written, for the signed-in account.
+ * What onboarding's save writes into the feed's copy, rendered with the real store: the sports it added to the
+ * copy's sports and a changed radius as the copy's distance, on the copy as it is when written, for the signed-in
+ * account. A save that changed neither writes nothing there.
  * The screen's other parts (fields, shell, account lookups) are stubbed; the save runs as its autosave runs it.
  */
 const env = vi.hoisted(() => ({
@@ -24,6 +25,10 @@ const env = vi.hoisted(() => ({
     sports: [{ name: "Soccer" }, { name: "Tennis" }],
     links: [],
   },
+  /** The account the browser client holds. */
+  clientUserId: "me",
+  /** What the saved row holds: nothing, for a new member. */
+  saved: {} as Record<string, unknown>,
   /** What the screen last passed to useAutosave: the value and its save. */
   autosave: null as null | { value: unknown; save: (value: unknown) => Promise<void> },
   /** Runs while the profile row's save is out, before the rest of the screen's save. */
@@ -52,14 +57,14 @@ vi.mock("@/lib/user-prefs-store", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/user-prefs-store")>();
   return {
     ...actual,
-    useMyProfileState: () => ({ profile: env.profile, loaded: true }),
+    useMyProfileState: () => ({ profile: env.profile, saved: env.saved, loaded: true }),
     setProfileOverrides: vi.fn(),
     setFeedPrefsWhileClientHolds: vi.fn(actual.setFeedPrefsWhileClientHolds),
   };
 });
 vi.mock("@/lib/profile-payload", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/profile-payload")>()),
-  saveProfileRow: vi.fn(async () => {
+  saveProfileChanges: vi.fn(async () => {
     env.duringProfileSave?.();
   }),
 }));
@@ -69,7 +74,11 @@ vi.mock("@/hooks/use-autosave", () => ({
     return { status: "saved", flush: vi.fn(async () => true) };
   },
 }));
-vi.mock("@/lib/sport-hubs", () => ({ readSportContext: () => null, clearSportContext: vi.fn() }));
+vi.mock("@/lib/sport-hubs", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/sport-hubs")>()),
+  readSportContext: () => null,
+  clearSportContext: vi.fn(),
+}));
 vi.mock("@/components/SaveStatus", () => ({ SaveStatus: () => null }));
 vi.mock("@/components/ui/loading-state", () => ({ LoadingState: () => null }));
 vi.mock("@/components/onboarding/OnboardingShell", () => ({
@@ -95,14 +104,27 @@ vi.mock("@/components/profile/ProfileLinksFields", () => ({
 }));
 vi.mock("@/integrations/supabase/client", () => ({
   supabase: {
+    // The sports and links as saved, which a save reads again before it changes them.
+    from: () => {
+      const data = env.saved.sports ? { sport: "Soccer", sport_levels: {}, links: [] } : null;
+      const query = {
+        select: () => query,
+        eq: () => query,
+        maybeSingle: async () => ({ data, error: null }),
+      };
+      return query;
+    },
     auth: {
-      getSession: async () => ({ data: { session: { user: { id: "me" } } }, error: null }),
+      getSession: async () => ({
+        data: { session: { user: { id: env.clientUserId } } },
+        error: null,
+      }),
     },
   },
 }));
 
 import { Route } from "@/routes/onboarding.welcome";
-import { saveProfileRow } from "@/lib/profile-payload";
+import { saveProfileChanges } from "@/lib/profile-payload";
 import {
   DEFAULT_PREFS,
   getFeedPrefsOwner,
@@ -179,6 +201,8 @@ const MY_COPY_SAVED = {
 beforeEach(() => {
   env.autosave = null;
   env.duringProfileSave = null;
+  env.saved = {};
+  env.clientUserId = "me";
   window.localStorage.clear();
   // A feed copy never synced for any account.
   setFeedPrefsFor(null, DEFAULT_PREFS);
@@ -202,16 +226,36 @@ describe("onboarding: what the save writes into the feed's copy", () => {
     expect(env.toastError).not.toHaveBeenCalled();
   });
 
-  it("still writes the copy for the account when the same save runs again and the profile row is already saved", async () => {
-    env.duringProfileSave = () => setFeedPrefsFor("me", MY_COPY);
+  it("writes nothing when the same save runs again: the feed's own sports and distance stay", async () => {
     expect(await renderAndSave()).toBe(true);
-    // The feed's read sets the copy back to this account's row; the same save runs again (a retry or a remount).
+    // The feed's read sets the copy to this account's row; the same save runs again ("Continue" without a change).
     setFeedPrefsFor("me", MY_COPY);
     expect(await save()).toBe(true);
-    expect(saveProfileRow).toHaveBeenCalledTimes(1);
+    expect(saveProfileChanges).toHaveBeenCalledTimes(1);
+    expect(setFeedPrefsWhileClientHolds).toHaveBeenCalledTimes(1);
+    expect(normalizeFeedPrefs(getFeedPrefsSnapshot())).toEqual(MY_COPY);
+  });
+
+  it("adds only the sport the saved profile did not have, and leaves the distance with a radius already saved", async () => {
+    env.saved = { sports: [{ name: "Soccer" }], searchRadiusMi: 10 };
+    env.duringProfileSave = () => setFeedPrefsFor("me", MY_COPY);
+    expect(await renderAndSave()).toBe(true);
+    expect(normalizeFeedPrefs(getFeedPrefsSnapshot())).toEqual({
+      ...MY_COPY,
+      preferredSports: ["Tennis", "Basketball"],
+    });
+  });
+
+  it("writes what an earlier save could not write, with the next one", async () => {
+    setFeedPrefsFor("me", MY_COPY);
+    env.clientUserId = "other";
+    expect(await renderAndSave()).toBe(true);
+    expect(normalizeFeedPrefs(getFeedPrefsSnapshot())).toEqual(MY_COPY);
+    env.clientUserId = "me";
+    expect(await save()).toBe(true);
+    expect(normalizeFeedPrefs(getFeedPrefsSnapshot())).toEqual(MY_COPY_SAVED);
+    expect(await save()).toBe(true);
     expect(setFeedPrefsWhileClientHolds).toHaveBeenCalledTimes(2);
-    expect(setFeedPrefsWhileClientHolds).toHaveBeenLastCalledWith("me", expect.any(Function));
-    expect(storedCopy()).toEqual({ ...MY_COPY_SAVED, syncedFor: "me" });
   });
 
   it("writes only the save's sports, never a stored string split into letters, when the copy's sports are not a list", async () => {

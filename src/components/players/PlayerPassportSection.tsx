@@ -103,7 +103,7 @@ export function PlayerPassportView({ passport }: { passport: PlayerPassport }) {
                 >
                   <div className="truncate font-display text-sm font-bold">{g.title}</div>
                   <div className="mt-0.5 flex flex-wrap items-center gap-x-3 text-[11px] text-muted-foreground">
-                    <span suppressHydrationWarning>{formatGameWhen({ date: g.date })}</span>
+                    <span suppressHydrationWarning>{formatGameWhen(g)}</span>
                     {g.location && (
                       <span className="inline-flex min-w-0 items-center gap-1 truncate">
                         <MapPin className="h-3 w-3" /> {g.location}

@@ -74,6 +74,7 @@ describe("profile sync keeps picked levels", () => {
   it("does not overwrite levels chosen on the post with the profile tier", () => {
     const patch = availabilityPatchFromProfile(base, {
       sports: [{ name: "Basketball", level: { system: "Level", tier: "Rec League" } }],
+      changedLevels: ["Basketball"],
     });
     expect(patch?.skill_level).toBeUndefined();
   });
@@ -85,7 +86,7 @@ describe("profile sync keeps picked levels", () => {
         sports: ["Basketball", "Soccer"],
         skill_levels: { ...base.skill_levels, Soccer: "Rec League" },
       },
-      { sports: [{ name: "Basketball" }] },
+      { sports: [{ name: "Basketball" }], removedSports: ["Soccer"] },
     );
     expect(patch?.sports).toEqual(["Basketball"]);
     expect(patch?.skill_levels).toEqual({ Basketball: "High School · AAU / Travel" });

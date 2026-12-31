@@ -43,7 +43,7 @@ export const CONTENT_KINDS = {
     idCol: "id",
     label: "Game",
     select:
-      "id, title, sport, date, location, host_id, status, joined, max_players, joins_closed, is_private, hidden_at, created_at",
+      "id, title, sport, date, all_day, location, host_id, status, joined, max_players, joins_closed, is_private, hidden_at, created_at",
     searchCols: ["title", "location", "sport", "neighborhood"],
     orderBy: "created_at",
     hideCol: "hidden_at",

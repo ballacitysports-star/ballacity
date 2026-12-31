@@ -10,6 +10,7 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ErrorState } from "@/components/ui/error-state";
 import { ConfirmAction } from "./ConfirmAction";
 import { ReviewSignalsPanel } from "./ReviewSignalsPanel";
+import { formatDatedWhen } from "@/lib/format";
 import { errorCode, userErrorMessage } from "@/lib/user-error";
 
 /** Kinds whose text is AI-screened and can be held for review. */
@@ -89,7 +90,11 @@ function actionsFor(kind: string, row: any, hideCol: string | null): Action[] {
 function summarize(kind: string, row: any) {
   switch (kind) {
     case "games":
-      return `${row.title} · ${row.sport} · ${new Date(row.date).toLocaleString()} · ${row.location}`;
+      return `${row.title} · ${row.sport} · ${
+        row.all_day
+          ? formatDatedWhen({ date: row.date, allDay: true })
+          : new Date(row.date).toLocaleString()
+      } · ${row.location}`;
     case "teams":
       return `${row.name} @${row.handle} · ${row.kind}${row.city ? ` · ${row.city}` : ""}${
         row.owner_id ? "" : " · Unclaimed"

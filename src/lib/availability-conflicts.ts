@@ -1,6 +1,9 @@
 import { useQuery } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { readByIds } from "@/lib/read-by-ids";
+import { APP_TIME_ZONE } from "@/lib/all-day";
+import { addDaysToKey, allDayLastKey, dateKeyInZone } from "@/lib/datetime";
+import { ALL_DAY_LOOKBACK_MS, storedEndsAt } from "@/lib/game-time";
 import {
   isDateSlot,
   parseTimeSlots,
@@ -18,6 +21,8 @@ export type BusyBlock = {
   date: string;
   start: string; // HH:MM
   end: string; // HH:MM
+  /** The whole day is taken, by an all-day game. */
+  allDay?: boolean;
   label: string;
   kind: "joined" | "hosting" | "unavailable" | "posted";
 };
@@ -67,6 +72,35 @@ export function gameToBusyBlock(game: GameRow, kind: BusyBlock["kind"]): BusyBlo
   };
 }
 
+type AllDayGameRow = GameRow & {
+  all_day: boolean | null;
+  ends_at: string | null;
+};
+
+/** An all-day game takes each of its days whole, on the dates the app shows it; any other game its hours. */
+export function gameToBusyBlocks(game: AllDayGameRow, kind: BusyBlock["kind"]): BusyBlock[] {
+  const block = gameToBusyBlock(game, kind);
+  if (!block) return [];
+  if (!game.all_day) return [block];
+  const start = new Date(game.date);
+  const end = new Date(
+    storedEndsAt({ date: game.date, duration: game.duration ?? "", endsAt: game.ends_at }),
+  );
+  const last = allDayLastKey(start, end, APP_TIME_ZONE);
+  const days: BusyBlock[] = [];
+  for (let date = dateKeyInZone(start, APP_TIME_ZONE); date <= last; date = addDaysToKey(date, 1)) {
+    days.push({
+      ...block,
+      id: `${block.id}:${date}`,
+      date,
+      start: "00:00",
+      end: "24:00",
+      allDay: true,
+    });
+  }
+  return days;
+}
+
 /**
  * Everything on the signed-in player's calendar that a new availability window
  * could clash with: games they joined or host, closed availability posts
@@ -81,14 +115,18 @@ export async function listMyBusyBlocks(
 
   const out: BusyBlock[] = [];
   const fromIso = new Date(Date.now() - 24 * 3600_000).toISOString();
+  // An all-day game that began earlier can still be on.
+  const allDayFromIso = new Date(Date.now() - ALL_DAY_LOOKBACK_MS).toISOString();
+  const recent = `date.gte.${fromIso},all_day.is.true`;
 
   const [{ data: parts }, { data: hosted }, { data: avails }] = await Promise.all([
     supabase.from("game_participants").select("game_id").eq("user_id", uid),
     supabase
       .from("hosted_games")
-      .select("id, title, date, duration")
+      .select("id, title, date, duration, all_day, ends_at")
       .eq("host_id", uid)
-      .gte("date", fromIso),
+      .gte("date", allDayFromIso)
+      .or(recent),
     supabase
       .from("player_availabilities" as any)
       .select("id, status, time_slots, note")
@@ -97,21 +135,20 @@ export async function listMyBusyBlocks(
 
   const joinedIds = (parts ?? []).map((p) => p.game_id);
   if (joinedIds.length > 0) {
-    const joinedGames = await readByIds<GameRow & { host_id: string }>(joinedIds, (part) =>
+    const joinedGames = await readByIds<AllDayGameRow & { host_id: string }>(joinedIds, (part) =>
       supabase
         .from("hosted_games")
-        .select("id, title, date, duration, host_id")
+        .select("id, title, date, duration, all_day, ends_at, host_id")
         .in("id", part)
-        .gte("date", fromIso),
+        .gte("date", allDayFromIso)
+        .or(recent),
     );
     for (const g of joinedGames) {
-      const b = gameToBusyBlock(g, g.host_id === uid ? "hosting" : "joined");
-      if (b) out.push(b);
+      out.push(...gameToBusyBlocks(g, g.host_id === uid ? "hosting" : "joined"));
     }
   }
   for (const g of hosted ?? []) {
-    const b = gameToBusyBlock(g, "hosting");
-    if (b && !out.some((x) => x.id === b.id)) out.push(b);
+    out.push(...gameToBusyBlocks(g, "hosting").filter((b) => !out.some((x) => x.id === b.id)));
   }
 
   const today = toDateKey(new Date());
@@ -228,7 +265,9 @@ export function findSelfOverlaps(slots: TimeSlot[]): number[] {
 export function describeConflict(c: SlotConflict): string {
   const b = c.blocks[0];
   const extra = c.blocks.length > 1 ? ` +${c.blocks.length - 1} more` : "";
-  return `${fmtShortDate(c.date)} ${fmt12(c.slot.start)}–${fmt12(c.slot.end)} overlaps “${b.label}” (${fmt12(b.start)}–${fmt12(b.end)})${extra}`;
+  return `${fmtShortDate(c.date)} ${fmt12(c.slot.start)}–${fmt12(c.slot.end)} overlaps “${b.label}” (${
+    b.allDay ? "all day" : `${fmt12(b.start)}–${fmt12(b.end)}`
+  })${extra}`;
 }
 
 // ---------------------------------------------------------------------------
