@@ -52,6 +52,7 @@ import { ErrorState } from "@/components/ui/error-state";
 import { LoadingState } from "@/components/ui/loading-state";
 import { useAuthSearchHere } from "@/lib/auth-return";
 import { validateProfileEditSearch } from "@/lib/profile-return";
+import { userErrorMessage } from "@/lib/user-error";
 
 export const Route = createFileRoute("/profile/edit")({
   head: () =>
@@ -146,6 +147,9 @@ function EditProfile() {
     />
   );
 }
+
+/** A refusal of the form's own, which it said as it refused. "Done" does not say it a second time in other words. */
+class SaidRefusal extends Error {}
 
 /** The form, filled once from the saved profile: from then on it holds what the member sees and changes. */
 function EditProfileForm({
@@ -247,7 +251,7 @@ function EditProfileForm({
     });
     if (safetyErr) {
       toast.error(safetyErr);
-      throw new Error(safetyErr);
+      throw new SaidRefusal(safetyErr);
     }
 
     const saved = await saveProfileForm(savedProfile.current!, row, sports);
@@ -332,6 +336,12 @@ function EditProfileForm({
     }
   };
 
+  /** What the last save failed with, for "Done" to say why. */
+  const failure = useRef<unknown>(null);
+  /** The check on what the form holds now, for whoever is answered later than they asked. */
+  const check = useRef(validate);
+  check.current = validate;
+
   const autosave = useAutosave({
     value: {
       name,
@@ -349,17 +359,27 @@ function EditProfileForm({
       preferredSports,
     },
     validate,
-    save: persist,
+    save: () =>
+      persist().catch((error) => {
+        failure.current = error;
+        throw error;
+      }),
   });
 
   const done = async () => {
     // Leaving with a refused or failed save would drop the edit without a word.
     const ok = await autosave.flush();
     if (!ok) {
+      // A save that was under way is answered first, and the form may have changed by then.
+      const refused = check.current();
+      if (!refused && failure.current instanceof SaidRefusal) return;
       toast.error(
-        validate()
-          ? `Not saved: ${validate()}.`
-          : "Your changes couldn't be saved. Check your connection and try again.",
+        refused
+          ? `Not saved: ${refused}.`
+          : userErrorMessage(
+              failure.current,
+              "Your changes couldn't be saved. Check your connection and try again.",
+            ),
       );
       return;
     }

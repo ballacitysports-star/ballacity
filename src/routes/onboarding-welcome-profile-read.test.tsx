@@ -92,7 +92,9 @@ vi.mock("@/integrations/supabase/client", () => ({
   },
 }));
 
+import { toast } from "sonner";
 import { Route } from "@/routes/onboarding.welcome";
+import { trackEvent } from "@/lib/analytics";
 import { rememberSportContext } from "@/lib/sport-hubs";
 import { DEFAULT_PREFS, getFeedPrefsSnapshot, setFeedPrefsFor } from "@/lib/user-prefs-store";
 
@@ -264,6 +266,52 @@ describe("a save in profile setup", () => {
     env.writeError = null;
     await change({ city: "Austin", bio: "Edited" });
     expect(env.writes.at(-1)).toEqual(["update", { city: "Austin", bio: "Edited" }]);
+  });
+
+  it("says that the suggested username is taken, and goes back to the step where it is changed", async () => {
+    env.row = Object.fromEntries(Object.keys(ROW).map((column) => [column, null]));
+    Object.assign(env.row, { display_name: "sam.local", avatar_initials: "SA" });
+    await open();
+    for (let step = 0; step < 2; step++) {
+      fireEvent.click(screen.getByRole("button", { name: /^Continue/ }));
+      await advance(0);
+    }
+    expect(screen.getByText("Step 3 of 3")).toBeTruthy();
+    env.writeError = {
+      code: "23505",
+      message: 'duplicate key value violates unique constraint "profiles_username_key"',
+    };
+    vi.mocked(toast.error).mockClear();
+    vi.mocked(trackEvent).mockClear();
+    fireEvent.click(screen.getByRole("button", { name: /^Continue/ }));
+    await advance(1000);
+    expect(vi.mocked(toast.error).mock.calls).toEqual([["That username is taken."]]);
+    expect(screen.getByText("Step 1 of 3")).toBeTruthy();
+    // Nothing was stored, so the setup is not finished.
+    expect(trackEvent).not.toHaveBeenCalled();
+    expect(storedCopy().username).toBe("");
+
+    env.writeError = null;
+    await change({ username: "@sam.other" });
+    expect(env.writes.at(-1)![1]).toMatchObject({ username: "sam.other", search_radius_mi: 9 });
+    expect(storedCopy()).toMatchObject({ username: "@sam.other" });
+  });
+
+  it("stays on its step when a save fails for another reason", async () => {
+    env.row = { ...ROW };
+    await open();
+    fireEvent.click(screen.getByRole("button", { name: /^Continue/ }));
+    await advance(0);
+    env.writeError = {
+      code: "23505",
+      message: 'duplicate key value violates unique constraint "profiles_pkey"',
+    };
+    vi.mocked(toast.error).mockClear();
+    await change({ bio: "Edited" });
+    expect(vi.mocked(toast.error).mock.calls).toEqual([
+      ["That already exists. Refresh the page to see it."],
+    ]);
+    expect(screen.getByText("Step 2 of 3")).toBeTruthy();
   });
 
   it("writes nothing for Continue and double taps without a change", async () => {

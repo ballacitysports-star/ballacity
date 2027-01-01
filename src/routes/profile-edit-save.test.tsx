@@ -23,9 +23,13 @@ const env = vi.hoisted(() => ({
   /** Whose session the client holds: not always the page's account, right after a switch. */
   session: "me" as string,
   row: null as Record<string, unknown> | null,
+  /** The member's stored date of birth. */
+  birthday: "1990-01-02",
   readError: null as unknown,
   /** The next writes' errors, in order. */
   writeErrors: [] as unknown[],
+  /** Holds back the answers to writes until it is released. */
+  hold: null as Promise<void> | null,
   writes: [] as unknown[][],
   basics: null as null | { value: Basics; onChange: (patch: Partial<Basics>) => void },
   sports: null as null | { sports: Sports; onChange: (next: Sports) => void },
@@ -34,6 +38,8 @@ const env = vi.hoisted(() => ({
   syncGone: false,
   /** The signed-in member's availability posts. */
   posts: [] as Record<string, unknown>[],
+  /** Where the page goes: leaving the editor is a call of this. */
+  navigate: vi.fn(),
 }));
 
 vi.mock("@tanstack/react-router", () => ({
@@ -41,7 +47,7 @@ vi.mock("@tanstack/react-router", () => ({
     options: opts,
     useSearch: () => ({}),
   }),
-  useNavigate: () => vi.fn(),
+  useNavigate: () => env.navigate,
   Link: ({ children }: { children: ReactNode }) => <a href="#">{children}</a>,
 }));
 vi.mock("sonner", () => ({ toast: { error: vi.fn(), success: vi.fn() } }));
@@ -104,9 +110,11 @@ vi.mock("@/integrations/supabase/client", () => {
     const found = mine && (kind === "upsert" || env.row !== null);
     if (!error && found) env.row = { ...env.row, ...value };
     const answer = { data: error || !found ? null : [{ ...env.row }], error };
-    return Object.assign(Promise.resolve(answer), {
-      eq: () => ({ select: async () => answer }),
-    });
+    const answered = async () => {
+      await env.hold;
+      return answer;
+    };
+    return Object.assign(answered(), { eq: () => ({ select: answered }) });
   };
   return {
     supabase: {
@@ -124,7 +132,7 @@ vi.mock("@/integrations/supabase/client", () => {
         return query;
       },
       rpc: async (name: string, args?: unknown) => {
-        if (name === "get_my_birthday") return { data: "1990-01-02", error: null };
+        if (name === "get_my_birthday") return { data: env.birthday, error: null };
         env.writes.push(["rpc", name, args]);
         return { data: null, error: null };
       },
@@ -135,6 +143,7 @@ vi.mock("@/integrations/supabase/client", () => {
   };
 });
 
+import { toast } from "sonner";
 import { Route } from "@/routes/profile.edit";
 import { listMyAvailabilities, updateAvailability } from "@/lib/availability";
 import { invalidateUserAvatar } from "@/lib/user-avatars";
@@ -194,6 +203,31 @@ async function changeSports(next: Sports) {
   await advance(1000);
 }
 const storedCopy = () => JSON.parse(window.localStorage.getItem(KEY) ?? "null");
+/** What the database answers when another member has the username. */
+const TAKEN = {
+  code: "23505",
+  message: 'duplicate key value violates unique constraint "profiles_username_key"',
+};
+const OFFLINE = { message: "TypeError: Failed to fetch" };
+const NO_CONNECTION = "We couldn't connect. Check your internet connection and try again.";
+/** What the pill under the title says. */
+const pill = () =>
+  screen
+    .getAllByRole("status")
+    .map((el) => el.textContent)
+    .join(" ");
+/** Presses "Done". What it says comes once the saves under way are answered. */
+const pressDone = () => fireEvent.click(screen.getAllByRole("button", { name: "Done" })[0]!);
+/** Holds back the answers to the writes from here on. Returns what lets them through. */
+function holdWrites() {
+  let release!: () => void;
+  env.hold = new Promise((r) => (release = r));
+  return async () => {
+    env.hold = null;
+    await act(async () => release());
+    await advance(1000);
+  };
+}
 
 beforeEach(async () => {
   // Loaded once with real timers, so a save never waits on a module.
@@ -205,8 +239,10 @@ beforeEach(async () => {
   Object.assign(env, { user: ME_USER, session: "me", posts: [POST], location: null });
   setFeedPrefsFor("me", { ...DEFAULT_PREFS, preferredSports: ["Tennis"], maxDistanceMi: 7 });
   env.syncGone = false;
+  env.birthday = "1990-01-02";
   env.writeErrors = [];
   env.writes = [];
+  env.hold = null;
 });
 afterEach(() => {
   cleanup();
@@ -643,6 +679,168 @@ describe("the username", () => {
     await open();
     expect(env.basics!.value.username).toBe("");
     expect(env.writes).toHaveLength(1);
+  });
+
+  it("that another member has is said as that, and nothing of that save counts as saved", async () => {
+    await open();
+    env.writeErrors = [TAKEN];
+    await change({ username: "@taken", bio: "Edited" });
+    expect(pill()).toContain("That username is taken.");
+    expect(pill()).not.toContain("already exists");
+    expect(storedCopy().bio).toBe("New bio");
+
+    await change({ username: "@free" });
+    expect(env.writes.at(-1)).toEqual(["update", "profiles", { username: "free", bio: "Edited" }]);
+    expect(storedCopy()).toMatchObject({ username: "@free", bio: "Edited" });
+  });
+
+  it("is not blamed for another rule of the database", async () => {
+    await open();
+    env.writeErrors = [{ ...TAKEN, message: TAKEN.message.replace("username_key", "pkey") }];
+    await change({ bio: "Edited" });
+    expect(pill()).toContain("That already exists.");
+    expect(pill()).not.toContain("username");
+  });
+});
+
+describe("Done after a save that was not accepted", () => {
+  const said = () => vi.mocked(toast.error).mock.calls.map(([text]) => text);
+  /** Done did not leave the editor: leaving would drop what was not saved. */
+  const stayed = () => expect(env.navigate).not.toHaveBeenCalled();
+
+  it("leaves once the save it starts is accepted, so staying below means something", async () => {
+    await open();
+    act(() => env.basics!.onChange({ bio: "Edited" }));
+    pressDone();
+    await advance(1000);
+    expect(env.writes).toEqual([["update", "profiles", { bio: "Edited" }]]);
+    expect(said()).toEqual([]);
+    expect(env.navigate.mock.calls).toEqual([[{ to: "/profile" }]]);
+  });
+
+  it("says that the username is taken", async () => {
+    await open();
+    env.writeErrors = [TAKEN, TAKEN];
+    await change({ username: "@taken" });
+    pressDone();
+    await advance(1000);
+    expect(said()).toEqual(["That username is taken."]);
+    expect(env.writes).toHaveLength(2);
+    stayed();
+  });
+
+  it("says that there is no connection", async () => {
+    await open();
+    env.writeErrors = [OFFLINE, OFFLINE];
+    await change({ bio: "Edited" });
+    pressDone();
+    await advance(1000);
+    expect(said()).toEqual([NO_CONNECTION]);
+    stayed();
+  });
+
+  it("says no more than that it was not saved, when it cannot tell why", async () => {
+    await open();
+    env.writeErrors = [{ message: "boom" }, { message: "boom" }];
+    await change({ bio: "Edited" });
+    pressDone();
+    await advance(1000);
+    expect(said()).toEqual([
+      "Your changes couldn't be saved. Check your connection and try again.",
+    ]);
+    stayed();
+  });
+
+  it("says what the form lacks, and sends nothing", async () => {
+    await open();
+    await change({ name: " " });
+    pressDone();
+    await advance(1000);
+    expect(said()).toEqual(["Not saved: name is required."]);
+    expect(env.writes).toEqual([]);
+    stayed();
+  });
+
+  it("says what the form lacks now, not why an earlier save failed", async () => {
+    await open();
+    env.writeErrors = [TAKEN];
+    await change({ username: "@taken" });
+    await change({ username: "@free" });
+    expect(storedCopy().username).toBe("@free");
+    await change({ name: " " });
+    pressDone();
+    await advance(1000);
+    expect(said()).toEqual(["Not saved: name is required."]);
+    stayed();
+  });
+
+  it("says what the form lacks by the time the save before it is answered", async () => {
+    await open();
+    const release = holdWrites();
+    await change({ bio: "Edited" });
+    pressDone();
+    act(() => env.basics!.onChange({ name: " " }));
+    await release();
+    expect(said()).toEqual(["Not saved: name is required."]);
+    expect(env.writes).toEqual([["update", "profiles", { bio: "Edited" }]]);
+    stayed();
+  });
+
+  describe("for a member under 18 whose username the form refused as unsafe", () => {
+    /** Opens the form, types the username, and hands back what the form said as it refused it. */
+    async function refuseUsername() {
+      env.birthday = `${new Date().getFullYear() - 14}-01-02`;
+      await open();
+      await change({ username: "@sam@example.test" });
+      const refusal = said();
+      expect(refusal).toHaveLength(1);
+      expect(refusal[0]).toMatch(/^Pick a different username/);
+      vi.mocked(toast.error).mockClear();
+      return refusal;
+    }
+
+    it("says that once more, and nothing about the connection", async () => {
+      const refusal = await refuseUsername();
+      pressDone();
+      await advance(1000);
+      expect(said()).toEqual(refusal);
+      expect(env.writes).toEqual([]);
+      stayed();
+    });
+
+    it("says what the form lacks since", async () => {
+      await refuseUsername();
+      await change({ name: " " });
+      pressDone();
+      await advance(1000);
+      expect(said()).toEqual(["Not saved: name is required."]);
+      stayed();
+    });
+
+    it("says why a later save of a safe username failed", async () => {
+      await refuseUsername();
+      env.writeErrors = [OFFLINE, OFFLINE];
+      await change({ username: "@hooper" });
+      pressDone();
+      await advance(1000);
+      expect(said()).toEqual([NO_CONNECTION]);
+      stayed();
+    });
+  });
+
+  it("does not blame a name that was typed back before the save failed", async () => {
+    await open();
+    await change({ name: " " });
+    env.writeErrors = [OFFLINE, OFFLINE];
+    const release = holdWrites();
+    act(() => env.basics!.onChange({ name: "New Name", bio: "Edited" }));
+    await advance(1000);
+    act(() => env.basics!.onChange({ name: " " }));
+    pressDone();
+    act(() => env.basics!.onChange({ name: "New Name", bio: "Edited again" }));
+    await release();
+    expect(said()).toEqual([NO_CONNECTION]);
+    stayed();
   });
 });
 

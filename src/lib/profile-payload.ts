@@ -2,6 +2,7 @@ import { checkChildUsername, cohortFromBirthday } from "@/lib/child-policy";
 import type { SportEntry } from "@/components/profile/ProfileSportsFields";
 import { serializeSportLevels } from "@/lib/sport-levels";
 import { clampDistanceMi } from "@/lib/distance";
+import { FEATURE_ERROR_MESSAGES } from "@/lib/user-error";
 
 export type ProfileLink = { url: string; label?: string; [k: string]: unknown };
 
@@ -81,7 +82,7 @@ export async function saveProfileRow(
 ): Promise<void> {
   const { birthday, ...rest } = row as { birthday?: unknown };
   const { error } = await client.from("profiles").upsert(rest, { onConflict: "id" });
-  if (error) throw error;
+  if (error) throw refusal(error);
   await saveBirthday(client, birthday);
 }
 
@@ -101,7 +102,7 @@ export async function saveProfileChanges(
   // Without a column to save, the update changes nothing. It still has to find the member's row: what follows (the
   // birthday routine, the open posts) goes to whoever is signed in by then, somebody else after an account switch.
   const { data, error } = await update(Object.keys(columns).length > 0 ? columns : { id: row.id });
-  if (error) throw error;
+  if (error) throw refusal(error);
   // An update that finds no row is not an error: nothing was saved.
   if (!data?.length) return saveProfileRow(client, row);
   // The database keeps a photo that is not shown to everyone when the column is emptied; "" removes it.
@@ -110,6 +111,16 @@ export async function saveProfileChanges(
     if (photoError) throw photoError;
   }
   await saveBirthday(client, birthday);
+}
+
+/**
+ * Why a write of the row was refused. The database only says that a rule was broken; when it is the one that keeps
+ * usernames apart, the member is told that, in words every screen shows as they are.
+ */
+function refusal(error: { message?: unknown }): unknown {
+  return String(error.message ?? "").includes("profiles_username_key")
+    ? new Error(FEATURE_ERROR_MESSAGES.usernameTaken)
+    : error;
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any

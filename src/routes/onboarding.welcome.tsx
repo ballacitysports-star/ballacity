@@ -42,7 +42,7 @@ import { OnboardingShell } from "@/components/onboarding/OnboardingShell";
 import { PrimaryCTA } from "@/components/PrimaryCTA";
 import { ErrorState } from "@/components/ui/error-state";
 import { LoadingState } from "@/components/ui/loading-state";
-import { userErrorMessage } from "@/lib/user-error";
+import { FEATURE_ERROR_MESSAGES, userErrorMessage } from "@/lib/user-error";
 
 const searchSchema = z.object({
   type: z.enum(["player", "team", "trainer", "gym"]).optional(),
@@ -474,7 +474,10 @@ function OnboardingWizard({ type }: { type: AccountType }) {
       }
       return true;
     } catch (err) {
-      toast.error(userErrorMessage(err, "Couldn't save your profile. Please try again."));
+      const said = userErrorMessage(err, "Couldn't save your profile. Please try again.");
+      toast.error(said);
+      // The username is on the first step, like everything else a save is refused for.
+      if (said === FEATURE_ERROR_MESSAGES.usernameTaken) setStep(0);
       return false;
     } finally {
       setSaving(false);
