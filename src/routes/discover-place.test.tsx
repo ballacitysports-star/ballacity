@@ -131,8 +131,16 @@ async function open(path: string) {
 /** The line under the page's title. */
 const line = () =>
   document.querySelector("h1.page-title + p")!.textContent!.replace(/\s+/g, " ").trim();
+/**
+ * The buttons of this name. Not by role: that works out the name of every button, 200 of them on a page of thirty cards,
+ * and takes a quarter of a second a look. A test that looks six times ran out of its five seconds on a slow machine.
+ */
+const buttons = (name: string) =>
+  [...document.querySelectorAll("button")].filter(
+    (button) => (button.getAttribute("aria-label") ?? button.textContent) === name,
+  );
 const tap = async (name: string) => {
-  fireEvent.click(screen.getAllByRole("button", { name })[0]!);
+  fireEvent.click(buttons(name)[0]!);
   await settle();
 };
 const setPlace = async (lat: number, lng: number, label: string) => {
@@ -296,7 +304,7 @@ describe("Find players", () => {
 
 describe("Find players, page by page", () => {
   const many = (id: string) => Array.from({ length: 30 }, (_, i) => post(`${id}${i}`));
-  const button = (name: string) => screen.queryByRole("button", { name }) as HTMLButtonElement;
+  const button = (name: string) => buttons(name)[0]!;
 
   it("a page that comes after another place was set adds nobody to that place's list", async () => {
     world.city = "Brooklyn";
