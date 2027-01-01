@@ -21,13 +21,13 @@ import {
 import { OrgForm, type OrgFormValue } from "@/components/OrgForm";
 import { parseHours } from "@/lib/org-hours";
 import { websiteHref } from "@/lib/org-listing";
+import { useAuth } from "@/hooks/use-auth";
 import { useAutosave } from "@/hooks/use-autosave";
 import { SaveStatus } from "@/components/SaveStatus";
 import { teamAvatarDisplay } from "@/lib/team-avatar";
+import { readWithin } from "@/lib/read-within";
 import { errorText, userErrorMessage } from "@/lib/user-error";
-
-/** The query's own answer when the gym row is gone (or hidden from this account). */
-const ORG_NOT_FOUND = "We couldn't find this gym. It may have been removed.";
+import { registerWrite, waitForWrites } from "@/lib/writes-under-way";
 
 /** setOrgMemberRole's and removeOrgMember's own refusals, shown as they are. */
 const OWN_MEMBER_SENTENCES: ReadonlySet<string> = new Set([
@@ -41,10 +41,33 @@ function memberErrorMessage(e: unknown, fallback: string): string {
   return text && OWN_MEMBER_SENTENCES.has(text) ? text : userErrorMessage(e, fallback);
 }
 
-function orgLoadErrorMessage(e: unknown): string {
-  return errorText(e) === ORG_NOT_FOUND
-    ? ORG_NOT_FOUND
-    : userErrorMessage(e, "Couldn't load this gym. Please try again.");
+function CouldNotOpen({ error, onRetry }: { error: unknown; onRetry: () => void }) {
+  return (
+    <RouteFallback
+      title="Couldn't open this gym for editing"
+      message={userErrorMessage(error, "Couldn't open this gym for editing. Please try again.")}
+      onRetry={onRetry}
+      action={
+        <Link to="/orgs" className={FALLBACK_ACTION_CLASS}>
+          Back to gyms
+        </Link>
+      }
+    />
+  );
+}
+
+function GymNotFound() {
+  return (
+    <RouteFallback
+      title="Gym not found"
+      message="It may have been removed, or the link may be wrong."
+      action={
+        <Link to="/orgs" className={FALLBACK_ACTION_CLASS}>
+          Back to gyms
+        </Link>
+      }
+    />
+  );
 }
 
 export const Route = createFileRoute("/orgs/$orgId/edit")({
@@ -56,30 +79,37 @@ export const Route = createFileRoute("/orgs/$orgId/edit")({
     }),
   ssr: false,
   component: withRequireAuth(EditOrg),
-  errorComponent: ({ error, reset }) => (
-    <RouteFallback
-      title="Couldn't open this gym for editing"
-      message={userErrorMessage(error, "Couldn't open this gym for editing. Please try again.")}
-      onRetry={reset}
-      action={
-        <Link to="/orgs" className={FALLBACK_ACTION_CLASS}>
-          Back to gyms
-        </Link>
-      }
-    />
-  ),
-  notFoundComponent: () => (
-    <RouteFallback
-      title="Gym not found"
-      message="It may have been removed, or the link may be wrong."
-      action={
-        <Link to="/orgs" className={FALLBACK_ACTION_CLASS}>
-          Back to gyms
-        </Link>
-      }
-    />
-  ),
+  // Start over when another gym's editor opens in place of this one (browser history can do that): the form would keep
+  // this gym's details, and save them over the other's.
+  remountDeps: ({ params }) => params.orgId,
+  errorComponent: ({ error, reset }) => <CouldNotOpen error={error} onRetry={reset} />,
+  notFoundComponent: GymNotFound,
 });
+
+/** Every detail the form holds, and who owns the gym. */
+const EDIT_COLUMNS =
+  "owner_id,name,handle,city,bio,website,booking_url,address,place_id,geo,avatar_url,cover_url,phone,email,org_type,category,amenities,photos,hours,timezone";
+/** How long the editor waits for the gym: a lost answer never comes. */
+const READ_WAIT_MS = 30_000;
+
+/** The gym as it is stored, and whether this person may edit it. Null when there is no such gym. */
+async function readGym(orgId: string, userId: string, signal: AbortSignal) {
+  const [gym, admin] = await Promise.all([
+    supabase
+      .from("trainer_orgs")
+      .select(EDIT_COLUMNS)
+      .eq("id", orgId)
+      .abortSignal(signal)
+      .maybeSingle(),
+    // The owner is one too. Sent as a GET: the database client repeats those itself when they get lost.
+    supabase
+      .rpc("is_trainer_org_admin", { _org: orgId, _user: userId }, { get: true })
+      .abortSignal(signal),
+  ]);
+  if (gym.error) throw gym.error;
+  if (admin.error) throw admin.error;
+  return gym.data && { ...gym.data, mayEdit: admin.data };
+}
 
 type Member = {
   id: string;
@@ -94,7 +124,7 @@ function EditOrg() {
   const { orgId } = Route.useParams();
   const navigate = useNavigate();
   const qc = useQueryClient();
-  const [userId, setUserId] = useState<string | null>(null);
+  const userId = useAuth().user?.id;
   const [value, setValue] = useState<OrgFormValue | null>(null);
   const [saving, setSaving] = useState(false);
   const update = useServerFn(updateTrainerOrg);
@@ -104,22 +134,20 @@ function EditOrg() {
   const setGenericRole = useServerFn(setGenericOrgMemberRole);
   const removeGeneric = useServerFn(removeGenericOrgMember);
 
-  useEffect(() => {
-    supabase.auth.getUser().then(({ data }) => setUserId(data.user?.id ?? null));
-  }, []);
-
+  // The form starts from this, and each save sends every detail in it. So it is read when the editor opens, once the
+  // saves from the last time are stored, and no copy is kept for the next time: an older one would bring back details
+  // that were replaced since, and the next save would store them again.
   const orgQ = useQuery({
-    queryKey: ["org-edit", orgId],
-    queryFn: async () => {
-      const { data, error } = await supabase
-        .from("trainer_orgs")
-        .select("*")
-        .eq("id", orgId)
-        .maybeSingle();
-      if (error) throw error;
-      if (!data) throw new Error(ORG_NOT_FOUND);
-      return data;
+    queryKey: ["org-edit", orgId, userId],
+    enabled: !!userId,
+    queryFn: async ({ signal }) => {
+      await waitForWrites(orgId);
+      return readWithin((own) => readGym(orgId, userId!, own), signal, READ_WAIT_MS);
     },
+    gcTime: 0,
+    staleTime: Infinity,
+    // The database client repeats a request that got lost itself. After any other failure there is the button.
+    retry: false,
   });
 
   const membersQ = useQuery({
@@ -157,31 +185,21 @@ function EditOrg() {
   });
 
   useEffect(() => {
-    if (orgQ.data && !value) {
-      const row = orgQ.data as typeof orgQ.data & {
-        phone?: string | null;
-        email?: string | null;
-        category?: string | null;
-        amenities?: string[] | null;
-        photos?: string[] | null;
-        hours?: unknown;
-        timezone?: string | null;
-        booking_url?: string | null;
-        org_type?: string | null;
-      };
-      const geo = orgQ.data.geo as { lat?: number; lng?: number } | null;
+    const row = orgQ.data;
+    if (row && !value) {
+      const geo = row.geo as { lat?: number; lng?: number } | null;
       setValue({
-        name: orgQ.data.name ?? "",
-        handle: orgQ.data.handle ?? "",
-        city: orgQ.data.city ?? "",
-        bio: orgQ.data.bio ?? "",
-        website: orgQ.data.website ?? "",
+        name: row.name ?? "",
+        handle: row.handle ?? "",
+        city: row.city ?? "",
+        bio: row.bio ?? "",
+        website: row.website ?? "",
         bookingUrl: row.booking_url ?? "",
-        address: orgQ.data.address ?? "",
-        placeId: orgQ.data.place_id ?? "",
+        address: row.address ?? "",
+        placeId: row.place_id ?? "",
         geo: geo?.lat && geo?.lng ? { lat: geo.lat, lng: geo.lng } : null,
-        avatarUrl: orgQ.data.avatar_url ?? "",
-        coverUrl: orgQ.data.cover_url ?? "",
+        avatarUrl: row.avatar_url ?? "",
+        coverUrl: row.cover_url ?? "",
         phone: row.phone ?? "",
         email: row.email ?? "",
         orgType: parseOrgType(row.org_type),
@@ -195,15 +213,16 @@ function EditOrg() {
   }, [orgQ.data, value]);
 
   const isOwner = !!userId && orgQ.data?.owner_id === userId;
-  const isAdmin =
-    isOwner ||
-    !!membersQ.data?.some(
-      (m) => m.user_id === userId && (m.role === "owner" || m.role === "admin"),
-    );
+  const mayEdit = !!orgQ.data?.mayEdit;
+  /** After a change to the trainers. An admin can give up that role here, and may not go on editing then. */
+  const readTrainersAgain = () => {
+    void qc.invalidateQueries({ queryKey: ["org-edit-members", orgId] });
+    void orgQ.refetch();
+  };
 
   const persist = async (v: OrgFormValue | null) => {
     if (!v) return;
-    await update({
+    const save = update({
       data: {
         id: orgId,
         name: v.name.trim(),
@@ -227,12 +246,21 @@ function EditOrg() {
         timezone: v.timezone || null,
       },
     });
-    qc.invalidateQueries({ queryKey: ["org-edit", orgId] });
+    await registerWrite(orgId, save);
+    // Whoever left right after typing is on the gym's own page by now. It read these before this was stored, or is
+    // still reading them: such an answer would count as new.
+    for (const queryKey of [
+      ["trainer-org", orgId],
+      ["trainer-org-contact", orgId],
+    ]) {
+      await qc.cancelQueries({ queryKey });
+      void qc.invalidateQueries({ queryKey });
+    }
   };
 
   const autosave = useAutosave<OrgFormValue | null>({
     value,
-    enabled: !!value && isAdmin,
+    enabled: !!value && mayEdit,
     validate: (v) => {
       if (!v) return null;
       if (!v.name.trim()) return "name is required";
@@ -242,13 +270,14 @@ function EditOrg() {
     save: persist,
   });
 
-  if (orgQ.isLoading || !value) {
+  if (orgQ.data === null) return <GymNotFound />;
+  if (!orgQ.data || !value) {
+    if (orgQ.isError || orgQ.isPaused) {
+      return <CouldNotOpen error={orgQ.error} onRetry={() => orgQ.refetch()} />;
+    }
     return <div className="p-8 text-sm text-muted-foreground">Loading…</div>;
   }
-  if (orgQ.error) {
-    return <div className="p-8 text-sm text-coral">{orgLoadErrorMessage(orgQ.error)}</div>;
-  }
-  if (!isAdmin) {
+  if (!mayEdit) {
     return (
       <div className="page-shell-narrow py-8 text-center space-y-3">
         <ShieldCheck className="mx-auto h-8 w-8 text-muted-foreground" />
@@ -367,7 +396,7 @@ function EditOrg() {
                       const role = e.target.value as Member["role"];
                       try {
                         await setRole({ data: { orgId, trainerId: m.trainer_id, role } });
-                        qc.invalidateQueries({ queryKey: ["org-edit-members", orgId] });
+                        readTrainersAgain();
                       } catch (err) {
                         toast.error(
                           memberErrorMessage(
@@ -390,7 +419,7 @@ function EditOrg() {
                         if (!confirm(`Remove ${m.trainer_name || "this member"}?`)) return;
                         try {
                           await remove({ data: { orgId, trainerId: m.trainer_id } });
-                          qc.invalidateQueries({ queryKey: ["org-edit-members", orgId] });
+                          readTrainersAgain();
                         } catch (err) {
                           toast.error(
                             memberErrorMessage(
