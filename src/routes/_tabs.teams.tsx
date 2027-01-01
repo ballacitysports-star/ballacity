@@ -182,7 +182,7 @@ function TeamsPage() {
   const { coords } = useUserLocation();
 
   const list = useMemo(() => {
-    const isRecruiting = (o: (typeof orgs)[number]) => openSpotCount(o.positionsNeeded) > 0;
+    const isRecruiting = (o: (typeof orgs)[number]) => openSpotCount(o) > 0;
     const cadenceMatches = (o: (typeof orgs)[number], target: "weekly" | "casual") => {
       const c = (o.cadence ?? "").toLowerCase();
       if (!c) return false;
@@ -216,7 +216,7 @@ function TeamsPage() {
   }, [orgs, sports, q, sortBy, avail, coords, followCounts]);
 
   const featured = featuredRecruitingTeam(orgs);
-  const featuredSpots = featured ? openSpotCount(featured.positionsNeeded) : 0;
+  const featuredSpots = featured ? openSpotCount(featured) : 0;
 
   return (
     <div className="page-shell-content pt-6">

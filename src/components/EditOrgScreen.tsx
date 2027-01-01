@@ -17,7 +17,7 @@ import {
   ShieldAlert,
   MapPin,
 } from "lucide-react";
-import { SPORTS, HERO_IMAGE, type Sport, type Org } from "@/lib/sample-data";
+import { SPORTS, HERO_IMAGE, POSITIONS_BY_SPORT, type Sport, type Org } from "@/lib/sample-data";
 import { getOrgById, ensureOrgById, updateOrg, deleteOrg, isMyOrg } from "@/lib/org-store";
 import {
   validateSlots,
@@ -36,6 +36,7 @@ import { LocationAutocomplete } from "@/components/LocationAutocomplete";
 import { VenueMapPreview } from "@/components/VenueMapPreview";
 import { ImageUploader } from "@/components/ImageUploader";
 import { LogoWithInitialsField } from "@/components/org/LogoWithInitialsField";
+import { PositionsPicker, type PositionsNeeded } from "@/components/PositionsPicker";
 import { teamInitials, teamLogoUrl } from "@/lib/team-avatar";
 import { useAuth } from "@/hooks/use-auth";
 import { SESSION_TYPES } from "@/lib/sport-config";
@@ -134,6 +135,14 @@ export function EditOrgScreen({ org }: { org: Org }) {
   );
   const [staffName, setStaffName] = useState("");
   const [staffRole, setStaffRole] = useState("");
+  // Open spots by sport, once they were changed on this page. Until then it shows the stored ones.
+  const [newPositions, setNewPositions] = useState<Record<string, PositionsNeeded>>();
+  const positions = newPositions ?? org.positionsNeeded ?? {};
+  /**
+   * The open spots this page stored last. A save writes them only when they were changed since: changing something else
+   * here must not put back a spot that was taken down elsewhere.
+   */
+  const storedPositionsRef = useRef(newPositions);
 
   // Coach-only
   const [credentials, setCredentials] = useState<string[]>(org.credentials ?? []);
@@ -521,8 +530,10 @@ export function EditOrgScreen({ org }: { org: Org }) {
       record: kind === "team" ? { w: wins, l: losses } : undefined,
       homeCourt: kind === "team" ? homeCourt : undefined,
       staff: kind === "team" ? sentStaff : undefined,
+      ...(newPositions !== storedPositionsRef.current ? { positionsNeeded: newPositions } : {}),
       roster: kind === "team" ? sentStaff.length : org.roster,
     });
+    storedPositionsRef.current = newPositions;
     if (kind === "coach") {
       setSavedOverrides(saved.availabilityOverrides ?? []);
       setSavedRules(saved.availabilityRules ?? []);
@@ -576,6 +587,7 @@ export function EditOrgScreen({ org }: { org: Org }) {
       losses,
       homeCourt,
       staff,
+      newPositions,
       storedAvatarSends,
     },
     validate: validateOrg,
@@ -701,6 +713,7 @@ export function EditOrgScreen({ org }: { org: Org }) {
   }
 
   const notSaved = autosave.status === "invalid" || autosave.status === "error";
+  const positionSports = sports.filter((s) => POSITIONS_BY_SPORT[s]);
 
   return (
     <div className={`page-shell-narrow pt-6 ${notSaved ? "pb-52" : "pb-32"}`}>
@@ -1592,6 +1605,25 @@ export function EditOrgScreen({ org }: { org: Org }) {
                   })}
                 </div>
               </Section>
+
+              {positionSports.map((s) => (
+                <Section key={s} title={`${s} — positions needed`}>
+                  {/* Two sports can have positions of the same name, so each list says which sport it is for. */}
+                  <div role="group" aria-label={`${s} — positions needed`}>
+                    <PositionsPicker
+                      sport={s}
+                      value={positions[s] ?? {}}
+                      onChange={(open) => setNewPositions({ ...positions, [s]: open })}
+                    />
+                  </div>
+                </Section>
+              ))}
+              {positionSports.length > 0 && (
+                <p className="px-1 text-[11px] text-muted-foreground">
+                  Players see your team as recruiting while a spot is open here. Tap − once a spot
+                  is filled.
+                </p>
+              )}
             </div>
           )}
 

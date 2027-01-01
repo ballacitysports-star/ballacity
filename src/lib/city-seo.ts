@@ -194,19 +194,20 @@ export function toPublicTeam(row: PublicTeamRow): PublicTeam | null {
   if (row.kind === "coach" || !isPublicOrg(row)) return null;
   const needed =
     row.positions_needed && typeof row.positions_needed === "object"
-      ? (row.positions_needed as Parameters<typeof openSpotCount>[0])
+      ? (row.positions_needed as Parameters<typeof openSpotCount>[0]["positionsNeeded"])
       : undefined;
+  const sports = row.sports ?? [];
   return {
     id: row.id,
     name: row.name,
     handle: row.handle,
     city: row.city,
-    sports: row.sports ?? [],
+    sports,
     tagline: row.tagline,
     bio: row.bio ? row.bio.slice(0, PUBLIC_TEAM_BIO_MAX) : null,
     verified: row.verified === true,
     founded: row.founded,
-    openSpots: openSpotCount(needed),
+    openSpots: openSpotCount({ sports, positionsNeeded: needed }),
   };
 }
 

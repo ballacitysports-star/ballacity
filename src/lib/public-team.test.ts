@@ -75,6 +75,11 @@ describe("toPublicTeam", () => {
     expect(t).toMatchObject({ verified: false, sports: [], openSpots: 0, bio: null, handle: null });
   });
 
+  it("counts no open spots for a sport the team gave up", () => {
+    const positions_needed = { Basketball: { Center: 1 }, Soccer: { Goalkeeper: 2 } };
+    expect(toPublicTeam(row({ sports: ["Basketball"], positions_needed }))?.openSpots).toBe(1);
+  });
+
   it("trims a very long bio", () => {
     expect(toPublicTeam(row({ bio: "x".repeat(2000) }))?.bio?.length).toBe(400);
   });
