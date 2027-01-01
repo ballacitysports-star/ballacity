@@ -80,15 +80,22 @@ export const ROSTER_RETRY_MS = 1500;
  */
 export function useLiveParticipants(gameId: string | undefined): {
   participants: LiveParticipant[];
+  /**
+   * Everyone the newest full read that answered found, or null before the first one has. A failed read changes nothing.
+   * Without it an empty list says nothing: it is empty while loading, and for a viewer who may not read the roster.
+   */
+  answerIds: ReadonlySet<string> | null;
   loading: boolean;
   refetch: () => Promise<void>;
   removeLocal: (userId: string) => void;
 } {
   const reloadRef = useRef<() => Promise<void>>(async () => {});
   const [participants, setParticipants] = useState<LiveParticipant[]>([]);
+  const [answerIds, setAnswerIds] = useState<ReadonlySet<string> | null>(null);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
+    setAnswerIds(null);
     if (!gameId) {
       setParticipants([]);
       setLoading(false);
@@ -133,6 +140,7 @@ export function useLiveParticipants(gameId: string | undefined): {
       // deltas that arrived during the fetch will be reapplied on the next
       // event; the SUBSCRIBED-triggered reload guarantees we can't miss one.
       setParticipants(rows.map((r) => toParticipant(r, profiles.get(r.user_id))));
+      setAnswerIds(new Set(rows.map((r) => r.user_id)));
       setLoading(false);
     };
     reloadRef.current = load;
@@ -237,5 +245,5 @@ export function useLiveParticipants(gameId: string | undefined): {
     setParticipants((prev) => prev.filter((p) => p.userId !== userId));
   }, []);
 
-  return { participants, loading, refetch, removeLocal };
+  return { participants, answerIds, loading, refetch, removeLocal };
 }

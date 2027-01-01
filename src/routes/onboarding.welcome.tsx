@@ -16,6 +16,8 @@ import {
   type ProfileLink,
   type ProfileOverrides,
 } from "@/lib/user-prefs-store";
+import { cityAt } from "@/lib/area-point";
+import type { LatLng } from "@/lib/geo";
 import { validateProfileSafety } from "@/lib/profile-payload";
 import {
   graduatingYear,
@@ -24,10 +26,11 @@ import {
   saveProfileForm,
   type SavedProfile,
 } from "@/lib/profile-form-save";
-import { clampDistanceMi, kmToMi, miToKm } from "@/lib/distance";
-import { ProfileLocationFields } from "@/components/profile/ProfileLocationFields";
-import { Section, validateBirthday } from "@/components/profile/ProfileFormPrimitives";
+import { chosenDistanceMi, distanceLimitMi } from "@/lib/distance";
+import { validateBirthday } from "@/components/profile/ProfileFormPrimitives";
 import { birthdayRequiresParentalConsent } from "@/lib/age-policy";
+import { cohortFromBirthday } from "@/lib/child-policy";
+import { isManagedUser } from "@/lib/managed-children";
 import {
   ProfileBasicsFields,
   type ProfileBasicsValue,
@@ -38,6 +41,9 @@ import { ProfileLinksFields, validateProfileUrl } from "@/components/profile/Pro
 import { useAutosave } from "@/hooks/use-autosave";
 import { SaveStatus } from "@/components/SaveStatus";
 import { clearSportContext, readSportContext } from "@/lib/sport-hubs";
+import { SetupLevelPrompt } from "@/components/onboarding/SetupLevelPrompt";
+import { SetupLocationStep } from "@/components/onboarding/SetupLocationStep";
+import { lacksLevel, levelIntro, shouldAskForLevel } from "@/lib/setup-level";
 import { OnboardingShell } from "@/components/onboarding/OnboardingShell";
 import { PrimaryCTA } from "@/components/PrimaryCTA";
 import { ErrorState } from "@/components/ui/error-state";
@@ -190,12 +196,10 @@ function OnboardingWelcomePage() {
   return <OnboardingWizard key={user?.id} type={type} />;
 }
 
-type GeoState =
-  | { kind: "idle" }
-  | { kind: "requesting" }
-  | { kind: "granted"; lat: number; lng: number; accuracy: number }
-  | { kind: "denied"; message: string; canRetry: boolean }
-  | { kind: "unavailable"; message: string };
+/** How far away games may be, as setup offers it: a stop of the slider, near enough to go to after work. */
+const OFFERED_DISTANCE_MI = 10;
+/** How long Continue waits for the name of the city that "Use my location" is looking up. */
+const CITY_ANSWER_MS = 3_000;
 
 /** The Basics fields for a stored profile; what it does not have is empty. */
 function basicsOf(profile: ProfileOverrides): ProfileBasicsValue {
@@ -212,15 +216,12 @@ function basicsOf(profile: ProfileOverrides): ProfileBasicsValue {
   };
 }
 
-/** The miles a radius in kilometers is saved as. Radius controls share the app-wide 12,500 mi ceiling. */
-const radiusInMi = (km: number) => clampDistanceMi(Math.max(1, kmToMi(km)));
-
 /** What the server holds, in the form's own terms, so that only what the form shows differently is saved. */
 function savedProfileOf(userId: string, saved: ProfileOverrides): SavedProfile {
   const sports = (saved.sports ?? []) as SportEntry[];
   const row = profileRowFromForm(userId, {
     ...basicsOf(saved),
-    searchRadiusMi: saved.searchRadiusMi == null ? null : radiusInMi(miToKm(saved.searchRadiusMi)),
+    searchRadiusMi: saved.searchRadiusMi ?? null,
     sports,
     links: saved.links ?? [],
   });
@@ -245,13 +246,29 @@ function OnboardingWizard({ type }: { type: AccountType }) {
 
   // Links are optional, so they live inside the Basics step behind a
   // disclosure rather than costing everyone a whole step of their own.
-  const stepLabels = isPlayer
-    ? ["Basics", "Sports", "Location"]
-    : ["Basics", "Sports", "Location", "Next steps"];
-  const locationStep = stepLabels.indexOf("Location");
+  // Each step has one heading, and it is what the step asks.
+  const locationStep = 2;
+  const headings = isPlayer
+    ? ["About you", "What do you play?", "Where do you play?"]
+    : ["About you", "Your sports", "Where are you based?", nextCfg!.title];
 
   const { data: birthdayLock } = useMyBirthdayLock(Boolean(user));
   const [step, setStep] = useState(0);
+  // Continue stops once on Sports to say what a level is for: not yet, showing, or done with.
+  const [levelPrompt, setLevelPrompt] = useState<"unasked" | "open" | "closed">("unasked");
+  // "Skip for now" goes away with the step it sits on, unlike Continue, which stays. The keyboard and a screen
+  // reader go to the heading of the step that replaced it, at the top of that step.
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  const [skipped, setSkipped] = useState(0);
+  useEffect(() => {
+    if (skipped) headingRef.current?.focus();
+  }, [skipped]);
+  // A step starts at its question, however far down the one before it was left.
+  const stepShown = useRef(step);
+  useEffect(() => {
+    if (stepShown.current !== step) window.scrollTo(0, 0);
+    stepShown.current = step;
+  }, [step]);
   const [saving, setSaving] = useState(false);
   const [prefilled, setPrefilled] = useState(false);
   const [birthdayError, setBirthdayError] = useState<string | null>(null);
@@ -261,16 +278,37 @@ function OnboardingWizard({ type }: { type: AccountType }) {
   const [basics, setBasics] = useState<ProfileBasicsValue>(() => basicsOf({}));
   const [sports, setSports] = useState<SportEntry[]>([]);
   const [links, setLinks] = useState<ProfileLink[]>([]);
-  const [radius, setRadius] = useState(15); // kilometers (canonical)
-  const radiusMi = radiusInMi(radius);
-  const [geo, setGeo] = useState<GeoState>({ kind: "idle" });
-  const [attempt, setAttempt] = useState(0);
+  // How far away games may be, in miles. Null until the member chose it: with the slider, or by going on from Location
+  // with what is offered there. It hides games on Home, so it is never saved on the way to something else.
+  const [distanceMi, setDistanceMi] = useState<number | null>(null);
+  /** The profile had a distance when setup was opened. */
+  const [hadDistance, setHadDistance] = useState(false);
+
+  // "Use my location" looks up the city as well, and Continue takes it along if it comes soon.
+  const cityComing = useRef<Promise<string | null> | null>(null);
+  const [waitingForCity, setWaitingForCity] = useState(false);
+  const leftRef = useRef(false);
+  useEffect(() => {
+    leftRef.current = false;
+    return () => {
+      leftRef.current = true;
+    };
+  }, []);
+  const findCity = async (position: Promise<LatLng | null>) => {
+    // From the press on: the device can take longer to answer than the member to go on.
+    const lookup = position.then((at) => (at && !leftRef.current ? cityAt(at) : null));
+    cityComing.current = lookup;
+    const city = await lookup;
+    if (cityComing.current === lookup) cityComing.current = null;
+    // One they typed meanwhile stays.
+    if (city) setBasics((b) => (b.city.trim() ? b : { ...b, city }));
+  };
 
   // One save at a time, and each sends only what differs from what the server holds.
   const inFlightRef = useRef<Promise<boolean> | null>(null);
   const savedProfile = useRef<SavedProfile | null>(null);
   // What accepted saves changed, until the feed's copy has it.
-  const owedToFeed = useRef({ sports: [] as SportEntry["name"][], radius: false });
+  const owedToFeed = useRef({ sports: [] as SportEntry["name"][], distance: false });
 
   // Prefill from the same profile store Edit profile uses so returning users edit
   // rather than re-enter. We wait for `saved` because until the saved row
@@ -278,7 +316,7 @@ function OnboardingWizard({ type }: { type: AccountType }) {
   // no sports) that would overwrite real data.
   useEffect(() => {
     if (!user || !profile || !saved || prefilled) return;
-    // What the form suggests below (a name, a username, a sport, a radius) is not in here, so the first save sends it.
+    // What the form suggests below (a name, a username, a sport) is not in here, so the first save sends it.
     savedProfile.current = savedProfileOf(user.id, saved);
     setBasics({ ...basicsOf(profile), username: profile.username || suggestedUsername(user) });
     // A new account that arrived through a sport hub starts with that sport;
@@ -292,86 +330,13 @@ function OnboardingWizard({ type }: { type: AccountType }) {
     clearSportContext();
     setLinks(profile.links ?? []);
     if ((profile.links ?? []).length > 0) setLinksOpen(true);
-    // Saved profile radius wins over the local default from a previous device.
-    if (profile.searchRadiusMi != null) {
-      setRadius(miToKm(profile.searchRadiusMi));
-    } else {
-      try {
-        const r = Number(localStorage.getItem("openrun.default_radius_km"));
-        if (Number.isFinite(r) && r > 0) setRadius(r);
-      } catch {
-        /* ignore */
-      }
-    }
+    setDistanceMi(profile.searchRadiusMi ?? null);
+    setHadDistance(chosenDistanceMi(profile.searchRadiusMi) != null);
 
     setPrefilled(true);
   }, [user, profile, saved, prefilled]);
 
-  const requestLocation = () => {
-    if (typeof navigator === "undefined" || !navigator.geolocation) {
-      setGeo({
-        kind: "unavailable",
-        message:
-          "Your browser doesn't support location. You can still set your radius manually below.",
-      });
-      return;
-    }
-    setGeo({ kind: "requesting" });
-    setAttempt((a) => a + 1);
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        setGeo({
-          kind: "granted",
-          lat: pos.coords.latitude,
-          lng: pos.coords.longitude,
-          accuracy: pos.coords.accuracy,
-        });
-        toast.success("Location set");
-      },
-      (err) => {
-        if (err.code === 1) {
-          setGeo({
-            kind: "denied",
-            message:
-              "Location is blocked. Open your browser's site settings for BallaCity, allow Location, then try again — or skip and set a radius manually below.",
-            canRetry: true,
-          });
-        } else if (err.code === 2) {
-          setGeo({
-            kind: "denied",
-            message:
-              "We couldn't determine your position. Check your connection or GPS and try again.",
-            canRetry: true,
-          });
-        } else if (err.code === 3) {
-          setGeo({
-            kind: "denied",
-            message: "The location request timed out. Try again from a spot with a better signal.",
-            canRetry: true,
-          });
-        } else {
-          setGeo({
-            kind: "denied",
-            // The browser's own text ("Unknown error acquiring position") is not for members (WP 4.0).
-            message: "We couldn't get your location. Try again, or set a radius manually below.",
-            canRetry: true,
-          });
-        }
-      },
-      { enableHighAccuracy: false, timeout: 8000, maximumAge: 60_000 },
-    );
-  };
-
-  useEffect(() => {
-    if (geo.kind !== "granted") return;
-    try {
-      localStorage.setItem("openrun.home_coords", JSON.stringify({ lat: geo.lat, lng: geo.lng }));
-    } catch {
-      /* ignore */
-    }
-  }, [geo]);
-
-  const runSave = async () => {
+  const runSave = async (chosenMi: number | null, foundCity: string | null) => {
     if (!user || !savedProfile.current) {
       toast.error("Sign in to save");
       return false;
@@ -393,7 +358,13 @@ function OnboardingWizard({ type }: { type: AccountType }) {
       setStep(0);
       return false;
     }
-    const row = profileRowFromForm(user.id, { ...basics, searchRadiusMi: radiusMi, sports, links });
+    const row = profileRowFromForm(user.id, {
+      ...basics,
+      city: foundCity ?? basics.city,
+      searchRadiusMi: chosenMi,
+      sports,
+      links,
+    });
     const safetyErr = validateProfileSafety({
       username: basics.username,
       name: row.display_name,
@@ -415,30 +386,21 @@ function OnboardingWizard({ type }: { type: AccountType }) {
     try {
       const { columns, addedSports } = await saveProfileForm(savedProfile.current, row, sports);
 
-      const radiusChanged = "search_radius_mi" in columns;
-      if (radiusChanged) {
-        try {
-          localStorage.setItem("openrun.default_radius_km", String(radius));
-        } catch {
-          /* ignore */
-        }
-      }
-
-      // The feed's copy gets only what was changed here: the sports added and the radius. This screen does not run
+      // The feed's copy gets only what was changed here: the sports added and the distance. This screen does not run
       // the feed's sync. They go into the copy only while the browser client still holds the account this save was made
       // for: a save that resumes after a sign-out or an account switch leaves the copy and its owner as they are, and
       // the rest of the save goes on as before. When the client holds it, the copy is first claimed for this account: a
       // copy never synced becomes this account's, and one last synced for another account becomes one whose owner cannot
-      // be read. So a no-row first read sent after this adopts these sports and this radius only when it is this
+      // be read. So a no-row first read sent after this adopts these sports and this distance only when it is this
       // account's and the copy was never synced or already this account's. A first read of this account's that is out
       // when this lands, and was sent on another account's copy or on one whose owner cannot be read, keeps none of
       // them: the account gets its row exactly, or the defaults when it has none (src/hooks/use-feed-prefs-sync.ts).
       const owed = owedToFeed.current;
-      owed.radius ||= radiusChanged;
+      owed.distance ||= "search_radius_mi" in columns;
       owed.sports = [...owed.sports, ...addedSports].filter((name) =>
         sports.some((s) => s.name === name),
       );
-      if (owed.sports.length > 0 || owed.radius) {
+      if (owed.sports.length > 0 || owed.distance) {
         const written = await setFeedPrefsWhileClientHolds(user.id, (current) => ({
           ...current,
           // A stored sports value that is not a list counts as none, so it is never spread into letters.
@@ -448,10 +410,9 @@ function OnboardingWizard({ type }: { type: AccountType }) {
               ...(Array.isArray(current.preferredSports) ? current.preferredSports : []),
             ]),
           ),
-          // `maxDistanceMi` is always stored in miles; `radius` is kilometers.
-          ...(owed.radius ? { maxDistanceMi: radiusMi } : {}),
+          ...(owed.distance ? { maxDistanceMi: distanceLimitMi(chosenMi) } : {}),
         }));
-        if (written) owedToFeed.current = { sports: [], radius: false };
+        if (written) owedToFeed.current = { sports: [], distance: false };
       }
 
       await queryClient.invalidateQueries({
@@ -463,15 +424,6 @@ function OnboardingWizard({ type }: { type: AccountType }) {
           );
         },
       });
-      try {
-        window.dispatchEvent(
-          new CustomEvent("openrun:prefs-updated", {
-            detail: { sport: sports[0]?.name, radiusKm: radius },
-          }),
-        );
-      } catch {
-        /* ignore */
-      }
       return true;
     } catch (err) {
       toast.error(userErrorMessage(err, "Couldn't save your profile. Please try again."));
@@ -483,9 +435,9 @@ function OnboardingWizard({ type }: { type: AccountType }) {
 
   // Collapses concurrent submissions (double taps, retry while pending) into a
   // single in-flight save.
-  const save = () => {
+  const save = (chosenMi = distanceMi, foundCity: string | null = null) => {
     if (inFlightRef.current) return inFlightRef.current;
-    const p = runSave().finally(() => {
+    const p = runSave(chosenMi, foundCity).finally(() => {
       inFlightRef.current = null;
     });
     inFlightRef.current = p;
@@ -493,7 +445,7 @@ function OnboardingWizard({ type }: { type: AccountType }) {
   };
 
   const autosave = useAutosave({
-    value: { basics, sports, links, radius },
+    value: { basics, sports, links, distanceMi },
     // Only after prefill so the debounce can't write placeholder values back
     // over the saved profile row.
     enabled: !!user && prefilled,
@@ -512,12 +464,27 @@ function OnboardingWizard({ type }: { type: AccountType }) {
     },
   });
 
-  const isLast = step === stepLabels.length - 1;
+  const isLast = step === headings.length - 1;
+  const busy = saving || waitingForCity;
 
   const onNext = async () => {
     // Save once the profile steps are complete (before location/next-steps handoff).
     if (step === locationStep) {
-      const ok = await save();
+      // Going on takes the distance that is offered. One that was already saved stays as it is.
+      const chosenMi = distanceMi ?? OFFERED_DISTANCE_MI;
+      setDistanceMi(chosenMi);
+      let foundCity: string | null = null;
+      if (cityComing.current && !basics.city.trim()) {
+        setWaitingForCity(true);
+        const tooLong = new Promise<null>((r) => setTimeout(() => r(null), CITY_ANSWER_MS));
+        foundCity = await Promise.race([cityComing.current, tooLong]);
+        setWaitingForCity(false);
+        // They left instead, and what the form held was saved as they did (use-autosave.ts).
+        if (leftRef.current) return;
+      }
+      // A save that is still out may have sent less than this.
+      while (inFlightRef.current) await inFlightRef.current;
+      const ok = await save(chosenMi, foundCity);
       if (!ok) return;
     }
 
@@ -532,17 +499,34 @@ function OnboardingWizard({ type }: { type: AccountType }) {
       else nav({ href: returnTo } as never);
       return;
     }
+    // Once: a player leaving Sports without a level is told what it is for. Continue again, or "Skip for now",
+    // moves on.
+    const asked = levelPrompt !== "unasked";
+    if (shouldAskForLevel({ isPlayer, onSportsStep: step === 1, sports, asked })) {
+      setLevelPrompt("open");
+      return;
+    }
+    if (asked) setLevelPrompt("closed");
     setStep((s) => s + 1);
   };
-
-  const pct = Math.round(((step + 1) / stepLabels.length) * 100);
 
   return (
     <OnboardingShell
       step={step + 1}
-      steps={stepLabels.length}
-      title="Set up your profile"
-      description="Add the basics so people can find and trust you. You can change any of it later."
+      steps={headings.length}
+      title={headings[step]}
+      titleRef={headingRef}
+      // A player's profile starts hidden, so "people can find you" would not be true of it. What is true: a host
+      // sees who is asking to join.
+      description={
+        step === locationStep
+          ? "So you see games near you and how far away they are. You can change it any time."
+          : step > 0
+            ? undefined
+            : isPlayer
+              ? "Add the basics so hosts know who's asking to join. You can change any of it later."
+              : "Add the basics so people can find and trust you. You can change any of it later."
+      }
       footer={
         <button
           type="button"
@@ -562,13 +546,13 @@ function OnboardingWizard({ type }: { type: AccountType }) {
         )
       ) : (
         <div>
-          <div className="flex items-center justify-between gap-3">
-            <span className="text-xs font-semibold text-muted-foreground">{stepLabels[step]}</span>
+          {/* In the space the frame leaves above a step, so that nothing moves when it appears. */}
+          <div className="-mt-4 mb-2 flex h-6 items-center justify-end">
             <SaveStatus {...autosave} variant="pill" />
           </div>
 
           {step === 0 && (
-            <Section title="Basics">
+            <>
               <ProfileBasicsFields
                 userId={user?.id}
                 value={basics}
@@ -592,113 +576,83 @@ function OnboardingWizard({ type }: { type: AccountType }) {
                   <ProfileLinksFields links={links} onChange={setLinks} />
                 </div>
               </details>
-            </Section>
+            </>
           )}
 
           {step === 1 && (
-            <Section title="Sports">
+            <>
               <SportPicker sports={sports} onChange={setSports} />
               <div className="mt-5">
-                <ProfileSportsFields sports={sports} onChange={setSports} hideAdd />
+                <ProfileSportsFields
+                  sports={sports}
+                  onChange={setSports}
+                  hideAdd
+                  intro={
+                    isPlayer ? (
+                      <p className="mb-3 text-xs text-muted-foreground">
+                        {levelIntro(basics.birthday)}
+                      </p>
+                    ) : undefined
+                  }
+                  after={
+                    levelPrompt === "open" && lacksLevel(sports) ? (
+                      <SetupLevelPrompt
+                        sports={sports}
+                        onSkip={() => {
+                          setLevelPrompt("closed");
+                          setStep((s) => s + 1);
+                          setSkipped((n) => n + 1);
+                        }}
+                      />
+                    ) : undefined
+                  }
+                />
               </div>
-            </Section>
+            </>
           )}
 
           {step === locationStep && (
-            <Section title="Location">
-              <p className="mb-3 text-xs text-muted-foreground">
-                We use your location to show nearby games. You can also skip and set a radius
-                manually.
-              </p>
-
-              {geo.kind === "granted" ? (
-                <div className="rounded-xl border border-border/60 bg-surface p-3">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 text-sm">
-                      <span className="flex h-6 w-6 items-center justify-center rounded-full bg-lime-gradient text-[11px] font-bold text-primary-foreground">
-                        ✓
-                      </span>
-                      <div>
-                        <div className="font-medium text-foreground">Location shared</div>
-                        <div className="text-xs text-muted-foreground">
-                          Accurate to ~{Math.round(geo.accuracy)} m
-                        </div>
-                      </div>
-                    </div>
-                    <button
-                      onClick={requestLocation}
-                      className="rounded-full border border-border/60 px-3 py-1.5 text-xs font-medium"
-                    >
-                      Refresh
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                <div className="space-y-2">
-                  <button
-                    onClick={requestLocation}
-                    disabled={geo.kind === "requesting"}
-                    className="w-full rounded-full border border-border/60 bg-surface px-4 py-2.5 text-sm font-medium disabled:opacity-60"
-                  >
-                    {geo.kind === "requesting"
-                      ? "Requesting location…"
-                      : attempt === 0
-                        ? "Use my location"
-                        : "Try again"}
-                  </button>
-
-                  {geo.kind === "denied" || geo.kind === "unavailable" ? (
-                    <div className="rounded-xl border border-destructive/40 bg-destructive/5 p-3 text-xs">
-                      <div className="font-semibold text-destructive">Location unavailable</div>
-                      <p className="mt-1 text-muted-foreground">{geo.message}</p>
-                      {geo.kind === "denied" && geo.canRetry ? (
-                        <button
-                          onClick={requestLocation}
-                          className="mt-2 rounded-full border border-border/60 bg-background px-3 py-1 text-xs font-medium"
-                        >
-                          Retry
-                        </button>
-                      ) : null}
-                    </div>
-                  ) : null}
-                </div>
-              )}
-
-              <div className="mt-5">
-                <ProfileLocationFields
-                  showCity={false}
-                  value={{ city: basics.city, searchRadiusMi: radiusMi }}
-                  onChange={(patch) => {
-                    if (patch.searchRadiusMi != null) setRadius(miToKm(patch.searchRadiusMi));
-                  }}
-                />
-              </div>
-            </Section>
+            // While Continue waits for the city, what it is about to save stays as it is.
+            <div inert={waitingForCity} className="inert:opacity-60">
+              <SetupLocationStep
+                value={{ city: basics.city, searchRadiusMi: distanceMi ?? OFFERED_DISTANCE_MI }}
+                onChange={({ city, searchRadiusMi }) => {
+                  if (city !== undefined) setBasics((b) => ({ ...b, city }));
+                  if (searchRadiusMi != null) setDistanceMi(searchRadiusMi);
+                }}
+                travels={hadDistance}
+                // The city is on their profile. A younger member, or one we do not know the age of, puts it there
+                // themselves or not at all.
+                findCity={
+                  cohortFromBirthday(basics.birthday) === "adult" && !isManagedUser(user)
+                    ? findCity
+                    : undefined
+                }
+              />
+            </div>
           )}
 
           {step === 3 && nextCfg && (
-            <Section title={nextCfg.title}>
-              <ol className="space-y-2">
-                {nextCfg.steps.map((s, i) => (
-                  <li
-                    key={s.title}
-                    className="flex items-start gap-3 rounded-2xl border border-border/60 bg-surface p-4"
-                  >
-                    <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-lime-gradient text-xs font-bold text-primary-foreground">
-                      {i + 1}
-                    </div>
-                    <div>
-                      <div className="text-sm font-semibold">{s.title}</div>
-                      <div className="mt-1 text-xs text-muted-foreground">{s.body}</div>
-                    </div>
-                  </li>
-                ))}
-              </ol>
-            </Section>
+            <ol className="space-y-2">
+              {nextCfg.steps.map((s, i) => (
+                <li
+                  key={s.title}
+                  className="flex items-start gap-3 rounded-2xl border border-border/60 bg-surface p-4"
+                >
+                  <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-lime-gradient text-xs font-bold text-primary-foreground">
+                    {i + 1}
+                  </div>
+                  <div>
+                    <div className="text-sm font-semibold">{s.title}</div>
+                    <div className="mt-1 text-xs text-muted-foreground">{s.body}</div>
+                  </div>
+                </li>
+              ))}
+            </ol>
           )}
 
           <div className="mt-6 space-y-2">
-            <PrimaryCTA type="button" onClick={onNext} loading={saving}>
+            <PrimaryCTA type="button" onClick={onNext} loading={busy}>
               {isLast ? (nextCfg ? nextCfg.cta : "Continue to feed") : "Continue"}
             </PrimaryCTA>
             {/* The first step is where setup starts: the role was chosen before it. */}
@@ -706,7 +660,7 @@ function OnboardingWizard({ type }: { type: AccountType }) {
               <button
                 type="button"
                 onClick={() => setStep((s) => Math.max(0, s - 1))}
-                disabled={saving}
+                disabled={busy}
                 className="w-full rounded-full border border-border bg-surface px-4 py-2.5 text-sm font-semibold disabled:opacity-40"
               >
                 Back

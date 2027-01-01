@@ -94,7 +94,6 @@ describe("GameApprovalBanner countdown", () => {
           game={{ id: "g1", title: "Sunday run" } as Game}
           isHost={false}
           isPaid={false}
-          isPaymentVerified={false}
           myFlowStatus="rejected"
           myHoldLabel={null}
           myReq={req}

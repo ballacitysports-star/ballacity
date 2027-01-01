@@ -93,17 +93,18 @@ const view = (id: string, filters: Partial<Prefs>) => ({
   filters: { ...DEFAULT_FILTERS, ...filters },
   createdAt: "2026-11-01T10:00:00.000Z",
 });
-/** Account A's saved row: Soccer, soonest first, within 10 mi, "for you" hidden, one saved view, applied. */
+/** Account A's saved row: Soccer, nearest first, within 10 mi, "for you" hidden, one saved view, applied. */
 const A_ROW: SavedRow = {
   prefs: {
     ...DEFAULT_PREFS,
     preferredSports: ["Soccer"],
-    sortBy: "soonest",
+    sortBy: "nearest",
+    sortPicked: true,
     maxDistanceMi: 10,
     sections: { showUrgent: true, showForYou: false },
     activeViewId: "v1",
   },
-  saved_views: [view("v1", { preferredSports: ["Soccer"] as Sports, sortBy: "soonest" })],
+  saved_views: [view("v1", { preferredSports: ["Soccer"] as Sports, sortBy: "nearest" })],
   updated_at: "2026-12-01T10:00:00.000Z",
 };
 /** Account B's saved row: Tennis, free games only, no views. */
@@ -123,7 +124,7 @@ const C_OTHER_VIEW = view("c-other", {
   preferredSports: ["Basketball"] as Sports,
   maxDistanceMi: 25,
   distanceUnit: "km",
-  sortBy: "soonest",
+  sortBy: "nearest",
   moneyFilter: "free",
   mineFilter: "hosting",
 });
@@ -146,7 +147,8 @@ const storedCopy = () =>
     unknown
   >;
 /** A local change, the way the feed makes one: on the copy on screen. */
-const change = (patch: Partial<Prefs>) => act(() => setFeedPrefs({ ...local(), ...patch }));
+const change = (patch: Partial<Prefs>) =>
+  act(() => setFeedPrefs({ ...local(), ...patch, ...(patch.sortBy ? { sortPicked: true } : {}) }));
 
 async function advance(ms: number) {
   await act(async () => {
@@ -315,6 +317,7 @@ describe("useFeedPrefsSync: the first read on another account's copy keeps nothi
         ...C_COPY,
         ...DEFAULT_FILTERS,
         sportsPicked: true,
+        sortPicked: true,
         activeViewId: null,
       });
     }
@@ -329,6 +332,7 @@ describe("useFeedPrefsSync: the first read on another account's copy keeps nothi
         ...C_COPY,
         ...C_OTHER_VIEW.filters,
         sportsPicked: true,
+        sortPicked: true,
         activeViewId: C_OTHER_VIEW.id,
       });
     }
@@ -371,10 +375,11 @@ describe("useFeedPrefsSync: the first read on another account's copy keeps nothi
 
   it("a sort changed with a row, or a section hidden with none, during the read: not kept", async () => {
     // The copy sorts as A's row does, so only a sort kept from the read would differ from the row.
-    const { feed, shownDuring } = await aReads("C", { ...C_COPY, sortBy: "soonest" }, A_ROW, () =>
-      change({ sortBy: "nearest" }),
+    const asARow = { ...C_COPY, sortBy: "nearest" as const, sortPicked: true as const };
+    const { feed, shownDuring } = await aReads("C", asARow, A_ROW, () =>
+      change({ sortBy: "soonest" }),
     );
-    expect(shownDuring.sortBy).toBe("nearest");
+    expect(shownDuring.sortBy).toBe("soonest");
     expectShown(feed.result.current, A_PREFS);
     expect(upserts).toEqual([]);
     // With no row, "for you" hidden during the read: A's first row shows both sections, as the defaults do.
@@ -395,12 +400,12 @@ describe("useFeedPrefsSync: the first read on another account's copy keeps nothi
     expectOnlyRow("A", next);
 
     const first = await aReads("C", C_COPY, null, chip("Tennis"));
-    change({ sortBy: "soonest" });
+    change({ sortBy: "nearest" });
     await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
-    expectShown(first.feed.result.current, { ...DEFAULTS, sortBy: "soonest" });
+    expectShown(first.feed.result.current, { ...DEFAULTS, sortBy: "nearest", sortPicked: true });
     expect(upserts.map((u) => [u.user_id, (u.prefs as Prefs).sortBy])).toEqual([
-      ["A", "nearest"],
       ["A", "soonest"],
+      ["A", "nearest"],
     ]);
   });
 

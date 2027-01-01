@@ -8,7 +8,11 @@
  * guardian steps follow as for any approved player. Nothing here decides who may invite whom.
  */
 import { supabase } from "@/integrations/supabase/client";
-import { DEFAULT_GAME_REMINDER_OFFSETS, saveMyGameReminderOffsets } from "@/lib/game-reminders";
+import {
+  DEFAULT_GAME_REMINDER_OFFSETS,
+  remindersAhead,
+  saveMyGameReminderOffsets,
+} from "@/lib/game-reminders";
 import { gameTakesPlayersUntil } from "@/lib/game-time";
 import { fetchHasGuardianLinkInForce } from "@/lib/guardian-link-in-force";
 import { joinWait } from "@/lib/join-guardian-status";
@@ -194,16 +198,34 @@ export async function acceptWaitsForGuardian(
   }
 }
 
+/** The game's start as stored, or null when it could not be read. */
+async function readGameStart(gameId: string): Promise<string | null> {
+  try {
+    const { data } = await supabase
+      .from("hosted_games")
+      .select("date")
+      .eq("id", gameId)
+      .maybeSingle();
+    return data?.date ?? null;
+  } catch {
+    return null;
+  }
+}
+
 /**
- * WP 5.4: once game_respond_invite answers `accepted`, the player gets the reminder lead times the game page starts its
- * RSVP picker from (DEFAULT_GAME_REMINDER_OFFSETS), unless they already chose some for this game, "no reminders"
- * included. Best-effort: it never throws, so a failed save cannot turn the accept into an error.
+ * WP 5.4: once game_respond_invite answers `accepted`, the player gets the default reminder lead times of the game page
+ * (DEFAULT_GAME_REMINDER_OFFSETS) that are still ahead, unless they already chose some for this game, "no reminders"
+ * included. A start that could not be read keeps them all: one early alert is better than none at all. Best-effort: it
+ * never throws, so a failed save cannot turn the accept into an error.
  */
 export async function saveDefaultRemindersOnAccept(gameId: string): Promise<void> {
   try {
-    await saveMyGameReminderOffsets(gameId, [...DEFAULT_GAME_REMINDER_OFFSETS], {
-      keepExisting: true,
-    });
+    const date = await readGameStart(gameId);
+    const offsets = date
+      ? remindersAhead({ date }, DEFAULT_GAME_REMINDER_OFFSETS)
+      : [...DEFAULT_GAME_REMINDER_OFFSETS];
+    if (offsets.length === 0) return;
+    await saveMyGameReminderOffsets(gameId, offsets, { keepExisting: true });
   } catch {
     // best-effort
   }

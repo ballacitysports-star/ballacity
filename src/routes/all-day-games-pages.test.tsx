@@ -78,7 +78,9 @@ vi.mock("@/lib/game-invites", async (original) => ({
   ...(await original<object>()),
   findGameInvite: async () => null,
 }));
-vi.mock("@/lib/availability-gate", () => ({
+vi.mock("@/lib/availability-gate", async (original) => ({
+  // Find players takes the tap on "post" from this module too (useQuickPostFlow): the rest of it stays real.
+  ...(await original<object>()),
   useAvailabilityGate: () => ({ canPost: true, reason: null, loading: false }),
   availabilityGateMessage: () => "",
 }));

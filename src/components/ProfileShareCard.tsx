@@ -40,8 +40,8 @@ export type ProfileShareData = {
   /** Bio / About text — trimmed into the highlight line. */
   bio?: string;
   city?: string;
-  /** Formatted travel radius, e.g. "25 mi". */
-  travelRadius?: string;
+  /** The city with how far they travel. Left out: the city alone. */
+  placeLine?: string;
   sports?: { name: string; level?: string | null }[];
   trustScore?: number;
   /** Star rating out of 5 (teams, trainers, gyms). */
@@ -63,13 +63,8 @@ function highlightLines(d: ProfileShareData): string[] {
         .join("  •  "),
     );
   }
-  if (d.city || d.travelRadius) {
-    out.push(
-      [d.city || "Anywhere", d.travelRadius ? `travels up to ${d.travelRadius}` : null]
-        .filter(Boolean)
-        .join(" · "),
-    );
-  }
+  const place = d.placeLine || d.city;
+  if (place) out.push(place);
   const reviewSuffix = d.reviewCount
     ? ` · ${d.reviewCount} review${d.reviewCount === 1 ? "" : "s"}`
     : "";

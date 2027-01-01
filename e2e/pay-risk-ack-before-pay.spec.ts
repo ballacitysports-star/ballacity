@@ -24,8 +24,9 @@ import {
  *     on the page at any point before the acknowledgment is recorded;
  *   - Cancel closes it, records nothing and writes no payment; the page stays, with no payment options, a way to
  *     open the dialog again and a way back to the game;
- *   - ticking the box and "Agree & join" records exactly one participant_risk acknowledgment for the current version
- *     (the join path's write), and only then are the host's handles shown.
+ *   - "Agree & continue" does nothing before the box is ticked but say to tick it; with the tick it records exactly one
+ *     participant_risk acknowledgment for the current version (the join path's write), and only then are the host's
+ *     handles shown.
  *
  * And, around it:
  *
@@ -210,13 +211,16 @@ test("a paid open game: the pay page asks 'Before you join' before any payment o
 
   const dialog = page.getByRole("dialog", { name: /before you join/i });
   const checkbox = dialog.getByRole("checkbox");
-  const agree = dialog.getByRole("button", { name: /^agree & join$/i });
+  const agree = dialog.getByRole("button", { name: /^agree & continue$/i });
 
   // 1. The dialog opens on arrival, unticked, over a page with nothing payable.
   await expect(dialog).toBeVisible({ timeout: 15_000 });
   await expect(checkbox).toHaveAttribute("aria-checked", "false");
-  await expect(agree).toBeDisabled();
+  await agree.click();
+  await expect(dialog).toContainText(/tick the box to continue/i);
+  await expect(dialog).toBeVisible();
   await expectNoPaymentOffered(page);
+  expect(riskAck.writes, "a tap without the tick records nothing").toEqual([]);
 
   // 2. Cancel: the dialog closes, the page stays with no payment options, a way back to the game, and nothing written.
   await dialog.getByRole("button", { name: /^cancel$/i }).click();
@@ -240,7 +244,7 @@ test("a paid open game: the pay page asks 'Before you join' before any payment o
   await expect(dialog).toBeVisible({ timeout: 5_000 });
   await expect(checkbox).toHaveAttribute("aria-checked", "false");
   await checkbox.click();
-  await expect(agree).toBeEnabled();
+  await expect(checkbox).toHaveAttribute("aria-checked", "true");
   await agree.click();
 
   await expect
@@ -366,7 +370,7 @@ test("a failing acknowledgment read: the dialog asks, and after a successful wri
   await expectNoPaymentOffered(page);
   const readsBeforeAgree = failedReads;
   await dialog.getByRole("checkbox").click();
-  await dialog.getByRole("button", { name: /^agree & join$/i }).click();
+  await dialog.getByRole("button", { name: /^agree & continue$/i }).click();
 
   await expect
     .poll(() => riskAck.writes.length, { timeout: 10_000, message: "acknowledgment never sent" })

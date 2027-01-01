@@ -19,13 +19,20 @@ vi.mock("@/integrations/supabase/client", () => ({
     },
   },
 }));
-vi.mock("@/lib/current-user-id", () => ({ getCurrentUserId: async () => db.userId }));
+vi.mock("@/lib/current-user-id", () => ({ readCurrentUserId: async () => db.userId }));
 vi.mock("@/components/WaitlistManager", () => ({ WaitlistStatusPill: () => null }));
 vi.mock("@tanstack/react-router", () => ({
   Link: ({ children }: { children: ReactNode }) => <a href="#">{children}</a>,
 }));
 
+import { useMyWaitlist } from "@/lib/waitlist-store";
 import { MyWaitlistCard } from "./MyWaitlistCard";
+
+/** The card as Me feeds it: the page reads the waitlist and passes what the card shows. */
+function Card() {
+  const { entries, failed, reload } = useMyWaitlist("me");
+  return <MyWaitlistCard entries={entries} failed={failed} onRetry={reload} />;
+}
 
 const ROW = {
   id: "w1",
@@ -51,7 +58,7 @@ afterEach(cleanup);
 describe("MyWaitlistCard", () => {
   it("a failed read says so with Try again, not nothing at all", async () => {
     db.answers.game_position_waitlist = { data: null, error: { message: "timeout" } };
-    render(<MyWaitlistCard />);
+    render(<Card />);
     await settle();
     expect(screen.getByRole("alert").textContent).toContain(FAILED);
 
@@ -64,7 +71,7 @@ describe("MyWaitlistCard", () => {
 
   it("a session that could not be read says so too", async () => {
     db.userId = null;
-    render(<MyWaitlistCard />);
+    render(<Card />);
     await settle();
     expect(screen.getByRole("alert").textContent).toContain(FAILED);
     db.userId = "me";
@@ -74,9 +81,28 @@ describe("MyWaitlistCard", () => {
     expect(screen.getByText("Sunday run")).toBeTruthy();
   });
 
+  it("keeps its rows, with the line above them, when a later read fails", async () => {
+    const onRetry = vi.fn();
+    const entry = {
+      id: "w1",
+      gameId: "g1",
+      position: "Goalkeeper",
+      userId: "me",
+      createdAt: ROW.created_at,
+      status: "waiting" as const,
+      reviewedAt: null,
+    };
+    render(<MyWaitlistCard entries={[entry]} failed onRetry={onRetry} />);
+    await settle();
+    expect(screen.getByText("Sunday run")).toBeTruthy();
+    expect(screen.getByRole("alert").textContent).toContain(FAILED);
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(onRetry).toHaveBeenCalledTimes(1);
+  });
+
   it("is left out when the read answered with none", async () => {
     db.answers.game_position_waitlist = { data: [], error: null };
-    const { container } = render(<MyWaitlistCard />);
+    const { container } = render(<Card />);
     await settle();
     expect(container.textContent).toBe("");
   });

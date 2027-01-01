@@ -20,6 +20,20 @@ describe("orgDistance", () => {
     expect(d!.mi).toBeLessThan(900);
   });
 
+  // The nearest come first on Teams, where most groups have a city and no address.
+  it.each(["Brooklyn, New York", "Brooklyn, NY", "Queens", "New York, New York"])(
+    "knows %s, so a New York group is not listed after Los Angeles",
+    (city) => {
+      const viewer = { lat: 40.6782, lng: -73.9442 };
+      const here = orgDistance({ venueGeo: [], city }, viewer);
+      expect(here).toMatchObject({ approx: true });
+      expect(here!.mi).toBeLessThan(15);
+      expect(orgDistanceMi({ venueGeo: [], city: "Los Angeles, CA" }, viewer)).toBeGreaterThan(
+        2000,
+      );
+    },
+  );
+
   it("returns null without a viewer location", () => {
     expect(orgDistance({ venueGeo: [etownGeo], city: "" }, null)).toBeNull();
   });

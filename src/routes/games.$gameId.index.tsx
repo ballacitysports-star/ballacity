@@ -14,15 +14,13 @@ import { GameDayActionSheet } from "@/components/games/GameDayActionSheet";
 import { describeMessagingError } from "@/lib/minor-messaging";
 import { RouteFallback, FALLBACK_ACTION_CLASS } from "@/components/layout/RouteFallback";
 import { trackEvent, trackTaskError } from "@/lib/analytics";
+import { recordFirstSuccess } from "@/lib/install-offer-store";
 import { getPublicGameSeo } from "@/lib/city-pages.functions";
 import { gamePageHead, loadGameSeoWithin } from "@/lib/game-head";
-import { motion, AnimatePresence } from "framer-motion";
+import { motion } from "framer-motion";
 import {
   Share2,
-  MapPin,
   Clock,
-  Users,
-  Calendar,
   MessageCircle,
   Star,
   Check,
@@ -41,8 +39,10 @@ import {
 } from "lucide-react";
 import { ReportDialog } from "@/components/ReportDialog";
 import { RiskAcknowledgmentDialog } from "@/components/safety/RiskAcknowledgmentDialog";
+import { HostSeesNameNotice } from "@/components/profile/SeenAsNotice";
+import { joinButtonAsksHost } from "@/lib/join-asks-host";
 import { JoinGameDialog } from "@/components/game-detail/JoinGameDialog";
-import { isFreeInstantJoin, joinTapRoute, recordAckThenJoin } from "@/lib/join-dialog";
+import { isFreeInstantJoin, joinOutcome, joinTapRoute, recordAckThenJoin } from "@/lib/join-dialog";
 import { JOIN_REQUEST_OWN_TEXT } from "@/lib/join-request-text";
 import { needsRiskAcknowledgment, RISK_ACKNOWLEDGMENT } from "@/lib/safety";
 import { recordSafetyAck, useSafetyAck } from "@/lib/safety-acks";
@@ -72,11 +72,28 @@ import {
   hasAgeRequirement,
 } from "@/lib/game-age";
 import { useMyAge } from "@/lib/use-my-age";
-import { formatGameWhen, formatWhenDate } from "@/lib/format";
 import { gameEndsAt } from "@/lib/game-time";
+import { formatGameWhenRange } from "@/lib/game-when-range";
+import {
+  SPOT_LABEL,
+  hasPlace,
+  joiningInPolicy,
+  joiningWords,
+  leaveIsLate,
+  placeInFull,
+  playingWords,
+  priceWords,
+  summaryView,
+  viewerSpot,
+  type GameFacts,
+} from "@/lib/game-summary";
+import { GameSummary, GameSummaryLines } from "@/components/game-detail/GameSummary";
+import { LeaveGameDialog } from "@/components/game-detail/LeaveGameDialog";
+import { useReturnFocus } from "@/hooks/use-return-focus";
+import { useRosterNews } from "@/hooks/use-roster-news";
 import { AddToCalendarButton } from "@/components/datetime/AddToCalendarButton";
-import { GameReminderCard, GameReminderPicker } from "@/components/GameReminderSettings";
-import { DEFAULT_GAME_REMINDER_OFFSETS, saveMyGameReminderOffsets } from "@/lib/game-reminders";
+import { GameReminderSettings } from "@/components/GameReminderSettings";
+import { startMyGameReminders } from "@/lib/game-reminders";
 import { ReviewsSection } from "@/components/ReviewsSection";
 import { SpotsPill } from "@/components/SpotsPill";
 import { UserAvatar, UserAvatarById } from "@/components/UserAvatar";
@@ -151,7 +168,6 @@ import {
   CANCEL_CUTOFF_PRESETS,
   cancelPolicyNote,
   isLateCancel,
-  lateCancelWarning,
   normalizeCutoff,
 } from "@/lib/cancel-window";
 import { PaymentRequiredBanner } from "@/components/PaymentRequiredBanner";
@@ -174,6 +190,7 @@ import { JoinBlockedReason } from "@/components/JoinBlockedReason";
 import { useAuth } from "@/hooks/use-auth";
 import { useParentMode } from "@/hooks/use-parent-mode";
 import { useMyChildStatus } from "@/lib/child-safety";
+import { useAreaOrigin } from "@/hooks/use-area-origin";
 import { useMyProfile } from "@/lib/user-prefs-store";
 import { getOrCreateDirectConversation } from "@/lib/messages";
 import { createNotification } from "@/lib/notifications";
@@ -197,19 +214,12 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import {
-  Field,
-  formatCooldownLabel,
-  formatEndsAt,
-  hostReviewId,
-  Meta,
-} from "@/components/game-detail/GameDetailBits";
+import { Field, formatCooldownLabel, hostReviewId } from "@/components/game-detail/GameDetailBits";
 import type { RosterEntry } from "@/components/game-detail/game-roster-entry";
 import { EditGameModal } from "@/components/game-detail/EditGameModal";
 import { RosterPlayerRow } from "@/components/game-detail/RosterPlayerRow";
 import { HostRequestRow, HostPendingChip } from "@/components/game-detail/HostRequestRows";
 import { AskLimitedPlayersSection } from "@/components/game-detail/AskLimitedPlayersSection";
-import { GameLocationCard } from "@/components/game-detail/GameInfoSections";
 import { GamePaymentTerms } from "@/components/game-detail/GameInfoSections";
 import { GameHostSection } from "@/components/game-detail/GameHostSection";
 import { GamePlayersSection } from "@/components/game-detail/GamePlayersSection";
@@ -394,6 +404,7 @@ function GameDetail() {
   const liveParticipantCount = useLiveParticipantCount(gameId);
   const {
     participants: liveRoster,
+    answerIds: rosterAnswerIds,
     loading: rosterLoading,
     refetch: refetchRoster,
     removeLocal: removeRosterLocal,
@@ -404,6 +415,7 @@ function GameDetail() {
   const authSearch = useAuthSearchHere();
   const { isParentMode } = useParentMode();
   const myProfile = useMyProfile(user);
+  useAreaOrigin(myProfile?.city);
   const { can: canChildFeature } = useMyChildStatus();
   const participationDecision = canChildFeature("game_participation");
   const messagingDecision = canChildFeature("direct_messaging");
@@ -540,8 +552,8 @@ function GameDetail() {
   } = useSafetyAck(gameId, "participant_risk");
   // A tap is waiting (briefly) for the acknowledgment read: the CTA says so.
   const [checkingRiskAck, setCheckingRiskAck] = useState(false);
-  // The one dialog for joining a free game ("Join this game?"): the reminder
-  // picker plus, when it is due, the risk acknowledgment. `position` carries a
+  // The one dialog for joining a free game ("Join this game?"): the game's
+  // facts plus, when it is due, the risk acknowledgment. `position` carries a
   // "Join as {position}" tap through it.
   const [joinDialog, setJoinDialog] = useState<{
     needsAck: boolean;
@@ -557,6 +569,16 @@ function GameDetail() {
   const ownsViaGame = !!(user && game?.hostUserId && user.id === game.hostUserId);
   const hostsThisGame = ownsViaDb || ownsViaGame;
   const isHost = hostsThisGame;
+  // Says when other players join or leave while the page is open. The viewer's own join and leave, and what this host
+  // does here, have their own messages.
+  const { expect: expectRosterChange } = useRosterNews({
+    roster: liveRoster,
+    answerIds: rosterAnswerIds,
+    viewerId: user?.id ?? null,
+    isHost,
+    maxPlayers: game?.maxPlayers ?? 0,
+    over: !game || resolveGameStatus(game).terminal,
+  });
   const hasGuardian = useHasActiveGuardian();
   // Host only: which requests come from a minor with a guardian, and whether the
   // guardian has approved. Refetched when a request changes. A failed read is
@@ -738,6 +760,10 @@ function GameDetail() {
   // so it cannot undo the restored row wrongly.
   const applyOptimisticReview = (reqId: string, status: "approved" | "rejected"): (() => void) => {
     claimLocalWrite(hostReqReads);
+    // Declining an approved player takes them off the roster ("Remove" on their row).
+    const playerId = hostRequests.find((r) => r.id === reqId)?.player_id;
+    const removes = status === "rejected" && !!playerId;
+    if (removes) expectRosterChange(playerId, "go");
     const reviewedAt = new Date().toISOString();
     let before: JoinRequest | undefined;
     setHostRequests((prev) => {
@@ -746,6 +772,7 @@ function GameDetail() {
       return marked.rows;
     });
     return () => {
+      if (removes) expectRosterChange(playerId, "stay");
       setHostRequests((prev) => undoReview(prev, before, reviewedAt));
       void refreshHostRequests();
     };
@@ -778,6 +805,7 @@ function GameDetail() {
     // removal took out, so a read that landed since and a tap on another row are kept
     // (see optimistic-removal.ts). The undo takes no number, and the re-read in `finally` takes a
     // fresh one, so it lands and brings back what a read dropped by the removal carried.
+    expectRosterChange(playerId, "go");
     removeRosterLocal(playerId);
     claimLocalWrite(hostReqReads);
     let removed: RemovedRow[] = [];
@@ -803,6 +831,7 @@ function GameDetail() {
       }
       toast.success(`Removed ${displayName} from the roster.`);
     } catch (e: any) {
+      expectRosterChange(playerId, "stay");
       // Rollback of only the rows the removal took out.
       setHostRequests((prev) => undoRemoval(prev, removed));
       void refetchRoster();
@@ -962,42 +991,6 @@ function GameDetail() {
     };
   }, []);
 
-  // Realtime: surface in-app toasts as other players join or leave.
-  // Compares snapshots of the live roster and skips the viewer's own
-  // actions (they already get a "You're in" / "You left" toast) and the
-  // first hydration (avoids a flood of "X joined" on page load).
-  const rosterInitializedRef = useMemo(() => ({ current: false, ids: new Set<string>() }), []);
-  useEffect(() => {
-    const currentIds = new Set(liveRoster.map((p) => p.userId));
-    if (!rosterInitializedRef.current) {
-      rosterInitializedRef.current = true;
-      rosterInitializedRef.ids = currentIds;
-      return;
-    }
-    const prev = rosterInitializedRef.ids;
-    const meId = user?.id ?? null;
-    for (const p of liveRoster) {
-      if (!prev.has(p.userId) && p.userId !== meId) {
-        toast.success(`${p.displayName} joined the game`, {
-          description: `${liveRoster.length}/${game?.maxPlayers ?? 0} players confirmed.`,
-          duration: 4000,
-        });
-      }
-    }
-    for (const oldId of prev) {
-      if (!currentIds.has(oldId) && oldId !== meId) {
-        const oldName =
-          // best-effort: we no longer have the profile, so keep it generic
-          "A player";
-        toast(`${oldName} left the game`, {
-          description: "A spot just opened up.",
-          duration: 4000,
-        });
-      }
-    }
-    rosterInitializedRef.ids = currentIds;
-  }, [liveRoster, user?.id, game?.maxPlayers, rosterInitializedRef]);
-
   // Spot holds: sweep expired holds while the page is open and tick the
   // countdown. Hooks, so they stay above the early returns below.
   const holdMinutes = (flowSettings ?? settings)?.payment_hold_minutes ?? null;
@@ -1009,10 +1002,10 @@ function GameDetail() {
   const { age: myAge } = useMyAge();
   const gate = useJoinGate(game);
   const [confirmAction, setConfirmAction] = useState<"leave" | null>(null);
-  // Reminder lead times the player picks while RSVPing.
-  const [reminderOffsets, setReminderOffsets] = useState<number[]>([
-    ...DEFAULT_GAME_REMINDER_OFFSETS,
-  ]);
+  // The block with the time, the place and the viewer's spot. The dialogs hand the focus back to it when the button
+  // that opened them has gone ("Join Game" once they are in).
+  const summaryRef = useRef<HTMLElement>(null);
+  const returnFocus = useReturnFocus(summaryRef);
 
   if (!game && !lookupComplete) {
     // A failed lookup is tried again (useHostedGameLookup), never taken as "Game not found": say so while it is.
@@ -1156,11 +1149,78 @@ function GameDetail() {
           waitlistOpen: true,
         };
 
+  // The block at the top, "when, where, am I in?": the join dialogs repeat its facts, and the bar at the bottom its
+  // answer. The words are in src/lib/game-summary.ts.
+  const resolved = resolveGameStatus(game, { now });
+  const ownSpot = viewerSpot({
+    isHost,
+    waitingOnParent: !!myWait?.onParent && !myWait.onHost,
+    isPaid,
+    joined,
+    isConfirmed,
+    isPending,
+    // Known only from an answer that has seen the approval or the payment too.
+    onRoster:
+      viewerFlowStatus === "payment_verified" || viewerFlowStatus === "confirmed"
+        ? flowOnRoster
+        : null,
+  });
+  const spot = isParentMode ? null : ownSpot;
+  const paymentSent = latestSub?.status === "pending";
+  const view = summaryView({
+    status: resolved,
+    spot: ownSpot,
+    isParentMode,
+    underWay: !isHost && (joined || isPending || isConfirmed || isApproved),
+    closedToNewcomers: viewerGate.locked || (!isHost && !participationDecision.allowed),
+  });
+  // Whether a parent still has to say yes to this game: on an open game (parentStep), and beside the host's yes.
+  const parentAnswers =
+    (parentStep !== null && parentStep !== "cleared") ||
+    (!isHost && requiresApproval && hasGuardian && !myReq?.guardian_approved_at);
+  const joining = view.joining
+    ? {
+        isHost,
+        isPaid,
+        policyPending: isHost ? !joinPolicy.known : joinPolicyPending,
+        requiresApproval,
+        isApproved,
+        removed: removedByHost,
+        parentAnswers,
+        paymentSent,
+      }
+    : null;
+  const facts: GameFacts = {
+    when: formatGameWhenRange(game),
+    place: placeInFull(game),
+    price: priceWords(fee, {
+      toPay: !isHost && !paymentCleared && !paymentSent && !resolved.terminal,
+    }),
+    joining: joining && joiningWords(joining),
+    playing: playingWords({
+      joined: effectiveJoined,
+      maxPlayers: game.maxPlayers,
+      spotsLeft,
+      showSpots: view.spots,
+      over: resolved.terminal,
+    }),
+  };
+  const address = [game.location, game.neighborhood].filter(Boolean).join(", ");
+  const directionsTo = hasPlace(game.location) && !resolved.terminal ? address : null;
+  // For whom Add to calendar is in the block; everyone else finds it lower down.
+  const calendarInBlock = !resolved.terminal && (isHost || spot === "in");
+  const messageInBlock = !!view.spot && messagingDecision.allowed;
+  // The reminder choices wait for a place the server has confirmed: a join on its way can still be refused.
+  const remindersReady =
+    view.spot === "in" &&
+    !processing &&
+    (flowOnRoster === true || (!!user && !!rosterAnswerIds?.has(user.id)));
+
   // Leave the game: release an approved request, take the roster row and the unreviewed payment claims away, and tell
-  // the host. A confirmed "Leave game" (the dialog behind "You're in · Tap to leave" and "Confirmed · Tap to leave")
-  // runs this directly (runLeave), never through the join path: that path re-derives "is this a leave?" from the
-  // approval rule, which an unknown join policy, an unknown age or a host who turned approval on since can make say
-  // no, and then sent a join request, showed "Before you join", or refused with "This game is full." instead.
+  // the host. A confirmed "Leave game" (the dialog behind the block's "Leave game") runs this directly (runLeave),
+  // never through the join path: that path re-derives "is this a leave?" from the approval rule, which an unknown join
+  // policy, an unknown age or a host who turned approval on since can make say no, and then sent a join request, showed
+  // "Before you join", or refused with "This game is full." instead.
   const leaveThisGame = async () => {
     const gameHostId = settings?.host_id ?? game.hostUserId ?? null;
     // Snapshot for rollback on server error.
@@ -1312,6 +1372,7 @@ function GameDetail() {
         });
         setMyReq(created);
         trackEvent("join_game", { game_id: game.id, kind: "guardian_request" });
+        recordFirstSuccess(user?.id);
         toast.success("Asked your parent. You can join once they say yes.");
       } catch (e) {
         trackTaskError("request_to_join");
@@ -1455,8 +1516,9 @@ function GameDetail() {
               : "Tap to review."),
           link: `/games/${game.id}`,
         }).catch(() => {});
-        void saveMyGameReminderOffsets(game.id, reminderOffsets).catch(() => {});
+        void startMyGameReminders(game);
         trackEvent("join_game", { game_id: game.id, kind: "request" });
+        recordFirstSuccess(user?.id);
         toast.success(
           askBack
             ? "Asked the host to let you back in. You'll be told when they answer."
@@ -1497,9 +1559,12 @@ function GameDetail() {
       void refreshStatus();
       return;
     }
-    void saveMyGameReminderOffsets(game.id, reminderOffsets).catch(() => {});
+    const remindersSaved = startMyGameReminders(game);
     trackEvent("join_game", { game_id: game.id, kind: "instant" });
-    toast.success(`You're in! See you at ${game.location}.`);
+    recordFirstSuccess(user?.id);
+    toast.success(
+      hasPlace(game.location) ? `You're in! See you at ${game.location}.` : "You're in!",
+    );
     // Notify host in real time that a new player joined.
     if (gameHostId && user && gameHostId !== user.id) {
       const who = myProfile?.name || emailLocalPart(user.email) || "A player";
@@ -1511,6 +1576,8 @@ function GameDetail() {
         link: `/games/${game.id}`,
       }).catch(() => {});
     }
+    // The block reads them once this is over (remindersReady).
+    await remindersSaved;
   };
 
   const runJoin = async (preselectedPosition?: string) => {
@@ -1584,9 +1651,8 @@ function GameDetail() {
   };
 
   // `confirm`: the sticky CTA's free join, which always asks "Join this game?"
-  // first (with the reminder picker). Every other tap (Join as {position},
-  // Request Spot, Ask parent, Pay Host, leave, cancel) goes ahead unless the
-  // risk acknowledgment is due.
+  // first. Every other tap (Join as {position}, Request Spot, Ask parent, Pay
+  // Host, cancel) goes ahead unless the risk acknowledgment is due.
   const handleJoin = async (preselectedPosition?: string, opts?: { confirm?: boolean }) => {
     // The acknowledgment is decided before any dialog opens, so the dialog never
     // switches content under the player; a slow or failed read asks (fail closed).
@@ -1623,6 +1689,11 @@ function GameDetail() {
   const confirmFreeJoin = async () => {
     const pending = joinDialog;
     if (!pending) return;
+    // The place came while the dialog was open (another device, the host): the join path would take this tap for a leave.
+    if (spot) {
+      setJoinDialog(null);
+      return;
+    }
     const pos = pending.position ?? undefined;
     if (!pending.needsAck) {
       setJoinDialog(null);
@@ -1655,6 +1726,11 @@ function GameDetail() {
   };
 
   const confirmRiskAck = async () => {
+    if (spot) {
+      setRiskAckOpen(false);
+      pendingJoinPositionRef.current = null;
+      return;
+    }
     setProcessing(true);
     try {
       await recordSafetyAck({ gameId: game.id, kind: "participant_risk" });
@@ -1670,8 +1746,11 @@ function GameDetail() {
     }
   };
 
-  const viewerPending =
-    !isHost && requiresApproval && myReq?.status === "pending" && !viewerCountsAsJoined;
+  // The strip lists the viewer by the block's answer, so the page has one answer to "am I in?".
+  const listsViewer = spot
+    ? spot !== "approved_off_roster" && spot !== "paid_off_roster"
+    : viewerCountsAsJoined && !myWait?.onParent;
+  const viewerPending = !isHost && requiresApproval && myReq?.status === "pending" && !listsViewer;
   const hostPendingReqs = isHost ? hostRequests.filter((r) => r.status === "pending") : [];
   const pendingCount = hostPendingReqs.length;
   // Real confirmed roster from `game_participants` (live via realtime).
@@ -1693,7 +1772,7 @@ function GameDetail() {
   // players can read the roster, and anyone's roster is still loading at first (lib/roster-placeholders).
   const placeholderCount = rosterPlaceholderCount({
     takenPlaces: effectiveJoined,
-    viewerHoldsPlace: viewerCountsAsJoined,
+    viewerHoldsPlace: listsViewer,
     namedOthers: rosterOthers.length,
     rosterLoading,
     canReadRoster: isHost || liveRoster.some((p) => p.userId === meId),
@@ -1705,7 +1784,7 @@ function GameDetail() {
     pending: false as const,
   }));
   const players: RosterEntry[] = [
-    ...(viewerCountsAsJoined
+    ...(listsViewer
       ? [
           {
             kind: "player" as const,
@@ -1736,6 +1815,93 @@ function GameDetail() {
   ];
 
   const reportedHostId = settings?.host_id ?? game.hostUserId ?? null;
+  // True only where the main button reads "Request Spot" (or a removed player's ask): see joinButtonAsksHost. The
+  // inputs are the ones the button itself is built from, further down.
+  const asksHostForSpot = joinButtonAsksHost({
+    isParentMode,
+    isHost,
+    joined,
+    isPending,
+    isConfirmed,
+    requiresApproval,
+    isApproved,
+    parentAsk: !!parentAsk,
+    waitingOnParent: !!myWait?.onParent && !myWait.onHost,
+    spotsLeft,
+    locked:
+      gate.locked ||
+      unpaidOnGameTakingNoPayment({
+        joinState: gate.joinState,
+        holdsPlace: joined,
+        isPaid,
+        paymentCleared,
+        pending: isPending,
+      }),
+    consentBlocked: !participationDecision.allowed,
+    checking: checkingRiskAck || joinPolicyPending,
+  });
+  // What a join sends right now (executeJoinAction): the dialogs name their button by it.
+  const outcome = joinOutcome({
+    asksParent: !!parentAsk,
+    asksHost: requiresApproval && !isApproved,
+    isPaid,
+  });
+
+  const messageHost = async () => {
+    if (!user) {
+      nav({ to: "/auth", search: authSearch });
+      return;
+    }
+    if (!messagingDecision.allowed) {
+      toast.error(
+        messagingDecision.reason || "A parent or guardian must approve this account first.",
+      );
+      return;
+    }
+    // game_payment_settings is readable only by the host and by players already linked to the game (approved join
+    // request, payment submission, or participant row). A prospective player browsing the game matches none of those,
+    // so RLS filters the row out silently and `settings` stays null — which is exactly the person this button exists
+    // for. Fall back to hosted_games.host_id, which the viewer *can* read, the way the other nine host_id reads in
+    // this file do.
+    const hostUid = settings?.host_id ?? game.hostUserId ?? null;
+    if (!hostUid) {
+      toast.error("This host can't be messaged yet.");
+      return;
+    }
+    if (hostUid === user.id) {
+      nav({ to: "/messages" });
+      return;
+    }
+    setMessaging(true);
+    try {
+      const cid = await getOrCreateDirectConversation(hostUid, game.id);
+      nav({ to: "/messages/$conversationId", params: { conversationId: cid } });
+    } catch (e: any) {
+      toast.error(
+        describeMessagingError(e, "Couldn't open a chat with the host. Please try again.", "host"),
+      );
+    } finally {
+      setMessaging(false);
+    }
+  };
+
+  const addToCalendar = (
+    <AddToCalendarButton
+      event={{
+        title: game.title,
+        start: game.date,
+        end: new Date(gameEndsAt(game)).toISOString(),
+        allDay: !!game.allDay,
+        timezone: game.timezone ?? null,
+        location: address,
+        description: game.description ?? undefined,
+        mapUrl: `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(address)}`,
+        url: typeof window !== "undefined" ? window.location.href : undefined,
+        uid: `game-${game.id}@ballacity`,
+      }}
+      align={calendarInBlock ? "left" : "right"}
+    />
+  );
 
   return (
     <div className="pb-32">
@@ -1746,21 +1912,29 @@ function GameDetail() {
           if (!v) pendingJoinPositionRef.current = null;
         }}
         gameTitle={game.title}
+        outcome={outcome}
+        summary={<GameSummaryLines facts={facts} />}
         submitting={processing}
         onConfirm={() => void confirmRiskAck()}
-      />
+        onCloseAutoFocus={returnFocus}
+      >
+        {asksHostForSpot && <HostSeesNameNotice />}
+      </RiskAcknowledgmentDialog>
       <JoinGameDialog
         open={joinDialog !== null}
         onOpenChange={(v) => {
           if (!v) setJoinDialog(null);
         }}
         gameTitle={game.title}
+        outcome={outcome}
+        summary={<GameSummaryLines facts={facts} />}
         rosterNote={`You'll be added to the roster. ${cancelPolicyNote(game.cancelCutoffMin)}`}
         needsAck={joinDialog?.needsAck ?? false}
         submitting={processing}
         onConfirm={() => void confirmFreeJoin()}
+        onCloseAutoFocus={returnFocus}
       >
-        <GameReminderPicker value={reminderOffsets} onChange={setReminderOffsets} />
+        {asksHostForSpot && <HostSeesNameNotice />}
       </JoinGameDialog>
 
       {shareOpen && !game.isPrivate && (
@@ -1832,44 +2006,44 @@ function GameDetail() {
       </Dialog>
 
       {/* Canonical lifecycle banner: cancelled or ended games say so first. */}
-      {(() => {
-        const resolved = resolveGameStatus(game);
-        if (!resolved.terminal) return null;
-        return (
-          <div
-            role="status"
-            className={`mx-4 mt-4 flex items-start gap-2 rounded-2xl border p-3 text-xs font-semibold ${GAME_STATUS_TONE_CLASS[resolved.tone]}`}
-          >
-            <Ban className="mt-0.5 h-4 w-4 shrink-0" />
-            <div>
-              <div className="text-sm font-bold">{resolved.label}</div>
-              <p className="mt-0.5 font-medium opacity-90">{resolved.detail}</p>
-              {isHost ? (
-                <Link
-                  to="/create"
-                  search={{ again: game.id }}
-                  className="mt-2 inline-flex rounded-full bg-background px-3 py-1.5 text-xs font-bold text-foreground"
-                >
-                  Host this again
-                </Link>
-              ) : (
-                <Link
-                  to="/feed"
-                  className="mt-2 inline-flex rounded-full bg-background px-3 py-1.5 text-xs font-bold text-foreground"
-                >
-                  Find another game
-                </Link>
-              )}
-            </div>
+      {resolved.terminal && (
+        <div
+          role="status"
+          className={`mx-4 mt-4 flex items-start gap-2 rounded-2xl border p-3 text-xs font-semibold ${GAME_STATUS_TONE_CLASS[resolved.tone]}`}
+        >
+          <Ban className="mt-0.5 h-4 w-4 shrink-0" />
+          <div>
+            <div className="text-sm font-bold">{resolved.label}</div>
+            <p className="mt-0.5 font-medium opacity-90">{resolved.detail}</p>
+            {isHost ? (
+              <Link
+                to="/create"
+                search={{ again: game.id }}
+                className="mt-2 inline-flex rounded-full bg-background px-3 py-1.5 text-xs font-bold text-foreground"
+              >
+                Host this again
+              </Link>
+            ) : (
+              <Link
+                to="/feed"
+                className="mt-2 inline-flex rounded-full bg-background px-3 py-1.5 text-xs font-bold text-foreground"
+              >
+                Find another game
+              </Link>
+            )}
           </div>
-        );
-      })()}
+        </div>
+      )}
 
-      {/* Hero */}
-      <div className="relative h-72">
-        <MediaImage src={game.image} alt={game.title} className="h-full w-full object-cover" />
-        <div className="absolute inset-0 bg-gradient-to-t from-background via-background/40 to-background/40" />
-        <div className="absolute top-4 left-4 right-4 flex items-center justify-between">
+      {/* Hero: low, and only as tall as a long title needs, so that the block under it is on the first screen. */}
+      <div className="relative flex min-h-44 flex-col justify-between gap-6 p-4">
+        <MediaImage
+          src={game.image}
+          alt={game.title}
+          className="absolute inset-0 h-full w-full object-cover"
+        />
+        <div className="absolute inset-0 bg-gradient-to-t from-background via-background/60 to-background/40" />
+        <div className="relative flex items-center justify-between">
           <BackButton fallbackTo="/feed" variant="overlay" label="Back" />
           <div className="flex gap-2">
             {/* A private game is invite-only, so its link would lead nowhere for anyone else. */}
@@ -1894,7 +2068,7 @@ function GameDetail() {
             )}
           </div>
         </div>
-        <div className="absolute bottom-4 left-4 right-4">
+        <div className="relative">
           <div className="flex flex-wrap items-center gap-2 mb-2">
             <span className="inline-flex items-center gap-1 rounded-full bg-background/70 backdrop-blur px-3 py-1 text-xs font-semibold">
               {emojiBySport[game.sport]} {game.sport}
@@ -1907,14 +2081,70 @@ function GameDetail() {
                 🎂 {ageRequirementLabel(ageReq)}
               </span>
             )}
-            {game.urgent && spotsLeft > 0 && (
+            {/* As on its card (GameCard); the block says how many spots are left. */}
+            {game.urgent && !viewerGate.locked && (
               <span className="rounded-full bg-coral-gradient px-3 py-1 text-xs font-bold text-white">
-                ⚡ {pluralize(spotsLeft, "spot")} left
+                ⚡ Needs players
               </span>
             )}
           </div>
           <h1 className="page-title drop-shadow-lg">{game.title}</h1>
         </div>
+      </div>
+
+      <div className="page-shell mt-4">
+        <GameSummary
+          ref={summaryRef}
+          facts={facts}
+          directionsTo={directionsTo}
+          nearby={
+            <>
+              {game.indoor ? "Indoor" : "Outdoor"}
+              {/* A distance needs a place to measure to, and a game still to be played. */}
+              {facts.place && !resolved.terminal && (
+                <>
+                  {" · "}
+                  <GameDistance game={game} />
+                </>
+              )}
+            </>
+          }
+          state={view.state}
+          spot={view.spot}
+          flowStatus={
+            isHost || spot ? null : myWait ? (
+              // The pill below knows only the host's answer.
+              <span className="text-[13px] font-semibold text-coral">
+                {playerWaitCopy(myWait).title}
+              </span>
+            ) : viewerFlowStatus !== "none" ? (
+              <span className="flex flex-wrap items-center gap-2">
+                <span className="text-[13px] font-semibold text-muted-foreground">Your status</span>
+                <PlayerFlowPill size="md" status={viewerFlowStatus} onRoster={flowOnRoster} />
+              </span>
+            ) : null
+          }
+          tools={
+            (calendarInBlock || messageInBlock) && (
+              <>
+                {calendarInBlock && addToCalendar}
+                {messageInBlock && (
+                  <button
+                    type="button"
+                    onClick={() => void messageHost()}
+                    disabled={messaging}
+                    className="inline-flex min-h-11 items-center gap-1.5 rounded-full border border-border px-4 text-[12px] font-semibold text-muted-foreground hover:border-lime/60 disabled:opacity-50"
+                  >
+                    <MessageCircle className="size-3.5" aria-hidden /> Message host
+                  </button>
+                )}
+              </>
+            )
+          }
+          reminders={remindersReady && <GameReminderSettings key={game.id} game={game} now={now} />}
+          onLeave={spot ? () => setConfirmAction("leave") : null}
+          leaveDisabled={processing}
+        />
       </div>
 
       {/* Multi-day series: switch between sessions */}
@@ -1998,6 +2228,7 @@ function GameDetail() {
         {isInvite &&
           !inviteId &&
           !isHost &&
+          !spot &&
           !viewerCountsAsJoined &&
           !viewerPending &&
           (inviteExpired ? (
@@ -2103,16 +2334,6 @@ function GameDetail() {
           />
         )}
 
-        {/* Compact flow status pill for the viewer */}
-        {!isHost && viewerFlowStatus !== "none" && (
-          <div className="flex items-center gap-2 text-xs">
-            <span className="font-bold uppercase tracking-wider text-muted-foreground">
-              Your status
-            </span>
-            <PlayerFlowPill status={viewerFlowStatus} onRoster={flowOnRoster} />
-          </div>
-        )}
-
         {/* A player the host removed: what happened, and the way back (the request the main button sends). */}
         {!isHost && removedByHost && !myWait && (
           <GameRemovedBanner
@@ -2130,9 +2351,9 @@ function GameDetail() {
           game={game}
           isHost={isHost}
           isPaid={isPaid}
-          isPaymentVerified={isPaymentVerified}
           myFlowStatus={viewerFlowStatus}
           onRoster={flowOnRoster}
+          isIn={spot === "in"}
           myHoldLabel={myHoldLabel}
           myReq={myReq}
           myWait={myWait}
@@ -2203,58 +2424,26 @@ function GameDetail() {
             );
           })()}
 
-        {/* Policies + host trust — visible before any join action */}
-        {!isHost && (
-          <GamePolicySummary policy={viewerPolicy} defaultOpen paymentTerms={termsView} />
+        {/* Policies + host trust, right under the facts and visible before any join action. A game that is cancelled or
+            over has no more joining rules; its refund terms stay in GamePaymentTerms. */}
+        {!isHost && !resolved.terminal && (
+          <GamePolicySummary
+            policy={viewerPolicy}
+            paymentTerms={termsView}
+            heading={ownSpot ? "Game policies" : undefined}
+            joining={joiningInPolicy(joining, hostRequiresApproval)}
+          />
         )}
         <HostTrustPanel trust={hostTrust} hostName={game.host.name} />
 
-        {/* Meta */}
-        <div className="grid grid-cols-2 gap-2">
-          <Meta
-            icon={<Clock className="h-4 w-4 text-lime" />}
-            label="Starts"
-            value={game.allDay ? formatWhenDate(game.date) : formatGameWhen(game)}
-          />
-          <Meta
-            icon={<Calendar className="h-4 w-4 text-lime" />}
-            label="Ends"
-            value={formatEndsAt(game)}
-          />
-          <Meta
-            icon={<Users className="h-4 w-4 text-coral" />}
-            label="Players"
-            value={`${effectiveJoined} / ${game.maxPlayers}`}
-          />
-          <Meta
-            icon={<MapPin className="h-4 w-4 text-coral" />}
-            label="Distance"
-            value={<GameDistance game={game} />}
-          />
+        {!resolved.terminal && !calendarInBlock && (
+          <div className="flex justify-end">{addToCalendar}</div>
+        )}
+
+        {/* The facility, when the game is at one: hidden while VenueHostedAt draws nothing. */}
+        <div className="overflow-hidden rounded-2xl border border-border bg-surface empty:hidden [&>div]:border-t-0">
+          <VenueHostedAt orgId={game.orgId} />
         </div>
-
-        <div className="flex justify-end">
-          <AddToCalendarButton
-            event={{
-              title: game.title,
-              start: game.date,
-              end: new Date(gameEndsAt(game)).toISOString(),
-              allDay: !!game.allDay,
-              timezone: game.timezone ?? null,
-              location: [game.location, game.neighborhood].filter(Boolean).join(", "),
-              description: game.description ?? undefined,
-              mapUrl: `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
-                [game.location, game.neighborhood].filter(Boolean).join(", "),
-              )}`,
-              url: typeof window !== "undefined" ? window.location.href : undefined,
-              uid: `game-${game.id}@ballacity`,
-            }}
-          />
-        </div>
-
-        {viewerCountsAsJoined && <GameReminderCard gameId={game.id} />}
-
-        <GameLocationCard game={game} />
 
         {/* WP 2.1: the host invites players available near the game and follows their answers. */}
         {isHost && (
@@ -2435,6 +2624,7 @@ function GameDetail() {
                         onClick={async () => {
                           try {
                             await joinWaitlist(game.id, name);
+                            recordFirstSuccess(user?.id);
                             toast.success(`You're on the ${name} waitlist.`);
                             const gameHostId = settings?.host_id ?? game.hostUserId ?? null;
                             if (gameHostId && user && gameHostId !== user.id) {
@@ -3162,323 +3352,277 @@ function GameDetail() {
           {!isParentMode && !isHost && !joined && !isPending && !isConfirmed && !isApproved && (
             <JoinBlockedReason gate={viewerGate} className="mb-2" waitlistHint />
           )}
-          {ageNotice && !isConfirmed && !isApproved && (
+          {ageNotice && !spot && !isConfirmed && !isApproved && (
             <p className="mb-2 text-[11px] font-medium text-muted-foreground" role="status">
               🎂 {ageNotice}
             </p>
           )}
+          {/* Only beside "Request Spot": a hidden member's name goes to the host with the request. */}
+          {asksHostForSpot && <HostSeesNameNotice className="mb-2" />}
           <div className="flex items-center gap-2">
             <button
               disabled={messaging || !messagingDecision.allowed}
               aria-label="Message the host"
-              onClick={async () => {
-                if (!user) {
-                  nav({ to: "/auth", search: authSearch });
-                  return;
-                }
-                if (!messagingDecision.allowed) {
-                  toast.error(
-                    messagingDecision.reason ||
-                      "A parent or guardian must approve this account first.",
-                  );
-                  return;
-                }
-                // game_payment_settings is readable only by the host and by
-                // players already linked to the game (approved join request,
-                // payment submission, or participant row). A prospective
-                // player browsing the game matches none of those, so RLS
-                // filters the row out silently and `settings` stays null —
-                // which is exactly the person this button exists for. Fall
-                // back to hosted_games.host_id, which the viewer *can* read,
-                // the way the other nine host_id reads in this file do.
-                const hostUid = settings?.host_id ?? game.hostUserId ?? null;
-                if (!hostUid) {
-                  toast.error("This host can't be messaged yet.");
-                  return;
-                }
-                if (hostUid === user.id) {
-                  nav({ to: "/messages" });
-                  return;
-                }
-                setMessaging(true);
-                try {
-                  const cid = await getOrCreateDirectConversation(hostUid, game.id);
-                  nav({ to: "/messages/$conversationId", params: { conversationId: cid } });
-                } catch (e: any) {
-                  toast.error(
-                    describeMessagingError(
-                      e,
-                      "Couldn't open a chat with the host. Please try again.",
-                      "host",
-                    ),
-                  );
-                } finally {
-                  setMessaging(false);
-                }
-              }}
+              onClick={() => void messageHost()}
               className="grid h-12 w-12 place-items-center rounded-2xl border border-border bg-surface disabled:opacity-50"
             >
               <MessageCircle className="h-5 w-5" />
             </button>
-            {!isParentMode &&
-              !isHost &&
-              (() => {
-                // Locked games (started / host-closed / inside the blackout window)
-                // block NEW joins, but keep leave/cancel and payment actions live.
-                // An approval does not reopen a cancelled game, or an ended one to a player without a place: the
-                // server refuses them a place and PayPal refuses the payment (gameTakesNoPayment).
-                // A player on the roster who still owes the fee on a cancelled game gets the disabled "Cancelled"
-                // button too, not "Pay Host" (unpaidOnGameTakingNoPayment).
-                const lockedForNewJoin =
-                  (gate.locked &&
-                    !joined &&
-                    !isPending &&
-                    !isConfirmed &&
-                    (!isApproved || gameTakesNoPayment(gate.joinState, joined))) ||
-                  unpaidOnGameTakingNoPayment({
+            {!isParentMode && !isHost && (
+              // The one place that says it aloud when the viewer's own state changes. It stays while its content is
+              // swapped (a button, a link, "You're in"): a region that arrives with its text is not read.
+              <div className="flex min-w-0 flex-1" aria-live="polite">
+                {(() => {
+                  // Locked games (started / host-closed / inside the blackout window)
+                  // block NEW joins, but keep leave/cancel and payment actions live.
+                  // An approval does not reopen a cancelled game, or an ended one to a player without a place: the
+                  // server refuses them a place and PayPal refuses the payment (gameTakesNoPayment).
+                  // A player on the roster who still owes the fee on a cancelled game gets the disabled "Cancelled"
+                  // button too, not "Pay Host" (unpaidOnGameTakingNoPayment).
+                  const lockedForNewJoin =
+                    (gate.locked &&
+                      !joined &&
+                      !isPending &&
+                      !isConfirmed &&
+                      (!isApproved || gameTakesNoPayment(gate.joinState, joined))) ||
+                    unpaidOnGameTakingNoPayment({
+                      joinState: gate.joinState,
+                      holdsPlace: joined,
+                      isPaid,
+                      paymentCleared,
+                      pending: isPending,
+                    });
+                  const alreadyInFlow = joined || isPending || isConfirmed;
+                  // A parent/guardian must approve this account before a NEW
+                  // join; leaving/withdrawing a join made before consent was
+                  // revoked stays available.
+                  const consentBlocksNewJoin = !alreadyInFlow && !participationDecision.allowed;
+                  const canJoinAction = alreadyInFlow || spotsLeft > 0;
+                  const waitlistCta =
+                    spotsLeft <= 0 &&
+                    !alreadyInFlow &&
+                    !lockedForNewJoin &&
+                    !consentBlocksNewJoin &&
+                    viewerGate.waitlistOpen;
+                  // A new join, request or payment waits for the host's join policy (joinPolicyPending): until then the
+                  // button reads "Checking…" and does nothing, rather than offering "Request Spot" on a game that may
+                  // need no approval. A player on the roster of a paid game waits too: their button depends on it.
+                  const policyPendingForNewJoin =
+                    joinPolicyPending &&
+                    !lockedForNewJoin &&
+                    !consentBlocksNewJoin &&
+                    (spotsLeft > 0 || joined);
+                  const buttonDisabled =
+                    requesting ||
+                    processing ||
+                    (!canJoinAction && !waitlistCta) ||
+                    lockedForNewJoin ||
+                    consentBlocksNewJoin ||
+                    policyPendingForNewJoin;
+                  const hasPaymentAttempt =
+                    latestSub?.status === "pending" || latestSub?.status === "rejected";
+                  const canEnterPaymentFlow =
+                    spotsLeft > 0 || joined || hasPaymentAttempt || isApproved;
+                  // The paid CTA is a link straight to /pay, so handleJoin's checks never run for it: a locked game or a
+                  // consent-blocked account gets the disabled button below instead ("Signup closed", "Parent approval
+                  // needed"), as on the button path. The pay page asks again (payEntryView) for a direct visit.
+                  const paymentAction = payHostLinkShown({
                     joinState: gate.joinState,
                     holdsPlace: joined,
+                    paymentPending: latestSub?.status === "pending",
                     isPaid,
                     paymentCleared,
-                    pending: isPending,
+                    approvalCleared,
+                    canEnterPaymentFlow,
+                    parentAsk: !!parentAsk,
+                    lockedForNewJoin,
+                    consentBlocksNewJoin,
                   });
-                const alreadyInFlow = joined || isPending || isConfirmed;
-                // A parent/guardian must approve this account before a NEW
-                // join; leaving/withdrawing a join made before consent was
-                // revoked stays available.
-                const consentBlocksNewJoin = !alreadyInFlow && !participationDecision.allowed;
-                const canJoinAction = alreadyInFlow || spotsLeft > 0;
-                const waitlistCta =
-                  spotsLeft <= 0 &&
-                  !alreadyInFlow &&
-                  !lockedForNewJoin &&
-                  !consentBlocksNewJoin &&
-                  viewerGate.waitlistOpen;
-                // A new join, request or payment waits for the host's join policy (joinPolicyPending): until then the
-                // button reads "Checking…" and does nothing, rather than offering "Request Spot" on a game that may
-                // need no approval. A player on the roster of a paid game waits too: their button depends on it.
-                const policyPendingForNewJoin =
-                  joinPolicyPending &&
-                  !lockedForNewJoin &&
-                  !consentBlocksNewJoin &&
-                  (spotsLeft > 0 || joined);
-                const buttonDisabled =
-                  requesting ||
-                  processing ||
-                  (!canJoinAction && !waitlistCta) ||
-                  lockedForNewJoin ||
-                  consentBlocksNewJoin ||
-                  policyPendingForNewJoin;
-                const hasPaymentAttempt =
-                  latestSub?.status === "pending" || latestSub?.status === "rejected";
-                const canEnterPaymentFlow =
-                  spotsLeft > 0 || joined || hasPaymentAttempt || isApproved;
-                // The paid CTA is a link straight to /pay, so handleJoin's checks never run for it: a locked game or a
-                // consent-blocked account gets the disabled button below instead ("Signup closed", "Parent approval
-                // needed"), as on the button path. The pay page asks again (payEntryView) for a direct visit.
-                const paymentAction = payHostLinkShown({
-                  joinState: gate.joinState,
-                  holdsPlace: joined,
-                  paymentPending: latestSub?.status === "pending",
-                  isPaid,
-                  paymentCleared,
-                  approvalCleared,
-                  canEnterPaymentFlow,
-                  parentAsk: !!parentAsk,
-                  lockedForNewJoin,
-                  consentBlocksNewJoin,
-                });
-                const paymentSearch: { invite?: true; from?: string } = {};
-                if (isInvite) paymentSearch.invite = true;
-                if (inviteFrom) paymentSearch.from = inviteFrom;
-                const paymentCtaLabel =
-                  latestSub?.status === "pending"
-                    ? "Payment pending · View status"
-                    : latestSub?.status === "rejected"
-                      ? "Payment rejected · Pay again"
-                      : `Pay Host · $${fee.toFixed(2)}`;
-                const LiveSpots = () => (
-                  <span
-                    className="inline-flex items-baseline"
-                    aria-live="polite"
-                    aria-atomic="true"
-                    aria-label={`${spotsLeft} spot${spotsLeft === 1 ? "" : "s"} left`}
-                  >
-                    <AnimatePresence mode="popLayout" initial={false}>
-                      <motion.span
-                        key={spotsLeft}
-                        initial={{ y: -6, opacity: 0 }}
-                        animate={{ y: 0, opacity: 1 }}
-                        exit={{ y: 6, opacity: 0 }}
-                        transition={{ duration: 0.18 }}
-                        className="tabular-nums"
-                      >
-                        {spotsLeft}
-                      </motion.span>
-                    </AnimatePresence>
-                    <span className="ml-1">spot{spotsLeft === 1 ? "" : "s"} left</span>
-                  </span>
-                );
-                if (myWait?.onParent && !myWait.onHost) {
-                  return (
-                    <div className="flex-1">
-                      <button
-                        type="button"
-                        disabled
-                        aria-disabled
-                        className="flex w-full items-center justify-center gap-2 rounded-2xl border border-coral/40 bg-surface py-3.5 font-bold text-coral opacity-80"
-                      >
-                        <Clock className="h-4 w-4" /> Waiting for your parent
-                      </button>
-                      <div className="mt-1.5 text-center">
-                        <LeaveFlowButton gameId={game.id} gameTitle={game.title} variant="link" />
-                      </div>
-                    </div>
+                  const paymentSearch: { invite?: true; from?: string } = {};
+                  if (isInvite) paymentSearch.invite = true;
+                  if (inviteFrom) paymentSearch.from = inviteFrom;
+                  const paymentCtaLabel =
+                    latestSub?.status === "pending"
+                      ? "Payment pending · View status"
+                      : latestSub?.status === "rejected"
+                        ? "Payment rejected · Pay again"
+                        : `Pay Host · $${fee.toFixed(2)}`;
+                  // One text, not a component: it is read aloud when the number changes, and only then.
+                  const spots = (
+                    <span className="tabular-nums">{`${pluralize(spotsLeft, "spot")} left`}</span>
                   );
-                }
-                if (paymentAction) {
-                  return (
-                    <motion.div whileTap={{ scale: 0.97 }} className="flex-1">
-                      <Link
-                        to="/games/$gameId/pay"
-                        params={{ gameId: game.id }}
-                        search={paymentSearch}
-                        className="flex w-full items-center justify-center gap-2 rounded-2xl bg-lime-gradient py-3.5 font-bold text-primary-foreground glow-lime transition-colors"
-                      >
-                        <Wallet className="h-4 w-4" /> {paymentCtaLabel}
-                      </Link>
-                      {/* Approved but not paid yet: a way out without opening the pay page. */}
-                      <div className="mt-1.5 text-center">
-                        <LeaveFlowButton gameId={game.id} gameTitle={game.title} variant="link" />
+                  if (myWait?.onParent && !myWait.onHost) {
+                    return (
+                      <div className="flex-1">
+                        <button
+                          type="button"
+                          disabled
+                          aria-disabled
+                          className="flex w-full items-center justify-center gap-2 rounded-2xl border border-coral/40 bg-surface py-3.5 font-bold text-coral opacity-80"
+                        >
+                          <Clock className="h-4 w-4" /> Waiting for your parent
+                        </button>
+                        <div className="mt-1.5 text-center">
+                          <LeaveFlowButton gameId={game.id} gameTitle={game.title} variant="link" />
+                        </div>
                       </div>
-                    </motion.div>
-                  );
-                }
-                return (
-                  <motion.button
-                    whileTap={{ scale: 0.97 }}
-                    onClick={() => {
-                      if (policyPendingForNewJoin) return;
-                      if (consentBlocksNewJoin) {
-                        toast.error(
-                          participationDecision.reason ||
-                            "A parent or guardian must approve this account first.",
-                        );
-                        return;
-                      }
-                      if (waitlistCta) {
-                        document
-                          .getElementById("waitlist")
-                          ?.scrollIntoView({ behavior: "smooth", block: "start" });
-                        return;
-                      }
-                      const wantsLeave = isConfirmed || (joined && !isPaid);
-                      const wantsFreeJoin =
-                        !isConfirmed &&
-                        !joined &&
-                        !isPending &&
-                        spotsLeft > 0 &&
-                        !(requiresApproval && !isApproved) &&
-                        !isPaid &&
-                        !parentAsk;
-                      if (wantsLeave) {
-                        setConfirmAction("leave");
-                        return;
-                      }
-                      if (wantsFreeJoin) {
-                        // Refuse before "Join this game?" too, not after it.
-                        const refusal = joinPreflightRefusal(joinPreflight);
-                        if (refusal) {
-                          refuseJoin(refusal);
+                    );
+                  }
+                  if (paymentAction) {
+                    return (
+                      <motion.div whileTap={{ scale: 0.97 }} className="flex-1">
+                        <Link
+                          to="/games/$gameId/pay"
+                          params={{ gameId: game.id }}
+                          search={paymentSearch}
+                          className="flex w-full items-center justify-center gap-2 rounded-2xl bg-lime-gradient py-3.5 font-bold text-primary-foreground glow-lime transition-colors"
+                        >
+                          <Wallet className="h-4 w-4" /> {paymentCtaLabel}
+                        </Link>
+                        {/* Approved but not paid yet: a way out without opening the pay page. */}
+                        <div className="mt-1.5 text-center">
+                          <LeaveFlowButton gameId={game.id} gameTitle={game.title} variant="link" />
+                        </div>
+                      </motion.div>
+                    );
+                  }
+                  if (spot) {
+                    // A state, not a button: "Leave game" is in the block at the top.
+                    return (
+                      <p
+                        data-testid="viewer-spot"
+                        className={`flex flex-1 items-center justify-center gap-2 rounded-2xl border px-3 py-3.5 text-center font-bold ${
+                          resolved.terminal
+                            ? "border-border bg-surface text-muted-foreground"
+                            : "border-lime/40 bg-lime/15 text-lime"
+                        }`}
+                      >
+                        {resolved.terminal ? (
+                          resolved.status === "cancelled" ? (
+                            "Cancelled"
+                          ) : (
+                            "Game ended"
+                          )
+                        ) : (
+                          <>
+                            <Check className="h-4 w-4 shrink-0" aria-hidden /> {SPOT_LABEL[spot]}
+                          </>
+                        )}
+                      </p>
+                    );
+                  }
+                  return (
+                    <motion.button
+                      whileTap={{ scale: 0.97 }}
+                      onClick={() => {
+                        if (policyPendingForNewJoin) return;
+                        if (consentBlocksNewJoin) {
+                          toast.error(
+                            participationDecision.reason ||
+                              "A parent or guardian must approve this account first.",
+                          );
                           return;
                         }
-                        void handleJoin(undefined, { confirm: true });
-                        return;
-                      }
-                      void handleJoin();
-                    }}
-                    disabled={buttonDisabled}
-                    aria-live="polite"
-                    aria-disabled={buttonDisabled}
-                    className={`flex-1 rounded-2xl py-3.5 font-bold inline-flex items-center justify-center gap-2 transition-colors disabled:opacity-60 disabled:cursor-not-allowed ${
-                      isConfirmed
-                        ? "bg-lime/15 border border-lime/40 text-lime"
-                        : isPending
+                        if (waitlistCta) {
+                          document
+                            .getElementById("waitlist")
+                            ?.scrollIntoView({ behavior: "smooth", block: "start" });
+                          return;
+                        }
+                        const wantsFreeJoin =
+                          !joined &&
+                          !isPending &&
+                          spotsLeft > 0 &&
+                          !(requiresApproval && !isApproved) &&
+                          !isPaid &&
+                          !parentAsk;
+                        if (joined && !isPaid) {
+                          // On the roster with a request still open: the button reads "Request pending", and taking that
+                          // back leaves the game too (executeJoinAction), so it asks first, like "Leave game".
+                          setConfirmAction("leave");
+                          return;
+                        }
+                        if (wantsFreeJoin) {
+                          // Refuse before "Join this game?" too, not after it.
+                          const refusal = joinPreflightRefusal(joinPreflight);
+                          if (refusal) {
+                            refuseJoin(refusal);
+                            return;
+                          }
+                          void handleJoin(undefined, { confirm: true });
+                          return;
+                        }
+                        void handleJoin();
+                      }}
+                      disabled={buttonDisabled}
+                      aria-disabled={buttonDisabled}
+                      className={`flex-1 rounded-2xl py-3.5 font-bold inline-flex items-center justify-center gap-2 transition-colors disabled:opacity-60 disabled:cursor-not-allowed ${
+                        isPending
                           ? "bg-surface border border-coral/40 text-coral"
                           : joined
                             ? "bg-surface border border-lime/40 text-lime"
                             : lockedForNewJoin || spotsLeft <= 0 || consentBlocksNewJoin
                               ? "bg-surface border border-border text-muted-foreground"
                               : "bg-lime-gradient text-primary-foreground glow-lime"
-                    }`}
-                  >
-                    {isConfirmed ? (
-                      <>
-                        <Check className="h-4 w-4" /> Confirmed · Tap to leave
-                      </>
-                    ) : isPending ? (
-                      <>
-                        <Clock className="h-4 w-4" />{" "}
-                        {latestSub?.status === "pending"
-                          ? "Payment pending · Tap to withdraw"
-                          : "Request pending · Tap to cancel"}
-                      </>
-                    ) : joined && !isPaid ? (
-                      <>
-                        <Check className="h-4 w-4" /> You're in · Tap to leave
-                      </>
-                    ) : consentBlocksNewJoin ? (
-                      <>
-                        <Lock className="h-4 w-4" /> Parent approval needed
-                      </>
-                    ) : lockedForNewJoin ? (
-                      <>
-                        <Lock className="h-4 w-4" />{" "}
-                        {gate.joinState === "in_progress"
-                          ? "In progress"
-                          : gate.joinState === "completed"
-                            ? "Game ended"
-                            : gate.joinState === "cancelled"
-                              ? "Cancelled"
-                              : "Signup closed"}
-                      </>
-                    ) : spotsLeft <= 0 && !policyPendingForNewJoin ? (
-                      <>
-                        <span
-                          className="inline-block h-2 w-2 rounded-full bg-coral animate-pulse"
-                          aria-hidden
-                        />
-                        Join Waitlist
-                      </>
-                    ) : checkingRiskAck || policyPendingForNewJoin ? (
-                      <>
-                        <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> Checking…
-                      </>
-                    ) : parentAsk ? (
-                      <>
-                        {parentStep === "declined" ? ASK_PARENT_AGAIN_LABEL : ASK_PARENT_LABEL} ·{" "}
-                        <LiveSpots />
-                      </>
-                    ) : requiresApproval && !isApproved ? (
-                      removedByHost ? (
-                        <>{REMOVED_ASK_LABEL}</>
-                      ) : (
+                      }`}
+                    >
+                      {isPending ? (
                         <>
-                          Request Spot · <LiveSpots />
+                          <Clock className="h-4 w-4" />{" "}
+                          {latestSub?.status === "pending"
+                            ? "Payment pending · Tap to withdraw"
+                            : "Request pending · Tap to cancel"}
                         </>
-                      )
-                    ) : isPaid ? (
-                      <>
-                        <Wallet className="h-4 w-4" /> Pay Host · ${fee.toFixed(2)}
-                      </>
-                    ) : (
-                      <>
-                        Join Game · <LiveSpots />
-                      </>
-                    )}
-                  </motion.button>
-                );
-              })()}
+                      ) : consentBlocksNewJoin ? (
+                        <>
+                          <Lock className="h-4 w-4" /> Parent approval needed
+                        </>
+                      ) : lockedForNewJoin ? (
+                        <>
+                          <Lock className="h-4 w-4" />{" "}
+                          {gate.joinState === "in_progress"
+                            ? "In progress"
+                            : gate.joinState === "completed"
+                              ? "Game ended"
+                              : gate.joinState === "cancelled"
+                                ? "Cancelled"
+                                : "Signup closed"}
+                        </>
+                      ) : spotsLeft <= 0 && !policyPendingForNewJoin ? (
+                        <>
+                          <span
+                            className="inline-block h-2 w-2 rounded-full bg-coral animate-pulse"
+                            aria-hidden
+                          />
+                          Join Waitlist
+                        </>
+                      ) : checkingRiskAck || policyPendingForNewJoin ? (
+                        <>
+                          <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> Checking…
+                        </>
+                      ) : parentAsk ? (
+                        <>
+                          {parentStep === "declined" ? ASK_PARENT_AGAIN_LABEL : ASK_PARENT_LABEL} ·{" "}
+                          {spots}
+                        </>
+                      ) : requiresApproval && !isApproved ? (
+                        removedByHost ? (
+                          <>{REMOVED_ASK_LABEL}</>
+                        ) : (
+                          <>Request Spot · {spots}</>
+                        )
+                      ) : isPaid ? (
+                        <>
+                          <Wallet className="h-4 w-4" /> Pay Host · ${fee.toFixed(2)}
+                        </>
+                      ) : (
+                        <>Join Game · {spots}</>
+                      )}
+                    </motion.button>
+                  );
+                })()}
+              </div>
+            )}
           </div>
         </div>
       </div>
@@ -3516,45 +3660,23 @@ function GameDetail() {
         />
       )}
 
-      <AlertDialog
-        open={confirmAction !== null}
-        onOpenChange={(open) => {
-          if (!open) setConfirmAction(null);
-        }}
-      >
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Leave this game?</AlertDialogTitle>
-            <AlertDialogDescription>
-              Your spot will open up for someone else. You can rejoin if there's still space.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          {isLateCancel(game.date, game.cancelCutoffMin) && (
-            <p
-              role="alert"
-              className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs font-medium text-amber-500"
-            >
-              {lateCancelWarning(game.cancelCutoffMin)}
-            </p>
-          )}
-          <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction
-              disabled={processing}
-              onClick={(e) => {
-                e.preventDefault();
-                const action = confirmAction;
-                setConfirmAction(null);
-                // A confirmed leave leaves (leaveThisGame), whatever the join rules say right now.
-                if (action === "leave") void runLeave();
-              }}
-              className="bg-destructive-strong text-destructive-foreground hover:bg-destructive-strong/90"
-            >
-              {isLateCancel(game.date, game.cancelCutoffMin) ? "Leave anyway" : "Leave game"}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      {/* A confirmed leave leaves (leaveThisGame), whatever the join rules say right now. */}
+      <LeaveGameDialog
+        open={confirmAction === "leave"}
+        onClose={() => setConfirmAction(null)}
+        onLeave={() => void runLeave()}
+        spot={spot}
+        approved={isApproved}
+        late={leaveIsLate({
+          late: isLateCancel(game.date, game.cancelCutoffMin),
+          spot,
+          approved: isApproved,
+          over: resolved.terminal,
+        })}
+        cutoffMin={game.cancelCutoffMin}
+        busy={processing}
+        onCloseAutoFocus={returnFocus}
+      />
 
       <AlertDialog
         open={removeTarget !== null}

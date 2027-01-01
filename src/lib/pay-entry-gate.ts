@@ -594,7 +594,8 @@ export function payHostLinkShown(input: {
  * or an ended one without a place, gameTakesNoPayment). lockedForNewJoin exempts a viewer on the roster, so a player
  * the host added to a cancelled paid game without a verified payment fell through to "Pay Host · $X", whose tap opens
  * a pay page that only says they cannot pay. With this the button is the disabled "Cancelled" / "Game ended" one. A
- * pending request or payment keeps its own button (cancel, withdraw), and a confirmed player keeps "Tap to leave".
+ * pending request or payment keeps its own button (cancel, withdraw), and a confirmed player keeps "Leave game" (in
+ * the page's summary block).
  */
 export function unpaidOnGameTakingNoPayment(input: {
   joinState: JoinState;

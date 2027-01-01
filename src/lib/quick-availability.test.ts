@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { buildQuickPost, quickDateKey, quickDefaults } from "./quick-availability";
+import {
+  buildQuickPost,
+  levelQuestion,
+  quickDateKey,
+  quickDefaults,
+  quickSportOptions,
+} from "./quick-availability";
+import { SPORTS } from "./sample-data";
+import { orderSportsByPriority } from "./sport-hubs";
 
 const profile = {
   sports: [{ name: "Basketball", level: { system: "Level", tier: "Rec League" } }],
@@ -106,5 +114,66 @@ describe("buildQuickPost", () => {
       skill_level: "All Levels",
       city: null,
     });
+  });
+});
+
+describe("quickSportOptions", () => {
+  const ALL = orderSportsByPriority(SPORTS).map((s) => s.name);
+
+  it("a member who is not being asked sees their own sports only, as before", () => {
+    expect(quickSportOptions(["Soccer", "Tennis"], null)).toEqual(["Soccer", "Tennis"]);
+  });
+
+  it("no sport and no question: Basketball, as the sheet always offered", () => {
+    expect(quickSportOptions([], null)).toEqual(["Basketball"]);
+    expect(quickSportOptions(["", ""], null)).toEqual(["Basketball"]);
+  });
+
+  it("when the sheet asks: every sport, Basketball first", () => {
+    const options = quickSportOptions([], ALL);
+    expect(options[0]).toBe("Basketball");
+    expect(options).toHaveLength(SPORTS.length);
+    expect(new Set(options).size).toBe(SPORTS.length);
+  });
+
+  it("when the sheet asks: the member's own sports come first, each sport once", () => {
+    const options = quickSportOptions(["Tennis", "Soccer", "Tennis"], ALL);
+    expect(options.slice(0, 3)).toEqual(["Tennis", "Soccer", "Basketball"]);
+    expect(options).toHaveLength(SPORTS.length);
+    expect(options.filter((s) => s === "Tennis")).toHaveLength(1);
+  });
+});
+
+describe("levelQuestion", () => {
+  it("asks for the sport's level by name, and says where the answer goes", () => {
+    expect(levelQuestion("Basketball")).toEqual({
+      ask: "What's your basketball level?",
+      missing: "Add your basketball level to post.",
+      help: "Pick one or more. We'll save it to your profile.",
+    });
+  });
+
+  it("running is a pace", () => {
+    expect(levelQuestion("Running")).toMatchObject({
+      ask: "What's your running pace?",
+      missing: "Add your running pace to post.",
+    });
+  });
+
+  it("does not say twice that more than one may be picked, where the scale's own hint says so", () => {
+    for (const sport of ["Baseball", "Softball", "Football"]) {
+      expect(levelQuestion(sport).help).toBe("We'll save it to your profile.");
+    }
+    for (const sport of ["Basketball", "Soccer", "Tennis", "Pickleball", "Volleyball", "Running"]) {
+      expect(levelQuestion(sport).help).toBe("Pick one or more. We'll save it to your profile.");
+    }
+  });
+
+  it("every sport in the list gets a question", () => {
+    for (const s of SPORTS) {
+      const q = levelQuestion(s.name);
+      expect(q.ask).toMatch(/^What's your .+ (level|pace)\?$/);
+      expect(q.missing).toMatch(/^Add your .+ (level|pace) to post\.$/);
+    }
   });
 });

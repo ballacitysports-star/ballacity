@@ -1,13 +1,13 @@
-import { useState } from "react";
-import { Link } from "@tanstack/react-router";
-import { Bookmark, BookmarkPlus, Check, Trash2, X } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { Bookmark, BookmarkPlus, Check, Navigation, Trash2, X } from "lucide-react";
 import { FilterSection } from "@/components/FilterSheet";
 import { SortSection } from "@/components/filters/SortSection";
 import { SPORTS, type Sport } from "@/lib/sample-data";
 import { DistanceSlider } from "@/components/DistanceSlider";
+import { LocationAccessDialog } from "@/components/LocationAccessDialog";
 import type { ShownFeedPrefs } from "@/lib/default-sports";
+import { useUserLocation } from "@/lib/geo";
 import {
-  useMyProfile,
   useDistanceUnit,
   type DistanceUnitPref,
   type FeedMineFilter,
@@ -18,6 +18,7 @@ import {
   clearFilters,
   filterSnapshot,
   makeViewId,
+  pickedFromLink,
   suggestViewName,
   viewIsEdited,
 } from "@/lib/feed-views";
@@ -58,7 +59,7 @@ function Segmented<T extends string>({
  * user can jump back to. Rendered both inside the sheet and above the feed.
  */
 export function FeedViewsRow({
-  shown: { prefs, fromLink, change },
+  shown: { prefs, link, change },
   compact = false,
 }: {
   shown: ShownFeedPrefs;
@@ -71,11 +72,7 @@ export function FeedViewsRow({
 
   if (compact && prefs.savedViews.length === 0) return null;
 
-  // A saved view holds what is shown. With a link's sports in it, those are the person's pick from then on.
-  const shownSports = fromLink
-    ? { preferredSports: prefs.preferredSports, sportsPicked: true as const }
-    : {};
-
+  // A saved view holds what is shown. What a link asked for is the person's pick from then on.
   const saveCurrent = () => {
     const trimmed = name.trim() || suggestViewName(filterSnapshot(prefs), unit);
     const view = {
@@ -85,7 +82,7 @@ export function FeedViewsRow({
       createdAt: new Date().toISOString(),
     };
     change({
-      ...shownSports,
+      ...pickedFromLink(link),
       savedViews: [...prefs.savedViews, view].slice(-12),
       activeViewId: view.id,
     });
@@ -95,7 +92,7 @@ export function FeedViewsRow({
 
   const updateActive = () => {
     change({
-      ...shownSports,
+      ...pickedFromLink(link),
       savedViews: prefs.savedViews.map((v) =>
         v.id === prefs.activeViewId ? { ...v, filters: filterSnapshot(prefs) } : v,
       ),
@@ -192,10 +189,28 @@ export function FeedViewsRow({
  * (Narrow results), what reorders them (Order), and what only changes the
  * layout (Feed layout).
  */
-export function FeedPreferencesBody({ shown }: { shown: ShownFeedPrefs }) {
+export function FeedPreferencesBody({
+  shown,
+  onClearAll,
+}: {
+  shown: ShownFeedPrefs;
+  /**
+   * The page's own reset, which also clears what only the page holds (the feed's position filter). Left out, the
+   * button clears the saved filters alone.
+   */
+  onClearAll?: () => void;
+}) {
   const { prefs, change: patch } = shown;
-  const profile = useMyProfile();
-  const hasCity = Boolean(profile?.city?.trim());
+  const { origin, status, request } = useUserLocation();
+  const [placeOpen, setPlaceOpen] = useState(false);
+  /** The button that opens the dialog: "Enter a place", then "Change". */
+  const placeButton = useRef<HTMLButtonElement>(null);
+  /** "Use my location" goes as soon as there is a place, and the focus with it: "Change" takes it over. */
+  const askedDevice = useRef(false);
+  useEffect(() => {
+    if (origin && askedDevice.current) placeButton.current?.focus({ preventScroll: true });
+    askedDevice.current = false;
+  }, [origin]);
   const unit = useDistanceUnit();
   const sections = prefs.sections;
 
@@ -247,14 +262,7 @@ export function FeedPreferencesBody({ shown }: { shown: ShownFeedPrefs }) {
       <FilterSection
         label={
           <span className="flex items-center justify-between">
-            <span>
-              Narrow results · Distance
-              {hasCity && profile?.city ? (
-                <span className="ml-2 normal-case tracking-normal text-muted-foreground/80">
-                  · {profile.city}
-                </span>
-              ) : null}
-            </span>
+            <span>Narrow results · Distance</span>
             <span className="inline-flex rounded-full border border-border bg-surface p-0.5">
               {(["auto", "mi", "km"] as const).map((u) => (
                 <button
@@ -273,19 +281,63 @@ export function FeedPreferencesBody({ shown }: { shown: ShownFeedPrefs }) {
           </span>
         }
       >
-        {!hasCity && (
-          <p className="mb-2 text-xs text-muted-foreground">
-            <Link to="/profile/edit" className="font-semibold text-lime">
-              Set your city
-            </Link>{" "}
-            to filter by distance.
-          </p>
+        <p className="text-[13px] text-muted-foreground">
+          {/* The same element before and after: a screen reader says what changes in it. */}
+          <span role="status">
+            {origin
+              ? `Measured from ${origin.label ?? "where you are"}${origin.kind === "city" ? ", your city" : ""}`
+              : prefs.maxDistanceMi == null
+                ? "Where should distances be measured from?"
+                : "Applies once we know where you are."}
+          </span>
+          {origin && (
+            <>
+              {" · "}
+              <button
+                ref={placeButton}
+                type="button"
+                onClick={() => setPlaceOpen(true)}
+                className="-my-3 py-3 font-semibold text-lime"
+              >
+                Change
+              </button>
+            </>
+          )}
+        </p>
+        {!origin && (
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              disabled={status === "prompting"}
+              onClick={async () => {
+                askedDevice.current = true;
+                const { coords, status: now } = await request();
+                if (coords && now === "granted") return;
+                // The dialog says why the browser gave no position, and takes a place instead.
+                askedDevice.current = false;
+                setPlaceOpen(true);
+              }}
+              className="inline-flex min-h-11 items-center gap-1.5 rounded-full border border-lime bg-lime/10 px-4 text-xs font-bold text-lime disabled:opacity-60"
+            >
+              <Navigation className="h-3.5 w-3.5" aria-hidden />
+              {status === "prompting" ? "Locating…" : "Use my location"}
+            </button>
+            <button
+              ref={placeButton}
+              type="button"
+              onClick={() => setPlaceOpen(true)}
+              className="min-h-11 rounded-full border border-border bg-surface px-4 text-xs font-bold"
+            >
+              Enter a place
+            </button>
+          </div>
         )}
+        <LocationAccessDialog open={placeOpen} onOpenChange={setPlaceOpen} returnTo={placeButton} />
         <DistanceSlider
           valueMi={prefs.maxDistanceMi}
           onChange={(mi) => patch({ maxDistanceMi: mi })}
           unit={unit}
-          disabled={!hasCity}
+          disabled={!origin}
         />
       </FilterSection>
 
@@ -315,10 +367,10 @@ export function FeedPreferencesBody({ shown }: { shown: ShownFeedPrefs }) {
 
       <SortSection
         value={prefs.sortBy}
-        onChange={(v) => patch({ sortBy: v })}
+        onChange={(v) => patch({ sortBy: v, sortPicked: true })}
         options={[
-          { value: "nearest" as const, label: "Nearest first" },
           { value: "soonest" as const, label: "Soonest first" },
+          { value: "nearest" as const, label: "Nearest first" },
         ]}
       />
 
@@ -352,7 +404,8 @@ export function FeedPreferencesBody({ shown }: { shown: ShownFeedPrefs }) {
       </FilterSection>
 
       <button
-        onClick={() => patch(clearFilters(prefs))}
+        type="button"
+        onClick={onClearAll ?? (() => patch(clearFilters(prefs)))}
         className="mt-2 w-full rounded-full border border-border bg-surface px-4 py-2.5 text-xs font-bold text-coral"
       >
         Clear all filters

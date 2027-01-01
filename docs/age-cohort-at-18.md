@@ -96,6 +96,22 @@ is the stricter one. What remains open from the flip day is **new** engagement: 
 games, posts and reels, as on any adult's (the insert policies are unchanged; a reel is a draft until the person posts it).
 The notice says so, and it is listed in section 7 as an owner decision.
 
+One-tap saves release the hold as well. The quick Hide / Show on Me, and "Show my name to signed-in members" offered to a
+hidden adult who posts availability or opens a chat (`ProfileVisibilityRow`, `SeenAsNotice`), save `profile_visibility` from
+the person's own session, which is a save by the person themself. Only the `SeenAsNotice` choice names what showing opens
+before the tap (the age, teams and upcoming games on the profile). The row on Me does not: before the tap it says only that
+the profile is hidden and what that means for availability posts and for hosts, and after the tap it names the profile and
+upcoming games, never the age or teams. Neither looks for an open hold. Naming these on Me as well, or a separate
+confirmation for a person who has an open hold, would be a further owner decision.
+
+"Stay hidden" in that notice is such a save in one case. It normally saves nothing. Tapped after a Show that got no answer,
+and before the settings have been read again, it saves `profile_visibility = 'private'`, so that the profile is hidden
+whatever became of the Show. If the Show was never stored, this is the person's first privacy save: the profile stays hidden
+and the age stays covered with it, but the hold ends and the roster row opens, like after Hide on Me. Nothing on screen says
+so, and the notice does not look for an open hold here either. Reading the settings first and saving only when they say the
+profile is visible would keep the hold in that case, at the cost of a profile that may stay visible for as long as that read
+takes; that too would be an owner decision.
+
 Why not smaller: a missing privacy row, the reels, the posts, what others said on the person's content, their age and their
 roster row would all widen the day the cohort moves, which is exactly what the owner ruled out. Why not bigger: only the
 three readers above are touched (and the two read policies that call one of them), each answering exactly as before for every

@@ -55,7 +55,7 @@ export function ErrorState({
               onClick={onRetry}
               disabled={retryBusy}
               aria-busy={retryBusy || undefined}
-              className="rounded-full bg-lime px-5 py-2.5 text-sm font-bold text-primary-foreground disabled:cursor-not-allowed disabled:opacity-60"
+              className="min-h-11 rounded-full bg-lime px-5 py-2.5 text-sm font-bold text-primary-foreground disabled:cursor-not-allowed disabled:opacity-60"
             >
               {retryLabel}
             </button>

@@ -1,4 +1,4 @@
-import { miToKm } from "@/lib/distance";
+import { distanceLimitMi, postTravelKm } from "@/lib/distance";
 import { levelTiers, serializeSkillTiers, ANY_SKILL, type SportLevel } from "@/lib/sport-levels";
 import {
   listMyAvailabilities,
@@ -87,8 +87,11 @@ export function availabilityPatchFromProfile(
   }
 
   if (input.searchRadiusMi != null) {
-    const km = Math.max(1, Math.round(miToKm(input.searchRadiusMi)));
-    if (km !== post.travel_radius_km) patch.travel_radius_km = km;
+    const km = postTravelKm(input.searchRadiusMi);
+    // "Any distance" is no number a post can say: it widens one to what a new post says, and never narrows it.
+    const any = distanceLimitMi(input.searchRadiusMi) == null;
+    if (any ? km > post.travel_radius_km : km !== post.travel_radius_km)
+      patch.travel_radius_km = km;
   }
 
   return Object.keys(patch).length ? patch : null;

@@ -25,9 +25,15 @@ import {
 } from "lucide-react";
 import { ReportDialog } from "@/components/ReportDialog";
 import { ThreadSafetyDialog } from "@/components/messages/ThreadSafetyDialog";
+import {
+  MessageRequestBanner,
+  MessageRequestSenderNote,
+} from "@/components/messages/MessageRequestNotice";
+import { SeenAsNotice } from "@/components/profile/SeenAsNotice";
 import { toast } from "sonner";
 import { useAuth } from "@/hooks/use-auth";
 import { useMyChildStatus } from "@/lib/child-safety";
+import { useBlock } from "@/lib/moderation";
 import {
   getConversationOther,
   compareMessages,
@@ -61,6 +67,14 @@ import {
 import { MessageAttachment } from "@/components/MessageAttachment";
 import { UserAvatar, UserAvatarById } from "@/components/UserAvatar";
 import { usePrefetchUserAvatars } from "@/lib/user-avatars";
+import {
+  composerState,
+  mergeAccepted,
+  readAcceptedBy,
+  requestArrivedFirst,
+  threadRequestView,
+  type ThreadProblem,
+} from "@/lib/message-request";
 import { supabase } from "@/integrations/supabase/client";
 import { liveChannel, onLive } from "@/lib/realtime-channel";
 import { READ_RETRY_FIRST_MS, nextReadRetryPause } from "@/lib/read-retry";
@@ -84,6 +98,13 @@ function ownSendError(e: unknown): string | undefined {
 }
 
 export const Route = createFileRoute("/messages/$conversationId")({
+  // Another chat is another page. Without this the router keeps ThreadPage when only the conversation changes (the
+  // "Open" action of a message toast, from inside a chat), and a send or an Accept still out for the chat just left
+  // would land in the next one: there, a message of mine or my name among those who agreed is what unlocks a
+  // request, and the page is the only thing that keeps Accept and Decline in front of a reply. What was open or
+  // typed would carry over too: the reply in progress, an open report, menu or selection, and the text in the box.
+  // A message sent then would say it answers a message of the other chat.
+  remountDeps: ({ params }) => params.conversationId,
   head: () =>
     pageHead({
       title: "Chat — BallaCity",
@@ -100,22 +121,13 @@ export const Route = createFileRoute("/messages/$conversationId")({
 type Other = {
   user_id: string;
   display_name: string;
+  /** False when `display_name` is only the placeholder shown for a profile this member cannot read. */
+  named?: boolean;
   avatar_initials: string | null;
   avatar_url: string | null;
 };
 
-/**
- * One page per conversation. The router keeps the component mounted when the member goes from one chat to another (a
- * tap on a message alert), so what was open or typed in the first would carry over into the next: the reply in
- * progress, an open report, menu or selection, and the text in the box. A message sent then would say it answers a
- * message of the other chat.
- */
 function ThreadPage() {
-  const { conversationId } = Route.useParams();
-  return <Thread key={conversationId} />;
-}
-
-function Thread() {
   const { conversationId } = Route.useParams();
   const { draft } = Route.useSearch();
   const navigate = useNavigate();
@@ -130,7 +142,23 @@ function Thread() {
   const [earlier, setEarlier] = useState<"none" | "more" | "loading" | "failed">("none");
   const [reactions, setReactions] = useState<MessageReaction[]>([]);
   const [other, setOther] = useState<Other | null>(null);
-  const [isRequest, setIsRequest] = useState(false);
+  // Who has agreed to this conversation; null until it has been read. Whether this is a message request for me is
+  // worked out from it and from the messages on screen (threadRequestView), so a first message that arrives while
+  // the chat is open turns it into one.
+  const [acceptedBy, setAcceptedBy] = useState<string[] | null>(null);
+  // Why the thread cannot be used, when it cannot: a read that failed before anything was read, or a conversation
+  // this member is no longer in. Neither may look like a chat that is ready to write in.
+  const [problem, setProblem] = useState<ThreadProblem>(null);
+  // True once this page has been left, for what must not happen from a chat nobody is looking at any more.
+  const leftRef = useRef(false);
+  useEffect(() => {
+    leftRef.current = false;
+    return () => {
+      leftRef.current = true;
+    };
+  }, []);
+  // "Try again" was tapped and its read has not answered yet.
+  const [retrying, setRetrying] = useState(false);
   const [text, setText] = useState(draft ?? "");
   const [sending, setSending] = useState(false);
   // The picked attachment and its background upload; see attachment-uploader.
@@ -153,7 +181,13 @@ function Thread() {
   const sendingRef = useRef(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const { ref: scrollRef, pinNow } = useStickToBottom();
-  const threadRef = useRef<{ loadEarlier: () => void; loadQuoted: (ids: string[]) => void }>(null);
+  // What the load effect below can be asked to do while its thread is on screen.
+  const threadRef = useRef<{
+    loadEarlier: () => void;
+    loadQuoted: (ids: string[]) => void;
+    catchUp: () => void;
+    tryAgain: () => void;
+  }>(null);
   const firstRowRef = useRef<HTMLDivElement>(null);
   // Where the first row shown stood just before earlier ones were added above it.
   const heldRowRef = useRef<{ row: HTMLDivElement; top: number } | null>(null);
@@ -205,15 +239,17 @@ function Thread() {
   useEffect(() => {
     if (loading || !user) return;
     let cancelled = false;
-    // The page starts new with each thread, but not when the account changes:
-    // what was loaded for the account before must not linger, neither its
-    // messages (loads merge by id) nor who the thread is with (the messages no
-    // longer wait for the header's reads).
+    // Each conversation is a page of its own (remountDeps on the route), so on one page this runs again only when
+    // the signed-in member changes. What the page held for the member before must not linger then: loads merge
+    // messages by id, they are shown before who the thread is with has been read, and who has agreed is only ever
+    // added to.
     setMsgs([]);
     setQuoted([]);
     setEarlier("none");
     setOther(null);
-    setIsRequest(false);
+    setAcceptedBy(null);
+    setProblem(null);
+    setRetrying(false);
     // Reaction reads, numbered as they are sent. The one on mount, the one on
     // each SUBSCRIBED and the one for earlier messages can be out at once and
     // answer in either order, and each replaces what is shown for the messages
@@ -323,44 +359,54 @@ function Thread() {
         for (const id of ids) failedQuotedIds.add(id);
       }
     };
-    threadRef.current = {
-      loadEarlier: () => void loadEarlier(),
-      loadQuoted: (ids) =>
-        void loadQuoted(ids.filter((id) => !quotedIds.has(id) || failedQuotedIds.has(id))),
-    };
-    (async () => {
-      try {
-        const [m, o, conv] = await Promise.all([
-          readMessages().then((rows) => {
-            // Merge rather than replace: a realtime message can land while this
-            // fetch is in flight, and replacing would drop it. Not held back for
-            // the other two reads: an edit or unsend that arrives meanwhile would
-            // be overwritten by the older copy.
-            setMsgs((prev) => upsertMessages(prev, rows));
-            return rows;
-          }),
-          getConversationOther(conversationId),
-          supabase
-            .from("conversations" as any)
-            .select("accepted_by")
-            .eq("id", conversationId)
-            .maybeSingle(),
-        ]);
-        if (cancelled) return;
+    // Who the thread is with is read until it is known, then kept: a load that failed on mount must not leave the
+    // person who received a request without "Report or block", which needs to know who to report.
+    let otherKnown = false;
+    // Whether who agreed has been read at all. Until then the thread is not known, whatever arrives live.
+    let agreedRead = false;
+    // One reading of the thread: its messages, who has agreed to it and, until known, who it is with. Null when
+    // this thread has been left meanwhile. `onShown` runs as the messages go on screen, before the other two reads
+    // have answered.
+    const readThread = async (onShown: () => void): Promise<Message[] | null> => {
+      const showMessages = async () => {
+        const m = await readMessages();
+        if (cancelled) return null;
+        // Merged by id rather than replaced: a realtime message can land while
+        // this fetch is in flight, and one that also arrived as an event shows
+        // once. Not held back for the other two reads: an edit or unsend that
+        // arrives meanwhile would be overwritten by the older copy.
+        setMsgs((prev) => upsertMessages(prev, m));
+        onShown();
+        void loadQuoted([...quotedIds]);
+        return m;
+      };
+      const [m, accepted, o] = await Promise.all([
+        showMessages(),
+        readAcceptedBy(conversationId),
+        otherKnown ? null : getConversationOther(conversationId),
+      ]);
+      // What follows waits for the messages: who has agreed, without them, would make a request look like an empty
+      // chat that is ready to write in.
+      if (!m || cancelled) return null;
+      // Two reads can be out at once and answer in either order. One that could not read the name never replaces
+      // one that did.
+      if (o && (o.profileRead || !otherKnown)) {
+        // A name that could not be read just now is asked for again; who it is, is already enough to report.
+        otherKnown = o.profileRead;
         setOther(o);
-        const accepted: string[] = ((conv.data as any)?.accepted_by ?? []) as string[];
-        setIsRequest(!accepted.includes(user.id));
-        if (m.length) await loadReactions(m.map((x) => x.id));
-        await markConversationRead(conversationId);
-      } catch (e: unknown) {
-        toast.error(userErrorMessage(e, "Couldn't load this conversation. Please try again."));
       }
-    })();
+      if (accepted !== null) agreedRead = true;
+      // Also an Accept made elsewhere, and what a load that failed on mount never read.
+      setAcceptedBy((prev) => mergeAccepted(prev, accepted));
+      // A conversation that cannot be read is one this member is not in: that is not a failed load.
+      setProblem(accepted === null ? "gone" : null);
+      return m;
+    };
 
     // A catch-up that failed leaves messages unread that no event will bring.
     let missed = false;
-    // Catch-ups, numbered as they start, and the newest one whose read of the
-    // messages has answered.
+    // Catch-ups, numbered as they start, and the newest one whose reading of
+    // the thread has answered.
     let catchUps = 0;
     let caughtUp = 0;
     // Marking the thread read marks every message of it, also ones that are not
@@ -374,25 +420,33 @@ function Thread() {
     // pause. It grows with each failure in a row.
     let retryPause = READ_RETRY_FIRST_MS;
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
-    const catchUp = async () => {
+    // The load as the chat opens and "Try again" are catch-ups as well, under
+    // the same rules. The member is waiting for those two, so a failure is said
+    // (`aloud`); any other catch-up fails without a word and is tried again.
+    const catchUp = async (aloud = false) => {
       const no = ++catchUps;
       missed = false;
       clearTimeout(retryTimer);
       try {
-        const m = await readMessages();
-        if (cancelled) return;
+        const m = await readThread(() => {
+          // The mark follows the messages, not the two other reads of the thread: one of those that is slow would
+          // hold it back with every message on screen, or let it cover a message that came in the meantime.
+          // An older catch-up may answer after a newer one that failed: no reason
+          // to mark the thread read.
+          caughtUp = Math.max(caughtUp, no);
+          markRead();
+        });
+        if (!m) return;
         retryPause = READ_RETRY_FIRST_MS;
-        // An older catch-up may answer after a newer one that failed: no reason
-        // to mark the thread read.
-        caughtUp = Math.max(caughtUp, no);
-        // Merged by id, so a message that also arrived as an event shows once.
-        setMsgs((prev) => upsertMessages(prev, m));
-        markRead();
-        void loadQuoted([...quotedIds]);
         // The channel keeps reactions fresh too, so a gap missed them as well.
         if (m.length) await loadReactions(m.map((x) => x.id));
-      } catch {
+      } catch (e: unknown) {
         if (cancelled) return;
+        if (aloud) {
+          // Only says so above the box while the thread has never been read (see composerState).
+          setProblem((prev) => prev ?? "failed");
+          toast.error(userErrorMessage(e, "Couldn't load this conversation. Please try again."));
+        }
         // The next message that arrives, a rejoin or a return to the tab asks again.
         missed = true;
         // So does a pause, or a message on screen would stay unread until one
@@ -402,6 +456,25 @@ function Thread() {
         retryTimer = setTimeout(() => void catchUp(), retryPause);
         retryPause = nextReadRetryPause(retryPause);
       }
+    };
+    threadRef.current = {
+      loadEarlier: () => void loadEarlier(),
+      loadQuoted: (ids) =>
+        void loadQuoted(ids.filter((id) => !quotedIds.has(id) || failedQuotedIds.has(id))),
+      catchUp: () => void catchUp(),
+      tryAgain: () => {
+        setRetrying(true);
+        void catchUp(true).finally(() => {
+          if (!cancelled) setRetrying(false);
+        });
+      },
+    };
+    void catchUp(true);
+
+    // A live event on a thread that could not be read says it can be reached now: read it, so the line about the
+    // failed load gives way to the thread itself.
+    const readIfNeverRead = () => {
+      if (!agreedRead) void catchUp();
     };
 
     // liveChannel adds wait next to the presence key. Presence and typing
@@ -429,9 +502,13 @@ function Thread() {
             prev.some((x) => x.id === added.id) ? prev : upsertMessages(prev, [added]),
           );
           // Messages before this one may be missing: read again, and leave marking
-          // the thread read to that read, once they are on screen.
+          // the thread read to that read, once they are on screen. The same goes
+          // for a thread that was never read, so that read starts before markRead.
           if (missed) void catchUp();
-          else markRead();
+          else {
+            readIfNeverRead();
+            markRead();
+          }
         },
       )
       .on(
@@ -479,6 +556,23 @@ function Thread() {
           );
         },
       )
+      .on(
+        "postgres_changes",
+        {
+          event: "UPDATE",
+          schema: "public",
+          table: "conversations",
+          filter: `id=eq.${conversationId}`,
+        },
+        (payload) => {
+          // The other person accepting (or my own Accept on another device). Added only to a list that was read:
+          // on its own this event must not make a thread that failed to load look read, with its messages missing
+          // and nothing saying so.
+          const next = (payload.new as { accepted_by?: string[] | null }).accepted_by;
+          setAcceptedBy((prev) => (prev === null ? prev : mergeAccepted(prev, next)));
+          readIfNeverRead();
+        },
+      )
       .on("presence", { event: "sync" }, () => {
         const state = channel.presenceState() as Record<string, Array<{ typing?: boolean }>>;
         const otherKeys = Object.keys(state).filter((k) => k !== user.id);
@@ -507,6 +601,7 @@ function Thread() {
 
     return () => {
       cancelled = true;
+      threadRef.current = null;
       document.removeEventListener("visibilitychange", onVisible);
       clearTimeout(retryTimer);
       if (typingTimer.current) clearTimeout(typingTimer.current);
@@ -573,6 +668,41 @@ function Thread() {
   };
 
   const viewport = useVisualViewport();
+  const requestView = useMemo(
+    () => threadRequestView({ me: user?.id, acceptedBy, messages: msgs }),
+    [user?.id, acceptedBy, msgs],
+  );
+  // The newest of it, for a send that waits on an upload: what was true when Send was tapped may not be by then.
+  const latestRequestView = useRef(requestView);
+  latestRequestView.current = requestView;
+  // Only a name this member can already read. A hidden profile shows as "Player" here on purpose, so the request
+  // notices stay neutral for it and never reveal the name.
+  const otherName = other?.named ? other.display_name : null;
+  // The same read the report-or-block dialog makes, so blocking there is known here at once.
+  const blockedByMe = useBlock(other?.user_id ?? "").blocked;
+  const composer = useMemo(
+    () =>
+      composerState({
+        view: requestView,
+        problem,
+        messagingAllowed: messagingDecision.allowed,
+        blockedByMe,
+      }),
+    [requestView, problem, messagingDecision.allowed, blockedByMe],
+  );
+  // Before a first message that will arrive as a request: the sender is told how the other person will see them.
+  const tellsHowSeen = composer.notice === "sender-note" && requestView.opening;
+  // The header when nobody can be named. "Player" for a thread that was read and has nobody else in it, the name
+  // the inbox gives it: after a decline the other person is gone from the conversation, and the sender's screen
+  // must not say so. "Chat" where there is no thread to show, and "Loading…" only while a read is out.
+  const titleWithoutName =
+    problem === "gone"
+      ? "Chat"
+      : requestView.ready
+        ? "Player"
+        : problem === "failed" && !retrying
+          ? "Chat"
+          : "Loading…";
   const lastSeenId = useMemo(() => {
     if (!user) return null;
     const mine = msgs.filter((m) => m.sender_id === user.id && m.read_at);
@@ -589,10 +719,11 @@ function Thread() {
     );
   }
 
-  // Can anything be sent from this thread right now? In a message request, or
-  // while a guardian's approval is pending, it cannot — so a picked file waits
-  // for Send there instead of uploading something that may never go out.
-  const canSendNow = !isRequest && messagingDecision.allowed;
+  // Can anything be sent from this thread right now? In a message request,
+  // before the thread's state is known, in a conversation this member has
+  // left, or while a guardian's approval is pending, it cannot — so a picked
+  // file waits for Send there instead of uploading something that may never go out.
+  const canSendNow = composer.canSend;
 
   const onPickFile = (file: File | null) => {
     if (!file) return;
@@ -632,12 +763,36 @@ function Thread() {
       );
       return;
     }
+    // Nothing goes out before the thread's state is known, from a request
+    // that has not been accepted, or into a conversation this member has left
+    // (composerState). Enter reaches here even when Send is greyed out.
+    if (!composer.canSend) return;
     sendingRef.current = true;
     setSending(true);
     try {
       // Usually already uploaded while the sender was typing; otherwise this
       // waits for the upload in progress, or starts one.
       const attachment = await uploader.ensure();
+      // As it is now, not as it was when Send was tapped: the other person's message may have arrived during the
+      // upload and been accepted, and then this is an ordinary reply.
+      if (latestRequestView.current.opening) {
+        // My first message here. The other person may have written since this
+        // box opened (their message can arrive after the tap, or while a file
+        // was uploading), and sending now would accept their request without
+        // ever showing it. Read the thread once more and let the request show.
+        // Its newest page is enough: whatever they wrote is new here.
+        const { messages: latest } = await listMessagePage(conversationId);
+        if (requestArrivedFirst(latest, user?.id)) {
+          // On screen at once, like a message that arrives live. The catch-up fills in what may be missing before
+          // it, and whether the thread goes further back.
+          setMsgs((prev) => upsertMessages(prev, latest));
+          threadRef.current?.catchUp();
+          toast.message(
+            `${otherName ?? "They"} just sent you a message request. Accept it to reply.`,
+          );
+          return;
+        }
+      }
       const sent = await sendMessage(conversationId, text, attachment, {
         replyToId: replyTo?.id ?? null,
       });
@@ -692,7 +847,7 @@ function Thread() {
   const handleAccept = async () => {
     try {
       await acceptConversation(conversationId);
-      setIsRequest(false);
+      setAcceptedBy((prev) => mergeAccepted(prev, user ? [user.id] : []));
       toast.success("Message request accepted");
     } catch (e: unknown) {
       toast.error(userErrorMessage(e, "Couldn't accept this message request. Please try again."));
@@ -705,7 +860,8 @@ function Thread() {
       // Not history.back(): declining leaves the thread, so this route no
       // longer loads for you, and arriving here from a notification or a
       // shared link means there is nothing behind you to go back to. Send
-      // people to the inbox, which always exists.
+      // people to the inbox, which always exists. Not someone who has gone elsewhere meanwhile: they stay there.
+      if (leftRef.current) return;
       await navigate({ to: "/messages", replace: true });
     } catch (e: unknown) {
       toast.error(userErrorMessage(e, "Couldn't decline this message request. Please try again."));
@@ -770,7 +926,7 @@ function Thread() {
             </Link>
           ) : (
             <div className="font-semibold text-sm truncate">
-              {other?.display_name ?? "Loading…"}
+              {other?.display_name ?? titleWithoutName}
             </div>
           )}
           <div className="text-[10px] text-muted-foreground">
@@ -799,36 +955,13 @@ function Thread() {
         />
       )}
 
-      {isRequest && (
-        <div className="border-b border-border bg-surface/60 px-4 py-3 flex items-center gap-2 text-xs">
-          <div className="flex-1">
-            <div className="font-semibold text-sm">Message request</div>
-            <div className="text-muted-foreground">
-              Accept to reply. They won't be notified until you accept.
-            </div>
-            {other?.user_id && (
-              <button
-                type="button"
-                onClick={() => setSafetyOpen(true)}
-                className="mt-1 font-semibold text-coral underline"
-              >
-                Report or block
-              </button>
-            )}
-          </div>
-          <button
-            onClick={handleDecline}
-            className="rounded-full border border-border bg-background px-3 py-1.5 font-semibold"
-          >
-            Decline
-          </button>
-          <button
-            onClick={handleAccept}
-            className="rounded-full bg-lime-gradient px-3 py-1.5 font-semibold text-primary-foreground"
-          >
-            Accept
-          </button>
-        </div>
+      {/* Only the person who received a first message decides on it. */}
+      {requestView.isRequest && problem !== "gone" && (
+        <MessageRequestBanner
+          onReport={other?.user_id ? () => setSafetyOpen(true) : undefined}
+          onDecline={handleDecline}
+          onAccept={handleAccept}
+        />
       )}
 
       {reportMsg && (
@@ -866,9 +999,16 @@ function Thread() {
           </div>
         )}
         {msgs.length === 0 ? (
-          <p className="mt-10 text-center text-sm text-muted-foreground">
-            No messages yet — say hi 👋
-          </p>
+          // Only a thread that was read and can be written in is "no messages yet": not one still loading, one
+          // that failed to load, or one this member is no longer in.
+          composer.canSend ? (
+            <>
+              <p className="mt-10 text-center text-sm text-muted-foreground">
+                No messages yet — say hi 👋
+              </p>
+              {tellsHowSeen && <SeenAsNotice context="message" className="mt-4" />}
+            </>
+          ) : null
         ) : (
           msgs.map((m, i) => {
             const mine = m.sender_id === user?.id;
@@ -1115,7 +1255,7 @@ function Thread() {
         {/* The restriction itself is decided elsewhere and untouched here; this
             only states it in the composer instead of leaving a greyed-out box
             with no explanation. */}
-        {!messagingDecision.allowed && (
+        {composer.notice === "restricted" && (
           <div
             role="status"
             className="mb-2 rounded-xl border border-border bg-surface px-3 py-2 text-xs text-muted-foreground"
@@ -1123,6 +1263,47 @@ function Thread() {
             <span className="font-semibold text-foreground">Messaging is off for now. </span>
             {messagingDecision.reason || "A parent or guardian must approve this account first."}
           </div>
+        )}
+
+        {/* A thread that could not be read must not look like one that is ready: say so, with a way to try again. */}
+        {composer.notice === "failed" && (
+          <div
+            role="alert"
+            className="mb-2 flex items-center justify-between gap-3 rounded-xl border border-border bg-surface px-3 text-xs text-muted-foreground"
+          >
+            <span>Couldn't load this chat.</span>
+            {/* aria-disabled, not disabled: the button keeps the focus while its read is out. */}
+            <button
+              type="button"
+              aria-disabled={retrying}
+              onClick={() => {
+                if (!retrying) threadRef.current?.tryAgain();
+              }}
+              className="inline-flex min-h-11 shrink-0 items-center font-semibold text-foreground underline aria-disabled:no-underline aria-disabled:opacity-60"
+            >
+              {retrying ? "Trying again…" : "Try again"}
+            </button>
+          </div>
+        )}
+
+        {composer.notice === "gone" && (
+          <div
+            role="status"
+            className="mb-2 flex items-center justify-between gap-3 rounded-xl border border-border bg-surface px-3 text-xs text-muted-foreground"
+          >
+            <span>This chat isn't available.</span>
+            <Link
+              to="/messages"
+              className="inline-flex min-h-11 shrink-0 items-center font-semibold text-foreground underline"
+            >
+              Back to messages
+            </Link>
+          </div>
+        )}
+
+        {/* The sender's side of a request: a ready box, and how it will arrive. */}
+        {composer.notice === "sender-note" && (
+          <MessageRequestSenderNote id="message-request-note" name={otherName} />
         )}
 
         {replyTo && (
@@ -1240,21 +1421,17 @@ function Thread() {
               }
             }}
             rows={1}
-            placeholder={
-              !messagingDecision.allowed
-                ? "Parent approval needed to message"
-                : isRequest
-                  ? "Accept to reply"
-                  : "Message…"
+            placeholder={composer.placeholder}
+            // The line above the box says how the message will arrive: read it out with the box.
+            aria-describedby={
+              composer.notice === "sender-note" ? "message-request-note" : undefined
             }
-            disabled={isRequest || !messagingDecision.allowed}
+            disabled={composer.locked}
             className="flex-1 resize-none rounded-2xl border border-border bg-surface px-4 py-2.5 text-sm focus:outline-none focus:border-lime max-h-32 disabled:opacity-50"
           />
           <button
             type="submit"
-            disabled={
-              sending || isRequest || !messagingDecision.allowed || (!text.trim() && !pendingFile)
-            }
+            disabled={sending || !composer.canSend || (!text.trim() && !pendingFile)}
             aria-label="Send"
             className="grid h-11 w-11 shrink-0 place-items-center rounded-full bg-lime-gradient text-primary-foreground disabled:opacity-40"
           >

@@ -28,7 +28,6 @@ const n = vi.hoisted(() => ({
   markAll: vi.fn(),
   permission: "granted" as "granted" | "denied" | "default" | "unsupported",
   requestPush: vi.fn(),
-  ensureSub: vi.fn(),
   items: [] as unknown[],
   markRead: vi.fn(),
 }));
@@ -40,7 +39,6 @@ vi.mock("@/lib/notifications", () => ({
   deleteNotification: vi.fn(),
   pushPermissionState: () => n.permission,
   requestPushPermission: n.requestPush,
-  ensureOneSignalSubscription: n.ensureSub,
   dismissPushPrompt: vi.fn(),
   isPushPromptDismissed: () => false,
   useUnreadNotificationCountState: () => ({
@@ -50,8 +48,13 @@ vi.mock("@/lib/notifications", () => ({
   }),
 }));
 
-const device = vi.hoisted(() => ({ state: "subscribed" as string }));
-vi.mock("@/lib/onesignal", () => ({ devicePushSubscriptionState: async () => device.state }));
+const device = vi.hoisted(() => ({ state: "subscribed" as string, checks: 0 }));
+vi.mock("@/lib/onesignal", () => ({
+  devicePushSubscriptionState: async () => {
+    device.checks += 1;
+    return device.state;
+  },
+}));
 
 const delivery = vi.hoisted(() => ({ load: vi.fn() }));
 vi.mock("@/lib/push-delivery", () => ({ loadPushDeliveryIssues: delivery.load }));
@@ -133,6 +136,7 @@ afterEach(() => {
   n.permission = "granted";
   n.items = [];
   device.state = "subscribed";
+  device.checks = 0;
   prefsStore.status = "answered";
 });
 
@@ -170,12 +174,70 @@ describe("NotificationsPanel push notices", () => {
 
   it("offers the prompt when push is allowed but this device is not subscribed", async () => {
     device.state = "not_subscribed";
-    n.ensureSub.mockResolvedValue(true);
+    n.requestPush.mockResolvedValue({ permission: "granted", subscribed: true });
     await renderPanel();
     expect(await screen.findByText("Turn on push notifications")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Turn on" }));
-    await waitFor(() => expect(n.ensureSub).toHaveBeenCalledTimes(1));
-    expect(n.requestPush).not.toHaveBeenCalled();
+    // The app's one enable path: with the browser already allowing alerts it asks nothing and only makes the
+    // device's subscription.
+    await waitFor(() => expect(n.requestPush).toHaveBeenCalledTimes(1));
+    await waitFor(() =>
+      expect(toasts.success).toHaveBeenCalledWith("Push notifications are on for this device."),
+    );
+    // Subscribed now: the prompt has nothing left to offer.
+    await waitFor(() => expect(screen.queryByText("Turn on push notifications")).toBeNull());
+  });
+
+  it("says try again when push is allowed and the subscription could not be made", async () => {
+    device.state = "not_subscribed";
+    n.requestPush.mockResolvedValue({ permission: "granted", subscribed: false });
+    await renderPanel();
+    fireEvent.click(await screen.findByRole("button", { name: "Turn on" }));
+    await waitFor(() =>
+      expect(toasts.error).toHaveBeenCalledWith(
+        "Couldn't turn on push notifications on this device. Please try again.",
+      ),
+    );
+    expect(toasts.success).not.toHaveBeenCalled();
+    // The prompt stays for that other go.
+    expect(screen.getByRole("button", { name: "Turn on" })).toBeTruthy();
+  });
+
+  it("names what helps, not 'try again', when push is allowed and the push service did not answer in time", async () => {
+    // The push service is set up on this device and its opt-in stalled: a weak connection. Tapping again on the
+    // same page rarely helps, whether or not the browser had been asked before.
+    device.state = "not_subscribed";
+    n.requestPush.mockResolvedValue({
+      permission: "granted",
+      subscribed: false,
+      unreachable: true,
+    });
+    await renderPanel();
+    fireEvent.click(await screen.findByRole("button", { name: "Turn on" }));
+    await waitFor(() =>
+      // Three steps to read: it stays up longer than a toast's usual four seconds.
+      expect(toasts.error).toHaveBeenCalledWith(
+        "Couldn't turn on push notifications on this device. Check your connection, then close and reopen BallaCity. An ad blocker or a privacy setting can also stop them.",
+        { duration: 10_000 },
+      ),
+    );
+    expect(toasts.error).toHaveBeenCalledTimes(1);
+    expect(toasts.success).not.toHaveBeenCalled();
+  });
+
+  it("says alerts are blocked when the browser came to block them while the prompt was up", async () => {
+    // Allowed when the page was opened, blocked in the browser's settings since: the answer is the browser's.
+    device.state = "not_subscribed";
+    n.requestPush.mockResolvedValue({ permission: "denied", subscribed: false });
+    await renderPanel();
+    fireEvent.click(await screen.findByRole("button", { name: "Turn on" }));
+    await waitFor(() =>
+      expect(toasts.plain).toHaveBeenCalledWith(
+        "Notifications are blocked. Allow them for BallaCity in your browser or phone settings.",
+      ),
+    );
+    expect(await screen.findByText("Push notifications are blocked")).toBeTruthy();
+    expect(toasts.success).not.toHaveBeenCalled();
   });
 
   it("shows no prompt when this device already gets push", async () => {
@@ -183,10 +245,106 @@ describe("NotificationsPanel push notices", () => {
     expect(screen.queryByText("Turn on push notifications")).toBeNull();
   });
 
+  describe("while the push service is still being set up on this device", () => {
+    const pass = async (ms: number) => {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(ms);
+      });
+    };
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("goes on looking after the first few looks, and offers Turn on once the service is ready", async () => {
+      // A weak connection: the member was told to reopen BallaCity and try again here, and the push service is
+      // ready only after the first few looks. A tab that had stopped looking would offer nothing until BallaCity
+      // was put away and brought back, or the tab was opened again.
+      device.state = "unknown";
+      await renderPanel();
+      await pass(20_000);
+      expect(screen.queryByText("Turn on push notifications")).toBeNull();
+
+      device.state = "not_subscribed";
+      await pass(5_000);
+      expect(screen.getByText("Turn on push notifications")).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Turn on" })).toBeTruthy();
+      // Known now: it stops looking.
+      const looks = device.checks;
+      await pass(60_000);
+      expect(device.checks).toBe(looks);
+    });
+
+    it("looks every two seconds at first, then every five, and gives up after two minutes more", async () => {
+      device.state = "unknown";
+      await renderPanel();
+      expect(device.checks).toBe(1);
+      await pass(8_000);
+      expect(device.checks).toBe(5);
+      await pass(4_999);
+      expect(device.checks).toBe(5);
+      await pass(1);
+      expect(device.checks).toBe(6);
+      // Twenty-four slower looks in all, two minutes of them.
+      await pass(23 * 5_000);
+      expect(device.checks).toBe(29);
+      await pass(10 * 60_000);
+      expect(device.checks).toBe(29);
+    });
+
+    it("looks again when BallaCity comes back to the front, however late", async () => {
+      device.state = "unknown";
+      await renderPanel();
+      // The timed looks are over: about two minutes.
+      await pass(10 * 60_000);
+      expect(device.checks).toBe(29);
+      expect(screen.queryByText("Turn on push notifications")).toBeNull();
+
+      // The push service is ready by the time the member comes back from another app.
+      device.state = "not_subscribed";
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      expect(device.checks).toBe(30);
+      expect(screen.getByText("Turn on push notifications")).toBeTruthy();
+
+      // Not once the tab is left.
+      cleanup();
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      expect(device.checks).toBe(30);
+    });
+
+    it("stops looking when the tab is left between two looks", async () => {
+      device.state = "unknown";
+      await renderPanel();
+      expect(device.checks).toBe(1);
+      // The next look is two seconds off.
+      cleanup();
+      await pass(60_000);
+      expect(device.checks).toBe(1);
+    });
+
+    it("stops looking when the tab is left, also with a look under way", async () => {
+      device.state = "unknown";
+      await renderPanel();
+      // The next look starts, and the tab is left before it has its answer.
+      act(() => {
+        vi.advanceTimersByTime(2_000);
+      });
+      expect(device.checks).toBe(2);
+      cleanup();
+      await pass(60_000);
+      expect(device.checks).toBe(2);
+    });
+  });
+
   it("does not report success when the browser allows push but no subscription was made", async () => {
     n.permission = "default";
     n.requestPush.mockResolvedValue({ permission: "granted", subscribed: false });
-    n.ensureSub.mockResolvedValue(false);
     device.state = "not_subscribed";
     await renderPanel();
     fireEvent.click(screen.getByRole("button", { name: "Turn on" }));
@@ -198,6 +356,47 @@ describe("NotificationsPanel push notices", () => {
     expect(toasts.success).not.toHaveBeenCalled();
     // Still no subscription, so the prompt stays to try again instead of contradicting the toast.
     expect(await screen.findByText("Turn on push notifications")).toBeTruthy();
+  });
+
+  it("names the likely cause, not 'try again', when the push service cannot be reached from this device", async () => {
+    // An ad blocker: the browser said yes and nothing could subscribe. The device's state stays unknown then, so
+    // the prompt goes; a toast telling the member to try again would point at a button that is no longer there.
+    n.permission = "default";
+    n.requestPush.mockResolvedValue({
+      permission: "granted",
+      subscribed: false,
+      unreachable: true,
+    });
+    device.state = "unknown";
+    await renderPanel();
+    fireEvent.click(screen.getByRole("button", { name: "Turn on" }));
+    await waitFor(() =>
+      // Three steps to read: it stays up longer than a toast's usual four seconds.
+      expect(toasts.error).toHaveBeenCalledWith(
+        "Couldn't turn on push notifications on this device. Check your connection, then close and reopen BallaCity. An ad blocker or a privacy setting can also stop them.",
+        { duration: 10_000 },
+      ),
+    );
+    expect(toasts.error).toHaveBeenCalledTimes(1);
+    expect(toasts.success).not.toHaveBeenCalled();
+  });
+
+  it("says push is still off when the tap ends with the browser's question unanswered", async () => {
+    // Closed without an answer, or it could not be put up at all this time. Either way the tap must not end with
+    // nothing on screen.
+    n.permission = "default";
+    n.requestPush.mockResolvedValue({ permission: "default", subscribed: false });
+    await renderPanel();
+    fireEvent.click(screen.getByRole("button", { name: "Turn on" }));
+    await waitFor(() =>
+      expect(toasts.plain).toHaveBeenCalledWith(
+        "Push notifications are still off. Tap Turn on to try again.",
+      ),
+    );
+    expect(toasts.error).not.toHaveBeenCalled();
+    expect(toasts.success).not.toHaveBeenCalled();
+    // The prompt is still there to tap.
+    expect(screen.getByRole("button", { name: "Turn on" })).toBeTruthy();
   });
 
   it("never offers a managed child the prompt, even before the browser has been asked", async () => {

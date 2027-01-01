@@ -103,7 +103,8 @@ import { GUARDIAN_ACCOUNT_READ_DEADLINE_MS } from "@/components/child/GuardianPr
 const Welcome = (Route as unknown as { options: { component: () => ReactNode } }).options.component;
 
 const FAILED_TITLE = { name: "We couldn't load your account" };
-const WIZARD = { name: "Set up your profile" };
+/** The heading of the setup's first step. */
+const WIZARD = { name: "About you" };
 const NO = { count: 0, error: null };
 const FAILED = { count: null, error: { message: "permission denied for table guardian_links" } };
 

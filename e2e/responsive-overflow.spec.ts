@@ -24,6 +24,8 @@ const WIDTHS = [320, 375, 390, 430, 768, 820, 1024, 1280, 1440, 1920, 2560];
 const PUBLIC_ROUTES = [
   "/",
   "/auth",
+  // Create account, where the landing page's main buttons lead.
+  "/auth?mode=signup",
   "/terms",
   "/privacy",
   "/safety",
@@ -118,7 +120,9 @@ async function sweep(page: Page, route: string) {
   // measure whatever it landed on and report a confident pass for a page it
   // never opened. Say so instead of quietly testing the wrong thing.
   const landed = new URL(page.url()).pathname;
-  if (landed !== route && landed !== `${route}/`) {
+  // A route may carry a query; only its path says whether the page bounced.
+  const asked = new URL(route, "http://localhost").pathname;
+  if (landed !== asked && landed !== `${asked}/`) {
     test.info().annotations.push({
       type: "redirected",
       description: `${route} redirected to ${landed}; measuring that instead.`,

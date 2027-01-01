@@ -92,11 +92,14 @@ describe("buildConversationList — request state", () => {
     expect(row!.is_request).toBe(false);
   });
 
-  it("treats a thread nobody has written in as a request for everyone", () => {
-    // 12 of 17 production conversations are in this state — created by tapping
-    // "message" and never written in. Documented rather than endorsed.
+  it("has nobody accepted in a thread nobody has written in, which is why those are not listed", () => {
+    // 12 of 17 production conversations were in this state — created by tapping
+    // "message" and never written in. The row alone cannot say whose request it
+    // would be, so listMyConversations leaves such a thread out (hasMessages) and
+    // the thread page decides from the messages (threadRequestView).
     const [row] = buildConversationList(input({ convs: [{ id: "c1", accepted_by: [] }] }));
     expect(row!.is_request).toBe(true);
+    expect(row!.last_message).toBeNull();
   });
 
   it("tolerates accepted_by being absent entirely", () => {

@@ -558,7 +558,7 @@ Acceptance: `bun run test:db` green with the new file; unit tests green; a sandb
 ## Appendix A. Deep links, filters and map views that must be preserved
 
 - Games: `/games/$gameId?invite=1&from=<hostId>&exp=<ms>&tab=overview|payments&modal=reviews|positions|edit`; `/games/$gameId/pay?invite=1&from=`; `/games/$gameId/payment-setup`.
-- Home: `/feed?q&sport=A,B&sort=nearest|soonest&dist&pos&view=list|map&density&urgent&foryou&hosted&joined&free&paid&tab=upcoming|archive`; `/feed?cat=all|runs|teams|gyms|trainers`; localStorage `openrun:play-view`.
+- Home: `/feed?q&sport=A,B&sort=nearest|soonest&dist&pos&day=today|tomorrow|weekend&view=list|map&density&urgent&foryou&hosted&joined&free&paid&tab=upcoming|archive`; `/feed?cat=all|runs|teams|gyms|trainers`; localStorage `openrun:play-view`.
 - Players: `/players?q&sport&skill=Sport:Tier&dist&ageMin&ageMax&unknownAge&when&as=guest|tryout&sort&view=list|map&density&tab=browse|mine&post=<id>`; `openrun:players-search`.
 - Teams: `/teams?q&kind&sport&avail&sort&view&density`; `openrun:teams-search`. Trainers: `/trainers?mode&q&sport&specialty&venue&radius&age&avail&sort&view&density`; `openrun:trainers-search-v2`. Venues: `/orgs?q&f`.
 - Redirects: `/discover` and `/pickup` to `/feed`; `/notifications` to `/messages?tab=alerts`; `/trainers?mode=gyms` to `/orgs`.

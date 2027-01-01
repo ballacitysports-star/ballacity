@@ -355,6 +355,8 @@ export function gamePolicyLines(
   policy: GamePolicy,
   /** What a viewer who cannot read the settings row may know of the payment (payTermsView), shown on the Payment line. */
   paymentTerms?: { deadline: string | null; methodNames: string[] } | null,
+  /** The viewer's own way to a spot, where the game's rule is not all of it (joiningInPolicy). */
+  joining?: string,
 ): PolicyLine[] {
   const lines: PolicyLine[] = [];
 
@@ -375,9 +377,11 @@ export function gamePolicyLines(
     id: "approval",
     label: "Joining",
     critical: true,
-    value: policy.requiresApproval
-      ? "The host approves each request before your spot is confirmed."
-      : "Spots are first come, first served — no approval needed.",
+    value:
+      joining ??
+      (policy.requiresApproval
+        ? "The host approves each request before your spot is confirmed."
+        : "Spots are first come, first served — no approval needed."),
   });
 
   lines.push({
@@ -451,10 +455,14 @@ export function paymentTermsSentences(
 }
 
 /** One-line teaser used on cards and above the join button. */
-export function gamePolicyTeaser(policy: GamePolicy): string {
+export function gamePolicyTeaser(
+  policy: GamePolicy,
+  /** The viewer's own way to a spot, where it is not the game's rule; null leaves it out. */
+  joining: string | null = policy.requiresApproval ? "Host approval" : "Instant join",
+): string {
   const bits: string[] = [];
   bits.push(policy.entryFee > 0 ? `$${formatMoney(policy.entryFee)} entry` : "Free");
-  bits.push(policy.requiresApproval ? "Host approval" : "Instant join");
+  if (joining) bits.push(joining);
   bits.push(cancellationWords(policy.cancellationPolicy, policy.cancelCutoffMin).short);
   return bits.join(" · ");
 }

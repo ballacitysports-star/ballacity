@@ -74,3 +74,39 @@ No database change; it uses WP 2.0's `game_invite_players`, `game_cancel_invite`
   and "Invite 2 players" invited both ("Invited 2 players."), the panel read "2 waiting", Withdraw moved one to "Withdrawn"; axe
   found no WCAG 2.1 A/AA violation in the sheet or the panel; the test game, posts, invitations and notifications were removed;
   no request reached the production host.
+
+## Telling a hidden member how hosts see them (app only)
+
+No database change, and no change to who can read a name. Every new account starts with a private profile, so on "Invite
+nearby" and in Find Players most new players read "Player", and nothing told them. An adult whose profile is private is now
+told where it matters (`src/components/profile/SeenAsNotice.tsx`): when posting availability ("Others see this post as
+“Player”."), on what they posted, and before a first message, with "Show my name to signed-in members" and "Stay hidden".
+Show saves `profile_visibility = 'members'` through the same code as the Privacy page. "Stay hidden" is an answer, not a
+setting, and saves nothing, with the one exception below; nothing else is written.
+
+- Adults only (the stored cohort, failing closed), and never a managed account: a younger member's visibility stays with their
+  guardian's controls. Nothing is shown before the stored setting has been read.
+- Before the tap the choice says what showing opens (the name, and a profile with the age, teams and upcoming games). After it,
+  it says who can see the profile now.
+- Everything said about who sees the member follows what is stored, never a save that is still on its way: the choice and
+  the row on Me keep what they said, with "Saving…" on the button, until the save has answered. That includes a save
+  that waits for a connection.
+- A save that got no answer may or may not have been stored, so the setting is read again. If that read fails too, a notice
+  the member has just used stays, says "Couldn't check who can see your profile." and offers "Try again"; it names neither
+  "Player" nor the name. Before the member has used it, a failed read still shows nothing.
+- Between a Show that got no answer and the read after it, the notice still offers both answers, on settings that may no
+  longer be what is stored. "Stay hidden", tapped then, also saves `profile_visibility = 'private'`, so the member's last
+  answer holds whatever became of the Show. For who can see the profile, that write can only hide. Like any privacy save
+  by the member it also ends the hold on an account that has just turned 18, so that member's team listing opens although
+  the profile stays hidden (`docs/age-cohort-at-18.md`, "One-tap saves release the hold as well"). If the save fails too,
+  the notice says "Couldn't make sure your profile is still hidden." and then tells what the settings say once they are
+  read: hidden (the answer is finished as given), visible to signed-in members (said, with the way to Privacy), or not
+  readable ("Couldn't check…"). A Show the database refused changed nothing, so "Stay hidden" after it saves nothing.
+- What the quick Show goes back to is the member's own pick, written down in the browser. A pick on the Privacy page is
+  written down only for the members the quick Show is offered to (the stored cohort is adult, and the account is not
+  managed). A pick of signed-in members there takes an earlier "Everyone" back at the tap, for any member and whether or
+  not the save then succeeds. Show in the notice is the same pick and does the same.
+- When asking a host for a spot, a hidden member is told "The host will see your name on this request": requests have always
+  carried the name (`managed_profile_names`).
+- The default for new accounts is unchanged. Whether new adults should start hidden is an open owner decision.
+

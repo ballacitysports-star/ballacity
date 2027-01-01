@@ -15,7 +15,11 @@ export * from "@/lib/network-posts-rules";
  * Row level security decides what a viewer gets back.
  */
 
-/** Whether posts are switched on (public app_settings row). Off while loading or on error. */
+/**
+ * Whether posts are switched on (public app_settings row). Off until the first answer, and when there is none. A later
+ * read that fails leaves it as it was: turned off for that, the posts would go from the page, and with them what the
+ * member is writing.
+ */
 export function useNetworkPostsEnabled(): boolean {
   const q = useQuery({
     queryKey: ["app-setting", NETWORK_POSTS_SETTING_KEY],
@@ -25,10 +29,11 @@ export function useNetworkPostsEnabled(): boolean {
         .select("value")
         .eq("key", NETWORK_POSTS_SETTING_KEY)
         .maybeSingle();
-      if (error || !data) return false;
-      return parseNetworkPostsFlag((data as { value: unknown }).value);
+      if (error) throw new Error(error.message);
+      return parseNetworkPostsFlag((data as { value: unknown } | null)?.value);
     },
     staleTime: 60_000,
+    retry: 1,
   });
   return q.data === true;
 }

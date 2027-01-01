@@ -29,7 +29,7 @@ import { ErrorState } from "@/components/ui/error-state";
 import { SPORTS, HERO_IMAGE } from "@/lib/sample-data";
 import { formatSportLevel, parseSportLevels } from "@/lib/sport-levels";
 
-import { kmToMi, formatDistance } from "@/lib/distance";
+import { kmToMi, placeAndReach } from "@/lib/distance";
 import type { PlayerAvailability } from "@/lib/availability";
 import { ReviewsSection } from "@/components/ReviewsSection";
 import { SkillRatingCard } from "@/components/SkillRatingCard";
@@ -443,7 +443,7 @@ function PlayerProfilePage() {
   const username = (profile.username ? `@${profile.username.replace(/^@/, "")}` : "").trim();
   const bio = profile.bio ?? "";
   const city = profile.city ?? "";
-  const searchRadiusMi = (profile as any).search_radius_mi as number | null | undefined;
+  const place = placeAndReach(city, (profile as any).search_radius_mi as number | null, unit);
   const sportLevels = parseSportLevels((profile as any).sport_levels);
   const sportsBase: { name: string }[] = Object.keys(sportLevels).length
     ? Object.keys(sportLevels).map((name) => ({ name }))
@@ -569,7 +569,7 @@ function PlayerProfilePage() {
           avatarUrl,
           bio,
           city: city || undefined,
-          travelRadius: searchRadiusMi != null ? formatDistance(searchRadiusMi, unit) : undefined,
+          placeLine: place || undefined,
           sports: sportsList.map((s) => ({
             name: s.name,
             level: s.level ? formatSportLevel(s.level as any) : null,
@@ -589,13 +589,12 @@ function PlayerProfilePage() {
         <AboutBlock label="Details">
           <ul className="space-y-1 text-sm text-muted-foreground">
             {username && <li>{username}</li>}
-            {searchRadiusMi != null && (
+            {place && (
               <li className="flex items-center gap-1">
                 <MapPin className="h-3.5 w-3.5 text-lime" />
-                {city || "Anywhere"} · travels up to {formatDistance(searchRadiusMi, unit)}
+                {place}
               </li>
             )}
-            {!searchRadiusMi && city && <li>{city}</li>}
             {profile.graduating_class && <li>Class of {profile.graduating_class}</li>}
           </ul>
         </AboutBlock>
@@ -617,7 +616,7 @@ function PlayerProfilePage() {
 
       <div className="px-4">
         {/* About — shown directly on the card */}
-        {(bio || links.length > 0 || searchRadiusMi != null || city) && (
+        {(bio || links.length > 0 || place) && (
           <div className="mt-4 rounded-2xl border border-border bg-surface p-4">
             {bio && (
               <section>
@@ -631,13 +630,12 @@ function PlayerProfilePage() {
               <h3 className="mb-1.5 section-eyebrow text-muted-foreground">Details</h3>
               <ul className="space-y-1 text-sm text-muted-foreground">
                 {username && <li>{username}</li>}
-                {searchRadiusMi != null && (
+                {place && (
                   <li className="flex items-center gap-1">
                     <MapPin className="h-3.5 w-3.5 text-lime" />
-                    {city || "Anywhere"} · travels up to {formatDistance(searchRadiusMi, unit)}
+                    {place}
                   </li>
                 )}
-                {!searchRadiusMi && city && <li>{city}</li>}
                 {profile.graduating_class && <li>Class of {profile.graduating_class}</li>}
               </ul>
             </section>
@@ -790,7 +788,7 @@ function PlayerCard({ a }: { a: PlayerAvailability }) {
       )}
       {(a.city || a.travel_radius_km) && (
         <p className="mt-1 flex items-center gap-1 text-xs text-muted-foreground">
-          <MapPin className="h-3.5 w-3.5" /> {a.city || "Anywhere"} · up to{" "}
+          <MapPin className="h-3.5 w-3.5" /> {a.city || "Area not given"} · up to{" "}
           {kmToMi(a.travel_radius_km)} mi
         </p>
       )}

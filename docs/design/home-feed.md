@@ -48,6 +48,64 @@ moderation work as for venue events. Sign-ups ask for the trainer's own publishe
 text to a signed-in member, and `register_for_event` signs it with the sign-up. 1-on-1 sessions stay booking requests
 (D7). The feed shows them with the trainer's name, and a sport filter uses the trainer's sports.
 
+## The order of Home
+
+One order for everyone, top to bottom (`src/routes/_tabs.feed.tsx`):
+
+1. "I'm available" (WP 1.6), "Needs you now", the family's upcoming games, the shortcuts (Find players, Find games, My
+   games, Invitations) and the type chips.
+2. The games' heading, the place with the number of games and the Map button, the search and filters, the sport chips and
+   the day chips.
+3. **The first three games.**
+4. The next three tryouts and clinics ("Coming up"), when there are any, then **Posts**: one line "Share an update", the
+   newest three posts, the latest highlights and "See all posts" (`src/components/home/HomeInsert.tsx`).
+5. "More games": the rest of them, more as the end comes near.
+
+What the member asked for stays in one piece, with step 4 after it: the results of a search, the games they host or
+joined, and the map. Pickup shows the games alone; Tryouts, Clinics and the like show their own list and no games, under
+the sport chips it goes by; the finished games have none of the blocks.
+
+- **One place for every distance** (`src/lib/geo.ts`): this browser's position, or a place the member typed, else the
+  middle of the city on their profile (`src/hooks/use-area-origin.ts`). The line above the search names it, with
+  "Change", and the cards, the distance filter, "Nearest first", Find players, Teams, Trainers and the game page measure
+  from it. Without one it says "Set location", and a distance that is set hides nothing and is not counted as a filter.
+  The place is kept per person in this browser: signing out forgets it, and nobody who signs in after them sees it.
+- **The distance** a member sets stays set (it is saved with the filters). Setup asks for it once, "Show games within",
+  and an address without one leaves it alone.
+- **What a link asks for** holds for that visit, on the way back from a game and after a reload too, and is never saved:
+  the sports of "Find tennis games", and from a copied Home address also the order, the distance and the sections of
+  whoever copied it. What the member changes there is theirs from then on, and a tap on Home shows their own settings
+  again (`useShownFeedPrefs` in `src/lib/default-sports.ts`).
+- **How far a member travels** is on their profile and their posts once they chose a distance, in setup or in Edit
+  profile: a post says 25 miles while they chose none, or any. The 9 miles that setup used to save for everybody who did
+  not touch its slider count as none (`src/lib/distance.ts`). Changing it on the profile changes the distance on Home too,
+  and never the other way round, so Edit profile speaks of travelling and not of the games Home shows.
+- **The heading** says "Games near you" only when that is true of the first games shown: each is in the member's city, or
+  within the distance they set (their filter, else how far they travel, else 25 miles; 50 at most). Otherwise it says
+  "Upcoming games" (`src/lib/feed-heading.ts`).
+- **The order of the games** is soonest first; games that need players now still lead. "Nearest first" stays in the
+  filters. A "nearest" saved before this was the default nobody had to choose, so it counts only once it is picked
+  (`sortPicked` beside `sortBy`, as `sportsPicked` for the sports; `src/lib/user-prefs-store.ts`).
+- **The day chips** (Any day, Today, Tomorrow, This weekend) go by the calendar of the times on the cards, New York's. A
+  game that runs past midnight belongs to the evening it started; a game over several days counts on each of them; a
+  series shows its session on that day (`src/lib/feed-day.ts`). The day is a choice for one visit: it is in the address
+  (`?day=`) and never among the saved filters, and it counts as a filter, so "Clear all" ends it. The short list of
+  tryouts and clinics goes by no day, so it steps aside while one is chosen.
+- **The page keeps its place** when a sport, a day or a search changes. A tap on Home, and the switch to or from the
+  finished games, start at the top (`src/hooks/use-feed-address.ts`). Back, Forward and a reload find it as it was left,
+  with as many games loaded, however long ago that was: the place belongs to that visit in the browser's history
+  (`src/hooks/use-scroll-restore.ts`). It is a game, not a number of pixels: the one that was opened, else the first in
+  view. The page holds that game where it was for up to three seconds while the rest of Home answers, unless the member
+  scrolls, types, or taps on something first. If that takes them away before the game was found, the place is still there
+  the next time they come back.
+- **Step 4 never pushes the games down under someone reading them.** Each of its parts comes in once it has something to
+  show, however long that takes, and only where it moves nothing in view: at the top of the page, while its place is still
+  below the screen, or while the page is being held at its place. A part that has nothing to show takes no room, and one
+  that is there stays while it is read again, also when that fails.
+- **Posts say nothing about having none.** A failed read says so on one line, with "Try again". "Share an update" is not
+  there for an account that may not post; its form opens in place with the choice of who sees the post, and closing it
+  keeps what was typed until the member leaves Home.
+
 ## Post reports
 
 Backlog P1-2a (migration `20261205100000_network_post_reports`, test `565_network_post_reports`). A signed-in member

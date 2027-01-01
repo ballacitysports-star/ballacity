@@ -9,6 +9,12 @@ const TONE_CLASS: Record<FlowTone, string> = {
   destructive: "border-destructive/50 bg-destructive/10 text-destructive",
 };
 
+const SIZE_CLASS = {
+  xs: "text-[10px] px-1.5 py-0.5 gap-1",
+  sm: "text-xs px-2 py-0.5 gap-1",
+  md: "text-[13px] px-2.5 py-0.5 gap-1.5",
+};
+
 const ICONS: Record<PlayerFlowStatus, React.ReactNode> = {
   none: null,
   requested: <Hourglass className="h-3 w-3" />,
@@ -34,13 +40,13 @@ export function PlayerFlowPill({
    * payment reads "You're In!" only when this is true; left out or null, the pill claims neither.
    */
   onRoster?: boolean | null;
-  size?: "xs" | "sm";
+  size?: "xs" | "sm" | "md";
   short?: boolean;
   className?: string;
 }) {
   if (status === "none") return null;
   const meta = flowMeta(status, onRoster);
-  const sizeClass = size === "xs" ? "text-[10px] px-1.5 py-0.5 gap-1" : "text-xs px-2 py-0.5 gap-1";
+  const sizeClass = SIZE_CLASS[size];
   return (
     <span
       className={`inline-flex items-center rounded-full border font-semibold whitespace-nowrap ${sizeClass} ${TONE_CLASS[meta.tone]} ${className}`}

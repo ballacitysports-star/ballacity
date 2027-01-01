@@ -23,8 +23,11 @@ export function TierChips({
   /** Currently selected flat tier strings. */
   selected: string[];
   onToggle: (tier: string) => void;
-  /** "lg" matches the big pill style used on game create/edit. */
-  size?: "sm" | "lg";
+  /**
+   * "lg" matches the big pill style used on game create/edit. "touch" is for a phone sheet where the level is the
+   * question being asked: every chip and division toggle is at least 44px tall, and the hint is readable text.
+   */
+  size?: "sm" | "lg" | "touch";
   /** Optional chip rendered before the tiers (e.g. an "All Levels" chip). */
   leading?: ReactNode;
   /** Prefix for chip aria-labels, e.g. the sport name. */
@@ -52,18 +55,26 @@ export function TierChips({
     selected.includes(parent) ||
     (submenus[parent] ?? []).some((c) => selected.includes(c));
 
+  const touch = size === "touch";
+  const gap = touch ? "gap-2" : "gap-1.5";
   const chipClass = (active: boolean) =>
-    size === "lg"
-      ? `shrink-0 rounded-full border px-4 py-2 text-sm font-semibold transition-colors ${
+    touch
+      ? `min-h-11 rounded-full border px-4 text-sm font-bold transition-colors ${
           active
             ? "border-lime bg-lime text-primary-foreground"
             : "border-border bg-surface text-muted-foreground"
         }`
-      : `rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
-          active
-            ? "border-lime bg-lime/15 text-lime"
-            : "border-border bg-background text-muted-foreground hover:border-lime/40 hover:text-foreground"
-        }`;
+      : size === "lg"
+        ? `shrink-0 rounded-full border px-4 py-2 text-sm font-semibold transition-colors ${
+            active
+              ? "border-lime bg-lime text-primary-foreground"
+              : "border-border bg-surface text-muted-foreground"
+          }`
+        : `rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+            active
+              ? "border-lime bg-lime/15 text-lime"
+              : "border-border bg-background text-muted-foreground hover:border-lime/40 hover:text-foreground"
+          }`;
 
   const chip = (tier: string, groupLabel?: string): ReactNode => {
     if (childTiers.has(tier)) return null; // children render under their parent
@@ -72,7 +83,7 @@ export function TierChips({
       groupLabel && tier.startsWith(`${groupLabel} `) ? tier.slice(groupLabel.length + 1) : tier;
     const children = submenus[tier];
     return (
-      <span key={tier} className="inline-flex flex-wrap items-center gap-1.5">
+      <span key={tier} className={`inline-flex flex-wrap items-center ${gap}`}>
         <button
           type="button"
           aria-pressed={active}
@@ -89,7 +100,9 @@ export function TierChips({
               aria-expanded={isOpen(tier)}
               aria-label={`${label} divisions`}
               onClick={() => toggleExpanded(tier)}
-              className="grid h-6 w-6 place-items-center rounded-full border border-border text-muted-foreground transition-colors hover:border-lime/40 hover:text-foreground"
+              className={`grid place-items-center rounded-full border border-border text-muted-foreground transition-colors hover:border-lime/40 hover:text-foreground ${
+                touch ? "h-11 w-11" : "h-6 w-6"
+              }`}
             >
               <ChevronDown
                 className={`h-3.5 w-3.5 transition-transform ${isOpen(tier) ? "rotate-180" : ""}`}
@@ -122,21 +135,21 @@ export function TierChips({
       {scale.groups ? (
         scale.groups.map((g) => (
           <div key={g.label}>
-            <div className="mb-1 micro-label text-muted-foreground/80">
-              {g.label}
-            </div>
-            <div className="flex flex-wrap items-center gap-1.5">
+            <div className="mb-1 micro-label text-muted-foreground/80">{g.label}</div>
+            <div className={`flex flex-wrap items-center ${gap}`}>
               {g.tiers.map((t) => chip(t, g.label))}
             </div>
           </div>
         ))
       ) : (
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className={`flex flex-wrap items-center ${gap}`}>
           {leading}
           {scale.tiers.map((t) => chip(t))}
         </div>
       )}
-      {scale.hint && <p className="text-[10px] text-muted-foreground">{scale.hint}</p>}
+      {scale.hint && (
+        <p className={`text-muted-foreground ${touch ? "text-xs" : "text-[10px]"}`}>{scale.hint}</p>
+      )}
     </div>
   );
 }

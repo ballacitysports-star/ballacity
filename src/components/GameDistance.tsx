@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useRef, useState, type ReactNode } from "react";
 import { MapPin } from "lucide-react";
 import { Distance } from "@/components/Distance";
 import { LocationAccessDialog } from "@/components/LocationAccessDialog";
@@ -17,7 +17,8 @@ type GameGeo = Pick<Game, "lat" | "lng" | "pseudoGeo" | "distanceMi">;
  *  - no position yet → tappable "Enable location"
  *  - permission denied → "Retry location" (re-requests; explains the block)
  *  - venue never geocoded → "Distance unavailable"
- * A remembered last-granted fix keeps distances visible and is labelled as such.
+ * A remembered last-granted fix, or the middle of the viewer's own city while
+ * there is no position at all, keeps distances visible and is labelled "approx".
  */
 export function GameDistance({
   game,
@@ -40,9 +41,11 @@ export function GameDistance({
    */
   whenUnavailable?: ReactNode;
 }) {
-  const { mi, reason, status, remembered, explanation, error, requestLocation } =
+  const { mi, reason, status, remembered, approx, explanation, error, requestLocation } =
     useGameDistance(game);
   const [dialogOpen, setDialogOpen] = useState(false);
+  /** The button that asks, then the distance that comes in its place. */
+  const asked = useRef<HTMLButtonElement>(null);
 
   /**
    * One tap always produces something visible: try the native prompt, and when
@@ -60,11 +63,14 @@ export function GameDistance({
     if (!snap?.coords || snap.status !== "granted") setDialogOpen(true);
   };
 
-  const fallbackDialog = <LocationAccessDialog open={dialogOpen} onOpenChange={setDialogOpen} />;
+  const fallbackDialog = (
+    <LocationAccessDialog open={dialogOpen} onOpenChange={setDialogOpen} returnTo={asked} />
+  );
 
   const prompt = (label: string, title: string) => (
     <>
       <button
+        ref={asked}
         type="button"
         title={title}
         aria-label={`${label}. ${title}`}
@@ -78,18 +84,25 @@ export function GameDistance({
   );
 
   if (mi != null) {
+    const again = remembered && showPrompt;
     const value = (
-      <span className={className} title={explanation ?? undefined}>
+      <span
+        ref={again ? undefined : asked}
+        tabIndex={showPrompt ? -1 : undefined}
+        className={className}
+        title={explanation ?? undefined}
+      >
         {prefix}
         <Distance mi={mi} decimals={decimals ?? (mi < 10 ? 1 : 0)} />
-        {remembered ? <span className="ml-1 opacity-70">· approx</span> : null}
+        {approx ? <span className="ml-1 opacity-70">· approx</span> : null}
       </span>
     );
-    if (!remembered || !showPrompt) return value;
+    if (!again) return value;
     return (
       <span className="inline-flex items-center gap-1">
         {value}
         <button
+          ref={asked}
           type="button"
           title="Refresh your location for an exact distance."
           onClick={handleRequest}

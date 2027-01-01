@@ -1,7 +1,7 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { pageHead } from "@/lib/seo";
 import type { User } from "@supabase/supabase-js";
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import { ArrowLeft, Eye, EyeOff } from "lucide-react";
 import { toast } from "sonner";
 import { supabase } from "@/integrations/supabase/client";
@@ -46,6 +46,8 @@ import {
 } from "@/lib/legal-consent";
 
 const RATE_LIMITED = "Too many attempts. Wait a few minutes and try again.";
+/** Names the toast of a sign-in refused for its email or password, so the switch to Create account can take it down. */
+const SIGN_IN_REFUSED_TOAST = "sign-in-refused";
 
 /**
  * What the sign-in form shows for a Supabase Auth refusal. The few refusals a person can fix get their own words
@@ -73,6 +75,14 @@ function authErrorMessage(err: unknown, fallback: string): string {
   if (e.status === 429) return RATE_LIMITED;
   return userErrorMessage(err, fallback);
 }
+
+/**
+ * The switch between "Sign in" and "Create account": a full-width outlined button, the same on both forms. As a line
+ * of small grey text it was easy to miss, and for a visitor who landed on "Sign in" it was the only way to a new
+ * account.
+ */
+const SWITCH_FORM_BUTTON =
+  "min-h-11 w-full rounded-full border border-border bg-surface px-4 py-3 text-sm font-semibold text-foreground transition-colors hover:border-lime/40 disabled:opacity-50";
 
 export const Route = createFileRoute("/auth")({
   head: () =>
@@ -130,6 +140,10 @@ function AuthPage() {
   const [notice, setNotice] = useState<string | null>(null);
   const emailRef = useRef<HTMLInputElement | null>(null);
   const passwordRef = useRef<HTMLInputElement | null>(null);
+  const headingRef = useRef<HTMLHeadingElement | null>(null);
+  // Raised each time what is on the page is replaced: a switch between Sign in and Create account, between
+  // sign-up's two steps, or to "Check your inbox".
+  const [switched, setSwitched] = useState(0);
   // Never pre-checked: the user must tick each document themselves.
   const [consent, setConsent] = useState(emptyConsentValue);
   const consentOk = allAccepted(consent);
@@ -302,6 +316,23 @@ function AuthPage() {
 
   const cleanEmail = email.trim();
 
+  // What the page shows now, for work that is answered later: a reset asked for from the refused sign-in's toast,
+  // which stays up for seconds and outlives the render that raised it, or one whose answer takes a while.
+  const showing = useRef({ signInForm: false, email: "" });
+  useEffect(() => {
+    showing.current = { signInForm: mode === "signin" && !confirmEmail, email: cleanEmail };
+  }, [mode, confirmEmail, cleanEmail]);
+  // That toast is mounted beside the page, not in it. Its "Forgot password" belongs to the Sign in form, so it
+  // goes when the page does; tapped while it fades, it asks for nothing. A sign-in refused only after that is
+  // told without the offer (see submit).
+  useEffect(
+    () => () => {
+      showing.current = { signInForm: false, email: "" };
+      toast.dismiss(SIGN_IN_REFUSED_TOAST);
+    },
+    [],
+  );
+
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (busy) return;
@@ -324,9 +355,9 @@ function AuthPage() {
     try {
       if (mode === "signup") {
         if (!setup || !accountType || !role) {
+          goToSignupStep("type");
           setErrors((p) => ({ ...p, type: "Pick a role first." }));
           toast.error("Pick a role first.");
-          setSignupStep("type");
           return;
         }
         // Age is determined BEFORE the account exists. The date itself is only
@@ -395,7 +426,7 @@ function AuthPage() {
         if (data.session) {
           toast.success("Account created!");
         } else {
-          setConfirmEmail(cleanEmail);
+          showConfirmEmail(cleanEmail);
         }
       } else {
         const { error } = await supabase.auth.signInWithPassword({ email: cleanEmail, password });
@@ -403,7 +434,14 @@ function AuthPage() {
           const msg = error.message?.toLowerCase() ?? "";
           if (msg.includes("invalid login") || msg.includes("invalid credentials")) {
             setErrors((p) => ({ ...p, form: "Email or password is incorrect." }));
+            // The back arrow works while a sign-in is out. A refusal that arrives once the Sign in form is gone
+            // is still said, but without the offer of a reset, which would have no form left to ask from.
+            if (!showing.current.signInForm) {
+              toast.error("Email or password is incorrect.");
+              return;
+            }
             toast.error("Email or password is incorrect.", {
+              id: SIGN_IN_REFUSED_TOAST,
               description:
                 "If you signed up with Google, continue with Google and set a password under Profile → Security, or use Forgot password to set one now.",
               action: {
@@ -436,20 +474,28 @@ function AuthPage() {
     }
   };
 
+  // Asked for from the link under the Sign in form, and from the refused sign-in's toast seconds later. Either
+  // way it is for the address in the field at the tap, not the one the refused sign-in was sent with. It belongs
+  // to the Sign in form: with that form gone it asks for nothing, and an answer that arrives after the visitor has
+  // gone on, to Create account or to "Check your inbox", is not said there. The email is sent all the same.
   const sendReset = async () => {
-    if (!cleanEmail) {
+    if (!showing.current.signInForm) return;
+    const address = showing.current.email;
+    if (!address) {
       // The error summary takes focus, so the message is announced.
       setErrors((p) => ({ ...p, form: "Enter your email above, then tap Forgot password." }));
       return;
     }
     try {
-      const { error } = await supabase.auth.resetPasswordForEmail(cleanEmail, {
+      const { error } = await supabase.auth.resetPasswordForEmail(address, {
         redirectTo: `${window.location.origin}/reset-password`,
       });
       if (error) throw error;
+      if (!showing.current.signInForm) return;
       setErrors((p) => ({ ...p, form: null }));
-      setNotice(`If ${cleanEmail} has an account, a reset link is on its way.`);
+      setNotice(`If ${address} has an account, a reset link is on its way.`);
     } catch (err) {
+      if (!showing.current.signInForm) return;
       setNotice(null);
       setErrors((p) => ({
         ...p,
@@ -475,8 +521,43 @@ function AuthPage() {
     setErrors({ type: null, dob: null, email: null, password: null, consent: null, form: null });
     setUnconfirmed(false);
     setNotice(null);
-    if (nextMode === "signup") setSignupStep("type");
+    // The refused sign-in's toast stays up for seconds with "Forgot password" on it. That offer leaves with the
+    // form it belongs to: its answer is said on the Sign in form, and nowhere on Create account.
+    toast.dismiss(SIGN_IN_REFUSED_TOAST);
+    // Sign-up starts over at the role step, except for a guardian from a consent link, who is never asked for a
+    // role (see isGuardianEntry). From that link this switch is the only way to a new account.
+    if (nextMode === "signup") setSignupStep(isGuardianEntry ? "form" : "type");
+    setSwitched((n) => n + 1);
   };
+
+  // Sign-up's two steps, the role and then the form, replace each other the same way: "Continue", "Change" and
+  // "Back to role" each take the pressed button off the page. A message belongs to the step it was shown on, and
+  // goes with it: a role refused for the birth date ("… accounts are for adults. Choose another role to
+  // continue.") must not be standing under the date when the visitor comes back with another role.
+  const goToSignupStep = (step: "type" | "form") => {
+    setSignupStep(step);
+    setErrors({ type: null, dob: null, email: null, password: null, consent: null, form: null });
+    setSwitched((n) => n + 1);
+  };
+
+  // "Check your inbox" replaces the whole form the same way, the pressed button with it: after "Create account"
+  // for an account that still needs its email confirmed, and after "Send the confirmation email again". The
+  // heading, which then reads "Confirm your email", takes the keyboard, so what follows is said and not searched
+  // for.
+  const showConfirmEmail = (address: string) => {
+    setConfirmEmail(address);
+    // The refused sign-in's toast can still be up when "Send the confirmation email again" is pressed: its offer
+    // of a reset has no form left to answer on.
+    toast.dismiss(SIGN_IN_REFUSED_TOAST);
+    setSwitched((n) => n + 1);
+  };
+
+  // The switch replaces what is on the page, and on the role step the pressed button with it. The keyboard and a
+  // screen reader go to the heading, which names the form they are on now; a phone shows that form from its top.
+  // Not on first load: nothing is taken from where the visitor is.
+  useEffect(() => {
+    if (switched) headingRef.current?.focus();
+  }, [switched]);
 
   // Move focus to the error summary so it is announced immediately.
   useEffect(() => {
@@ -678,7 +759,7 @@ function AuthPage() {
         {mode === "signup" && signupStep === "form" && !confirmEmail && !isGuardianEntry ? (
           <button
             type="button"
-            onClick={() => setSignupStep("type")}
+            onClick={() => goToSignupStep("type")}
             className="grid h-10 w-10 place-items-center rounded-full border border-border bg-surface"
             aria-label="Back to role"
           >
@@ -693,7 +774,11 @@ function AuthPage() {
             <ArrowLeft className="h-4 w-4" />
           </Link>
         )}
-        <h1 className="bar-title">
+        <h1
+          ref={headingRef}
+          tabIndex={-1}
+          className="bar-title rounded outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
           {confirmEmail ? "Confirm your email" : mode === "signin" ? "Sign in" : "Create account"}
         </h1>
       </header>
@@ -717,7 +802,9 @@ function AuthPage() {
             }}
           />
         ) : mode === "signup" && signupStep === "type" ? (
-          <>
+          // Keyed apart from the form below. Unkeyed, the two share a place and React reuses a button for the one
+          // at the same position: the pressed "Continue" became "Continue with Apple" and kept the keyboard.
+          <Fragment key="role">
             <RolePicker value={setup} onChange={setSetup} />
             <p className="text-center text-xs text-muted-foreground">
               You can add other profiles later and switch between them anytime.
@@ -736,22 +823,22 @@ function AuthPage() {
                   toast.error("Pick a role to continue.");
                   return;
                 }
-                setErrors((p) => ({ ...p, type: null }));
-                setSignupStep("form");
+                goToSignupStep("form");
               }}
               className="w-full rounded-full bg-lime-gradient px-4 py-3 text-sm font-bold text-primary-foreground disabled:opacity-50"
             >
               Continue
             </button>
             <button
+              type="button"
               onClick={() => switchMode("signin")}
-              className="w-full text-center text-xs text-muted-foreground py-2"
+              className={SWITCH_FORM_BUTTON}
             >
               Already have an account? Sign in
             </button>
-          </>
+          </Fragment>
         ) : (
-          <>
+          <Fragment key="form">
             {mode === "signup" && isGuardianEntry ? (
               <div className="rounded-2xl border border-border bg-surface px-4 py-3 text-sm">
                 This account is for supervising your child — you can set up a player profile of your
@@ -768,7 +855,7 @@ function AuthPage() {
                 </span>
                 <button
                   type="button"
-                  onClick={() => setSignupStep("type")}
+                  onClick={() => goToSignupStep("type")}
                   className="text-xs text-muted-foreground underline"
                 >
                   Change
@@ -848,7 +935,7 @@ function AuthPage() {
                       else {
                         setUnconfirmed(false);
                         setErrors((p) => ({ ...p, form: null }));
-                        setConfirmEmail(cleanEmail);
+                        showConfirmEmail(cleanEmail);
                       }
                     }}
                     className="mt-2 block font-semibold underline"
@@ -1090,8 +1177,9 @@ function AuthPage() {
             )}
 
             <button
+              type="button"
               onClick={() => switchMode(mode === "signin" ? "signup" : "signin")}
-              className="w-full text-center text-xs text-muted-foreground py-2"
+              className={SWITCH_FORM_BUTTON}
             >
               {mode === "signin"
                 ? "New to BallaCity? Create an account"
@@ -1115,7 +1203,7 @@ function AuthPage() {
                 Staff sign-in
               </Link>
             </p>
-          </>
+          </Fragment>
         )}
       </div>
     </div>

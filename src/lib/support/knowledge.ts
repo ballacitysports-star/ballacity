@@ -115,7 +115,7 @@ export const SUPPORT_TOPICS: SupportTopic[] = [
     points: [
       "Find games on the feed or the map. Open one and read the whole post (venue, time, skill level, fee and player limit) before you commit.",
       "Most games need the host's approval, and some hosts allow instant joining. The post shows which, plus the cost and cancellation terms, above the join button.",
-      "If a game is full and the host allows a waitlist, you can join it and take a spot if someone drops. 'My waitlist' shows the host's approval status.",
+      "If a game is full and the host allows a waitlist, you can join it and take a spot if someone drops. It shows as Waitlisted in your Upcoming list on Me, with where it stands.",
       "Before you join you'll be asked to acknowledge that sports carry risk.",
       "You can leave a game. Cancelling after the host's cutoff (2 hours before the start unless the host changed it) is recorded as a late cancel.",
     ],
@@ -164,6 +164,7 @@ export const SUPPORT_TOPICS: SupportTopic[] = [
     summary: "You choose what others can see, and you can delete your account yourself.",
     points: [
       "Your profile visibility, avatar visibility and contact details are controlled in Privacy settings.",
+      'A new profile starts hidden: other players see you as "Player" when you post that you\'re free, and a host sees your name when you ask to join their game. Games you host and reels you post can show your name. If you are 18 or over, you can choose who sees your profile in Privacy settings.',
       "Your birthday is never shown publicly. Only an age group is used to run age-appropriate features.",
       "Other players see approximate location only, and minors are always kept at reduced precision.",
       "You can turn off AI processing of your uploads in Privacy settings.",

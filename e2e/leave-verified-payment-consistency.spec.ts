@@ -1,12 +1,12 @@
 import { test, expect, type Page, type Route } from "@playwright/test";
 import { pushHostedGameUpdate, serveHostedGame } from "./helpers/realtime-game-row";
 import { answerSessionChecks } from "./helpers/signed-in";
-import { expectCtaVisible } from "./helpers/realtime-join";
+import { expectCtaVisible, leaveGameButton, viewerSpotLine } from "./helpers/realtime-join";
 
 /**
  * E2E: leaving a game with a verified payment must, in a single tap,
- *   1. flip the sticky CTA from "Confirmed · Tap to leave" back to
- *      "Request to join · N spots left" (approval + paid game),
+ *   1. flip the bar at the bottom from the viewer's place ("Paid", "You're in") back to
+ *      "Request Spot · N spots left" (approval + paid game),
  *   2. remove the viewer from the roster (their chip, which links to their
  *      own profile, is gone and the count updates),
  *   3. hide the "You're in! Payment confirmed" status strip
@@ -304,26 +304,29 @@ test("leaving with a verified payment flips CTA, roster, and clears host-visible
   await expect(strip).toHaveAttribute("data-status", "payment_verified");
   await expect(strip).toContainText(/payment confirmed/i);
 
-  const cta = page.getByRole("button", { name: /confirmed · tap to leave/i });
   // On failure, say which CTA and dialog the page showed instead.
-  await expectCtaVisible(page, cta, 10_000);
+  const place = viewerSpotLine(page);
+  await expectCtaVisible(page, place, 10_000);
+  await expect(place).toHaveText(/^\s*(you're in|paid( · not on the roster)?)\s*$/i);
 
   // Roster surfaces the viewer: their chip shows their avatar and links to
   // their profile (it used to read "YOU"; nothing else on the page links there).
   const myRosterChip = page.locator(`a[href="/players/${userId}"]`);
   await expect(myRosterChip.first()).toBeVisible({ timeout: 10_000 });
 
-  const baselineJoinedText = await page
-    .locator("text=/^\\d+\\s*\\/\\s*\\d+$/")
-    .first()
-    .textContent();
-  const baselineJoined = baselineJoinedText
-    ? parseInt(baselineJoinedText.split("/")[0]!.trim(), 10)
-    : NaN;
+  // "4 of 10 playing", in the block under the title.
+  const playing = page.getByTestId("game-summary").getByText(/\d+ of \d+ playing/);
+  const joinedShown = async () => {
+    const m = /(\d+) of \d+ playing/.exec((await playing.first().textContent()) ?? "");
+    return m ? parseInt(m[1]!, 10) : NaN;
+  };
+  const baselineJoined = await joinedShown();
 
   // 2. Tap leave → confirm.
-  await cta.click();
-  const confirmBtn = page.getByRole("button", { name: /^leave game$/i });
+  await leaveGameButton(page).click();
+  const confirmBtn = page
+    .getByRole("alertdialog", { name: /leave this game\?/i })
+    .getByRole("button", { name: /^leave game$/i });
   await expect(confirmBtn).toBeVisible({ timeout: 5_000 });
   await confirmBtn.click();
 
@@ -354,13 +357,10 @@ test("leaving with a verified payment flips CTA, roster, and clears host-visible
   ).toBeGreaterThan(0);
   if (!Number.isNaN(baselineJoined)) {
     await expect
-      .poll(
-        async () => {
-          const t = await page.locator("text=/^\\d+\\s*\\/\\s*\\d+$/").first().textContent();
-          return t ? parseInt(t.split("/")[0]!.trim(), 10) : NaN;
-        },
-        { timeout: 10_000, message: "roster count did not decrement after leave" },
-      )
+      .poll(joinedShown, {
+        timeout: 10_000,
+        message: "roster count did not decrement after leave",
+      })
       .toBeLessThan(baselineJoined);
   }
 

@@ -8,9 +8,10 @@ import { act, cleanup, fireEvent, render, renderHook, screen } from "@testing-li
  * answer). The profile's sports used to be applied while the account's row was still being read, which replaced the
  * sports picked on another device, here and in the account.
  *
- * A link's sports ("Find tennis games") are shown for the visit and never saved (useShownFeedPrefs). They used to be
- * written into the saved settings, where the profile's sports then replaced them, or where they replaced a pick. The
- * feed itself, with its address, is in src/routes/feed-sport-links.test.tsx.
+ * A link's sports ("Find tennis games") are shown for the visit and never saved (useShownFeedPrefs), and so are the
+ * order and the distance in a shared address. They used to be written into the saved settings, where the profile's
+ * sports then replaced them, or where they replaced a pick. The feed itself, with its address, is in
+ * src/routes/feed-sport-links.test.tsx.
  */
 
 type SavedRow = { prefs: Record<string, unknown>; saved_views: unknown[]; updated_at: string };
@@ -67,12 +68,16 @@ const sessionOf = (id: string) => (sessions[id] ??= { access_token: `token-${id}
 const { useFeedPrefsSync, FEED_PREFS_SAVE_DEBOUNCE_MS } =
   await import("@/hooks/use-feed-prefs-sync");
 const { useFeedSportDefault, useShownFeedPrefs } = await import("@/lib/default-sports");
+const { feedSearchSchema } = await import("@/lib/feed-search");
 const { FeedPreferencesBody, FeedViewsRow } =
   await import("@/components/feed/FeedPreferencesSheet");
 const { DEFAULT_PREFS, getFeedPrefsSnapshot, setFeedPrefs, setFeedPrefsFor } =
   await import("@/lib/user-prefs-store");
 
 type Prefs = typeof DEFAULT_PREFS;
+/** The address with these sports, as the page reads it. */
+const naming = (sports: string[], others: object = {}) =>
+  feedSearchSchema.parse({ sport: sports.join(), ...others });
 /** Where an earlier build marked, on this device only, that the feed's sports were picked. */
 const OLD_MARK = "openrun:sport-choice.feed";
 const row = (preferredSports: string[], sportsPicked?: true): SavedRow => ({
@@ -93,7 +98,7 @@ async function openFeed(address: string[] = [], by: "link" | "feed" = "link") {
   entry.state = by === "feed" ? { ownSports: true } : {};
   const feed = renderHook(
     (props) => {
-      const visit = useShownFeedPrefs(props.address);
+      const visit = useShownFeedPrefs(naming(props.address));
       const answered = useFeedPrefsSync();
       useFeedSportDefault(answered);
       return { answered, ...visit };
@@ -107,6 +112,8 @@ async function openFeed(address: string[] = [], by: "link" | "feed" = "link") {
     rerender: (now = address) => feed.rerender({ address: now }),
     /** The sports the feed shows. */
     sports: () => feed.result.current.prefs.preferredSports as string[],
+    /** Whether they are a link's. */
+    fromLink: () => "preferredSports" in feed.result.current.link,
     change: (next: Partial<Prefs>) => act(() => feed.result.current.change(next)),
     answer: async (saved: SavedRow | null) => {
       await act(async () => {
@@ -335,7 +342,7 @@ describe("a link's sports", () => {
       await feed.answer(saved);
       await advance(10_000);
       expect(feed.sports()).toEqual(["Tennis"]);
-      expect(feed.result.current.fromLink).toBe(true);
+      expect(feed.fromLink()).toBe(true);
       // A profile edited meanwhile does not end the visit either.
       profile.sports = [...profile.sports, "Volleyball"];
       feed.rerender();
@@ -351,7 +358,7 @@ describe("a link's sports", () => {
 
       const next = await openFeed();
       expect(next.sports()).toEqual(own);
-      expect(next.result.current.fromLink).toBe(false);
+      expect(next.fromLink()).toBe(false);
     },
   );
 
@@ -392,7 +399,7 @@ describe("a link's sports", () => {
     // The feed puts its own sports in the address, which does not start a visit.
     feed.rerender(["Golf"]);
     expect(feed.sports()).toEqual(["Golf"]);
-    expect(feed.result.current.fromLink).toBe(false);
+    expect(feed.fromLink()).toBe(false);
   });
 
   it.each([
@@ -403,7 +410,7 @@ describe("a link's sports", () => {
     await feed.answer(row(["Soccer"]));
     feed.change({ preferredSports: picked as Prefs["preferredSports"], sportsPicked: true });
     expect(feed.sports()).toEqual(picked);
-    expect(feed.result.current.fromLink).toBe(false);
+    expect(feed.fromLink()).toBe(false);
     expect(await saved()).toMatchObject({ preferredSports: picked, sportsPicked: true });
     feed.rerender(picked);
     await advance(10_000);
@@ -413,15 +420,15 @@ describe("a link's sports", () => {
   it("are not saved with another setting changed during the visit", async () => {
     const feed = await openFeed(["Tennis"]);
     await feed.answer(row(["Golf"], true));
-    feed.change({ sortBy: "soonest" });
+    feed.change({ sortBy: "nearest", sortPicked: true });
     expect(feed.result.current.prefs).toMatchObject({
       preferredSports: ["Tennis"],
-      sortBy: "soonest",
+      sortBy: "nearest",
     });
     expect(await saved()).toMatchObject({
       preferredSports: ["Golf"],
       sportsPicked: true,
-      sortBy: "soonest",
+      sortBy: "nearest",
     });
   });
 });
@@ -443,7 +450,7 @@ describe("the feed's own sports in its address, on a reload or on the way back",
     const feed = await openFeed(address, "feed");
     await feed.answer(row(["Soccer"]));
     expect(feed.sports()).toEqual(["Soccer", "Tennis"]);
-    expect(feed.result.current.fromLink).toBe(false);
+    expect(feed.fromLink()).toBe(false);
   });
 
   it("give way to the ones picked on another device since", async () => {
@@ -488,9 +495,9 @@ describe("the feed's filters while a link's sports are shown", () => {
     createdAt: "2026-11-01T10:00:00.000Z",
   };
   /** The feed's filter sheet, in a feed that a link for tennis opened. The account picked golf. */
-  async function openSheet(prefs: Record<string, unknown> = {}) {
+  async function openSheet(prefs: Record<string, unknown> = {}, others: object = {}) {
     function Feed() {
-      const visit = useShownFeedPrefs(["Tennis"]);
+      const visit = useShownFeedPrefs(naming(["Tennis"], others));
       const answered = useFeedPrefsSync();
       useFeedSportDefault(answered);
       return (
@@ -515,13 +522,14 @@ describe("the feed's filters while a link's sports are shown", () => {
 
   it("change what they say, and leave the person's own sports saved", async () => {
     await openSheet();
-    tap("Soonest first");
+    tap("Nearest first");
     tap("Free only");
     expect(sports()).toBe("Tennis");
     expect(await saved()).toMatchObject({
       preferredSports: ["Golf"],
       sportsPicked: true,
-      sortBy: "soonest",
+      sortBy: "nearest",
+      sortPicked: true,
       moneyFilter: "free",
     });
   });
@@ -554,6 +562,36 @@ describe("the feed's filters while a link's sports are shown", () => {
     expect(await saved()).toMatchObject({ preferredSports: ["Tennis"], sportsPicked: true });
     expect(getFeedPrefsSnapshot().savedViews[0]!.filters.preferredSports).toEqual(["Tennis"]);
   });
+
+  it("save a view with the order and the distance a link asked for too, and leave its section to the visit", async () => {
+    await openSheet({ maxDistanceMi: 25 }, { sort: "nearest", dist: 3, urgent: false });
+    tap("Save current");
+    tap("Save view");
+    expect(await saved()).toMatchObject({
+      sortBy: "nearest",
+      sortPicked: true,
+      maxDistanceMi: 3,
+      sections: { showUrgent: true },
+    });
+    expect(getFeedPrefsSnapshot().savedViews.at(-1)!.filters).toMatchObject({
+      preferredSports: ["Tennis"],
+      sortBy: "nearest",
+      maxDistanceMi: 3,
+    });
+  });
+
+  it.each(["Golf nearby", "Clear all filters"])(
+    "leave a section the link turned off to the visit: %s",
+    async (button) => {
+      await openSheet({}, { urgent: false });
+      tap(button);
+      expect((await saved())!.sections).toEqual({ showUrgent: true, showForYou: true });
+      // And one that is turned back on is the person's.
+      tap(/Needs players now/);
+      tap(/"For you" list/);
+      expect((await saved())!.sections).toEqual({ showUrgent: true, showForYou: false });
+    },
+  );
 
   it("delete a view without touching the sports", async () => {
     await openSheet();

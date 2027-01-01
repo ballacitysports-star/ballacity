@@ -123,6 +123,28 @@ function EventCard({ ev }: { ev: FeedEvent }) {
   return body;
 }
 
+/** The read behind FeedEventsList. Home asks how it stands before it makes room for the short list. */
+export function useFeedEvents(
+  kinds: FeedEventKind[],
+  sports: string[],
+  limit?: number,
+  enabled = true,
+) {
+  return useQuery({
+    queryKey: ["feed-events", kinds.join(","), sports.join(","), limit ?? 0],
+    queryFn: () =>
+      listFeedEvents(supabase as unknown as FeedEventsClient, kinds, {
+        sports,
+        limit: limit ?? 50,
+      }),
+    enabled,
+    // The short list stands between games: it keeps what it shows while another sport's is read, instead of closing up
+    // and opening again.
+    placeholderData: (shown, before) =>
+      limit && before?.queryKey[3] === limit ? shown : undefined,
+  });
+}
+
 /** Upcoming tryouts and/or clinics. `limit` keeps the All view's strip short. */
 export function FeedEventsList({
   kinds,
@@ -135,28 +157,23 @@ export function FeedEventsList({
   limit?: number;
   heading?: string;
 }) {
-  const q = useQuery({
-    queryKey: ["feed-events", kinds.join(","), sports.join(","), limit ?? 0],
-    queryFn: () =>
-      listFeedEvents(supabase as unknown as FeedEventsClient, kinds, {
-        sports,
-        limit: limit ?? 50,
-      }),
-  });
+  const q = useFeedEvents(kinds, sports, limit);
   const items = q.data ?? [];
-  if (limit && (q.isLoading || q.isError || items.length === 0)) return null; // the All strip stays quiet
+  const noun = kinds.length === 1 ? EMPTY_NOUN[kinds[0]] : null;
+  const none = sports.length === 1 ? `No upcoming ${sports[0]} ${noun}` : `No upcoming ${noun}`;
+  if (limit && items.length === 0) return null; // the All strip stays quiet
   return (
     <section className="mb-4" aria-label={heading ?? "Events"}>
       {heading && <h2 className="section-eyebrow mb-2 text-muted-foreground">{heading}</h2>}
       {q.isLoading ? (
         <p className="text-sm text-muted-foreground">Loading…</p>
-      ) : q.isError ? (
+      ) : q.isLoadingError ? (
         <p className="text-sm text-muted-foreground">Couldn't load events. Try again soon.</p>
       ) : items.length === 0 ? (
         <EmptyState
           icon={<CalendarClock className="h-6 w-6" aria-hidden />}
           title={
-            kinds.length === 1 ? `No upcoming ${EMPTY_NOUN[kinds[0]]}` : "Nothing coming up yet"
+            !noun ? "Nothing coming up yet" : sports.length > 1 ? `${none} for these sports` : none
           }
           description="Follow teams and venues to hear about new ones first."
         />

@@ -7,6 +7,7 @@ import {
 } from "./availability-timeslots";
 import { parseIntents, type AvailabilityIntent } from "./availability-levels";
 import { minorMessagingMessage } from "./minor-messaging";
+import { recordFirstSuccess } from "./install-offer-store";
 
 export type PlaceGeo = {
   lat: number;
@@ -266,6 +267,7 @@ export async function createAvailability(input: Partial<PlayerAvailability>) {
     .select("id")
     .single();
   if (error) throw error;
+  recordFirstSuccess(u.user.id);
   return (data as any).id as string;
 }
 

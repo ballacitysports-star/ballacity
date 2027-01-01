@@ -32,6 +32,10 @@ import {
 } from "@/lib/avatar-privacy";
 import { DeleteAccountButton } from "@/components/account/DeleteAccountButton";
 import { userErrorMessage } from "@/lib/user-error";
+import { useAuth } from "@/hooks/use-auth";
+import { useMyChildStatus } from "@/lib/child-safety";
+import { isManagedUser } from "@/lib/managed-children";
+import { forgetVisibilityPick, recordVisibilityChoice } from "@/lib/profile-visibility";
 
 export const Route = createFileRoute("/account/privacy")({
   head: () =>
@@ -100,10 +104,24 @@ function PrivacySettingsPage() {
   const avatar = useAvatarVisibility();
   const { category } = useMyAgeCategory();
   const isMinor = isMinorCategory(category);
+  const { user } = useAuth();
+  // The members who have the quick Hide / Show on Me, told the same way as there: by the stored age group. The
+  // database holds a younger member to "signed-in members" by that group, whatever the birthday (which `category`
+  // follows) says by now; a pick of Everyone that it did not store must not be written down as made.
+  const { status } = useMyChildStatus();
+  const hasQuickShow = !!user && !isManagedUser(user) && status?.cohort === "adult";
 
   const save = async (patch: Partial<PrivacyPreferences>) => {
+    const picked = patch.profile_visibility;
+    // A pick of signed-in members takes back an earlier pick of Everyone at the tap, for any member and whatever
+    // the save then does: Show on Me must not go back to Everyone after it. Only a note is taken away.
+    if (picked === "members" && user) forgetVisibilityPick(user.id);
     try {
       await update(patch);
+      // Kept in step with the quick Hide / Show on Me, for the members who have it: choosing "Only me" here is
+      // remembered as hiding, and any other choice as the member's own pick of who should see them, which is what
+      // Show on Me goes back to. Every visibility saved here is one the member tapped.
+      if (picked && user && hasQuickShow) recordVisibilityChoice(user.id, picked);
       toast.success("Privacy settings saved");
     } catch (e) {
       toast.error(userErrorMessage(e, "Couldn't save your privacy settings. Please try again."));

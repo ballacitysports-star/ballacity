@@ -3,6 +3,7 @@ import { toast } from "sonner";
 import { createGamePayPalOrder, captureGamePayPalOrder } from "@/lib/paypal.functions";
 import { CHECKOUT_UNCONFIRMED_MESSAGE, paymentPolicyMessageOf } from "@/lib/payments-policy";
 import { loadPayPalSdk, type PayPalButtons } from "@/lib/paypal-sdk";
+import { recordFirstSuccess } from "@/lib/install-offer-store";
 
 /**
  * Renders PayPal's own checkout button. Money goes straight to the host's
@@ -54,6 +55,7 @@ export function PayPalCheckoutButton(props: {
                     ? "Payment confirmed, but you're not on the roster."
                     : "Payment confirmed. Check the game page for your spot on the roster.",
               );
+              if (res.rostered === true) recordFirstSuccess();
               props.onPaid();
             } catch (e) {
               // Only messages written for the player; never PayPal's own error text.

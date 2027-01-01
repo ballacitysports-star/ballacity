@@ -4,9 +4,10 @@
  *
  * Those specs were written when tapping "Join Game" put the player straight on
  * the roster. Since then the sticky CTA opens a "Join this game?" dialog
- * (where the player also picks their reminders; it also holds the "Before you
- * join" risk acknowledgment when that is due) and "You're in · Tap to leave"
- * opens "Leave this game?" (src/routes/games.$gameId.index.tsx). The specs kept
+ * (which also holds the "Before you join" risk acknowledgment when that is due),
+ * the bar at the bottom reads "You're in" in the button's place, and "Leave game"
+ * in the block under the title opens "Leave this game?"
+ * (src/routes/games.$gameId.index.tsx). The specs kept
  * tapping the CTA once and waiting for the flipped label behind a dialog that
  * nobody confirmed, so no row was ever written and nothing could propagate.
  *
@@ -32,10 +33,11 @@ import { formatGamePage } from "./surface-load-core";
 /**
  * The sticky CTA's labels (src/routes/games.$gameId.index.tsx), for describeGamePage. The CTA is a button, except
  * the paid one ("Pay Host", "Payment pending · View status", "Payment rejected · Pay again"), which is a link.
+ * A player who is in reads a line in its place (viewerSpotLine), which is always looked at.
  * This only picks the buttons and links to look at; what is printed of them is CTA_TEXTS's (./surface-load-core.ts).
  */
 const CTA_LABEL =
-  /^(Join Game|You're in|Request|Join Waitlist|Signup closed|Parent approval|Checking|Pay Host|Cancelled|Confirmed|Game ended|In progress|Payment|Waiting for your parent|Ask)/i;
+  /^(Join Game|Request|Join Waitlist|Signup closed|Parent approval|Checking|Pay Host|Cancelled|Game ended|In progress|Payment|Waiting for your parent|Ask)/i;
 
 /**
  * What the game page shows, for a failure message, each text only from a fixed
@@ -76,9 +78,19 @@ export async function expectCtaVisible(
   }
 }
 
-/** Sticky CTA once the viewer is on the roster of a free run. */
-export function joinedCta(page: Page): Locator {
-  return page.getByRole("button", { name: /you're in · tap to leave/i }).first();
+/** What the bar says in the sticky CTA's place to a player who is in ("You're in", "Paid", "Approved"). */
+export function viewerSpotLine(page: Page): Locator {
+  return page.getByTestId("viewer-spot");
+}
+
+/** The bar once the viewer is on the roster of a free run. */
+export function joinedLine(page: Page): Locator {
+  return viewerSpotLine(page).filter({ hasText: /^\s*you're in\s*$/i });
+}
+
+/** "Leave game" in the block under the title, which opens "Leave this game?". */
+export function leaveGameButton(page: Page): Locator {
+  return page.getByTestId("game-summary").getByRole("button", { name: /^leave game$/i });
 }
 
 /** Sticky CTA while the viewer can still join a free run ("Join Game · N spots left"). */
@@ -87,7 +99,7 @@ export function joinCta(page: Page): Locator {
 }
 
 /**
- * Tap "Join Game", confirm "Join this game?", and wait until the CTA reads
+ * Tap "Join Game", confirm "Join this game?", and wait until the bar reads
  * "You're in". With the acknowledgment stubbed as given, the dialog has no
  * checkbox and its button reads "Join game".
  */
@@ -101,11 +113,11 @@ export async function joinFreeRun(page: Page): Promise<void> {
   await confirm.getByRole("button", { name: /^join game$/i }).click();
   await expect(confirm).toBeHidden({ timeout: 5_000 });
 
-  await expectCtaVisible(page, joinedCta(page), 10_000);
+  await expectCtaVisible(page, joinedLine(page), 10_000);
 }
 
 /**
- * Tap "You're in · Tap to leave", confirm "Leave this game?", and wait for "Join Game".
+ * Tap "Leave game", confirm "Leave this game?", and wait for "Join Game".
  *
  * Only a free cancellation is accepted. Inside g1's late-cancel window the
  * dialog offers "Leave anyway" instead, and confirming it would record a late
@@ -114,9 +126,8 @@ export async function joinFreeRun(page: Page): Promise<void> {
  * and says why rather than quietly recording one.
  */
 export async function leaveFreeRun(page: Page): Promise<void> {
-  const cta = joinedCta(page);
-  await expectCtaVisible(page, cta, 10_000);
-  await cta.click();
+  await expectCtaVisible(page, joinedLine(page), 10_000);
+  await leaveGameButton(page).click();
 
   const confirm = page.getByRole("alertdialog", { name: /leave this game\?/i });
   await expect(confirm).toBeVisible({ timeout: 5_000 });
@@ -257,7 +268,7 @@ export async function ensureNotJoined(page: Page, gameId = "g1"): Promise<void> 
   if (await onRosterInDb(page, gameId)) {
     await expectCtaVisible(
       page,
-      joinedCta(page),
+      joinedLine(page),
       settle,
       "the page should show this account on the roster",
     );

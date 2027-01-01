@@ -16,12 +16,18 @@ type Prefs = typeof DEFAULT_PREFS;
 const WEEKEND_VIEW = {
   id: "v1",
   name: "Weekend",
-  filters: { ...DEFAULT_PREFS, preferredSports: ["Soccer"], sortBy: "soonest" },
+  filters: { ...DEFAULT_PREFS, preferredSports: ["Soccer"], sortBy: "nearest" },
   createdAt: "2026-11-01T10:00:00.000Z",
 };
-/** Account A's saved row: Soccer, soonest first, within 10 mi, one saved view. */
+/** Account A's saved row: Soccer, nearest first, within 10 mi, one saved view. */
 const A_ROW = {
-  prefs: { ...DEFAULT_PREFS, preferredSports: ["Soccer"], sortBy: "soonest", maxDistanceMi: 10 },
+  prefs: {
+    ...DEFAULT_PREFS,
+    preferredSports: ["Soccer"],
+    sortBy: "nearest",
+    sortPicked: true,
+    maxDistanceMi: 10,
+  },
   saved_views: [WEEKEND_VIEW],
   updated_at: "2026-12-01T10:00:00.000Z",
 };
@@ -61,6 +67,42 @@ describe("mergeFirstRead", () => {
     expect(mergeFirstRead(saved, sent, { ...sent, preferredSports: ["Golf"] })).not.toHaveProperty(
       "sportsPicked",
     );
+  });
+
+  describe("the order goes with whether it was picked, as the sports do", () => {
+    type Sort = Prefs["sortBy"];
+    /** What the account, this device when the read was sent, and this device now hold: an order, picked or not. */
+    const order = (sortBy: Sort, picked = false) =>
+      normalizeFeedPrefs({ ...DEFAULT_PREFS, sortBy, ...(picked ? { sortPicked: true } : {}) });
+    const after = (row: Prefs, sent: Prefs, now: Prefs = sent) => {
+      const merged = mergeFirstRead(row, sent, { ...now });
+      return [merged.sortBy, "sortPicked" in merged];
+    };
+
+    it("takes the one picked on another device, on a device where none was", () => {
+      expect(after(order("nearest", true), order("soonest"))).toEqual(["nearest", true]);
+    });
+
+    it("keeps the one picked here, when the account's was saved before orders were marked", () => {
+      expect(after(order("soonest"), order("nearest", true))).toEqual(["nearest", true]);
+    });
+
+    it("takes the account's where both were picked, unless this device's changed", () => {
+      const [nearest, soonest] = [order("nearest", true), order("soonest", true)];
+      expect(after(soonest, nearest)).toEqual(["soonest", true]);
+      expect(after(soonest, soonest, nearest)).toEqual(["nearest", true]);
+    });
+
+    it("keeps the default picked while the read was out: Clear all, on a copy that had it already", () => {
+      expect(after(order("nearest", true), order("soonest"), order("soonest", true))).toEqual([
+        "soonest",
+        true,
+      ]);
+    });
+
+    it("says of nobody who picked none that they did", () => {
+      expect(after(order("nearest"), order("nearest"))).toEqual(["soonest", false]);
+    });
   });
 
   const view = (id: string, sport: string) => ({
@@ -122,7 +164,7 @@ describe("mergeFirstRead", () => {
       sections: { showUrgent: true, showForYou: true, freeOnly: false },
       savedViews: [legacyView],
     };
-    // The feed's URL hydration writes { ...useFeedPrefs(), ...patch }: the normalized copy, one field changed.
+    // The feed writes the normalized copy, with one field changed (useShownFeedPrefs).
     const rewritten = { ...normalizeFeedPrefs(stored), preferredSports: ["Basketball"] };
     expect(mergeFirstRead(saved, stored, rewritten)).toEqual({
       ...saved,
@@ -131,7 +173,7 @@ describe("mergeFirstRead", () => {
   });
 
   describe("with the copy's synced value", () => {
-    // What the account's row held when the copy last matched it: no sport, nearest first, and views b and c.
+    // What the account's row held when the copy last matched it: no sport, soonest first, and views b and c.
     const synced = normalizeFeedPrefs({
       ...DEFAULT_PREFS,
       savedViews: [view("b", "Tennis"), view("c", "Golf")],
@@ -140,7 +182,8 @@ describe("mergeFirstRead", () => {
     const account = normalizeFeedPrefs({
       ...DEFAULT_PREFS,
       preferredSports: ["Soccer"],
-      sortBy: "soonest",
+      sortBy: "nearest",
+      sortPicked: true,
       maxDistanceMi: 25,
       savedViews: [view("b", "Rugby"), view("c", "Cricket")],
     });

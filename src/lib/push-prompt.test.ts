@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { MEMBER_PUSH_COPY, isIosBrowserTab, memberPushPrompt } from "./push-prompt";
+import {
+  MEMBER_PUSH_COPY,
+  PUSH_UNREACHABLE_NOTE_MS,
+  isIosBrowserTab,
+  memberPushPrompt,
+} from "./push-prompt";
 
 const base = { device: "unknown", dismissed: false, managed: false } as const;
 
@@ -84,5 +89,14 @@ describe("memberPushPrompt", () => {
     const text = Object.values(MEMBER_PUSH_COPY).join(" ");
     expect(text).not.toMatch(/onesignal|provider|subscri|token|error|delivery/i);
     expect(MEMBER_PUSH_COPY.enableTitle).toBe("Turn on push notifications");
+  });
+
+  it("keeps the note about a push service out of reach up long enough to read", () => {
+    // An unhurried 200 words a minute, and a second to notice the note. A toast's usual four seconds are over
+    // before the second of its three steps.
+    const words = MEMBER_PUSH_COPY.unreachable.split(/\s+/).length;
+    expect(PUSH_UNREACHABLE_NOTE_MS).toBeGreaterThanOrEqual(1000 + words * 300);
+    // And not for so long that it sits over the page.
+    expect(PUSH_UNREACHABLE_NOTE_MS).toBeLessThanOrEqual(15_000);
   });
 });

@@ -66,10 +66,10 @@ export function feedGameCard(page: Page, title: string): Locator {
 }
 
 /**
- * The signed-in profile page's "Pickup" heading (src/routes/_tabs.profile.tsx,
- * the default Games tab): the member page has rendered, with the upcoming games
- * list under it. The signed-out preview and the loaders have no such heading.
+ * The signed-in profile page's "Upcoming" heading (src/components/profile/MyUpcomingGames.tsx,
+ * on the default Games tab of src/routes/_tabs.profile.tsx): the member page has rendered, with
+ * the upcoming games list under it. The signed-out preview and the loaders have no such heading.
  */
 export function profileGamesHeading(page: Page): Locator {
-  return page.getByRole("heading", { level: 2, name: "Pickup", exact: true });
+  return page.getByRole("heading", { level: 2, name: "Upcoming", exact: true });
 }

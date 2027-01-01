@@ -1,32 +1,88 @@
 import { describe, expect, it, vi } from "vitest";
 import {
-  AGREE_AND_JOIN_ACTION,
-  JOIN_GAME_ACTION,
+  JOIN_DIALOG_TITLE,
   JOIN_GAME_TITLE,
+  TICK_THE_BOX,
   canConfirmJoin,
   isFreeInstantJoin,
-  joinGameActionLabel,
+  joinActionLabel,
+  joinOutcome,
   joinTapRoute,
   recordAckThenJoin,
+  type JoinOutcome,
 } from "./join-dialog";
 import { joinTapStep, type JoinPreflightInput } from "./join-preflight";
 
-describe("join dialog copy", () => {
-  it("says game, not run", () => {
-    expect(JOIN_GAME_TITLE).toBe("Join this game?");
-    expect(JOIN_GAME_ACTION).toBe("Join game");
-    expect(`${JOIN_GAME_TITLE} ${JOIN_GAME_ACTION}`).not.toMatch(/\brun\b/i);
+describe("joinOutcome", () => {
+  const instant = { asksParent: false, asksHost: false, isPaid: false };
+
+  it("is a join only when the player gets the place at once", () => {
+    expect(joinOutcome(instant)).toBe("join");
+    expect(joinOutcome({ ...instant, isPaid: true })).toBe("pay");
+    expect(joinOutcome({ ...instant, asksHost: true })).toBe("request");
+    expect(joinOutcome({ ...instant, asksParent: true })).toBe("parent");
   });
 
-  it("uses the acknowledgment's own wording when it is due", () => {
-    expect(joinGameActionLabel(true)).toBe(AGREE_AND_JOIN_ACTION);
-    expect(AGREE_AND_JOIN_ACTION).toBe("Agree & join");
-    expect(joinGameActionLabel(false)).toBe(JOIN_GAME_ACTION);
+  it("names the first yes the player needs: the parent, then the host, then the fee", () => {
+    expect(joinOutcome({ asksParent: true, asksHost: true, isPaid: true })).toBe("parent");
+    expect(joinOutcome({ asksParent: false, asksHost: true, isPaid: true })).toBe("request");
+  });
+
+  it("agrees with isFreeInstantJoin, which picks the dialog", () => {
+    for (const asksParent of [true, false]) {
+      for (const asksHost of [true, false]) {
+        for (const isPaid of [true, false]) {
+          const input = { asksParent, asksHost, isPaid };
+          expect(joinOutcome(input) === "join").toBe(isFreeInstantJoin(input));
+        }
+      }
+    }
+  });
+});
+
+describe("join dialog copy", () => {
+  const outcomes: JoinOutcome[] = ["join", "request", "parent", "pay"];
+
+  it("names the button after what the tap does", () => {
+    expect(outcomes.map((o) => joinActionLabel(o, true))).toEqual([
+      "Agree & join",
+      "Agree & request spot",
+      "Agree & ask parent",
+      "Agree & continue",
+    ]);
+    expect(outcomes.map((o) => joinActionLabel(o, false))).toEqual([
+      "Join game",
+      "Request spot",
+      "Ask parent",
+      "Continue",
+    ]);
+  });
+
+  it("asks for the tick in the same words", () => {
+    expect(outcomes.map((o) => TICK_THE_BOX[o])).toEqual([
+      "Tick the box to join",
+      "Tick the box to request a spot",
+      "Tick the box to ask your parent",
+      "Tick the box to continue",
+    ]);
+  });
+
+  it("says game, not run, and promises a place only to someone who gets one", () => {
+    expect(JOIN_GAME_TITLE).toBe("Join this game?");
+    expect(JOIN_DIALOG_TITLE.join).toBe(JOIN_GAME_TITLE);
+    for (const o of outcomes) {
+      const words = `${JOIN_DIALOG_TITLE[o]} ${joinActionLabel(o, true)} ${joinActionLabel(o, false)} ${TICK_THE_BOX[o]}`;
+      expect(words).not.toMatch(/\brun\b/i);
+    }
+    for (const o of ["request", "parent"] as const) {
+      const words = `${JOIN_DIALOG_TITLE[o]} ${joinActionLabel(o, true)} ${joinActionLabel(o, false)} ${TICK_THE_BOX[o]}`;
+      expect(words).not.toMatch(/\bjoin\b/i);
+    }
   });
 });
 
 describe("canConfirmJoin", () => {
-  it("stays disabled until the acknowledgment is ticked", () => {
+  it("does not go through until the acknowledgment is ticked", () => {
     expect(canConfirmJoin({ needsAck: true, checked: false, submitting: false })).toBe(false);
     expect(canConfirmJoin({ needsAck: true, checked: true, submitting: false })).toBe(true);
   });
@@ -35,7 +91,7 @@ describe("canConfirmJoin", () => {
     expect(canConfirmJoin({ needsAck: false, checked: false, submitting: false })).toBe(true);
   });
 
-  it("is disabled while submitting, ticked or not", () => {
+  it("does not go through while submitting, ticked or not", () => {
     expect(canConfirmJoin({ needsAck: true, checked: true, submitting: true })).toBe(false);
     expect(canConfirmJoin({ needsAck: false, checked: false, submitting: true })).toBe(false);
   });

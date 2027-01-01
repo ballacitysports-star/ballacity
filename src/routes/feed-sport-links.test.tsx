@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   type AnyRoute,
@@ -16,9 +16,9 @@ import {
 } from "@tanstack/react-router";
 
 /**
- * The feed page itself, with its address: a link's sports ("Find tennis games") hold for the visit, and the feed's own
- * sports, which it puts in its address too, are never taken for a link's. Which sports are saved and which are shown is
- * in src/hooks/use-feed-prefs-sync.sports.test.tsx.
+ * The feed page itself, with its address: what a link asks for ("Find tennis games", or a shared address with its order
+ * and its distance) holds for the visit, and the feed's own settings, which it puts in its address too, are never taken
+ * for a link's. Which sports are saved and which are shown is in src/hooks/use-feed-prefs-sync.sports.test.tsx.
  */
 
 const world = vi.hoisted(() => ({
@@ -76,11 +76,19 @@ vi.mock("@/lib/user-prefs-store", async (importOriginal) => ({
   useMyProfile: () => ({ city: "Austin", sports: [] }),
 }));
 vi.mock("@/lib/hosted-games-store", () => ({
+  HOSTED_GAMES_READ_DEADLINE_MS: 10_000,
+  fetchMyHiddenGames: async () => [],
   retryHostedGames: () => {},
   useHostedGames: () => [],
+  useHostedGamesPagesSent: () => 0,
   useHostedGamesStatus: () => "ready",
 }));
-vi.mock("@/lib/games-store", () => ({ useJoinedGameIds: () => [] }));
+vi.mock("@/lib/games-store", () => ({
+  retryRosterLoad: () => {},
+  useJoinedGameIds: () => [],
+  useRosterLoadState: () => "ready",
+}));
+vi.mock("@/hooks/use-parent-mode", () => ({ useParentMode: () => ({ upcomingOnMe: true }) }));
 vi.mock("@/lib/notifications", () => ({ useUnreadNotificationCount: () => 0 }));
 vi.mock("@/lib/events-read", () => ({
   isAppSwitchOn: async () => false,
@@ -90,16 +98,14 @@ vi.mock("@/components/DistanceSlider", () => ({ DistanceSlider: () => null }));
 vi.mock("@/components/UserAvatar", () => ({ MyAvatar: () => null }));
 vi.mock("@/components/home/NeedsActionStrip", () => ({ NeedsActionStrip: () => null }));
 vi.mock("@/components/home/AvailabilityHome", () => ({
-  AvailabilityHome: ({ onGames }: { onGames: (which: "joined") => void }) => (
-    <button onClick={() => onGames("joined")}>My games</button>
+  AvailabilityHome: () => null,
+  HomeShortcuts: ({ onFindGames }: { onFindGames: () => void }) => (
+    <button onClick={onFindGames}>Find games</button>
   ),
 }));
 vi.mock("@/components/home/KidsUpcomingSection", () => ({ KidsUpcomingSection: () => null }));
-vi.mock("@/components/posts/NetworkPostsSection", () => ({ NetworkPostsSection: () => null }));
-vi.mock("@/components/feed/FeedEvents", () => ({
-  FeedEventsList: () => null,
-  FeedTypeChips: () => null,
-}));
+vi.mock("@/components/home/HomeInsert", () => ({ HomeInsert: () => null }));
+vi.mock("@/components/feed/FeedEvents", () => ({ FeedTypeChips: () => null }));
 vi.mock("@/components/FilterBar", () => ({
   FilterBar: ({ chips }: { chips: ReactNode }) => <>{chips}</>,
 }));
@@ -187,14 +193,19 @@ const signIn = async (id: string | null) => {
 };
 /** The sports whose chips are on. */
 const shown = () =>
-  screen
+  within(screen.getByRole("group", { name: "Filter by sport" }))
     .getAllByRole("button", { pressed: true })
     .map((chip) => chip.textContent!.replace(/^\W+/, ""));
-const inAddress = (history: History) =>
-  new URLSearchParams(history.location.search).get("sport") ?? "";
-/** The account's saved sports: a pick, or a list that follows the profile (soccer). */
-const account = (preferredSports: string[], sportsPicked?: true) => {
-  const prefs = { ...DEFAULT_PREFS, preferredSports, ...(sportsPicked ? { sportsPicked } : {}) };
+const inAddress = (history: History, key = "sport") =>
+  new URLSearchParams(history.location.search).get(key) ?? "";
+/** The account's saved sports: a pick, or a list that follows the profile (soccer). `others`: its other settings. */
+const account = (preferredSports: string[], sportsPicked?: true, others: object = {}) => {
+  const prefs = {
+    ...DEFAULT_PREFS,
+    ...others,
+    preferredSports,
+    ...(sportsPicked ? { sportsPicked } : {}),
+  };
   world.row = { prefs, saved_views: [] };
 };
 
@@ -260,13 +271,34 @@ it("a sport tapped on that visit is added to tennis, and saved as the pick", asy
 });
 
 it("a link for two sports keeps both, and another setting changed on that visit does not save them", async () => {
+  account(["Volleyball"], true, { mineFilter: "joined" });
   await load("/feed?sport=Tennis,Basketball");
   await settle(100);
   expect(shown().sort()).toEqual(["Basketball", "Tennis"]);
-  await tap("My games");
+  await tap("Find games");
   await settle(FEED_PREFS_SAVE_DEBOUNCE_MS + 50);
   expect(shown().sort()).toEqual(["Basketball", "Tennis"]);
-  expect(world.row!.prefs).toMatchObject({ mineFilter: "joined", preferredSports: ["Volleyball"] });
+  expect(world.row!.prefs).toMatchObject({ mineFilter: "all", preferredSports: ["Volleyball"] });
+});
+
+it('"Show all games" on that visit ends the link\'s sport and the position, and is saved as the pick', async () => {
+  account(["Volleyball"], true, { mineFilter: "joined" });
+  const history = await load("/feed?sport=Basketball&pos=Center");
+  await settle(100);
+  // As `inAddress` reads the sport: the route gives a position that is not set the empty text.
+  const position = () => new URLSearchParams(history.location.search).get("pos") ?? "";
+  expect(shown()).toEqual(["Basketball"]);
+  expect(position()).toBe("Center");
+  await tap("Show all games");
+  expect(shown()).toEqual(["All sports"]);
+  expect(inAddress(history)).toBe("");
+  expect(position()).toBe("");
+  await settle(FEED_PREFS_SAVE_DEBOUNCE_MS + 50);
+  expect(world.row!.prefs).toMatchObject({
+    mineFilter: "all",
+    preferredSports: [],
+    sportsPicked: true,
+  });
 });
 
 describe("the feed's own sports in its address are not a link's", () => {
@@ -291,7 +323,9 @@ describe("the feed's own sports in its address are not a link's", () => {
   });
 
   it("for the next member who signs in there", async () => {
-    const history = await load("/feed?dist=5");
+    account(["Volleyball"], true, { maxDistanceMi: 5 });
+    const history = await load("/feed");
+    await vi.waitFor(() => expect(inAddress(history, "dist")).toBe("5"));
     expect(shown()).toEqual(["Volleyball"]);
     await signIn(null);
     const next = screen.getByText("Sign in").getAttribute("href")!;
@@ -317,6 +351,163 @@ describe("the feed's own sports in its address are not a link's", () => {
     await tap("Find tennis games");
     await settle(100);
     expect(shown()).toEqual(["Tennis"]);
+  });
+});
+
+/** What the feed shows of the settings an address can name, as its own address says it. */
+const says = (history: History) =>
+  ["sport", "sort", "dist", "urgent"]
+    // "null": the router writes out a distance that is not set.
+    .map((key) => inAddress(history, key).replace("null", ""))
+    .join("|");
+/** The saved settings of whoever is signed in: in this browser, and in the account once a change has been saved. */
+const saved = async () => {
+  await settle(FEED_PREFS_SAVE_DEBOUNCE_MS + 50);
+  const pick = ({ preferredSports, sortBy, maxDistanceMi, sections }: typeof DEFAULT_PREFS) =>
+    [preferredSports.join(), sortBy, maxDistanceMi, sections.showUrgent].join("|");
+  const here = pick(getFeedPrefsSnapshot());
+  expect(pick(world.row!.prefs as typeof DEFAULT_PREFS)).toBe(here);
+  return here;
+};
+/** As the sync does with a change made on another device, or Edit profile with a distance. */
+const changedElsewhere = (next: object) =>
+  act(() => setFeedPrefs({ ...getFeedPrefsSnapshot(), ...next }));
+
+describe("a shared address, with the sender's order, distance and layout", () => {
+  const SHARED = "/feed?sport=Tennis&sort=nearest&dist=3&urgent=false";
+  const THEIRS = "Tennis|nearest|3|false";
+  const OWN = "Volleyball|soonest|25|true";
+  beforeEach(() => account(["Volleyball"], true, { maxDistanceMi: 25 }));
+
+  it("holds for the visit, on the way back from a game and after a reload too, and is never saved", async () => {
+    const history = await load(SHARED);
+    expect(says(history)).toBe(THEIRS);
+    expect(await saved()).toBe(OWN);
+    await tap("A game");
+    await back(history);
+    expect(says(history)).toBe(THEIRS);
+    await load(history);
+    expect(says(history)).toBe(THEIRS);
+    expect(await saved()).toBe(OWN);
+  });
+
+  it("gives way to the member's own after a tap on Home, and when the app is opened again", async () => {
+    const history = await load(SHARED);
+    await tap("Home");
+    expect(says(history)).toBe("Volleyball||25|");
+    expect(await saved()).toBe(OWN);
+
+    await load(SHARED);
+    const again = await load("/");
+    await tap("Start");
+    expect(says(again)).toBe("Volleyball||25|");
+    expect(await saved()).toBe(OWN);
+  });
+
+  it("gives way one by one to what the member picks there, which is all that is saved", async () => {
+    const history = await load(SHARED);
+    await tap(/Soccer/);
+    expect(says(history)).toBe("Tennis,Soccer|nearest|3|false");
+    expect(await saved()).toBe("Tennis,Soccer|soonest|25|true");
+    // Those sports are the member's own there by now: what they pick elsewhere holds on the way back, and the rest is
+    // still the link's.
+    await tap("A game");
+    changedElsewhere({ preferredSports: ["Golf"], maxDistanceMi: 10 });
+    await back(history);
+    expect(says(history)).toBe("Golf|nearest|3|false");
+    expect(await saved()).toBe("Golf|soonest|10|true");
+    await load(history);
+    expect(says(history)).toBe("Golf|nearest|3|false");
+  });
+
+  it("has ended for good after a tap on Home, also when the address comes to say the same again", async () => {
+    const history = await load(SHARED);
+    await tap("Home");
+    for (const maxDistanceMi of [3, 10]) {
+      changedElsewhere({ maxDistanceMi });
+      await vi.waitFor(() => expect(says(history)).toBe(`Volleyball||${maxDistanceMi}|`));
+    }
+  });
+
+  it("leaves alone what it does not name", async () => {
+    const history = await load("/feed?dist=3");
+    expect(says(history)).toBe("Volleyball||3|");
+    expect(await saved()).toBe(OWN);
+    await load("/feed?sport=Tennis");
+    expect(await saved()).toBe(OWN);
+  });
+
+  it("can ask for what the feed starts with, where the member has picked something else", async () => {
+    account(["Volleyball"], true, {
+      sortBy: "nearest",
+      sortPicked: true,
+      sections: { showUrgent: false, showForYou: true },
+    });
+    const history = await load("/feed?sort=soonest&urgent=true");
+    expect(says(history)).toBe("Volleyball|soonest||true");
+    await tap("A game");
+    await back(history);
+    expect(says(history)).toBe("Volleyball|soonest||true");
+    expect(await saved()).toBe("Volleyball|nearest||false");
+  });
+
+  it("goes on to the next member who signs in there, without what the last one had set, and is not saved for them", async () => {
+    await load("/feed?dist=3");
+    await signIn(null);
+    const next = screen.getByText("Sign in").getAttribute("href")!;
+    expect(next).toBe("/feed?dist=3");
+    account(["Basketball"], true, { maxDistanceMi: 10 });
+    await signIn("B");
+    const history = await load(next);
+    expect(says(history)).toBe("Basketball||3|");
+    expect(await saved()).toBe("Basketball|soonest|10|true");
+  });
+});
+
+describe("what the member set is in the feed's own address as well, and there it is no link's", () => {
+  it.each([
+    ["the order", { sortBy: "nearest", sortPicked: true }, { sortBy: "soonest" }, "sort", ""],
+    ["the distance", { maxDistanceMi: 25 }, { maxDistanceMi: 5 }, "dist", "5"],
+    [
+      "a section",
+      { sections: { showUrgent: false, showForYou: true } },
+      { sections: { showUrgent: true, showForYou: true } },
+      "urgent",
+      "",
+    ],
+  ])("%s: on the way back, the one set since holds", async (_name, first, since, key, then) => {
+    account([], true, first);
+    const history = await load("/feed");
+    await vi.waitFor(() => expect(inAddress(history, key)).not.toBe(""));
+    await tap("A game");
+    changedElsewhere(since);
+    await back(history);
+    expect(getFeedPrefsSnapshot()).toMatchObject(since);
+    expect(inAddress(history, key)).toBe(then);
+  });
+
+  it("also on a link's visit, for what the link did not ask for", async () => {
+    account([], true, { maxDistanceMi: 25 });
+    const history = await load("/feed?sport=Tennis");
+    await vi.waitFor(() => expect(inAddress(history, "dist")).toBe("25"));
+    await tap("A game");
+    changedElsewhere({ maxDistanceMi: 5 });
+    await back(history);
+    expect(inAddress(history, "dist")).toBe("5");
+    expect(shown()).toEqual(["Tennis"]);
+  });
+
+  it("is not brought back when the app is opened again, after another device has changed it", async () => {
+    account([], true, { maxDistanceMi: 25, sections: { showUrgent: false, showForYou: true } });
+    await load("/feed");
+    account([], true, { maxDistanceMi: 10 });
+    await load("/");
+    await tap("Start");
+    await settle(100);
+    expect(getFeedPrefsSnapshot()).toMatchObject({
+      maxDistanceMi: 10,
+      sections: { showUrgent: true },
+    });
   });
 });
 

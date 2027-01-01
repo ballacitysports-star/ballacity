@@ -13,13 +13,14 @@ export type GameApprovalBannerProps = {
   game: Game;
   isHost: boolean;
   isPaid: boolean;
-  isPaymentVerified: boolean;
   myFlowStatus: PlayerFlowStatus;
   /**
    * Whether the answer behind myFlowStatus found the viewer on the roster (useMyFlowStatus's `onRoster`). A verified
    * payment reads "You're in" only when this is true; left out or null, the banner claims neither. Wording only.
    */
   onRoster?: boolean | null;
+  /** The block at the top says "You're in": a free game's approval has nothing to add to it. */
+  isIn?: boolean;
   myHoldLabel: string | null;
   myReq: JoinRequest | null;
   myWait: JoinWait | null;
@@ -35,9 +36,9 @@ export function GameApprovalBanner({
   game,
   isHost,
   isPaid,
-  isPaymentVerified,
   myFlowStatus,
   onRoster = null,
+  isIn = false,
   myHoldLabel,
   myReq,
   myWait,
@@ -205,7 +206,9 @@ export function GameApprovalBanner({
             );
           }
 
-          // Free games: original approval-only copy (no payment stage exists).
+          // Free games: approval-only copy (no payment stage exists). The approval alone places nobody: the page does,
+          // on the player's next visit, and the server can refuse (game full, ended or closed).
+          if (myReq.status === "approved" && isIn) return null;
           return (
             <div
               className={`rounded-2xl border p-4 flex items-start gap-3 ${
@@ -230,18 +233,18 @@ export function GameApprovalBanner({
                   {myReq.status === "pending"
                     ? "Waiting for host approval"
                     : myReq.status === "approved"
-                      ? isPaid && !isPaymentVerified
-                        ? "Approved — payment due"
-                        : "You're approved — see you there!"
+                      ? onRoster === false
+                        ? "Approved · Not on the roster"
+                        : "You're approved"
                       : "Request declined"}
                 </div>
                 <p className="text-xs text-muted-foreground mt-0.5">
                   {myReq.status === "pending"
                     ? "Your spot isn't held until the host approves. You'll get a notification when they respond."
                     : myReq.status === "approved"
-                      ? isPaid && !isPaymentVerified
-                        ? `Payment due: pay $${fee} to the host to lock in your spot. You'll be added to the roster once it's confirmed.`
-                        : "The host approved your request. You're on the roster."
+                      ? onRoster === false
+                        ? "The host approved your request, but you don't have a spot on the roster."
+                        : "The host approved your request."
                       : capReached
                         ? `${myReq.reviewer_notes ? `${myReq.reviewer_notes} · ` : ""}You've reached the ${JOIN_RESUBMIT_MAX_ATTEMPTS}-attempt limit for this game. Message the host instead.`
                         : cooldownMs > 0

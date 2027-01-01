@@ -162,6 +162,7 @@ async function open() {
   const hook = renderHook(() => ({
     games: store.useHostedGames(),
     status: store.useHostedGamesStatus(),
+    pagesSent: store.useHostedGamesPagesSent(),
   }));
   await settle();
   return { store, hook, ids: () => hook.result.current.games.map((g) => g.id) };
@@ -370,7 +371,25 @@ describe("hosted games store: the deadline is each page's own", () => {
     // The older read's first page: its second goes out, and the newer read is still unanswered.
     await answerNext();
     expect(hook.result.current.status).toBe("loading");
+    // Nor is that page counted for a screen with a wait of its own: the wait is the newer read's.
+    expect(hook.result.current.pagesSent).toBe(0);
     await advance(1);
     expect(hook.result.current.status).toBe("error");
+  });
+
+  it("tells a screen with a wait of its own as each further page is sent, so that wait can start over too", async () => {
+    h.table = games(2500);
+    h.hold = true;
+    const { hook } = await open();
+    // The first page is where the wait begins: nothing to start over.
+    expect(hook.result.current.pagesSent).toBe(0);
+    await answerNext();
+    expect(hook.result.current.pagesSent).toBe(1);
+    await answerNext();
+    expect(hook.result.current.pagesSent).toBe(2);
+    // The last page ends the read. Nothing more is sent.
+    await answerNext();
+    expect(hook.result.current.status).toBe("ready");
+    expect(hook.result.current.pagesSent).toBe(2);
   });
 });

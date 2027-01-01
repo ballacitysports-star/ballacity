@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { Link } from "@tanstack/react-router";
 import { ChevronUp, MapPin, Navigation, Users, Swords, Loader2 } from "lucide-react";
-import { useQueries, useQuery } from "@tanstack/react-query";
+import { useQueries } from "@tanstack/react-query";
 import { useServerFn } from "@tanstack/react-start";
 import { UserAvatar } from "@/components/UserAvatar";
 import { usePrefetchUserAvatars } from "@/lib/user-avatars";
@@ -16,7 +16,7 @@ import {
 
 import { Distance } from "@/components/Distance";
 import { geocodeAddress } from "@/lib/geocode.functions";
-import { haversineKm, useUserLocation, type LatLng } from "@/lib/geo";
+import { haversineKm, KM_PER_MI, useUserLocation, type LatLng } from "@/lib/geo";
 import { SPORTS } from "@/lib/sample-data";
 import { resolvePlayerLevel, formatSportLevel } from "@/lib/sport-levels";
 
@@ -37,8 +37,8 @@ const RELATIONS: { id: Relation; label: string; icon: typeof Users }[] = [
 /**
  * Nearby players discovery panel.
  *
- * Origin is the device location when the viewer grants it, otherwise their
- * profile city. Player positions come from each availability post's city,
+ * Measured from the page's one origin (src/lib/geo.ts): the viewer's location,
+ * otherwise their profile city. Player positions come from each availability post's city,
  * geocoded and cached for a day (same source the players map uses), so posts
  * without a city are simply left out of the nearby ranking.
  *
@@ -48,18 +48,19 @@ const RELATIONS: { id: Relation; label: string; icon: typeof Users }[] = [
 export function NearbyPlayersPanel({
   players,
   mySports,
-  myCity,
   currentUserId,
+  withinMi,
   limit = 12,
 }: {
   players: AvailabilityWithAuthor[] | null;
   mySports?: string[];
-  myCity?: string | null;
   currentUserId?: string | null;
+  /** How far "near you" goes. The players can be from anywhere: the newest posts are, and one without a place may be. */
+  withinMi: number;
   limit?: number;
 }) {
   const geocode = useServerFn(geocodeAddress);
-  const { coords, status, request } = useUserLocation();
+  const { coords, origin: place, status, request } = useUserLocation();
   const [relation, setRelation] = useState<Relation>("all");
 
   const candidates = useMemo(
@@ -86,22 +87,8 @@ export function NearbyPlayersPanel({
     })),
   });
 
-  const originCity = myCity?.trim() || "";
-  const originQuery = useQuery({
-    queryKey: ["geocode-city", originCity.toLowerCase()],
-    queryFn: () => geocode({ data: { address: originCity } }),
-    enabled: !coords && originCity.length > 1,
-    staleTime: 24 * 60 * 60 * 1000,
-    gcTime: 24 * 60 * 60 * 1000,
-    retry: 1,
-  });
-
-  const origin: LatLng | null = coords
-    ? coords
-    : originQuery.data
-      ? { lat: originQuery.data.lat, lng: originQuery.data.lng }
-      : null;
-  const originLabel = coords ? "your location" : originCity || null;
+  const origin = place?.coords ?? null;
+  const originLabel = place && (place.label ?? "your location");
 
   const cityCoords = useMemo(() => {
     const map = new Map<string, LatLng>();
@@ -138,6 +125,8 @@ export function NearbyPlayersPanel({
       .slice(0, limit);
   }, [candidates, cityCoords, origin, relation, mine, limit]);
 
+  const near = ranked.filter((r) => r.km <= withinMi * KM_PER_MI).length;
+
   const resolving = !!origin && cityQueries.some((q) => q.isLoading) && ranked.length === 0;
 
   // Nearest players render first, so their photos get the urgent tier.
@@ -165,7 +154,7 @@ export function NearbyPlayersPanel({
             </p>
           </div>
           <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-lime px-3 py-1.5 text-xs font-semibold text-primary-foreground">
-            {ranked.length > 0 ? `${ranked.length} near you` : "Explore"}
+            {near > 0 ? `${near} near you` : "Explore"}
             <ChevronUp className="h-3.5 w-3.5" />
           </span>
         </button>
@@ -236,9 +225,7 @@ export function NearbyPlayersPanel({
 
           {!origin && status !== "denied" && (
             <p className="mt-3 text-xs text-muted-foreground">
-              {originQuery.isLoading
-                ? "Finding your area…"
-                : "We’ll rank players by how far they are from you."}
+              We’ll rank players by how far they are from you.
             </p>
           )}
 

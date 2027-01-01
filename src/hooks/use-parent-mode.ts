@@ -32,6 +32,22 @@ export function useParentMode() {
 
   return {
     isParentMode,
+    /**
+     * The account is a guardian's, whichever profile is active. Its Profile tab is the Parent Center even while it
+     * acts as a team, trainer or gym (ProfileGuardianGate), so a link to something on a player's Me leads nowhere.
+     */
+    isGuardianAccount: guardian.isGuardian,
+    /**
+     * Me lists this member's own games under "Upcoming", and that is known: the guardian check has answered no and
+     * the player profile is the one in use. False while either is still being asked or could not be read, and with
+     * a team, trainer or gym profile in use (Me shows that profile then), so words that send a member to that list
+     * never send them to a page without it.
+     */
+    upcomingOnMe:
+      !guardian.loading &&
+      !guardian.isError &&
+      !guardian.isGuardian &&
+      profiles.active?.kind === "player",
     loading: guardian.loading || profiles.loading,
     /**
      * Whether this is Parent Mode is not known, so isParentMode is false then: the guardian check failed with no

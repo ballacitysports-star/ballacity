@@ -1,4 +1,4 @@
-import { useCallback } from "react";
+import { useCallback, useState } from "react";
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/hooks/use-auth";
@@ -162,7 +162,8 @@ const unansweredSaves = new WeakSet<object>();
  * not, the settings are read again, so the screen ends on what the database stored (its triggers
  * apply the minor floor and the AI clamp to every insert and update). If that read fails after a
  * successful save, or after a save that got no answer (it may have been stored), `prefs` is
- * undefined and `isError` is set, as for a failed first read.
+ * undefined and `isError` is set, as for a failed first read. Until that read answers,
+ * `unconfirmed` says that the settings shown may not be what the database holds.
  *
  * Read per account: right after an account switch (a guardian acting as a managed child
  * included) another account's answer is never shown; `prefs` stays undefined until the signed-in
@@ -320,6 +321,13 @@ export function useMyPrivacy() {
      * false again when the read after a save that was stored, or got no answer, fails.
      */
     loaded,
+    /**
+     * A save may have changed what is stored since the settings shown were read: one that was
+     * stored, or one that got no answer. They are being read again, and until that read answers
+     * what is shown is not known to be what the database holds. A save the database refused
+     * changed nothing, and does not set this.
+     */
+    unconfirmed: !!answer?.unconfirmed,
     /** No answer yet and no failure: still waiting for the account or for the read. */
     isLoading: !loaded && !query.isError,
     /**
@@ -332,6 +340,23 @@ export function useMyPrivacy() {
     saving,
     update,
   };
+}
+
+/**
+ * The member's profile visibility as it is stored, beside their privacy settings.
+ *
+ * A save shows in the settings at once, before it is stored (see `useMyPrivacy`), and may yet fail, or wait for a
+ * connection for as long as there is none. Whatever tells a member who can see them follows what is stored: while a
+ * save is on its way, `visibility` stays what it was, so nothing says a profile is hidden, or a name shown, while it
+ * is not. Null: not read yet, or first seen while a save was on its way.
+ */
+export function useStoredVisibility() {
+  const privacy = useMyPrivacy();
+  const current = privacy.prefs?.profile_visibility ?? null;
+  // `saving` counts the save from the tap itself, before the change shows in the settings.
+  const [stored, setStored] = useState<ProfileVisibility | null>(privacy.saving ? null : current);
+  if (!privacy.saving && stored !== current) setStored(current);
+  return { ...privacy, visibility: privacy.saving ? stored : current };
 }
 
 export type PublicPrivacyFlags = { show_sports: boolean; show_games_played: boolean };

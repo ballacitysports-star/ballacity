@@ -242,6 +242,12 @@ export function scaleForSport(sport: Sport): SportScale {
   return LEVELS_BY_SPORT[sport] ?? GENERIC_SCALE;
 }
 
+/** How a sport's level is named in a sentence: "basketball level", and "running pace" (its scale is a pace). */
+export function levelNounForSport(sport: string): string {
+  const pace = scaleForSport(sport as Sport).system === "Pace";
+  return `${sport.toLowerCase()} ${pace ? "pace" : "level"}`;
+}
+
 export function levelsForSport(sport: Sport): string[] {
   return scaleForSport(sport).tiers;
 }

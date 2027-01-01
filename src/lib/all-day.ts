@@ -17,10 +17,14 @@ const NIGHT_MS = 6 * HOUR_MS;
  * rule, is too big to come with it.
  */
 export function allDayLastDay(start: number, end: number, dayOf: (at: number) => number): number {
-  const first = dayOf(start);
   const days = (end - start) / DAY_MS;
-  if (days > 0 && Number.isInteger(days)) return first + days - 1;
-  return Math.max(first, dayOf(end - NIGHT_MS - 1));
+  if (days > 0 && Number.isInteger(days)) return dayOf(start) + days - 1;
+  return timedLastDay(start, end, dayOf);
+}
+
+/** The last day of a timed event: the day, or night, of its end. */
+export function timedLastDay(start: number, end: number, dayOf: (at: number) => number): number {
+  return Math.max(dayOf(start), dayOf(end - NIGHT_MS - 1));
 }
 
 const wallClocks = new Map<string, Intl.DateTimeFormat>();

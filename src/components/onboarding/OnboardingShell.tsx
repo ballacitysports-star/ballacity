@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import type { ReactNode, Ref } from "react";
 import { ShieldCheck } from "lucide-react";
 import { cn } from "@/lib/utils";
 
@@ -16,6 +16,7 @@ import { cn } from "@/lib/utils";
  */
 export function OnboardingShell({
   title,
+  titleRef,
   description,
   step,
   steps,
@@ -24,6 +25,8 @@ export function OnboardingShell({
   className,
 }: {
   title: ReactNode;
+  /** To move the keyboard and a screen reader to the title, when a step was replaced under them. */
+  titleRef?: Ref<HTMLHeadingElement>;
   description?: ReactNode;
   step?: number;
   steps?: number;
@@ -66,7 +69,13 @@ export function OnboardingShell({
           </div>
         ) : null}
 
-        <h1 className="mt-4 font-display text-2xl font-bold text-balance">{title}</h1>
+        <h1
+          ref={titleRef}
+          tabIndex={titleRef ? -1 : undefined}
+          className="mt-4 rounded font-display text-2xl font-bold text-balance outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          {title}
+        </h1>
         {description ? (
           <p className="mt-2 text-sm text-muted-foreground text-pretty">{description}</p>
         ) : null}

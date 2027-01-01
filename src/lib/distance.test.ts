@@ -5,7 +5,12 @@ import {
   DISTANCE_SLIDER_STOPS,
   MAX_DISTANCE_MI,
   distanceFromSliderIndex,
+  distanceLimitMi,
   distanceSliderIndex,
+  distanceToSave,
+  chosenDistanceMi,
+  placeAndReach,
+  postTravelKm,
 } from "./distance";
 
 describe("distance helpers", () => {
@@ -50,6 +55,69 @@ describe("distance helpers", () => {
         expect(kmToMi(miToKm(mi))).toBe(mi);
       }
     });
+  });
+});
+
+describe("distanceLimitMi", () => {
+  it.each([
+    [10, 10],
+    [0.5, 1],
+    [MAX_DISTANCE_MI - 1, MAX_DISTANCE_MI - 1],
+    // The far end of the slider is anywhere, which is no limit.
+    [MAX_DISTANCE_MI, null],
+    [MAX_DISTANCE_MI * 2, null],
+    [0, null],
+    [-3, null],
+    [Number.NaN, null],
+    [null, null],
+    [undefined, null],
+    ["10", null],
+  ])("%j is %j", (value, limit) => expect(distanceLimitMi(value)).toBe(limit));
+});
+
+describe("placeAndReach", () => {
+  it.each([
+    ["Brooklyn", 25, "Brooklyn · travels up to 25 mi"],
+    ["Brooklyn", MAX_DISTANCE_MI, "Brooklyn · travels any distance"],
+    ["Brooklyn", null, "Brooklyn"],
+    ["", 25, "Travels up to 25 mi"],
+    ["", MAX_DISTANCE_MI, "Travels any distance"],
+    ["", 0, ""],
+    // What setup used to save for everybody who did not touch its slider says nothing about them.
+    ["Brooklyn", 9, "Brooklyn"],
+  ])("%j and %j mi read %j", (city, reach, line) => {
+    expect(placeAndReach(city, reach, "mi")).toBe(line);
+  });
+
+  it("is in the viewer's unit", () => {
+    expect(placeAndReach("Paris", 25, "km")).toBe("Paris · travels up to 40 km");
+  });
+});
+
+describe("the distance on a profile", () => {
+  it("is a choice, any distance included, unless it is none or setup's old untouched 15 km", () => {
+    for (const mi of [1, 10, 50, MAX_DISTANCE_MI]) expect(chosenDistanceMi(mi)).toBe(mi);
+    for (const mi of [null, undefined, 0, 9]) expect(chosenDistanceMi(mi)).toBeNull();
+  });
+
+  it("is what a post says, in whole kilometres, and 25 miles for none and for any", () => {
+    expect(postTravelKm(10)).toBe(16);
+    expect(postTravelKm(50)).toBe(80);
+    for (const mi of [null, undefined, 0, 9, MAX_DISTANCE_MI]) expect(postTravelKm(mi)).toBe(40);
+  });
+
+  it("stays a choice whichever stop was picked, and posts say that distance", () => {
+    expect(distanceToSave(null)).toBe(MAX_DISTANCE_MI);
+    for (const unit of ["mi", "km"] as const) {
+      DISTANCE_SLIDER_STOPS.forEach((stop, index) => {
+        const saved = distanceToSave(distanceFromSliderIndex(index, unit));
+        const km = unit === "km" ? stop : stop * 1.609344;
+        expect(Number.isInteger(saved), `${stop} ${unit}`).toBe(true);
+        expect(chosenDistanceMi(saved), `${stop} ${unit}`).toBe(saved);
+        // Whole miles, then whole kilometres: never more than one off.
+        expect(Math.abs(postTravelKm(saved) - km), `${stop} ${unit}`).toBeLessThanOrEqual(1);
+      });
+    }
   });
 });
 

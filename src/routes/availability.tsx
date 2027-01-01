@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { createFileRoute, Navigate, useNavigate } from "@tanstack/react-router";
 import { zodValidator, fallback } from "@tanstack/zod-adapter";
 import { z } from "zod";
-import { Plus } from "lucide-react";
+import { Loader2, Plus } from "lucide-react";
 import { toast } from "sonner";
 import { useQueryClient } from "@tanstack/react-query";
 import { withRequireAuth } from "@/components/RequireAuth";
@@ -61,25 +61,38 @@ function AvailabilityPage() {
   const [formOpen, setFormOpen] = useState(false);
   const [editing, setEditing] = useState<PlayerAvailability | null>(null);
   const [reloadTick, setReloadTick] = useState(0);
-  // Set after "Switch to my player profile": ask the posting check again once it settles, so a player profile that
-  // still needs a sport and level shows "Complete my profile" instead of a sheet that can't post.
+  // Set by a tap on "Switch to my player profile". The switch shows in the app at once, before it is saved, and the
+  // posting check then answers for the player profile: the sheet opens if it may, and a player profile that still
+  // has no name gets "Complete my profile" instead of a sheet that can't post. It answers that one tap: it is
+  // taken back as the switch shows, a moment after the tap, so nothing opens later by itself, whatever the save
+  // of the switch does.
   const [recheckGate, setRecheckGate] = useState(false);
+  // The full form is on screen: for a new post, or for one being edited.
+  const formShowing = formOpen || !!editing;
 
-  // Arriving to post (back from "Complete my profile", or Home's "More options"): open it once if the check passes.
+  // Arriving to post (back from "Complete my profile", or Home's "More options"): open it once if the check allows.
   // The flag is cleared either way, so a member who still can't post sees the explanation below and never loops.
+  // The full form saves only for a profile that may post, so "more" opens it only then. The sheet also opens for a
+  // member who lacks nothing but a sport and level: it asks for them itself.
   // Never in parent mode, and not before we know whether it is parent mode: the page redirects to /feed then, and
   // clearing the flag here would race that redirect. Nor when parent mode is not known (parentUnknown).
+  // A "no" that rests on this browser's copy of the profile alone is not acted on (gate.profilePending): in a
+  // browser that has not read the profile before, the copy lacks a level the stored profile holds, and "More
+  // options" would open the sheet they have just left instead of the full form.
   useEffect(() => {
-    if (!search.compose || gate.loading || parentLoading || parentUnknown || isParentMode) return;
+    if (!search.compose || gate.checking || parentLoading || parentUnknown || isParentMode) return;
     const which = search.compose;
+    const allowed = which === "more" ? gate.canPost : gate.canStartQuickPost;
+    if (!allowed && gate.profilePending) return;
     void navigate({ search: { compose: "" }, replace: true });
-    if (!gate.canPost) return;
-    if (which === "more") setFormOpen(true);
-    else setQuickOpen(true);
+    if (which === "more" && gate.canPost) setFormOpen(true);
+    else if (gate.canStartQuickPost) setQuickOpen(true);
   }, [
     search.compose,
-    gate.loading,
+    gate.checking,
     gate.canPost,
+    gate.canStartQuickPost,
+    gate.profilePending,
     parentLoading,
     parentUnknown,
     isParentMode,
@@ -87,10 +100,28 @@ function AvailabilityPage() {
   ]);
 
   useEffect(() => {
-    if (!recheckGate || gate.loading) return;
+    // Still the other profile: the switch has not shown yet. That takes a moment, not the seconds the save takes.
+    if (!recheckGate || gate.checking || gate.reason === "wrong_profile") return;
     setRecheckGate(false);
-    if (gate.canPost) setQuickOpen(true);
-  }, [recheckGate, gate.loading, gate.canPost]);
+    // Not over the full form, should the member have opened one of their posts in that moment.
+    if (gate.canStartQuickPost && !formShowing) setQuickOpen(true);
+  }, [recheckGate, gate.checking, gate.reason, gate.canStartQuickPost, formShowing]);
+
+  // Arrived to post, and the answer the page acts on has not come: the first effect above is waiting for the same
+  // things. Shown and said. After "More options" the page would otherwise look finished, as if that tap had done
+  // nothing, until the form opens by itself.
+  const composeAllowed = search.compose === "more" ? gate.canPost : gate.canStartQuickPost;
+  const composeWaits =
+    !!search.compose &&
+    !parentLoading &&
+    !parentUnknown &&
+    !isParentMode &&
+    (gate.checking || (!composeAllowed && gate.profilePending));
+  // The line that says so is on the page first, empty, and gets its words a moment later. A screen reader reads
+  // out a change to a line it already knows, and may say nothing of one that arrives with its words in place.
+  const [waitSaid, setWaitSaid] = useState(false);
+  useEffect(() => setWaitSaid(composeWaits), [composeWaits]);
+  const sayingWait = composeWaits && waitSaid;
 
   // Parent mode is decided by a separate guardian check; nothing here (posting included) shows until it settles.
   if (parentLoading) {
@@ -139,17 +170,47 @@ function AvailabilityPage() {
           Post when you're free to play. Hosts near you can invite you to their games.
         </p>
 
-        {!gate.loading && !gate.canPost && (
+        {/* While the page waits before opening what the member came for (see composeWaits). */}
+        <p
+          role="status"
+          className={
+            sayingWait ? "flex items-center gap-2 text-sm text-muted-foreground" : "sr-only"
+          }
+        >
+          {sayingWait && (
+            <>
+              <Loader2
+                className="h-4 w-4 shrink-0 animate-spin motion-reduce:animate-none"
+                aria-hidden
+              />
+              {search.compose === "more"
+                ? "Opening the full form…"
+                : "Checking whether you can post…"}
+            </>
+          )}
+        </p>
+
+        {/* Only for what the sheet cannot fix (signed out, another profile, no name). A missing sport and level is
+            asked for in the sheet, so that member gets the button. Not on the word of this browser's copy of the
+            profile alone: the stored profile is waited for. The list of the member's posts is not: no answer
+            rests on it. */}
+        {!gate.checking && !gate.canStartQuickPost && !gate.profilePending && (
           <AvailabilityRequiredNotice
             reason={gate.reason}
+            missing={gate.missing}
             returnTo={AVAILABILITY_POST_RETURN}
-            onSwitched={() => setRecheckGate(true)}
+            onSwitching={() => setRecheckGate(true)}
           />
         )}
-        {gate.canPost && (
+        {gate.canStartQuickPost && (
           <button
             type="button"
-            onClick={() => setQuickOpen(true)}
+            onClick={() => {
+              setQuickOpen(true);
+              // Arrived to open the full form, which is still waiting for the profile: this tap is the answer to
+              // that. Left in place, the form would open over the sheet when the profile answers.
+              if (search.compose) void navigate({ search: { compose: "" }, replace: true });
+            }}
             className="flex min-h-12 w-full items-center justify-center gap-2 rounded-2xl bg-lime-gradient text-base font-bold text-primary-foreground glow-lime"
           >
             <Plus className="h-5 w-5" strokeWidth={2.5} aria-hidden /> I'm available
@@ -166,8 +227,9 @@ function AvailabilityPage() {
       <QuickAvailabilitySheet
         open={quickOpen}
         onOpenChange={setQuickOpen}
-        onPosted={() => {
-          setQuickOpen(false);
+        onPosted={(stillOpen) => {
+          // A post that stalled can end after its sheet was closed and opened again: that opening stays.
+          if (stillOpen) setQuickOpen(false);
           reload();
           toast.success("You're listed. Players near you can see when you're free.");
         }}
@@ -177,7 +239,7 @@ function AvailabilityPage() {
         }}
       />
 
-      {(formOpen || editing) && (
+      {formShowing && (
         <PostAvailabilityDialog
           initial={editing}
           onClose={() => {

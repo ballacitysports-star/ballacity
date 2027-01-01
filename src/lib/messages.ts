@@ -129,7 +129,7 @@ async function conversationSummaries(
 
   // Fallback: the function is not deployed yet, or failed. The newest message of each thread, and the unread ones
   // alone (the newest 1,000 of them), so a long thread neither hides the others' previews nor costs more than a short one.
-  const [{ data: newest }, { data: unread }] = await Promise.all([
+  const [{ data: newest, error: newestError }, { data: unread }] = await Promise.all([
     supabase
       .from("conversations")
       .select("id, messages(body, created_at, sender_id)")
@@ -145,6 +145,11 @@ async function conversationSummaries(
       .order("created_at", { ascending: false })
       .limit(MAX_ROWS),
   ]);
+  // A read that failed is not "no messages": a thread without one is left out of the inbox (see listMyConversations),
+  // so swallowing this would show an empty inbox instead of the retry. It answers one message per thread, so a busy
+  // thread never cuts another one off: a thread that comes back without a message has none. The unread count may
+  // fail: the inbox is still right without it, only its badges are missing until the next load.
+  if (newestError) throw newestError;
   for (const c of newest ?? []) {
     if (c.messages[0]) lastByConv[c.id] = c.messages[0];
   }
@@ -198,7 +203,7 @@ export async function listMyConversations(): Promise<ConversationWithMeta[]> {
 
   const { lastByConv, unreadByConv } = await conversationSummaries(ids, me);
 
-  return buildConversationList({
+  const list = buildConversationList({
     me,
     convs: (convs ?? []) as any[],
     participants: (allParts ?? []) as any[],
@@ -206,6 +211,16 @@ export async function listMyConversations(): Promise<ConversationWithMeta[]> {
     lastByConv,
     unreadByConv,
   });
+  return list.filter(hasMessages);
+}
+
+/**
+ * A conversation is listed once somebody has written in it. The row is created the moment someone taps Message, so
+ * without this a chat that was opened and never used sat in both people's inboxes. An attachment-only or unsent
+ * message still counts (see previewOf). The thread itself stays reachable: tapping Message again reopens it.
+ */
+export function hasMessages(c: { last_message: string | null }): boolean {
+  return c.last_message !== null;
 }
 
 export type ConversationListInput = {
@@ -295,9 +310,11 @@ export function previewOf(last: { body?: string | null } | undefined): string | 
  * counterpart renders as — can be tested without a database.
  *
  * A thread is a "request" until you are listed in `accepted_by`, which a
- * trigger fills in when you send your first message. That means a thread
- * created but never written to is a request for everyone, including whoever
- * opened it.
+ * trigger fills in when you send your first message. A thread created but
+ * never written to has nobody listed, so every row here calls it a request;
+ * listMyConversations leaves those threads out (hasMessages), and the thread
+ * page decides from the messages themselves (threadRequestView), so nobody is
+ * asked to accept a chat they opened.
  */
 export function buildConversationList(input: ConversationListInput): ConversationWithMeta[] {
   const { me, convs, participants, profilesById, lastByConv, unreadByConv } = input;
@@ -330,28 +347,50 @@ export async function getConversation(convId: string) {
   return data as unknown as Conversation | null;
 }
 
+/**
+ * Who a conversation is with. Null when nobody else is in it (they declined it, or left) or nobody is signed in.
+ * Throws when that cannot be read: a failed read must not pass for "nobody else is here", which would take away
+ * the name and "Report or block" from a thread that has both.
+ */
 export async function getConversationOther(convId: string): Promise<{
   user_id: string;
   display_name: string;
+  /** False when `display_name` is only the placeholder: the profile is not readable (private, for one). */
+  named: boolean;
+  /**
+   * False when the profile could not be read just now. The name is then not known yet, which is not the same as
+   * hidden: ask again rather than keep the placeholder. Who it is (`user_id`) is known either way.
+   */
+  profileRead: boolean;
   avatar_initials: string | null;
   avatar_url: string | null;
 } | null> {
-  const { data: u } = await supabase.auth.getUser();
-  if (!u.user) return null;
-  const { data: parts } = await supabase
+  const { data: u, error: userError } = await supabase.auth.getUser();
+  if (!u.user) {
+    // Signed out is an answer. A read of who is signed in that failed is not.
+    if (userError && userError.name !== "AuthSessionMissingError") throw userError;
+    return null;
+  }
+  const { data: parts, error: partsError } = await supabase
     .from("conversation_participants" as any)
     .select("user_id")
     .eq("conversation_id", convId);
+  if (partsError) throw partsError;
   const otherId = ((parts ?? []) as any[]).map((p) => p.user_id).find((id) => id !== u.user!.id);
   if (!otherId) return null;
-  const { data: prof } = await supabase
+  // A profile this member may not read answers with no row and no error: that one is hidden, and stays "Player".
+  const { data: prof, error: profError } = await supabase
     .from("profiles")
     .select("id, display_name, avatar_initials, avatar_url")
     .eq("id", otherId)
     .maybeSingle();
+  const displayName: string | null =
+    (prof as { display_name?: string | null } | null)?.display_name ?? null;
   return {
     user_id: otherId,
-    display_name: (prof as any)?.display_name ?? "Player",
+    display_name: displayName ?? "Player",
+    named: displayName !== null,
+    profileRead: !profError,
     avatar_initials: (prof as any)?.avatar_initials ?? null,
     avatar_url: (prof as any)?.avatar_url ?? null,
   };

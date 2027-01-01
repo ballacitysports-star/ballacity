@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { X } from "lucide-react";
 import { SPORTS, POSITIONS_BY_SPORT, type Sport } from "@/lib/sample-data";
 import { levelTiers, scaleForSport, toggleSportTier, type SportLevel } from "@/lib/sport-levels";
@@ -14,11 +15,17 @@ export function ProfileSportsFields({
   sports,
   onChange,
   hideAdd = false,
+  intro,
+  after,
 }: {
   sports: SportEntry[];
   onChange: (next: SportEntry[]) => void;
   /** Hide the "Add sport" chips when a picker above already chooses sports. */
   hideAdd?: boolean;
+  /** Said once above the sports (setup: what a level is for), not once per sport. */
+  intro?: ReactNode;
+  /** Shown under the sports (setup: the one-time nudge to add a level). */
+  after?: ReactNode;
 }) {
   const addSport = (s: Sport) => {
     if (sports.some((x) => x.name === s)) return;
@@ -46,6 +53,7 @@ export function ProfileSportsFields({
 
   return (
     <>
+      {intro}
       <div className="space-y-2">
         {sports.map((s) => (
           <div key={s.name} className="rounded-2xl border border-border bg-surface p-3">
@@ -80,11 +88,19 @@ export function ProfileSportsFields({
             </div>
             {(() => {
               const scale = scaleForSport(s.name);
+              // Asked as a question, so it is plain that an answer is wanted. The scale's name follows only when
+              // it is a rating a player would know by that name (NTRP, DUPR, USAV), never "Level Level".
+              const pace = scale.system === "Pace";
+              const rating = scale.system !== "Level" && !pace;
               return (
                 <div className="mt-3">
                   <div className="mb-1.5 flex items-baseline gap-2">
-                    <span className="micro-label text-muted-foreground">Level</span>
-                    <span className="text-[10px] text-muted-foreground/70">{scale.system}</span>
+                    <span className="micro-label text-muted-foreground">
+                      {pace ? "What's your pace?" : "What's your level?"}
+                    </span>
+                    {rating && (
+                      <span className="text-[10px] text-muted-foreground/70">{scale.system}</span>
+                    )}
                     {scale.multi && (
                       <span className="text-[10px] text-muted-foreground/70">
                         · pick one or more
@@ -103,7 +119,10 @@ export function ProfileSportsFields({
 
             {POSITIONS_BY_SPORT[s.name]?.length > 0 && (
               <div className="mt-3">
-                <div className="micro-label text-muted-foreground mb-1.5">Positions</div>
+                <div className="mb-1.5 flex items-baseline gap-2">
+                  <span className="micro-label text-muted-foreground">Positions</span>
+                  <span className="text-[10px] text-muted-foreground">Optional</span>
+                </div>
                 <div className="flex flex-wrap gap-1.5">
                   {POSITIONS_BY_SPORT[s.name].map((pos) => {
                     const active = (s.positions ?? []).includes(pos);
@@ -111,6 +130,7 @@ export function ProfileSportsFields({
                       <button
                         key={pos}
                         type="button"
+                        aria-pressed={active}
                         onClick={() => togglePosition(s.name, pos)}
                         className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
                           active
@@ -128,6 +148,7 @@ export function ProfileSportsFields({
           </div>
         ))}
       </div>
+      {after}
       {!hideAdd && (
         <div className="mt-3">
           <div className="text-xs text-muted-foreground mb-1.5">Add sport</div>

@@ -57,7 +57,8 @@ export function viewerRequiresApproval(input: {
  *
  * Order the main button follows (src/routes/games.$gameId.index.tsx):
  *   1. waiting on the parent (a guarded minor whose request the guardian has not approved);
- *   2. isConfirmed ("Confirmed · Tap to leave"): never for a removed viewer, whatever they paid;
+ *   2. isConfirmed: the place they hold ("You're in", "Paid"; src/lib/game-summary.ts, viewerSpot) in the button's
+ *      stead: never for a removed viewer, whatever they paid;
  *   3. isPending: a request waiting on the host ("Request pending · Tap to cancel") or a payment waiting on the host
  *      ("Payment pending · Tap to withdraw"), for a removed viewer too, so a claim can still be taken back;
  *   4. the locks, the roster count and the parent's ask, as before;

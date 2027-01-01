@@ -185,6 +185,7 @@ describe("the payment lists never answer empty for a failure", () => {
       () => listHostJoinRequests("pending"),
       "Couldn't load join requests. Please try again.",
     ],
+    // Me's Upcoming list is built on it: read as "no requests", a requested game would drop out of the list.
     [
       "listMyJoinRequests",
       () => listMyJoinRequests(),

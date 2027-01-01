@@ -71,10 +71,10 @@ describe("game page", () => {
       "payTermsView({ terms: paymentTerms, settingsReadable: !!settings, isHost })",
     );
     expect(game).toContain("paymentTerms: termsView,");
-    expect(game).toContain(
-      "<GamePolicySummary policy={viewerPolicy} defaultOpen paymentTerms={termsView} />",
-    );
-    expect(game).toContain("paymentTerms={termsView}");
+    const flat = game.replace(/\s+/g, " ");
+    expect(flat).toContain("<GamePolicySummary policy={viewerPolicy} paymentTerms={termsView}");
+    // The payment card, which takes them under the same name.
+    expect(game.match(/paymentTerms=\{termsView\}/g)).toHaveLength(2);
     expect(game).toContain("Number(settings?.entry_fee ?? termsView?.entryFee ?? game.price)");
   });
 });

@@ -1296,3 +1296,88 @@ describe("Host a game: a step that never answers", () => {
     expect(sent()).toHaveLength(1);
   });
 });
+
+describe("Host a game: a first success for the Home Screen and alerts offer", () => {
+  const offerKey = (userId: string) => `ballacity.install-offer.${userId}`;
+  const recorded = (userId = "host-1") =>
+    localStorage.getItem(offerKey(userId))?.includes('"succeeded":true') ?? false;
+
+  it("not while no game is known to be published: refused, or an outcome that can't be told", async () => {
+    await openForm();
+    type(venueBox(), "Rucker Park, 155th St");
+    h.next.push(refused, lost);
+    await publish();
+    expect(recorded()).toBe(false);
+    fireEvent.click(publishButton());
+    await waitFor(() => expect(toast.error).toHaveBeenLastCalledWith(UNCONFIRMED));
+    expect(recorded()).toBe(false);
+  });
+
+  it("as soon as the game is live, before its settings are saved", async () => {
+    saveSettings.mockImplementation(never);
+    await openForm();
+    type(venueBox(), "Rucker Park, 155th St");
+    await openStep();
+    fireEvent.click(publishButton());
+    await waitFor(() => expect(saveSettings).toHaveBeenCalled());
+    expect(recorded()).toBe(true);
+  });
+
+  it("the answer was lost and the look-up finds the game", async () => {
+    h.next.push(landedButLost);
+    await openForm();
+    type(venueBox(), "Rucker Park, 155th St");
+    await publish();
+    expect(toast.success).toHaveBeenCalledWith("Game published");
+    expect(recorded()).toBe(true);
+  });
+
+  it("the first of two days is live and the second can't be confirmed", async () => {
+    await openForm();
+    type(venueBox(), "Rucker Park, 155th St");
+    pickDays(10, 12);
+    h.next.push(async (r) => land(r), lost);
+    await publish();
+    expect(liveDays()).toEqual([10]);
+    expect(recorded()).toBe(true);
+  });
+
+  it("a press for a changed game finds the earlier one published", async () => {
+    await landedUnseen();
+    expect(recorded()).toBe(false);
+    await backToEdit();
+    pickAnotherDay();
+    await publish();
+    expect(sent()).toHaveLength(1);
+    expect(recorded()).toBe(true);
+  });
+
+  it("found when the form opens, also on a visit that has nothing new to tell the host", async () => {
+    await landedUnseen();
+    cleanup();
+    await openForm();
+    await screen.findByText(/was already published\./);
+    expect(recorded()).toBe(true);
+
+    cleanup();
+    localStorage.removeItem(offerKey("host-1"));
+    await openForm();
+    await waitFor(() => expect(recorded()).toBe(true));
+    expect(screen.queryByText(/already published/)).toBeNull();
+  });
+
+  it.each([
+    ["is someone else's", { host_id: "host-2" }],
+    ["was cancelled", { cancelled_at: "2030-05-10T15:00:00Z" }],
+  ])("not when the game found under a try's id %s", async (_, over) => {
+    await landedUnseen();
+    const { id } = sent()[0]!;
+    h.rows.set(id, { ...h.rows.get(id), ...over });
+    cleanup();
+    h.reads.length = 0;
+    await openForm();
+    await waitFor(() => expect(h.reads).toEqual([id]));
+    await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+    expect(recorded()).toBe(false);
+  });
+});

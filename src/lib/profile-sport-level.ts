@@ -1,0 +1,243 @@
+/**
+ * One sport and its level, read and saved for the "I'm available" sheet.
+ *
+ * Posting needs a sport with a level on the profile. The sheet asks for it where it is needed and saves it here, so
+ * a member who skipped it in setup never has to leave for Edit profile. The save writes the one sport's level into
+ * the stored map (`sport_levels`) and keeps every other sport as it is stored. It also names the sport as the
+ * profile's main one (`sport`) when the profile has none, and writes no other column. The only tiers it ever takes
+ * off are ones the same opening of the sheet drew as picked or sent, and the member has since taken off. It is not a
+ * form's save (`saveProfileForm` sends what a filled form changed against the saved row, and the sheet has no form),
+ * and it changes no feed preference and no existing post.
+ */
+import { useCallback, useEffect, useState } from "react";
+import { supabase } from "@/integrations/supabase/client";
+import type { Sport } from "@/lib/sample-data";
+import {
+  levelTiers,
+  parseSportLevels,
+  serializeSportLevels,
+  type SportLevel,
+} from "@/lib/sport-levels";
+import { setProfileOverrides, sportsInCopy, type ProfileOverrides } from "@/lib/user-prefs-store";
+
+/** A sport the member has, with its level if one is stored. */
+export type KnownSport = { name: string; level: SportLevel | null };
+
+type StoredRow = {
+  sport: string | null;
+  sport_levels: unknown;
+  updated_at: string | null;
+  city: string | null;
+};
+
+/** How long the sheet waits for the profile before it offers "Try again". */
+export const STORED_SPORTS_ANSWER_MS = 10_000;
+
+/** How many times a save is tried again when the profile changed between its read and its write. */
+const GUARDED_ATTEMPTS = 2;
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+async function readRow(userId: string): Promise<StoredRow> {
+  const { data, error } = await supabase
+    .from("profiles")
+    .select("sport, sport_levels, updated_at, city")
+    .eq("id", userId)
+    .maybeSingle();
+  if (error) throw error;
+  if (!data) throw new Error("No profile row to read the sports from.");
+  return data as StoredRow;
+}
+
+/** The sports a profile row holds, the primary one first, each with its stored level or none. */
+export function sportsFromRow(row: { sport: string | null; sport_levels: unknown }): KnownSport[] {
+  const levels = parseSportLevels(row.sport_levels);
+  const names = [row.sport, ...Object.keys(levels)].filter(
+    (name): name is string => typeof name === "string" && name.trim().length > 0,
+  );
+  return Array.from(new Set(names)).map((name) => ({ name, level: levels[name] ?? null }));
+}
+
+/**
+ * What the sheet knows from this browser's copy and from its own look at the row: this browser's sports in their own
+ * order, then the stored ones it does not list. A level this browser holds wins; a sport it lists without one takes
+ * the stored level.
+ *
+ * The sheet uses it once the profile's own read has worked, when the copy is the row. Before that, a look that worked
+ * stands alone: a copy that was never checked against the row adds nothing to it.
+ */
+export function mergeKnownSports(
+  local: { name: string; level?: SportLevel | null }[],
+  stored: KnownSport[] | null,
+): KnownSport[] {
+  const storedLevel = new Map((stored ?? []).map((s) => [s.name, s.level]));
+  const out: KnownSport[] = [];
+  const seen = new Set<string>();
+  for (const s of local) {
+    if (!s.name || seen.has(s.name)) continue;
+    seen.add(s.name);
+    out.push({ name: s.name, level: s.level?.tier ? s.level : (storedLevel.get(s.name) ?? null) });
+  }
+  for (const s of stored ?? []) {
+    if (seen.has(s.name)) continue;
+    seen.add(s.name);
+    out.push(s);
+  }
+  return out;
+}
+
+/** True when two levels name the same tiers. */
+export function sameLevel(a: SportLevel | null | undefined, b: SportLevel | null | undefined) {
+  const x = levelTiers(a);
+  const y = levelTiers(b);
+  return x.length === y.length && x.every((tier) => y.includes(tier));
+}
+
+export type StoredSportLevels =
+  | { status: "idle" | "loading" | "failed"; sports: null }
+  | { status: "ok"; sports: KnownSport[]; city: string | null };
+
+/**
+ * The sheet's own look at the stored sports and levels, made each time it is turned on. It answers "ok" only after a
+ * read that worked, and "failed" after one that did not or took too long: a profile that could not be read is never
+ * mistaken for a profile with no sport. Turning it off keeps the last answer.
+ *
+ * The answer carries the stored area as well, for a sheet whose profile could not be read any other way.
+ */
+export function useStoredSportLevels(
+  userId: string | null | undefined,
+  enabled: boolean,
+): StoredSportLevels & { retry: () => void } {
+  const [state, setState] = useState<StoredSportLevels>({ status: "idle", sports: null });
+  const [attempt, setAttempt] = useState(0);
+
+  useEffect(() => {
+    if (!userId || !enabled) return;
+    let live = true;
+    const settle = (next: StoredSportLevels) => {
+      if (!live) return;
+      live = false;
+      clearTimeout(timer);
+      setState(next);
+    };
+    setState({ status: "loading", sports: null });
+    const timer = setTimeout(
+      () => settle({ status: "failed", sports: null }),
+      STORED_SPORTS_ANSWER_MS,
+    );
+    readRow(userId).then(
+      (row) => settle({ status: "ok", sports: sportsFromRow(row), city: row.city ?? null }),
+      () => settle({ status: "failed", sports: null }),
+    );
+    return () => {
+      live = false;
+      clearTimeout(timer);
+    };
+  }, [userId, enabled, attempt]);
+
+  const retry = useCallback(() => setAttempt((n) => n + 1), []);
+  return { ...state, retry };
+}
+
+/**
+ * This browser's copy of the sports after the save: its own entries kept whole, then the row's other sports in the
+ * order given, and the sport just saved with its level.
+ */
+export function sportsForLocalCopy(
+  current: ProfileOverrides["sports"],
+  inRow: KnownSport[],
+  sport: string,
+  level: SportLevel,
+): NonNullable<ProfileOverrides["sports"]> {
+  const list = (current ?? []).map((entry) => ({ ...entry }));
+  for (const s of inRow) {
+    if (list.some((entry) => entry.name === s.name)) continue;
+    list.push({ name: s.name as Sport, level: s.level });
+  }
+  const mine = list.find((entry) => entry.name === sport);
+  if (mine) mine.level = level;
+  else list.push({ name: sport as Sport, level });
+  return list;
+}
+
+/**
+ * Saves one sport's level to the signed-in member's profile and returns the level as stored.
+ *
+ * It reads the row afresh first and throws if that read fails, so a profile it could not see is never written over.
+ * Tiers already stored for the sport are kept beside the ones picked, except those this same opening of the sheet
+ * drew as picked or sent (`replaces`), which the member may have taken off again. The write names `updated_at` as it
+ * was read: if the profile was saved from somewhere else in between, nothing is written and the save starts over.
+ *
+ * This browser's copy of the sports is then brought up to the row as it was just written, so the posting check and
+ * every page see the level at once. A sport saved from another device in the meantime shows here too. The row alone
+ * says which sports join the copy, with which level, and in which order, its main sport first. What the sheet had
+ * read when it opened says none of that: a sport it listed then may have been taken off somewhere else, a level
+ * changed, another sport made the main one. This browser's own entries are kept whole, and first, until the row is
+ * next read: each read sets the copy by the row again (user-prefs-store), and a read that was already out when this
+ * save was accepted does not bring the older sports back.
+ */
+export async function saveSportLevelToProfile(input: {
+  userId: string;
+  sport: string;
+  level: SportLevel;
+  /**
+   * The tiers of this sport the member may have taken off again: each one the sheet drew as picked when they changed
+   * the level (their own presses, a level the profile turned out to hold, what an earlier save of this opening
+   * stored), and those it sent since without an answer, because a save can reach the profile and lose its answer on
+   * the way.
+   */
+  replaces?: readonly string[];
+}): Promise<SportLevel> {
+  const { userId, sport, level, replaces = [] } = input;
+  const { data: auth } = await supabase.auth.getSession();
+  if (auth.session?.user.id !== userId) throw new Error("Sign in to save your level.");
+
+  let stored: SportLevel | null = null;
+  // The row as the save that worked left it: what this browser's copy is brought up to.
+  let written: Pick<StoredRow, "sport" | "sport_levels"> | null = null;
+  for (let attempt = 0; attempt <= GUARDED_ATTEMPTS && !stored; attempt += 1) {
+    const row = await readRow(userId);
+    const raw = isPlainObject(row.sport_levels) ? row.sport_levels : {};
+    const before = parseSportLevels(raw)[sport] ?? null;
+    const kept = levelTiers(before).filter((tier) => !replaces.includes(tier));
+    const tiers = Array.from(new Set([...levelTiers(level), ...kept]));
+    const next = serializeSportLevels([
+      { name: sport as Sport, level: { system: level.system, tier: level.tier, tiers } },
+    ])[sport];
+    if (!next) throw new Error("No level to save.");
+
+    const patch: { sport_levels: Record<string, unknown>; sport?: string } = {
+      sport_levels: { ...raw, [sport]: next },
+    };
+    if (!row.sport?.trim()) patch.sport = sport;
+
+    // The last try names the row alone, so a clock that never matches cannot lock a member out of posting.
+    const guarded = attempt < GUARDED_ATTEMPTS && !!row.updated_at;
+    let write = supabase
+      .from("profiles")
+      .update(patch as never)
+      .eq("id", userId);
+    if (guarded) write = write.eq("updated_at", row.updated_at as string);
+    const { data, error } = await write.select("id");
+    if (error) throw error;
+    if (data?.length) {
+      stored = next;
+      written = { sport: patch.sport ?? row.sport, sport_levels: patch.sport_levels };
+    } else if (!guarded) throw new Error("The level was not saved.");
+  }
+  if (!stored || !written) throw new Error("The level was not saved.");
+
+  // The row is saved. What follows only helps this browser show it sooner, so it may never fail the save: storage
+  // can be full or switched off, and the next read of the row brings the level anyway.
+  try {
+    // Only the sports were saved: every other field of the copy stays as it is.
+    setProfileOverrides(userId, {
+      sports: sportsForLocalCopy(sportsInCopy(userId), sportsFromRow(written), sport, stored),
+    });
+  } catch {
+    /* this browser catches up when it next reads the row */
+  }
+  return stored;
+}

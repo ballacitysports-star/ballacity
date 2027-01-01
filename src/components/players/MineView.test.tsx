@@ -35,6 +35,17 @@ vi.mock("@/lib/availability", () => ({
   reconfirmAvailability: api.reconfirmAvailability,
 }));
 
+// What the notice says and saves is tested in SeenAsNotice.test.tsx. Here: when the list shows it.
+vi.mock("@/components/profile/SeenAsNotice", () => ({
+  SeenAsNotice: ({ context, name }: { context: string; name?: string | null }) => (
+    <div
+      data-testid="seen-as"
+      data-context={context}
+      data-name={name === undefined ? "(left out)" : String(name)}
+    />
+  ),
+}));
+
 import { MineView } from "./MineView";
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -71,6 +82,46 @@ async function rows() {
   );
   return screen.getAllByTestId("my-availability");
 }
+
+describe("MineView, how others see the member on their posts", () => {
+  it("one listed post among others: said once, between the heading and the posts", async () => {
+    api.posts = [post("a", {}), post("b", { status: "paused" }), post("c", {})];
+    const all = await rows();
+    const notices = screen.getAllByTestId("seen-as");
+    expect(notices).toHaveLength(1);
+    expect(notices[0].getAttribute("data-context")).toBe("posts");
+    expect(notices[0].getAttribute("data-name")).toBe("null");
+    const heading = screen.getByRole("heading", { name: "Your posts" });
+    const after = Node.DOCUMENT_POSITION_FOLLOWING;
+    expect(heading.compareDocumentPosition(notices[0]) & after).toBeTruthy();
+    expect(notices[0].compareDocumentPosition(all[0]) & after).toBeTruthy();
+  });
+
+  it("a post about to run out is still listed, so it is still said", async () => {
+    api.posts = [post("d", { last_confirmed_at: ago(12) })];
+    await rows();
+    expect(screen.getByTestId("seen-as")).toBeTruthy();
+  });
+
+  it.each([
+    ["paused", { status: "paused" }],
+    ["run out", { last_confirmed_at: ago(20) }],
+    ["closed by BallaCity", { status: "closed" }],
+    ["closed by a parent or guardian", { status: "inactive" }],
+  ])("nothing is said when the only post is %s: nobody else sees it", async (_what, over) => {
+    api.posts = [post("x", over)];
+    await rows();
+    expect(screen.queryByTestId("seen-as")).toBeNull();
+  });
+
+  it("nothing is said with no posts, or while they are loading", async () => {
+    api.posts = [];
+    render(<MineView user={{ id: "me" }} onEdit={() => {}} refreshKey={0} />);
+    expect(screen.queryByTestId("seen-as")).toBeNull();
+    expect(await screen.findByText("No posts yet.")).toBeTruthy();
+    expect(screen.queryByTestId("seen-as")).toBeNull();
+  });
+});
 
 describe("MineView, your posts", () => {
   it("a fresh weekly post: listed, can be paused, no confirm needed", async () => {

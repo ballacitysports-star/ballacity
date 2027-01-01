@@ -508,7 +508,11 @@ export const LOADER_TEXTS: ReadonlyArray<readonly [RegExp, string]> = [
   [/^Couldn't load games$/, "Couldn't load games"],
   [/^You're offline$/, "You're offline"],
   [/^No games match your filters$/, "No games match your filters"],
+  [/^You haven't joined a game yet$/, "You haven't joined a game yet"],
+  [/^You aren't hosting a game yet$/, "You aren't hosting a game yet"],
+  [/^Couldn't load the games you joined$/, "Couldn't load the games you joined"],
   [/^No games match "/, "No games match the search"],
+  [/^No games (?:today|tomorrow|this weekend)/, "No games on the chosen day"],
   [/^No games listed yet$/, "No games listed yet"],
   [/^Your date of birth$/, "age gate"],
   [/^Where do you want to start\?$/, "account type gate"],
@@ -532,6 +536,11 @@ export const HEADING_TEXTS: readonly FixedText[] = [
   // The feed and its map view (src/routes/_tabs.feed.tsx and the sections it draws).
   [/^Pickup games$/, "Pickup games"],
   [/^Finished games$/, "Finished games"],
+  [/^Games near you$/, "Games near you"],
+  [/^Upcoming games$/, "Upcoming games"],
+  [/^Games you host$/, "Games you host"],
+  [/^Games you joined$/, "Games you joined"],
+  [/^More games$/, "More games"],
   [/^1 result for "/, "1 result for the search"],
   [/^(\d+) results for "/, "$1 results for the search"],
   [/^Needs you now$/, "Needs you now"],
@@ -555,7 +564,7 @@ export const HEADING_TEXTS: readonly FixedText[] = [
   [/^Sign in to view your profile$/, "Sign in to view your profile"],
   [/^Pending approvals$/, "Pending approvals"],
   [/^Hosting$/, "Hosting"],
-  [/^Pickup$/, "Pickup"],
+  [/^Upcoming$/, "Upcoming"],
   [/^Hosted$/, "Hosted"],
   [/^Joined$/, "Joined"],
   [/^Sports$/, "Sports"],
@@ -619,16 +628,20 @@ function withSpotsLeft(label: string): FixedText[] {
 }
 
 /**
- * The game page's sticky CTA labels (src/routes/games.$gameId.index.tsx), as HEADING_TEXTS: the
- * spots left keep their digits, the fee is not printed. Any other button or link is only counted.
+ * The game page's sticky CTA labels (src/routes/games.$gameId.index.tsx), and what the bar says in
+ * the button's place to a player who is in (src/lib/game-summary.ts), as HEADING_TEXTS: the spots
+ * left keep their digits, the fee is not printed. Any other button or link is only counted.
  */
 export const CTA_TEXTS: readonly FixedText[] = [
   ...withSpotsLeft("Join Game"),
   ...withSpotsLeft("Request Spot"),
   ...withSpotsLeft("Ask your parent"),
   ...withSpotsLeft("Ask your parent again"),
-  [/^You're in · Tap to leave$/, "You're in · Tap to leave"],
-  [/^Confirmed · Tap to leave$/, "Confirmed · Tap to leave"],
+  [/^You're in$/, "You're in"],
+  [/^Approved$/, "Approved"],
+  [/^Approved · Not on the roster$/, "Approved · Not on the roster"],
+  [/^Paid$/, "Paid"],
+  [/^Paid · Not on the roster$/, "Paid · Not on the roster"],
   [/^Request pending · Tap to cancel$/, "Request pending · Tap to cancel"],
   [/^Payment pending · Tap to withdraw$/, "Payment pending · Tap to withdraw"],
   [/^Payment pending · View status$/, "Payment pending · View status"],
@@ -653,6 +666,8 @@ export const CTA_TEXTS: readonly FixedText[] = [
  */
 export const DIALOG_TEXTS: readonly FixedText[] = [
   [/^Join this game\?$/, "Join this game?"],
+  [/^Request a spot\?$/, "Request a spot?"],
+  [/^Ask your parent\?$/, "Ask your parent?"],
   [/^Before you join$/, "Before you join"],
   [/^Leave this game\?$/, "Leave this game?"],
   [/^Cancel your request\?$/, "Cancel your request?"],

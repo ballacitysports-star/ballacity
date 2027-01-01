@@ -45,7 +45,11 @@ import {
   type PlayerAvailability,
   type ExistingRequestSummary,
 } from "@/lib/availability";
-import { useAvailabilityGate, availabilityGateMessage } from "@/lib/availability-gate";
+import {
+  useAvailabilityGate,
+  availabilityGateMessage,
+  useQuickPostFlow,
+} from "@/lib/availability-gate";
 import { QuickAvailabilitySheet } from "@/components/availability/QuickAvailabilitySheet";
 import { AvailabilityRequiredNotice } from "@/components/availability/AvailabilityRequiredNotice";
 import { PostAvailabilityDialog } from "@/components/availability/PostAvailabilityDialog";
@@ -100,14 +104,16 @@ import {
   DialogFooter,
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
+import { ErrorState } from "@/components/ui/error-state";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Label } from "@/components/ui/label";
-import { kmToMi, miToKm, maxDistanceInUnit } from "@/lib/distance";
 import { useMyProfile } from "@/lib/user-prefs-store";
 import { FilterBar } from "@/components/FilterBar";
 import { usePersistedSearch } from "@/hooks/use-persisted-search";
 import { Distance } from "@/components/Distance";
+import { PlaceButton } from "@/components/PlaceButton";
+import { useAreaOrigin } from "@/hooks/use-area-origin";
 import {
   formatSportLevel,
   levelTiers,
@@ -138,7 +144,7 @@ import {
 } from "@/lib/default-sports";
 import { basketballFirstPriority } from "@/lib/sport-hubs";
 import { SortSummary } from "@/components/filters/SortSection";
-import { haversineKm, MI_PER_KM, useUserLocation } from "@/lib/geo";
+import { haversineKm, MI_PER_KM, useUserLocation, type LatLng } from "@/lib/geo";
 import { availabilityWindowFor } from "@/lib/availability-window";
 import { useParentMode } from "@/hooks/use-parent-mode";
 import { Shield } from "lucide-react";
@@ -156,6 +162,13 @@ import { pluralize } from "@/lib/pluralize";
 const NEARBY_PAGE_SIZE = 30;
 /** Radius when the distance filter is off, in miles: the quick post's default travel radius. */
 const NEARBY_DEFAULT_RADIUS_MI = 25;
+
+/**
+ * The place the member asked for players everywhere from ("Show players everywhere"), for as long as the tab is open: a
+ * look at somebody's profile leaves this page, and Back must not bring the list near that place again. It is the place
+ * itself, not its numbers: setting a place, be it the same one, searches from it.
+ */
+let everywhereFrom: LatLng | null = null;
 
 /** The sentence createAvailability throws itself when the session is gone (src/lib/availability.ts). */
 const SIGN_IN_TO_POST = "Sign in to post availability.";
@@ -377,7 +390,6 @@ function PlayersPage() {
     updateSearch({ skill: serializeSportSkillMap(safe, sports) }, { push: true });
   };
 
-  const setMaxDistance = (v: number) => updateSearch({ dist: v });
   const setAgeMin = (v: number | "") => updateSearch({ ageMin: v === "" ? undefined : v });
   const setAgeMax = (v: number | "") => updateSearch({ ageMax: v === "" ? undefined : v });
   const setIncludeUnknownAge = (v: boolean) => updateSearch({ unknownAge: v });
@@ -394,22 +406,19 @@ function PlayersPage() {
   const [reloadTick, setReloadTick] = useState(0);
   // Availability lives on the player profile — gate posting on having one.
   const availGate = useAvailabilityGate();
-  const [gateOpen, setGateOpen] = useState(false);
-  // Set after "Switch to my player profile": ask the posting check again once it settles, so a second reason (an
-  // incomplete player profile) gets its own next step instead of a form that can't be posted.
-  const [recheckGate, setRecheckGate] = useState(false);
-  useEffect(() => {
-    if (!recheckGate || availGate.loading) return;
-    setRecheckGate(false);
-    if (availGate.canPost) setPostOpen(true);
-    else setGateOpen(true);
-  }, [recheckGate, availGate.loading, availGate.canPost]);
-  // New posts start with the three-tap "I'm available" sheet; "More options" opens the full form.
-  const [quickOpen, setQuickOpen] = useState(false);
-  const openPostFlow = () => {
-    if (availGate.canPost) setQuickOpen(true);
-    else setGateOpen(true);
-  };
+  // A tap on the + button or on "Post availability", as Home answers it too. New posts start with the three-tap
+  // "I'm available" sheet ("More options" opens the full form): it opens for anyone who may post and for a member who
+  // lacks only a sport and level, which it asks for. It is the sheet, not the full form: the full form cannot save
+  // for a profile with no level. Every other reason gets the dialog with its own next step. A tap that comes before
+  // the posting check has answered waits for it (`postWaiting`).
+  const {
+    start: openPostFlow,
+    waiting: postWaiting,
+    sheetOpen: quickOpen,
+    setSheetOpen: setQuickOpen,
+    refusalOpen: gateOpen,
+    setRefusalOpen: setGateOpen,
+  } = useQuickPostFlow(availGate, !isParentMode);
 
   // Focused post (`/players?post=<id>`) — shared links open the dialog even
   // when the post isn't in the current filtered list.
@@ -460,25 +469,42 @@ function PlayersPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sportsKey, search.skill]);
 
-  // With the viewer's location, Find Players asks the database (players_available_near, migration 20261114120000):
-  // real distance within both radii, the "When" window in each post's timezone, intent, and paging. Without it, the
-  // newest posts are listed as before.
-  const { coords } = useUserLocation();
-  // If the search is unavailable (an older database, a network error), fall back to the newest-posts list for this
-  // visit rather than showing an empty page.
-  const [serverSearchFailed, setServerSearchFailed] = useState(false);
-  const serverSearch = !!coords && !serverSearchFailed;
+  // With a place to measure from (the viewer's location, else the city on their profile), Find Players asks the
+  // database (players_available_near, migration 20261114120000): real distance within both radii, the "When" window in
+  // each post's timezone, intent, and paging. Without one the newest posts are listed, wherever they are.
+  const { origin } = useUserLocation();
+  useAreaOrigin(profile?.city);
+  const from = origin?.coords ?? null;
+  /**
+   * The place no search is made from: the viewer asked for players everywhere, or the search failed there (an older
+   * database, a network error; that one is tried again on the next visit). The newest posts are listed instead, until a
+   * place or a distance is chosen.
+   */
+  const [notFrom, setNotFrom] = useState(everywhereFrom);
+  const serverSearch = !!from && from !== notFrom;
+  const showEverywhere = (place: LatLng | null) => {
+    everywhereFrom = place;
+    setNotFrom(place);
+  };
+  const setMaxDistance = (v: number) => {
+    showEverywhere(null);
+    updateSearch({ dist: v });
+  };
+  /** Neither the search nor the newest posts could be read. */
+  const [failed, setFailed] = useState(false);
   const [hasMore, setHasMore] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
+  /** Counts the searches: a next page that comes once another search is on screen belongs to none of its players. */
+  const searches = useRef(0);
   const nearQuery = (offset: number): NearbyAvailabilityQuery => {
-    const { from, to } = availabilityWindowFor(when);
+    const time = availabilityWindowFor(when);
     return {
-      lat: coords?.lat ?? null,
-      lng: coords?.lng ?? null,
+      lat: from?.lat ?? null,
+      lng: from?.lng ?? null,
       radiusMi: maxDistance > 0 ? maxDistance : NEARBY_DEFAULT_RADIUS_MI,
       sport: sports.length === 1 ? sports[0] : null,
-      from: from.toISOString(),
-      to: to.toISOString(),
+      from: time.from.toISOString(),
+      to: time.to.toISOString(),
       intent: availableAs || null,
       // Posts saved before locations were captured still show, after the located ones.
       includeUnlocated: true,
@@ -489,18 +515,22 @@ function PlayersPage() {
   };
   const loadMore = async () => {
     if (!serverSearch || loadingMore || !list) return;
+    const search = searches.current;
+    const onScreen = () => search === searches.current;
     setLoadingMore(true);
     try {
       const next = await listAvailabilityNear(nearQuery(list.length));
+      if (!onScreen()) return;
       setList((cur) => {
         const seen = new Set((cur ?? []).map((a) => a.id));
         return [...(cur ?? []), ...next.filter((a) => !seen.has(a.id))];
       });
       setHasMore(next.length === NEARBY_PAGE_SIZE);
     } catch (e) {
-      toast.error(userErrorMessage(e, "Couldn't load more players. Please try again."));
+      if (onScreen())
+        toast.error(userErrorMessage(e, "Couldn't load more players. Please try again."));
     } finally {
-      setLoadingMore(false);
+      if (onScreen()) setLoadingMore(false);
     }
   };
 
@@ -509,8 +539,11 @@ function PlayersPage() {
     // uses the user's sports rather than the empty defaults.
     if (!hydrated) return;
     let cancelled = false;
+    searches.current += 1;
+    setFailed(false);
     setList(null);
     setHasMore(false);
+    setLoadingMore(false);
     (serverSearch
       ? listAvailabilityNear(nearQuery(0)).then(
           (rows) => {
@@ -519,7 +552,7 @@ function PlayersPage() {
           },
           (e) => {
             console.warn("players_available_near failed; listing newest posts instead", e);
-            if (!cancelled) setServerSearchFailed(true);
+            if (!cancelled) setNotFrom(from);
             return listOpenAvailabilities({ sports });
           },
         )
@@ -528,14 +561,15 @@ function PlayersPage() {
       .then((rows) => {
         if (!cancelled) setList(rows);
       })
-      .catch((e) => {
-        if (!cancelled) {
-          setList([]);
-          toast.error(userErrorMessage(e, "Couldn't load available players. Please try again."));
-        }
+      .catch(() => {
+        if (cancelled) return;
+        setList([]);
+        setFailed(true);
       });
     return () => {
       cancelled = true;
+      // Also as the member leaves the page: nothing is said there of a page of players that fails by then.
+      searches.current += 1;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
@@ -543,9 +577,9 @@ function PlayersPage() {
     reloadTick,
     hydrated,
     serverSearch,
-    coords?.lat,
-    coords?.lng,
-    // Without a location these are filtered in the browser; refetching on them is harmless.
+    from?.lat,
+    from?.lng,
+    // Without a location these are filtered in the browser, or, for the distance, not at all; refetching is harmless.
     maxDistance,
     when,
     availableAs,
@@ -556,7 +590,8 @@ function PlayersPage() {
   const activeFilterCount =
     (sports.length ? 1 : 0) +
     countSkillSelections(skills) +
-    (maxDistance > 0 ? 1 : 0) +
+    // Only a search from a place measures how far away a player is.
+    (serverSearch && maxDistance > 0 ? 1 : 0) +
     (ageActive ? 1 : 0) +
     (availableAs ? 1 : 0);
 
@@ -606,9 +641,7 @@ function PlayersPage() {
         return false;
       if (availableAs && !parseIntents(a.looking_for).includes(availableAs)) return false;
 
-      // The server search already measured distance and the time window.
-      if (!serverSearch && maxDistance > 0 && kmToMi(a.travel_radius_km) > maxDistance)
-        return false;
+      // The server search has applied the time window.
       if (!serverSearch && when !== "any") {
         if (when === "today") {
           if (!hits(a, todayISO, todayISO)) return false;
@@ -651,7 +684,6 @@ function PlayersPage() {
     q,
     sportsKey,
     search.skill,
-    maxDistance,
     ageMin,
     ageMax,
     includeUnknownAge,
@@ -670,8 +702,8 @@ function PlayersPage() {
       return dates[0] ?? a.starts_on ?? "9999-12-31";
     };
     const distMi = (a: AvailabilityWithAuthor) => {
-      if (!coords || a.lat == null || a.lng == null) return Number.POSITIVE_INFINITY;
-      return haversineKm(coords, { lat: a.lat, lng: a.lng }) * MI_PER_KM;
+      if (!from || a.lat == null || a.lng == null) return Number.POSITIVE_INFINITY;
+      return haversineKm(from, { lat: a.lat, lng: a.lng }) * MI_PER_KM;
     };
     const out = [...filtered];
     // Nearest and Soonest come ordered from the server search (Array.prototype.sort is stable).
@@ -683,7 +715,31 @@ function PlayersPage() {
       return new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
     });
     return out;
-  }, [filtered, sortBy, coords, serverSearch]);
+  }, [filtered, sortBy, from, serverSearch]);
+
+  // What an empty list says. "No one yet" is said only when no filter can have hidden anyone, and the search goes by
+  // some of them itself: then it answers with nobody at all.
+  const searchedByFilter = serverSearch
+    ? sports.length === 1 || when !== "any" || !!availableAs || maxDistance > 0
+    : sports.length > 0;
+  const near = serverSearch ? ` near ${origin?.label ?? "you"}` : "";
+  const nobody = list?.length
+    ? { title: "No matches", body: "Try a different search or sport." }
+    : searchedByFilter
+      ? {
+          title: `No matches${near}`,
+          body: serverSearch ? "Try another sport, day or distance." : "Try another sport.",
+        }
+      : near
+        ? // A search leaves the member's own posts out, so they may have one already.
+          {
+            title: `No one else${near} yet`,
+            body: "Share when you're free and where you'll travel, so players near you can find you.",
+          }
+        : {
+            title: "No one's posted yet",
+            body: "Be the first — share when you're free and where you'll travel.",
+          };
 
   // Search results: warm the first screenful eagerly, the rest speculatively,
   // then let the viewport observer promote rows as they approach the screen.
@@ -717,21 +773,16 @@ function PlayersPage() {
 
       <motion.div initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} className="mb-4">
         <h1 className="page-title">Players ready to play.</h1>
-        <p className="text-muted-foreground text-sm inline-flex items-center gap-1">
-          {profile?.city ? (
+        <p className="text-muted-foreground text-sm flex flex-wrap items-center gap-x-1">
+          {serverSearch ? (
             <>
-              <MapPin className="h-3.5 w-3.5 text-lime" /> Nearest to {profile.city} ·{" "}
-              {pluralize(filtered?.length ?? 0, "player")}
+              <MapPin className="h-3.5 w-3.5 text-lime" aria-hidden /> {origin?.label ?? "Near you"}
             </>
           ) : (
-            <>
-              {pluralize(filtered?.length ?? 0, "player")} ·{" "}
-              <Link to="/profile/edit" className="text-lime font-semibold">
-                Set your city
-              </Link>{" "}
-              for nearby
-            </>
-          )}
+            "Newest posts"
+          )}{" "}
+          · {failed ? null : `${pluralize(filtered?.length ?? 0, "player")} · `}
+          <PlaceButton />
         </p>
       </motion.div>
 
@@ -745,12 +796,14 @@ function PlayersPage() {
         </Link>
       )}
 
-      <NearbyPlayersPanel
-        players={list}
-        mySports={profile?.sports?.map((s) => s.name)}
-        myCity={profile?.city}
-        currentUserId={user?.id ?? null}
-      />
+      {!failed && (
+        <NearbyPlayersPanel
+          players={list}
+          mySports={profile?.sports?.map((s) => s.name)}
+          currentUserId={user?.id ?? null}
+          withinMi={maxDistance > 0 ? maxDistance : NEARBY_DEFAULT_RADIUS_MI}
+        />
+      )}
 
       {/* The layout switch (grid / compact / map) lives in the filter sheet, so the
               results start higher on a phone. Its URL keys (view, density) are unchanged. */}
@@ -764,17 +817,24 @@ function PlayersPage() {
           isParentMode ? undefined : (
             <button
               onClick={openPostFlow}
+              aria-busy={postWaiting || undefined}
               className="grid h-11 w-11 shrink-0 place-items-center rounded-full bg-lime-gradient text-primary-foreground glow-lime"
               aria-label="I'm available: post availability"
             >
-              <Plus className="h-5 w-5" strokeWidth={2.5} />
+              {/* A tap that waits for the posting check shows it: the plus turns. */}
+              {postWaiting ? (
+                <Loader2 className="h-5 w-5 animate-spin motion-reduce:animate-none" aria-hidden />
+              ) : (
+                <Plus className="h-5 w-5" strokeWidth={2.5} />
+              )}
             </button>
           )
         }
         onReset={() => {
           markSportChoice("players");
           setSports([]);
-          setMaxDistance(0);
+          // Not setMaxDistance: someone who asked for players everywhere keeps them.
+          updateSearch({ dist: 0 });
           setAgeMin("");
           setAgeMax("");
           setIncludeUnknownAge(true);
@@ -796,8 +856,11 @@ function PlayersPage() {
             }}
             skills={skills}
             setSkills={setSkills}
-            maxDistance={maxDistance}
+            // Players everywhere: no distance is on, and choosing one searches from the place again.
+            maxDistance={from && !serverSearch ? 0 : maxDistance}
             setMaxDistance={setMaxDistance}
+            distanceWaits={!from}
+            usualDistance={serverSearch ? NEARBY_DEFAULT_RADIUS_MI : null}
             ageMin={ageMin}
             setAgeMin={setAgeMin}
             ageMax={ageMax}
@@ -867,7 +930,16 @@ function PlayersPage() {
         </div>
       </div>
 
-      {viewMode === "map" ? (
+      {failed ? (
+        <ErrorState
+          title="Couldn't load players"
+          onRetry={() => {
+            // The search near the place comes first again: since it failed, only the newest posts were asked for.
+            setNotFrom(everywhereFrom);
+            setReloadTick((t) => t + 1);
+          }}
+        />
+      ) : viewMode === "map" ? (
         <>
           {/* The layout switch is in the filter sheet; give the map its own way back. */}
           <PlayersMapHeader onShowList={() => switchView("list")} />
@@ -877,19 +949,16 @@ function PlayersPage() {
         <LoadingRows />
       ) : sorted.length === 0 ? (
         <EmptyState
-          title={list && list.length > 0 ? "No matches" : "No one's posted yet"}
-          body={
-            list && list.length > 0
-              ? "Try a different search or sport."
-              : "Be the first — share when you're free and where you'll travel."
-          }
+          title={nobody.title}
+          body={nobody.body}
           cta={
             isParentMode ? undefined : user ? (
               <Button
                 onClick={openPostFlow}
+                aria-busy={postWaiting || undefined}
                 className="rounded-full bg-lime-gradient text-primary-foreground"
               >
-                Post availability
+                {postWaiting ? "Checking…" : "Post availability"}
               </Button>
             ) : (
               <Link
@@ -919,6 +988,7 @@ function PlayersPage() {
               <AvailabilityCard
                 key={a.id}
                 a={a}
+                roughly={!!origin?.approx}
                 rowRef={avatarRowRef}
                 isMine={user?.id === a.user_id}
                 hasHostedGames={myUpcomingHosted.length > 0}
@@ -930,17 +1000,38 @@ function PlayersPage() {
               />
             ))}
           </ul>
-          {serverSearch && hasMore && (
+        </>
+      )}
+      {/* Under the list and the map alike: a search answers page by page, and reaches only so far from the viewer's
+          place. At its end, the way to everyone else. */}
+      {serverSearch && sorted && (
+        <div className={viewMode === "map" ? "my-4" : "mb-6"}>
+          {hasMore ? (
             <button
               type="button"
               onClick={loadMore}
               disabled={loadingMore}
-              className="mb-6 flex min-h-11 w-full items-center justify-center rounded-full border border-border bg-surface text-sm font-bold"
+              className="flex min-h-11 w-full items-center justify-center rounded-full border border-border bg-surface text-sm font-bold"
             >
               {loadingMore ? "Loading…" : "Load more players"}
             </button>
+          ) : (
+            <Button
+              variant="ghost"
+              onClick={() => showEverywhere(from)}
+              className="h-11 w-full text-muted-foreground"
+            >
+              Show players everywhere
+            </Button>
           )}
-        </>
+        </div>
+      )}
+
+      {/* A tap that waits for the posting check, in words for a screen reader: a turning icon says nothing there. */}
+      {!isParentMode && (
+        <p role="status" className="sr-only">
+          {postWaiting ? "Checking whether you can post…" : ""}
+        </p>
       )}
 
       {!isParentMode && (
@@ -949,16 +1040,12 @@ function PlayersPage() {
             <DialogHeader>
               <DialogTitle>Post availability</DialogTitle>
               <DialogDescription className="sr-only">
-                {availabilityGateMessage(availGate.reason)}
+                {availabilityGateMessage(availGate.reason, availGate.missing)}
               </DialogDescription>
             </DialogHeader>
-            <AvailabilityRequiredNotice
-              reason={availGate.reason}
-              onSwitched={() => {
-                setGateOpen(false);
-                setRecheckGate(true);
-              }}
-            />
+            {/* After "Switch to my player profile" the check answers for the player profile: a missing name stays
+                in this dialog; anything the sheet can deal with closes it (useQuickPostFlow). */}
+            <AvailabilityRequiredNotice reason={availGate.reason} missing={availGate.missing} />
           </DialogContent>
         </Dialog>
       )}
@@ -967,8 +1054,9 @@ function PlayersPage() {
         <QuickAvailabilitySheet
           open={quickOpen}
           onOpenChange={setQuickOpen}
-          onPosted={() => {
-            setQuickOpen(false);
+          onPosted={(stillOpen) => {
+            // A post that stalled can end after its sheet was closed and opened again: that opening stays.
+            if (stillOpen) setQuickOpen(false);
             setReloadTick((t) => t + 1);
             toast.success("You're listed. Players near you can see when you're free.");
           }}
@@ -1066,6 +1154,7 @@ function EmptyState({ title, body, cta }: { title: string; body: string; cta?: R
 
 function AvailabilityCard({
   a,
+  roughly,
   isMine,
   hasHostedGames,
   onContact,
@@ -1074,6 +1163,8 @@ function AvailabilityCard({
   rowRef,
 }: {
   a: AvailabilityWithAuthor;
+  /** Its distance is measured from the middle of the viewer's city, not from where they are. */
+  roughly: boolean;
   isMine: boolean;
   hasHostedGames: boolean;
   onContact: () => void;
@@ -1173,12 +1264,13 @@ function AvailabilityCard({
               {typeof a.distance_mi === "number" && (
                 <>
                   <span className="font-semibold text-foreground">
+                    {roughly && "about "}
                     <Distance mi={a.distance_mi} /> away
                   </span>{" "}
                   ·{" "}
                 </>
               )}
-              {a.city || "Anywhere"} · up to <Distance km={a.travel_radius_km} />
+              {a.city || "Area not given"} · up to <Distance km={a.travel_radius_km} />
             </p>
           )}
           {a.note && <p className="mt-2 text-sm leading-snug">{a.note}</p>}

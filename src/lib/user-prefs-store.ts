@@ -3,7 +3,7 @@ import type { User } from "@supabase/supabase-js";
 import { ME, type Sport } from "@/lib/sample-data";
 import { earnedBadgeIds } from "@/lib/badges";
 import { getDetectedDistanceUnit, type DistanceUnit } from "@/lib/measurement-system";
-import { clampDistanceMi } from "@/lib/distance";
+import { clampDistanceMi, distanceLimitMi } from "@/lib/distance";
 import { emailLocalPart } from "@/lib/managed-children";
 import { onPersonGone } from "@/lib/per-user-state";
 
@@ -114,13 +114,19 @@ export type FeedPrefs = FeedFilterSnapshot & {
    * follows the profile. It is optional, and not in DEFAULT_PREFS, so a copy stored without it stays readable.
    */
   sportsPicked?: true;
+  /**
+   * The person picked `sortBy` themselves (in the filters or with a saved view; "Clear all" picks the default). A feed
+   * saved before there was this mark holds "nearest", the default of that time, whether it was picked or not, so without
+   * the mark "nearest" reads as the default (`normalizeFeedPrefs`). Optional for the same reason as `sportsPicked`.
+   */
+  sortPicked?: true;
 };
 
 export const DEFAULT_FILTERS: FeedFilterSnapshot = {
   preferredSports: [],
   maxDistanceMi: null,
   distanceUnit: "auto",
-  sortBy: "nearest",
+  sortBy: "soonest",
   moneyFilter: "all",
   mineFilter: "all",
 };
@@ -174,22 +180,27 @@ export function normalizeFeedPrefs(raw: unknown): FeedPrefs {
           createdAt: typeof v.createdAt === "string" ? v.createdAt : new Date().toISOString(),
         }))
     : [];
+  const activeViewId = typeof parsed.activeViewId === "string" ? parsed.activeViewId : null;
+
+  // "Nearest" counts only as a pick. A saved view in use that holds it is one, also from before picks were marked.
+  const sortPicked =
+    parsed.sortPicked === true ||
+    (parsed.sortBy === "nearest" &&
+      savedViews.some((v) => v.id === activeViewId && v.filters.sortBy === "nearest"));
 
   return {
     preferredSports: Array.isArray(parsed.preferredSports) ? parsed.preferredSports : [],
-    maxDistanceMi:
-      typeof parsed.maxDistanceMi === "number" && parsed.maxDistanceMi > 0
-        ? clampDistanceMi(parsed.maxDistanceMi)
-        : null,
+    maxDistanceMi: distanceLimitMi(parsed.maxDistanceMi),
     distanceUnit:
       parsed.distanceUnit === "km" ? "km" : parsed.distanceUnit === "mi" ? "mi" : "auto",
-    sortBy: parsed.sortBy === "soonest" ? "soonest" : "nearest",
+    sortBy: parsed.sortBy === "nearest" && sortPicked ? "nearest" : "soonest",
     moneyFilter,
     mineFilter,
     sections,
     savedViews,
-    activeViewId: typeof parsed.activeViewId === "string" ? parsed.activeViewId : null,
+    activeViewId,
     ...(parsed.sportsPicked === true ? { sportsPicked: true as const } : {}),
+    ...(sortPicked ? { sortPicked: true as const } : {}),
   };
 }
 
@@ -631,6 +642,16 @@ const PROFILE_ANSWER_MS = 15_000;
  *
  * `saved`: once loaded, what the server holds without any fallback. A field that is empty there is empty or missing,
  * and a member without a row has none.
+ *
+ * Two more answers are for whatever states a fact about the stored profile:
+ * - `rowRead`: the saved row really was read, and the profile is that row from then on. It is not, yet, while the
+ *   read is out, after one that failed, and for a member without a row. Until then an empty `profile.city` says
+ *   nothing about the stored area.
+ * - `ownName`: the member's name as it is saved, or null while that is not known. Once the row is read it is the
+ *   row's name, the one other people see; before that, and after a read that failed, the name in this device's
+ *   copy. `profile.name` is never null, but it is not always the saved name: with none saved it is a guess from the
+ *   sign-in details, in the end the start of the email address, which nobody else sees; and a saved name that is
+ *   blank is passed on as it is.
  */
 export function useMyProfileState(currentUser?: User | null): {
   profile: MyProfile | null;
@@ -638,6 +659,8 @@ export function useMyProfileState(currentUser?: User | null): {
   loaded: boolean;
   failed: boolean;
   retry: () => void;
+  rowRead: boolean;
+  ownName: string | null;
 } {
   const { user: authUser } = useAuth();
   const user = currentUser === undefined ? authUser : currentUser;
@@ -675,7 +698,17 @@ export function useMyProfileState(currentUser?: User | null): {
     };
   }, [userId, attempt]);
   const retry = useCallback(() => setAttempt((n) => n + 1), []);
-  if (!user) return { profile: null, saved: null, loaded: false, failed: false, retry };
+  if (!user) {
+    return {
+      profile: null,
+      saved: null,
+      loaded: false,
+      failed: false,
+      retry,
+      rowRead: false,
+      ownName: null,
+    };
+  }
 
   const answered = read?.userId === user.id ? read : null;
   const overrides = readOverrides(user.id);
@@ -710,7 +743,19 @@ export function useMyProfileState(currentUser?: User | null): {
   };
   const loaded = answered?.ok === true;
   const saved = loaded ? (answered.found ? overrides : {}) : null;
-  return { profile, saved, loaded, failed: answered?.ok === false, retry };
+  // A read that worked has put the row into the copy, so the copy answers for the row from then on. Before that, and
+  // after a read that failed, the copy's name is the one last saved or read on this device.
+  const rowRead = loaded && answered.found === true;
+  const ownName = (overrides.name ?? "").trim() || null;
+  return {
+    profile,
+    saved,
+    loaded,
+    failed: answered?.ok === false,
+    retry,
+    rowRead,
+    ownName,
+  };
 }
 
 export function useMyProfile(currentUser?: User | null): MyProfile | null {

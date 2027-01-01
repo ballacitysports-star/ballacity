@@ -64,7 +64,9 @@ vi.mock("@/integrations/supabase/client", () => {
       removeChannel: vi.fn(),
       auth: {
         onAuthStateChange: () => ({ data: { subscription: { unsubscribe() {} } } }),
-        getSession: async () => ({ data: { session: null }, error: null }),
+        // The member's games are read for the session's member only (fetchMyHiddenGames): without one that read
+        // fails, and the header leaves its count of games out.
+        getSession: async () => ({ data: { session: { user } }, error: null }),
         getUser: async () => ({ data: { user }, error: null }),
       },
     },

@@ -19,11 +19,14 @@ vi.mock("@tanstack/react-router", () => ({
       {children}
     </a>
   ),
-  useLocation: () => ({ href: "/feed?sport=soccer", pathname: "/feed", state: entry.state }),
+  useLocation: () => ({ href: "/feed?sport=soccer", pathname: "/feed", ...entry }),
 }));
 
 /** What the history entry says of the address: a link's, or written by the feed itself. */
-const entry: { state: { ownSports?: true } } = { state: {} };
+const entry: { state: { ownSports?: true; linkSettings?: string }; search: object } = {
+  state: {},
+  search: { sport: "soccer" },
+};
 
 const auth = { user: null as { id: string } | null, loading: false };
 vi.mock("@/hooks/use-auth", () => ({ useAuth: () => auth }));
@@ -36,7 +39,7 @@ import { PreviewGate } from "./PreviewGate";
 beforeEach(() => {
   auth.user = null;
   auth.loading = false;
-  entry.state = {};
+  Object.assign(entry, { state: {}, search: { sport: "soccer" } });
   storedSession.mockReturnValue(null);
 });
 afterEach(() => {
@@ -107,5 +110,12 @@ describe("PreviewGate", () => {
     entry.state = { ownSports: true };
     renderGate();
     expect(signUpSearch()).toEqual({ next: "/feed", mode: "signup" });
+  });
+
+  it("hands on what a link asked for, without the member's own filters beside it", () => {
+    entry.state = { linkSettings: "sport,urgent" };
+    entry.search = { q: "park", sport: "Tennis,Soccer", dist: 25, urgent: false };
+    renderGate();
+    expect(signUpSearch().next).toBe("/feed?sport=Tennis%2CSoccer&urgent=false");
   });
 });

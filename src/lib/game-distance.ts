@@ -1,10 +1,11 @@
 // Viewer-relative distance for games.
 //
 // The DB no longer stores a meaningful `distance_mi` — distance depends on who
-// is looking. These helpers compute the great-circle distance between the
-// viewer's device location and the venue's real coordinates, and return `null`
-// whenever we can't (no viewer location, or the venue was never geocoded) so
-// the UI can hide the chip / prompt for location instead of lying.
+// is looking. These helpers compute the great-circle distance between where the
+// viewer is (their position, else the middle of their own city) and the venue's
+// real coordinates, and return `null` whenever we can't (neither is known, or
+// the venue was never geocoded) so the UI can hide the chip / prompt for
+// location instead of lying.
 import { useMemo } from "react";
 import type { Game } from "@/lib/sample-data";
 import {
@@ -60,8 +61,8 @@ export function gameDistanceState(
 
 /** Hook form: distance for one game against the viewer's current location. */
 export function useGameDistance(game: Pick<Game, "lat" | "lng" | "pseudoGeo" | "distanceMi">) {
-  const { coords, status, remembered, fixedAt, request, forget, error, source, label } =
-    useUserLocation();
+  const { origin, status, remembered, fixedAt, request, error, source, label } = useUserLocation();
+  const coords = origin?.coords ?? null;
   const lat = game.lat ?? null;
   const lng = game.lng ?? null;
   const pseudo = !!game.pseudoGeo;
@@ -76,6 +77,8 @@ export function useGameDistance(game: Pick<Game, "lat" | "lng" | "pseudoGeo" | "
     viewer: coords,
     status,
     remembered,
+    /** Measured from the middle of the viewer's city, or from an old position. */
+    approx: origin?.approx ?? false,
     fixedAt,
     error,
     source,
@@ -85,7 +88,6 @@ export function useGameDistance(game: Pick<Game, "lat" | "lng" | "pseudoGeo" | "
         ? null
         : distanceUnavailableExplanation(state.reason, status, remembered),
     requestLocation: request,
-    forgetLocation: forget,
   };
 }
 

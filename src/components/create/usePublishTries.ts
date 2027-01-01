@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { loadCreateDraft } from "@/lib/create-draft";
 import { GameUnconfirmedError, NEW_GAME_LOOKUP_DEADLINE_MS, within } from "@/lib/game-publish";
 import { readHostedGame } from "@/lib/hosted-games-store";
+import { recordFirstSuccess } from "@/lib/install-offer-store";
 import {
   forgetTries,
   loadPublishTries,
@@ -25,7 +26,8 @@ const isLive = (game: Game | null | undefined, tries: PublishTries): game is Gam
 
 /**
  * The form's tries (publish-tries.ts), and the games among them that turned out to be published. All games are read from
- * the database: this browser's copy may be the card of an insert that never landed.
+ * the database: this browser's copy may be the card of an insert that never landed. One found published is a first
+ * success (install-offer-store.ts): the press that sent it may never have got that far.
  */
 export function usePublishTries(userId: string | undefined): {
   triesFor: (userId: string) => PublishTries;
@@ -55,8 +57,10 @@ export function usePublishTries(userId: string | undefined): {
     for (const { id } of tries.list) {
       void readHostedGame(id)
         .then((game) => {
-          if (gone || !isLive(game, tries)) return;
-          if (tellFound(tries, id, hasDraft(userId))) show(tries, game);
+          if (!isLive(game, tries)) return;
+          // Also when the form has gone meanwhile, or the host was told before: the game is live either way.
+          recordFirstSuccess(tries.userId);
+          if (!gone && tellFound(tries, id, hasDraft(userId))) show(tries, game);
         })
         .catch(() => {});
     }
@@ -78,8 +82,10 @@ export function usePublishTries(userId: string | undefined): {
         ),
       );
       games.forEach((game, i) => {
-        if (isLive(game, tries)) show(tries, game);
-        else if (game !== undefined) forgetTries(tries, (t) => t.id === open[i]!.id);
+        if (isLive(game, tries)) {
+          recordFirstSuccess(tries.userId);
+          show(tries, game);
+        } else if (game !== undefined) forgetTries(tries, (t) => t.id === open[i]!.id);
       });
       if (games.includes(undefined)) throw new GameUnconfirmedError();
       return games.some((game) => isLive(game, tries));

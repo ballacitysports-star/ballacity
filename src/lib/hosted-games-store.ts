@@ -13,6 +13,8 @@ import {
 import { imageFor, ME, resolveSportAsset, toStoredCover } from "@/lib/sample-data";
 import type { RealtimeChannel } from "@supabase/supabase-js";
 import { supabase } from "@/integrations/supabase/client";
+import { readCurrentUserId } from "@/lib/current-user-id";
+import { readWithin } from "@/lib/read-within";
 import { trackIdentity, type SeenIdentity } from "@/lib/auth-identity";
 import { onPerUserReset } from "@/lib/per-user-state";
 import type { TablesInsert, TablesUpdate } from "@/integrations/supabase/types";
@@ -82,6 +84,8 @@ function setLoadStatus(next: HostedGamesLoad) {
  * (fetchAll's order rules) and the store reports ready.
  */
 export const HOSTED_GAMES_READ_DEADLINE_MS = 10_000;
+// One more as each page after the first of the identity's load is sent (ensureDbHydrated): useHostedGamesPagesSent.
+let pagesSent = 0;
 /**
  * After the identity's load fails, the store sets up a retry, which sends the next load by itself in the cases below.
  * One at a time: a retry is set up only once the newest load has failed (not at its deadline, while it may still
@@ -548,7 +552,11 @@ function ensureDbHydrated() {
   };
   // Each page has the whole deadline to itself. A load that is no longer the newest leaves the newer one's alone.
   const attempt: Promise<void> = fetchAll(() => {
-    if (dbHydratePromise === attempt) startDeadline();
+    if (dbHydratePromise !== attempt) return;
+    startDeadline();
+    // A screen with a wait of its own for the games starts it over as well (useHostedGamesPagesSent).
+    pagesSent += 1;
+    listeners.forEach((l) => l());
   })
     .then((current) => {
       if (!current) return;
@@ -1118,17 +1126,35 @@ export async function hideGameFromOrg(gameId: string, hidden: boolean): Promise<
  * Hidden games the signed-in person may still see: their own as host, and ones
  * they joined or asked to join when only the host hid them. The feed leaves
  * hidden games out, so this is how the profile keeps listing them. The database
- * decides which rows come back; nothing is filtered by owner here.
+ * decides which rows come back; nothing is filtered by owner here. Without a
+ * known member it throws: never "none hidden".
+ *
+ * It has the time limit the games themselves have (HOSTED_GAMES_READ_DEADLINE_MS): with no answer by then it
+ * throws and its request is dropped, so a read that stalls becomes a failed one that can be sent again, not
+ * placeholders with no end. `outer` (React Query's signal for the read) drops the request sooner.
  */
-export async function fetchMyHiddenGames(): Promise<Game[]> {
-  const { data, error } = await supabase
-    .from("hosted_games")
-    .select("*")
-    .not("hidden_at", "is", null)
-    .order("date", { ascending: true })
-    .limit(200);
-  if (error) throw error;
-  return ((data as DbRow[] | null) ?? []).map(rowToGame);
+export async function fetchMyHiddenGames(outer?: AbortSignal): Promise<Game[]> {
+  return readWithin(
+    async (signal) => {
+      // Asked without a session, the database answers as it would a visitor, and a visitor sees no hidden game: an
+      // empty list with no error. A session that cannot be read (a token that has expired and would not refresh)
+      // is a failed read here, never "none hidden".
+      if (!(await readCurrentUserId())) {
+        throw new Error("Couldn't load your games. Please try again.");
+      }
+      const { data, error } = await supabase
+        .from("hosted_games")
+        .select("*")
+        .not("hidden_at", "is", null)
+        .order("date", { ascending: true })
+        .limit(200)
+        .abortSignal(signal);
+      if (error) throw error;
+      return ((data as DbRow[] | null) ?? []).map(rowToGame);
+    },
+    outer ?? new AbortController().signal,
+    HOSTED_GAMES_READ_DEADLINE_MS,
+  );
 }
 
 export function getHostedGame(id: string): Game | undefined {
@@ -1413,6 +1439,20 @@ export function useHostedGamesStatus(): HostedGamesLoad {
     subscribe,
     () => loadStatus,
     () => "loading",
+  );
+}
+
+/**
+ * How many pages of the store's load have been sent after a first one, counted for as long as the tab lives. Each
+ * page has the load's whole time limit to itself (HOSTED_GAMES_READ_DEADLINE_MS), so a screen that limits its own
+ * wait for the games starts that wait over as each page goes (useWaitedTooLong's `again`): a long list that arrives
+ * in time, page by page, is then never called late. Reading it never starts a load.
+ */
+export function useHostedGamesPagesSent(): number {
+  return useSyncExternalStore(
+    subscribe,
+    () => pagesSent,
+    () => 0,
   );
 }
 

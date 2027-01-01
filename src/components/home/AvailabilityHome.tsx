@@ -1,7 +1,16 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { CalendarCheck, CalendarDays, ChevronRight, Mail, Plus, Search, Users } from "lucide-react";
+import {
+  CalendarCheck,
+  CalendarDays,
+  ChevronRight,
+  Loader2,
+  Mail,
+  Plus,
+  Search,
+  Users,
+} from "lucide-react";
 import { toast } from "sonner";
 import { userErrorMessage } from "@/lib/user-error";
 import { useAuth } from "@/hooks/use-auth";
@@ -12,7 +21,11 @@ import {
   listMyContactRequests,
   reconfirmAvailability,
 } from "@/lib/availability";
-import { availabilityGateMessage, useAvailabilityGate } from "@/lib/availability-gate";
+import {
+  availabilityGateMessage,
+  useAvailabilityGate,
+  useQuickPostFlow,
+} from "@/lib/availability-gate";
 import { listMyPendingGameInvites } from "@/lib/game-invites";
 import {
   HOME_AVAILABILITY_SETTING_KEY,
@@ -22,7 +35,9 @@ import {
   type HomePost,
 } from "@/lib/home-availability";
 import { QuickAvailabilitySheet } from "@/components/availability/QuickAvailabilitySheet";
+import { MY_GAMES_HASH } from "@/lib/my-games-link";
 import { AvailabilityRequiredNotice } from "@/components/availability/AvailabilityRequiredNotice";
+import { SeenAsNotice } from "@/components/profile/SeenAsNotice";
 import {
   Dialog,
   DialogContent,
@@ -47,83 +62,63 @@ export async function fetchHomeAvailabilitySwitch(): Promise<boolean> {
 }
 
 /**
- * WP 1.6: the top of Home for a signed-in player. A large "I'm available" card (or, once they are listed, where their
- * availability stands, with "Still available" in one tap when it is about to run out), then four shortcuts: Find
- * players, Find games, My games and Invitations (pending invitations and contact requests to them, counted).
+ * WP 1.6: the top of Home for a signed-in player is the "I'm available" card (AvailabilityHome), then, under what is
+ * waiting for them ("Needs you now"), four shortcuts (HomeShortcuts). Both are hidden in parent mode (a guardian acting
+ * for a child uses the family screens) and when a Super admin turns the `home_availability_first` switch off. The rest
+ * of Home is the same either way.
  *
- * "Find games" and "My games" are Home's own games list (/discover only redirects back to Home): `onGames("all")` shows
- * everyone's games, `onGames("joined")` the games the member joined, and Home scrolls to the list.
- *
- * Hidden in parent mode (a guardian acting for a child uses the family screens) and when a Super admin turns the
- * `home_availability_first` switch off. The feed below is unchanged.
- *
- * WP 4.1: while the switch loads, a placeholder of the section's height holds the space so Home doesn't jump. "I'm
- * available" and "Add a time" open the quick sheet; a member who can't post yet gets a dialog saying why, with the
- * next step ("Complete my profile" comes back to posting). "My availability" and "Invitations" open one screen,
- * /availability.
+ * WP 4.1: while the switch loads, placeholders of the same height hold the space so Home doesn't jump.
  */
-export function AvailabilityHome({
-  className = "",
-  onGames,
-}: {
-  className?: string;
-  onGames: (which: "all" | "joined") => void;
-}) {
+function useHomeAvailability() {
   const { user } = useAuth();
-  const { isParentMode } = useParentMode();
+  const { isParentMode, isGuardianAccount } = useParentMode();
   const enabled = useQuery({
     queryKey: ["home-availability-switch"],
     queryFn: fetchHomeAvailabilitySwitch,
     staleTime: 5 * 60_000,
   });
-  if (!user || isParentMode) return null;
-  if (enabled.isLoading) return <HomeAvailabilitySkeleton className={className} />;
-  if (enabled.data !== true) return null;
-  return <Section userId={user.id} className={className} onGames={onGames} />;
+  const hidden = !user || isParentMode || (!enabled.isLoading && enabled.data !== true);
+  return { userId: user?.id ?? "", hidden, loading: enabled.isLoading, isGuardianAccount };
 }
 
-/** The section's height while the switch loads: the card (112px), the gap (12px) and the shortcuts row (76px). */
-function HomeAvailabilitySkeleton({ className }: { className: string }) {
-  return (
-    <div className={className} aria-hidden data-testid="home-availability-skeleton">
-      <div className="h-[112px] animate-pulse rounded-3xl border border-border bg-surface" />
-      <div className="mt-3 grid grid-cols-4 gap-2">
-        {[0, 1, 2, 3].map((i) => (
-          <div
-            key={i}
-            className="h-[76px] animate-pulse rounded-2xl border border-border bg-surface"
-          />
-        ))}
+/**
+ * A large "I'm available" card or, once the member is listed, where their availability stands, with "Still available" in
+ * one tap when it is about to run out. "I'm available" and "Add a time" open the quick sheet; a member who can't post
+ * yet gets a dialog saying why, with the next step ("Complete my profile" comes back to posting).
+ */
+export function AvailabilityHome({ className = "" }: { className?: string }) {
+  const { userId, hidden, loading } = useHomeAvailability();
+  if (hidden) return null;
+  if (loading) {
+    return (
+      <div className={className} aria-hidden data-testid="home-availability-skeleton">
+        <div className="h-[112px] animate-pulse rounded-3xl border border-border bg-surface" />
       </div>
-    </div>
-  );
+    );
+  }
+  return <Section userId={userId} className={className} />;
 }
 
-function Section({
-  userId,
-  className,
-  onGames,
+/**
+ * Four shortcuts: Find players, Find games, My games and Invitations (pending invitations and contact requests to them,
+ * counted).
+ *
+ * "Find games" is Home's own games list (/discover only redirects back to Home): `onFindGames` shows everyone's games
+ * and Home scrolls to the list. "My games" is a link to the member's "Upcoming" list on Me (`/profile#my-games`): the
+ * games they host, joined, asked to join or wait on. It never filters Home, so Home keeps showing games to join.
+ * "Invitations" and the card's "My availability" open one screen, /availability.
+ */
+export function HomeShortcuts({
+  className = "",
+  onFindGames,
 }: {
-  userId: string;
-  className: string;
-  onGames: (which: "all" | "joined") => void;
+  className?: string;
+  onFindGames: () => void;
 }) {
-  const qc = useQueryClient();
-  const navigate = useNavigate();
-  const gate = useAvailabilityGate();
-  const [quickOpen, setQuickOpen] = useState(false);
-  // Why posting isn't possible yet, in a dialog with the next step (never a silent redirect).
-  const [gateOpen, setGateOpen] = useState(false);
-  // A tap that came while the posting check was still loading; answered as soon as it settles.
-  const [waiting, setWaiting] = useState(false);
-  const [busy, setBusy] = useState(false);
-
-  // Same query key as the posting gate, so both read one cached list.
-  const mine = useQuery({
-    queryKey: ["my-availabilities", userId],
-    queryFn: () => listMyAvailabilities(),
-    staleTime: 30_000,
-  });
+  const { userId, hidden, loading, isGuardianAccount } = useHomeAvailability();
+  // A guardian's account acting as a team, trainer or gym still sees these, but its Profile tab is the Parent Center,
+  // which has no Upcoming list: "My games" would drop it there with nothing to show.
+  const showMyGames = !isGuardianAccount;
   const invitations = useQuery({
     queryKey: ["home-pending-invitations", userId],
     // Pending contact requests plus game invitations waiting for an answer (WP 2.0).
@@ -135,22 +130,76 @@ function Section({
       return requests.filter((r) => r.status === "pending").length + invites.length;
     },
     staleTime: 60_000,
+    enabled: !hidden && !loading,
   });
+  if (hidden) return null;
+  const columns = showMyGames ? "grid-cols-4" : "grid-cols-3";
+  if (loading) {
+    return (
+      <div
+        className={`grid gap-2 ${columns} ${className}`}
+        aria-hidden
+        data-testid="home-shortcuts-skeleton"
+      >
+        {Array.from({ length: showMyGames ? 4 : 3 }, (_, i) => (
+          <div
+            key={i}
+            className="h-[76px] animate-pulse rounded-2xl border border-border bg-surface"
+          />
+        ))}
+      </div>
+    );
+  }
+  return (
+    <nav aria-label="Shortcuts" className={`grid gap-2 ${columns} ${className}`}>
+      <Shortcut to="/players" icon={Users} label="Find players" />
+      <button
+        type="button"
+        onClick={onFindGames}
+        className="relative flex min-h-[76px] flex-col items-center justify-center gap-1.5 rounded-2xl border border-border bg-surface px-1 text-center"
+      >
+        <Search className="h-5 w-5 text-lime" aria-hidden />
+        <span className="text-[11px] font-semibold leading-tight">Find games</span>
+      </button>
+      {showMyGames && (
+        <Shortcut to="/profile" hash={MY_GAMES_HASH} icon={CalendarDays} label="My games" />
+      )}
+      <Shortcut to="/availability" icon={Mail} label="Invitations" count={invitations.data ?? 0} />
+    </nav>
+  );
+}
 
+function Section({ userId, className }: { userId: string; className: string }) {
+  const qc = useQueryClient();
+  const navigate = useNavigate();
+  const gate = useAvailabilityGate();
+  // A tap on "I'm available" or "Add a time", as Find players answers it too. The sheet opens for anyone who may
+  // post, and for a member who only lacks a sport with a level: it asks for that itself. The dialog says why posting
+  // isn't possible yet, with the next step (never a silent redirect); it is left for what the sheet cannot fix (the
+  // wrong profile, or no name). A tap that comes before the check has answered waits for it.
+  const {
+    start: post,
+    waiting,
+    sheetOpen: quickOpen,
+    setSheetOpen: setQuickOpen,
+    refusalOpen: gateOpen,
+    setRefusalOpen: setGateOpen,
+  } = useQuickPostFlow(gate);
+  // The sheet is mounted at its first opening and kept from then on. It knows of a post that is still on its way
+  // only while it stays mounted: taken away at each closing, it could be opened again to send the same post twice.
+  // Not before the first opening: most visits to Home never post, and the sheet reads the profile when it mounts.
+  const [sheetMounted, setSheetMounted] = useState(false);
+  if (quickOpen && !sheetMounted) setSheetMounted(true);
+  const [busy, setBusy] = useState(false);
+
+  // Same query key as the posting gate, so both read one cached list.
+  const mine = useQuery({
+    queryKey: ["my-availabilities", userId],
+    queryFn: () => listMyAvailabilities(),
+    staleTime: 30_000,
+  });
   const summary = summarizeHomeAvailability((mine.data ?? []) as unknown as HomePost[]);
   const refresh = () => qc.invalidateQueries({ queryKey: ["my-availabilities", userId] });
-
-  const post = () => {
-    if (gate.loading) setWaiting(true);
-    else if (gate.canPost) setQuickOpen(true);
-    else setGateOpen(true);
-  };
-  useEffect(() => {
-    if (!waiting || gate.loading) return;
-    setWaiting(false);
-    if (gate.canPost) setQuickOpen(true);
-    else setGateOpen(true);
-  }, [waiting, gate.loading, gate.canPost]);
 
   const stillAvailable = async (p: HomePost) => {
     setBusy(true);
@@ -164,8 +213,6 @@ function Section({
       setBusy(false);
     }
   };
-
-  const pending = invitations.data ?? 0;
 
   return (
     <section aria-label="Your availability" className={className}>
@@ -182,7 +229,12 @@ function Section({
           className="flex w-full items-center gap-4 rounded-3xl bg-lime-gradient p-5 text-left text-primary-foreground glow-lime"
         >
           <span className="grid h-12 w-12 shrink-0 place-items-center rounded-2xl bg-black/15">
-            <Plus className="h-6 w-6" strokeWidth={2.5} aria-hidden />
+            {/* A tap that waits for the posting check shows it: the plus turns. */}
+            {waiting ? (
+              <Loader2 className="h-6 w-6 animate-spin motion-reduce:animate-none" aria-hidden />
+            ) : (
+              <Plus className="h-6 w-6" strokeWidth={2.5} aria-hidden />
+            )}
           </span>
           <span className="min-w-0 flex-1">
             <span className="block text-xl font-extrabold leading-tight">I'm available</span>
@@ -213,6 +265,8 @@ function Section({
                 {sportsLabel(summary.post.sports)} · {summary.listing.label}
                 {summary.count > 1 ? ` · and ${summary.count - 1} more` : ""}
               </p>
+              {/* Only for a post others can really see: how they see the member who posted it. */}
+              {summary.listing.state === "listed" && <SeenAsNotice context="posted" name={null} />}
             </div>
           </div>
           <div className="mt-3 flex flex-wrap gap-2">
@@ -238,39 +292,29 @@ function Section({
               aria-busy={waiting || undefined}
               className="inline-flex min-h-11 items-center gap-1 rounded-full border border-border px-4 text-sm font-semibold"
             >
-              <Plus className="h-4 w-4" aria-hidden /> Add a time
+              {waiting ? (
+                <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" aria-hidden />
+              ) : (
+                <Plus className="h-4 w-4" aria-hidden />
+              )}{" "}
+              Add a time
             </button>
           </div>
         </div>
       )}
 
-      <nav aria-label="Shortcuts" className="mt-3 grid grid-cols-4 gap-2">
-        <Shortcut to="/players" icon={Users} label="Find players" />
-        <button
-          type="button"
-          onClick={() => onGames("all")}
-          className="relative flex min-h-[76px] flex-col items-center justify-center gap-1.5 rounded-2xl border border-border bg-surface px-1 text-center"
-        >
-          <Search className="h-5 w-5 text-lime" aria-hidden />
-          <span className="text-[11px] font-semibold leading-tight">Find games</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => onGames("joined")}
-          className="relative flex min-h-[76px] flex-col items-center justify-center gap-1.5 rounded-2xl border border-border bg-surface px-1 text-center"
-        >
-          <CalendarDays className="h-5 w-5 text-lime" aria-hidden />
-          <span className="text-[11px] font-semibold leading-tight">My games</span>
-        </button>
-        <Shortcut to="/availability" icon={Mail} label="Invitations" count={pending} />
-      </nav>
+      {/* The same wait in words, for a screen reader: a turning icon says nothing there. */}
+      <p role="status" className="sr-only">
+        {waiting ? "Checking whether you can post…" : ""}
+      </p>
 
-      {quickOpen && (
+      {sheetMounted && (
         <QuickAvailabilitySheet
           open={quickOpen}
           onOpenChange={setQuickOpen}
-          onPosted={() => {
-            setQuickOpen(false);
+          onPosted={(stillOpen) => {
+            // A post that stalled can end after its sheet was closed and opened again: that opening stays.
+            if (stillOpen) setQuickOpen(false);
             void refresh();
             toast.success("You're listed. Players near you can see when you're free.");
           }}
@@ -288,18 +332,12 @@ function Section({
             <DialogTitle>Post your availability</DialogTitle>
             {/* The reason, announced with the title when the dialog opens. */}
             <DialogDescription className="sr-only">
-              {availabilityGateMessage(gate.reason)}
+              {availabilityGateMessage(gate.reason, gate.missing)}
             </DialogDescription>
           </DialogHeader>
-          <AvailabilityRequiredNotice
-            reason={gate.reason}
-            onSwitched={() => {
-              // Ask the posting check again: the player profile may still need a sport and level, and that step
-              // belongs in this dialog, not in a sheet that can't post.
-              setGateOpen(false);
-              setWaiting(true);
-            }}
-          />
+          {/* After "Switch to my player profile" the check answers for the player profile: a missing name stays in
+              this dialog; anything the sheet can deal with closes it (useQuickPostFlow). */}
+          <AvailabilityRequiredNotice reason={gate.reason} missing={gate.missing} />
         </DialogContent>
       </Dialog>
     </section>
@@ -308,11 +346,14 @@ function Section({
 
 function Shortcut({
   to,
+  hash,
   icon: Icon,
   label,
   count = 0,
 }: {
   to: string;
+  /** The block of the page to open at (`#<hash>`). */
+  hash?: string;
   icon: typeof Users;
   label: string;
   count?: number;
@@ -321,6 +362,7 @@ function Shortcut({
   return (
     <Link
       to={to as never}
+      hash={hash}
       aria-label={named}
       className="relative flex min-h-[76px] flex-col items-center justify-center gap-1.5 rounded-2xl border border-border bg-surface px-1 text-center"
     >

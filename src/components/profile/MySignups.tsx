@@ -80,7 +80,7 @@ function sessionWhen(r: TrainerSessionRequest): string | null {
 /**
  * One place for a player (or a parent, for their child) to see the tryouts,
  * camps and trainer sessions they've signed up for and cancel any of them.
- * Games are listed by the Pickup section below and cancel from there.
+ * Games are listed by the Upcoming list above and cancel from there.
  */
 export function MySignups() {
   const { user } = useAuth();

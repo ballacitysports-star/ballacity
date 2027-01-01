@@ -1609,3 +1609,82 @@ describe("useMyPrivacy: a save that answers after an account switch", () => {
     },
   );
 });
+
+/**
+ * `unconfirmed`: the settings shown may not be what the database holds, because a save may have changed it since
+ * they were read. A member who is told "your profile is hidden" from such settings, and then asked whether to stay
+ * hidden, is answered by a save, not by the settings (src/components/profile/SeenAsNotice.tsx).
+ */
+describe("useMyPrivacy: whether the settings shown are known to be what is stored", () => {
+  /** Holds the reads that begin from now; the function returned lets them answer. */
+  const holdReads = () => {
+    let answer = () => {};
+    db.hold = new Promise<void>((r) => (answer = r));
+    return () => act(async () => answer());
+  };
+
+  it("settings as they were read are not in doubt, nor is there doubt before they are read", async () => {
+    const answer = holdReads();
+    const { result } = renderPrivacy();
+    await waitFor(() => expect(db.reads).toBe(1));
+    expect(result.current.prefs).toBeUndefined();
+    expect(result.current.unconfirmed).toBe(false);
+    await answer();
+    await waitFor(() => expect(result.current.loaded).toBe(true));
+    expect(result.current.unconfirmed).toBe(false);
+  });
+
+  it.each([
+    ["a save that got no answer", { error: FETCH_FAILED }],
+    ["a save answered by a gateway's own page", { error: GATEWAY_PAGE }],
+    ["a save that was stored", { error: null }],
+  ])("%s leaves them in doubt until the read after it answers", async (_what, write) => {
+    const { result } = renderPrivacy();
+    await waitFor(() => expect(result.current.loaded).toBe(true));
+    db.write = write;
+    const answer = holdReads();
+    await act(async () => {
+      await result.current.update({ profile_visibility: "members" }).catch(() => {});
+    });
+    await waitFor(() => expect(db.reads).toBe(2));
+    await tick();
+    expect(result.current.saving).toBe(false);
+    expect(result.current.loaded).toBe(true);
+    expect(result.current.unconfirmed).toBe(true);
+    await answer();
+    await waitFor(() => expect(result.current.unconfirmed).toBe(false));
+    expect(result.current.loaded).toBe(true);
+    expect(result.current.prefs).toMatchObject(STORED);
+  });
+
+  it("a save the database refused changed nothing: they are not in doubt", async () => {
+    const { result } = renderPrivacy();
+    await waitFor(() => expect(result.current.loaded).toBe(true));
+    db.write = { error: RAW };
+    const answer = holdReads();
+    await act(async () => {
+      await result.current.update({ profile_visibility: "members" }).catch(() => {});
+    });
+    await waitFor(() => expect(db.reads).toBe(2));
+    await tick();
+    expect(result.current.prefs).toMatchObject(STORED);
+    expect(result.current.unconfirmed).toBe(false);
+    await answer();
+    await tick();
+    expect(result.current.unconfirmed).toBe(false);
+  });
+
+  it("when the read after the save fails there are no settings, and so none in doubt", async () => {
+    const { result } = renderPrivacy();
+    await waitFor(() => expect(result.current.loaded).toBe(true));
+    db.write = { error: FETCH_FAILED };
+    db.read = { data: null, error: RAW };
+    await act(async () => {
+      await result.current.update({ profile_visibility: "members" }).catch(() => {});
+    });
+    await settleAfterSave();
+    expect(result.current.isError).toBe(true);
+    expect(result.current.prefs).toBeUndefined();
+    expect(result.current.unconfirmed).toBe(false);
+  });
+});

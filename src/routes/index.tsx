@@ -17,7 +17,8 @@ import { GameCard } from "@/components/GameCard";
 import { AuthRedirectSkeleton } from "@/components/AuthRedirectSkeleton";
 import { useAuth } from "@/hooks/use-auth";
 import { readStoredSupabaseSession } from "@/lib/authgate-log";
-import { readLastVisited } from "@/lib/last-visited";
+import { readLastVisited, rememberLastVisited } from "@/lib/last-visited";
+import { AVAILABILITY_POST_RETURN } from "@/lib/profile-return";
 import { clearStartHint, isAccountType, routeForSetup, startSetupOf } from "@/lib/account-type";
 import { supabase } from "@/integrations/supabase/client";
 import { hideFinishedGames } from "@/lib/game-time";
@@ -81,6 +82,26 @@ const FAQS = [
     a: "Players under 18 need a parent or guardian, who can approve team invites and game requests from their Parent Center.",
   },
 ];
+
+/**
+ * Where the landing page's posting buttons go. Only a signed-out visitor sees this page (a signed-in member is sent
+ * on to the app), and most have no account yet. So the buttons open "Create account" directly and keep the posting
+ * page as the way on, as a shared game link does; a returning member is one tap from "Sign in" there, and has
+ * "Sign in" in this page's header. The buttons used to open the posting page itself, which sent the visitor to
+ * "Sign in", where the way to a new account was one line of small grey text.
+ */
+const CREATE_ACCOUNT_TO_POST = { next: AVAILABILITY_POST_RETURN, mode: "signup" as const };
+
+/**
+ * Passing through the posting page recorded it as the last page visited. That record is where a member with no
+ * setup left to do is taken when they arrive signed in with no page asked for: on "/", or from a sign-in without a
+ * way on (a later visit, a Google or Apple return to the site root). The buttons no longer pass through the posting
+ * page, so they record it themselves.
+ *
+ * It is not what returns a new account to posting. An account created from these buttons goes to its setup first,
+ * the link in its confirmation email included, and the way on is not carried through that email.
+ */
+const rememberPostingPage = () => rememberLastVisited(AVAILABILITY_POST_RETURN);
 
 export const Route = createFileRoute("/")({
   head: () =>
@@ -245,8 +266,9 @@ function Landing() {
               className="enter-up mt-7 flex flex-wrap gap-3"
             >
               <Link
-                to="/availability"
-                search={{ compose: "quick" }}
+                to="/auth"
+                search={CREATE_ACCOUNT_TO_POST}
+                onClick={rememberPostingPage}
                 className="inline-flex min-h-11 items-center gap-2 rounded-full bg-lime-gradient px-6 py-3.5 font-bold text-primary-foreground glow-lime hover:scale-[1.02] transition-transform"
               >
                 Post when you're free <ArrowRight className="h-4 w-4" />
@@ -326,8 +348,9 @@ function Landing() {
         </ol>
         <div className="mt-8 flex flex-wrap items-center gap-x-5 gap-y-2">
           <Link
-            to="/availability"
-            search={{ compose: "quick" }}
+            to="/auth"
+            search={CREATE_ACCOUNT_TO_POST}
+            onClick={rememberPostingPage}
             className="inline-flex min-h-11 items-center gap-2 rounded-full bg-lime-gradient px-6 py-3.5 font-bold text-primary-foreground glow-lime hover:scale-[1.02] transition-transform"
           >
             Post your availability <ArrowRight className="h-4 w-4" />
@@ -490,8 +513,9 @@ function Landing() {
             Looking for a team? Your availability post lets teams and coaches find you and invite
             you to try out.{" "}
             <Link
-              to="/availability"
-              search={{ compose: "quick" }}
+              to="/auth"
+              search={CREATE_ACCOUNT_TO_POST}
+              onClick={rememberPostingPage}
               className="inline-flex min-h-11 items-center font-semibold text-lime hover:underline"
             >
               Get found by teams
@@ -542,8 +566,9 @@ function Landing() {
               play.
             </p>
             <Link
-              to="/availability"
-              search={{ compose: "quick" }}
+              to="/auth"
+              search={CREATE_ACCOUNT_TO_POST}
+              onClick={rememberPostingPage}
               className="inline-flex items-center gap-2 mt-7 rounded-full bg-lime-gradient px-7 py-4 font-bold text-primary-foreground glow-lime hover:scale-[1.02] transition-transform"
             >
               Get started <ArrowRight className="h-4 w-4" />

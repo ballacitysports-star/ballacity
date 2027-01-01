@@ -38,7 +38,16 @@ const sportEmoji: Record<string, string> = {
   Running: "🏃",
 };
 
-export function GameCard({ game, index = 0 }: { game: Game; index?: number }) {
+export function GameCard({
+  game,
+  index = 0,
+  onWaitlist = false,
+}: {
+  game: Game;
+  index?: number;
+  /** The viewer is already on this game's waitlist (Me's "Upcoming" list): the card does not ask them to join it. */
+  onWaitlist?: boolean;
+}) {
   const { isParentMode } = useParentMode();
   const joinedByMe = useIsJoined(game.id);
   const liveCount = useLiveParticipantCount(game.id);
@@ -54,6 +63,9 @@ export function GameCard({ game, index = 0 }: { game: Game; index?: number }) {
   const myRange = useMySkillRange(game.sport);
   const fit = myRange ? levelFit(game.sport, game.skill, myRange) : "open";
   const [opening, setOpening] = useState(false);
+  // One after the other, but not for long: a card is out of sight until its turn, and on the way back to the thirtieth
+  // game all thirty come at once.
+  const enterDelay = Math.min(index, 5) * 50;
   const hostUserId = (game as { hostUserId?: string }).hostUserId;
   // A game hosted as a team or an official gym event is hosted by that profile; its organizer stays the contact.
   const hostTeam = useGameHost(game);
@@ -112,8 +124,10 @@ export function GameCard({ game, index = 0 }: { game: Game; index?: number }) {
     // composition. Every consumer puts GameCard in a grid, so this belongs
     // here rather than on each of the five call sites.
     <div
+      // Home finds its place again by the games in view (use-scroll-restore.ts).
+      data-list-item={game.id}
       className="enter-up min-w-0 h-full"
-      style={{ "--enter-delay": `${index * 50}ms` } as CSSProperties}
+      style={{ "--enter-delay": `${enterDelay}ms` } as CSSProperties}
     >
       {/* flex column + h-full: in grid mode a row of cards carries different
           amounts of status pills and blocked-reason copy, so without this the
@@ -357,31 +371,35 @@ export function GameCard({ game, index = 0 }: { game: Game; index?: number }) {
               </div>
             </div>
           </div>
-          {!joinedByMe && <JoinBlockedReason gate={gate} waitlistHint />}
-          {!isParentMode && !joinedByMe && flowStatus === "none" && gate.waitlistOpen && (
-            <button
-              type="button"
-              onClick={(e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                navigate({
-                  to: "/games/$gameId",
-                  params: { gameId: game.id },
-                  hash: "waitlist",
-                });
-              }}
-              className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-lime/40 bg-lime/10 px-3 py-1.5 text-[11px] font-bold text-lime transition-colors hover:bg-lime/20"
-            >
-              <Users className="h-3.5 w-3.5" /> Join Waitlist
-            </button>
-          )}
+          {!joinedByMe && <JoinBlockedReason gate={gate} waitlistHint={!onWaitlist} />}
+          {!isParentMode &&
+            !joinedByMe &&
+            !onWaitlist &&
+            flowStatus === "none" &&
+            gate.waitlistOpen && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  navigate({
+                    to: "/games/$gameId",
+                    params: { gameId: game.id },
+                    hash: "waitlist",
+                  });
+                }}
+                className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-lime/40 bg-lime/10 px-3 py-1.5 text-[11px] font-bold text-lime transition-colors hover:bg-lime/20"
+              >
+                <Users className="h-3.5 w-3.5" /> Join Waitlist
+              </button>
+            )}
           <div className="mt-auto h-1 overflow-hidden rounded-full bg-secondary">
             <div
               className={`grow-x h-full rounded-full ${spotsLeft <= 2 ? "bg-coral-gradient" : "bg-lime-gradient"}`}
               style={
                 {
                   width: `${fillPct}%`,
-                  "--enter-delay": `${100 + index * 50}ms`,
+                  "--enter-delay": `${100 + enterDelay}ms`,
                 } as CSSProperties
               }
             />

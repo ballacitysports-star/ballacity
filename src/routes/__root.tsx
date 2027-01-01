@@ -25,6 +25,7 @@ import { ClientOnly } from "@tanstack/react-router";
 import { supabase } from "@/integrations/supabase/client";
 import { getCurrentUserId } from "@/lib/current-user-id";
 import { followLoadedData } from "@/lib/loaded-data";
+import { followLocationViewer } from "@/lib/stored-location";
 import { Toaster } from "@/components/ui/sonner";
 import { followSignedInUser } from "@/lib/hosted-games-store";
 import { useAuth } from "@/hooks/use-auth";
@@ -828,6 +829,10 @@ function AuthGate({ children }: { children: React.ReactNode }) {
         <ManagedSessionBanner />
         {children}
         {(user || showsSignedOutBar(pathname)) && <BottomNav />}
+        {/* Never drawn on these pages (install-offer.ts lists where it may show). Mounted for a signed-in member all
+            the same, so installing BallaCity from the browser's menu while on Reels still counts as the Home
+            Screen line's answer, and an answer given in another tab is heard here. */}
+        {user && <PwaInstallPrompt />}
       </>
     );
   }
@@ -930,6 +935,8 @@ function RootComponent() {
     const onIdentityEvent = followLoadedData(queryClient, router);
     const { data: sub } = supabase.auth.onAuthStateChange((event, session) => {
       onIdentityEvent(event, session);
+      // The place distances are measured from is a person's own, not the browser's.
+      followLocationViewer(session?.user ?? null);
       // The sign-in follow-up below runs on every SIGNED_IN, as before, not
       // only on an identity change: an OAuth return can arrive as a SIGNED_IN
       // for the member this tab already knows (from INITIAL_SESSION), and it

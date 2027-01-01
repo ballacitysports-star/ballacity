@@ -1490,7 +1490,7 @@ export async function withoutGuardianOnly<
   );
 }
 
-/** The signed-in player's own join requests. Without a known user it throws: never "no requests". */
+/** The signed-in member's own join requests. Without a known user it throws: never "no requests". */
 export async function listMyJoinRequests(
   status?: "pending" | "approved" | "rejected",
 ): Promise<JoinRequest[]> {

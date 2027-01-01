@@ -102,16 +102,22 @@ const view = (id: string, filters: Partial<Prefs>) => ({
   filters: { ...DEFAULT_FILTERS, ...filters },
   createdAt: "2026-11-01T10:00:00.000Z",
 });
-const WEEKEND_VIEW = view("weekend", { preferredSports: ["Soccer"] as Sports, sortBy: "soonest" });
+const WEEKEND_VIEW = view("weekend", { preferredSports: ["Soccer"] as Sports, sortBy: "nearest" });
 /** The row the CI run read: one saved with no sport. */
 const NO_SPORT_ROW: SavedRow = {
   prefs: {},
   saved_views: [],
   updated_at: "2026-12-01T10:00:00.000Z",
 };
-/** Account A's saved row: Soccer, soonest first, within 10 mi, one saved view. */
+/** Account A's saved row: Soccer, nearest first, within 10 mi, one saved view. */
 const A_ROW: SavedRow = {
-  prefs: { ...DEFAULT_PREFS, preferredSports: ["Soccer"], sortBy: "soonest", maxDistanceMi: 10 },
+  prefs: {
+    ...DEFAULT_PREFS,
+    preferredSports: ["Soccer"],
+    sortBy: "nearest",
+    sortPicked: true,
+    maxDistanceMi: 10,
+  },
   saved_views: [WEEKEND_VIEW],
   updated_at: "2026-12-01T10:00:00.000Z",
 };
@@ -221,7 +227,13 @@ function unloadPage() {
 const local = (page: FeedPage) => normalizeFeedPrefs(page.store.getFeedPrefsSnapshot());
 /** A local change, the way the feed makes one: on the copy on screen. */
 const change = (page: FeedPage, patch: Partial<Prefs>) =>
-  act(() => page.store.setFeedPrefs({ ...local(page), ...patch }));
+  act(() =>
+    page.store.setFeedPrefs({
+      ...local(page),
+      ...patch,
+      ...(patch.sortBy ? { sortPicked: true } : {}),
+    }),
+  );
 /** The feed's chip for a sport, tapped on the list on screen. */
 const chip = (page: FeedPage, sport: Sports[number]) => {
   const on = local(page).preferredSports;
@@ -305,7 +317,7 @@ describe("useFeedPrefsSync: a change whose save never reached the account, over 
       const first = await loadFeedPage();
       await answer(reads[0], A_ROW);
       upsertAnswer = failure;
-      change(first, { sortBy: "nearest" });
+      change(first, { sortBy: "soonest" });
       await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
       expect(upserts, failure).toHaveLength(1);
       // Nothing recorded: the account's row still holds what its read gave.
@@ -315,7 +327,7 @@ describe("useFeedPrefsSync: a change whose save never reached the account, over 
 
       const next = await loadFeedPage();
       await answer(reads[1], A_ROW);
-      const kept = { ...A_PREFS, sortBy: "nearest" as const };
+      const kept = { ...A_PREFS, sortBy: "soonest" as const };
       expect(next.shown(), failure).toEqual(kept);
       await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
       expect(upserts.map(written), failure).toEqual([kept, kept]);
@@ -359,11 +371,11 @@ describe("useFeedPrefsSync: a change whose save never reached the account, over 
   it("records a save sent when the feed closed once it is accepted, so the row decides on the next mount", async () => {
     const page = await loadFeedPage();
     await answer(reads[0], A_ROW);
-    change(page, { sortBy: "nearest" });
+    change(page, { sortBy: "soonest" });
     await page.unmountFeed();
-    expect(upserts.map((u) => written(u).sortBy)).toEqual(["nearest"]);
-    expect(page.store.getFeedPrefsSyncedFor("A")).toEqual({ ...A_PREFS, sortBy: "nearest" });
-    // Another device set the sort back to soonest.
+    expect(upserts.map((u) => written(u).sortBy)).toEqual(["soonest"]);
+    expect(page.store.getFeedPrefsSyncedFor("A")).toEqual({ ...A_PREFS, sortBy: "soonest" });
+    // Another device set the sort back to nearest.
     await page.mountFeed();
     await answer(reads[1], A_ROW);
     expect(page.shown()).toEqual(A_PREFS);
@@ -374,13 +386,13 @@ describe("useFeedPrefsSync: a change whose save never reached the account, over 
   it("keeps a field changed here without a save, and takes another field another device changed", async () => {
     const first = await loadFeedPage();
     await answer(reads[0], A_ROW);
-    change(first, { sortBy: "nearest" });
+    change(first, { sortBy: "soonest" });
     await advance(300);
     unloadPage();
 
     const next = await loadFeedPage();
     await answer(reads[1], rowOf({ ...A_PREFS, maxDistanceMi: 25 }));
-    const merged = { ...A_PREFS, sortBy: "nearest" as const, maxDistanceMi: 25 };
+    const merged = { ...A_PREFS, sortBy: "soonest" as const, maxDistanceMi: 25 };
     expect(next.shown()).toEqual(merged);
     await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
     expect(upserts.map(written)).toEqual([merged]);
@@ -435,7 +447,7 @@ describe("useFeedPrefsSync: what is recorded as the synced value, over page load
     const first = await loadFeedPage();
     await answer(reads[0], NO_SPORT_ROW);
     upsertAnswer = "hold";
-    change(first, { sortBy: "soonest" });
+    change(first, { sortBy: "nearest" });
     await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
     expect(upserts).toHaveLength(1);
     // A second change while the first save is out; then the first save is accepted.
@@ -444,7 +456,7 @@ describe("useFeedPrefsSync: what is recorded as the synced value, over page load
       held[0]!();
       await vi.advanceTimersByTimeAsync(0);
     });
-    const sortSaved = { ...DEFAULTS, sortBy: "soonest" as const };
+    const sortSaved = { ...DEFAULTS, sortBy: "nearest" as const, sortPicked: true as const };
     expect(first.store.getFeedPrefsSyncedFor("A")).toEqual(sortSaved);
     // The page is reloaded inside the second change's wait.
     await advance(300);
@@ -557,7 +569,7 @@ describe("the copy's synced value in the store", () => {
   async function aCopyWithSyncedValue() {
     vi.resetModules();
     const store = await import("@/lib/user-prefs-store");
-    store.setFeedPrefsFor("A", { ...A_PREFS, sortBy: "nearest" }, A_PREFS);
+    store.setFeedPrefsFor("A", { ...A_PREFS, sortBy: "soonest" }, A_PREFS);
     expect(store.getFeedPrefsSyncedFor("A")).toEqual(A_PREFS);
     expect(storedCopy().syncedValue).toEqual(A_PREFS);
     return store;
@@ -575,7 +587,7 @@ describe("the copy's synced value in the store", () => {
     store.claimFeedPrefsCopy("B");
     expect(store.getFeedPrefsOwner()).toBe("unknown");
     for (const id of ["A", "B", "unknown"]) expect(store.getFeedPrefsSyncedFor(id)).toBeNull();
-    expect(storedCopy()).toEqual({ ...A_PREFS, sortBy: "nearest", syncedFor: "unknown" });
+    expect(storedCopy()).toEqual({ ...A_PREFS, sortBy: "soonest", syncedFor: "unknown" });
     await noneAfterReload("unknown");
   });
 
@@ -636,8 +648,8 @@ describe("the copy's synced value in the store", () => {
 
   it("is recorded only while the copy's owner is the given account", async () => {
     const store = await aCopyWithSyncedValue();
-    expect(store.recordFeedPrefsSynced("A", { ...A_PREFS, sortBy: "nearest" })).toBe(true);
-    expect(store.getFeedPrefsSyncedFor("A")).toEqual({ ...A_PREFS, sortBy: "nearest" });
+    expect(store.recordFeedPrefsSynced("A", { ...A_PREFS, sortBy: "soonest" })).toBe(true);
+    expect(store.getFeedPrefsSyncedFor("A")).toEqual({ ...A_PREFS, sortBy: "soonest" });
 
     store.setFeedPrefsFor("B", B_PREFS);
     expect(store.recordFeedPrefsSynced("A", A_PREFS)).toBe(false);
@@ -656,7 +668,7 @@ describe("the copy's synced value in the store", () => {
     const page = await loadFeedPage();
     await answer(reads[0], A_ROW);
     upsertAnswer = "hold";
-    change(page, { sortBy: "nearest" });
+    change(page, { sortBy: "soonest" });
     await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
     expect(held).toHaveLength(1);
     signIn(null);
@@ -684,7 +696,7 @@ describe("the copy's synced value in the store", () => {
         // A's copy, with a sort this device set before; an earlier build stored no synced value.
         storeCopy({
           ...A_PREFS,
-          sortBy: "nearest",
+          sortBy: "soonest",
           syncedFor: "A",
           ...(synced === undefined ? {} : { syncedValue: synced }),
         });
@@ -716,8 +728,8 @@ describe("useFeedPrefsSync: recording the synced value when the first read answe
     unloadPage();
     upsertAnswer = "accept";
 
-    // Another device saved a first row of its own with the sort set to soonest; nothing changed here since.
-    const theirs = { ...adopted, sortBy: "soonest" as const };
+    // Another device saved a first row of its own with the sort set to nearest; nothing changed here since.
+    const theirs = { ...adopted, sortBy: "nearest" as const, sortPicked: true as const };
     const next = await loadFeedPage();
     await answer(reads[1], rowOf(theirs));
     expect(next.shown()).toEqual(theirs);
@@ -731,7 +743,13 @@ describe("useFeedPrefsSync: recording the synced value when the first read answe
       upserts.length = 0;
       window.localStorage.clear();
       // B's copy, with a synced value of B's, as B's page left it.
-      storeCopy({ ...B_PREFS, sortBy: "soonest", syncedFor: "B", syncedValue: B_PREFS });
+      storeCopy({
+        ...B_PREFS,
+        sortBy: "nearest",
+        sortPicked: true,
+        syncedFor: "B",
+        syncedValue: B_PREFS,
+      });
       const page = await loadFeedPage();
       chip(page, "Basketball");
       await answer(reads[0], row);
@@ -749,7 +767,7 @@ describe("useFeedPrefsSync: recording the synced value when the first read answe
   it("never sends the synced value in a save, and never shows it in the copy readers get", async () => {
     const first = await loadFeedPage();
     await answer(reads[0], A_ROW);
-    change(first, { sortBy: "nearest" });
+    change(first, { sortBy: "soonest" });
     await advance(FEED_PREFS_SAVE_DEBOUNCE_MS);
     chip(first, "Basketball");
     await advance(300);

@@ -60,7 +60,13 @@ vi.mock("@/lib/account-profiles", () => ({
   }),
 }));
 vi.mock("@/lib/availability-gate", () => ({
-  useAvailabilityGate: () => ({ canPost: true, reason: null, loading: false }),
+  useAvailabilityGate: () => ({
+    canPost: true,
+    canStartQuickPost: true,
+    reason: null,
+    missing: { name: false, sportLevel: false },
+    loading: false,
+  }),
 }));
 vi.mock("@/components/layout/BackHeader", () => ({
   BackHeader: ({ title }: { title: string }) => <header>{title}</header>,

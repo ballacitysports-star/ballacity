@@ -22,8 +22,37 @@ export function clampDistanceMi<T extends number | null | undefined>(value: T): 
   return Math.min(MAX_DISTANCE_MI, Math.max(1, value as number)) as T;
 }
 
+/** A limit on how far away a game may be, or null for none: the far end of the slider is "anywhere", which is none. */
+export function distanceLimitMi(value: unknown): number | null {
+  if (typeof value !== "number" || !(value > 0) || value >= MAX_DISTANCE_MI) return null;
+  return clampDistanceMi(value);
+}
+
 export function miToKm(mi: number): number {
   return Math.round(mi * KM_PER_MI);
+}
+
+/** What setup used to save, as 15 km, for everybody who did not touch its slider: nobody's choice. */
+const NEVER_CHOSEN_MI = 9;
+
+/** The distance saved on a profile, or null when the member never chose one. MAX_DISTANCE_MI is a choice: any. */
+export function chosenDistanceMi(savedMi: number | null | undefined): number | null {
+  return !savedMi || savedMi === NEVER_CHOSEN_MI ? null : savedMi;
+}
+
+/** What a profile keeps of a distance picked on the slider (null for any): whole miles, and never the number above. */
+export function distanceToSave(pickedMi: number | null): number {
+  if (pickedMi == null) return MAX_DISTANCE_MI;
+  const mi = clampDistanceMi(Math.round(pickedMi));
+  return mi === NEVER_CHOSEN_MI ? mi + 1 : mi;
+}
+
+/** How far a post says its member travels while they chose no distance, or any. */
+export const POST_TRAVEL_MI = 25;
+
+/** How far a post says its member travels, in the column's whole kilometres, by the distance on their profile. */
+export function postTravelKm(savedMi: number | null | undefined): number {
+  return miToKm(distanceLimitMi(chosenDistanceMi(savedMi)) ?? POST_TRAVEL_MI);
 }
 
 export function kmToMi(km: number | null | undefined): number {
@@ -43,6 +72,19 @@ export function formatDistance(
   if (valueMi == null || Number.isNaN(valueMi)) return "";
   const value = unit === "km" ? valueMi * KM_PER_MI : valueMi;
   return `${value.toFixed(decimals)} ${unit}`;
+}
+
+/** Where a player is and how far they go, in one line ("Brooklyn · travels up to 25 mi"); "" when neither is known. */
+export function placeAndReach(
+  city: string,
+  savedMi: number | null | undefined,
+  unit: DistanceUnit,
+): string {
+  const reachMi = chosenDistanceMi(savedMi);
+  if (reachMi == null) return city;
+  const far =
+    distanceLimitMi(reachMi) == null ? "any distance" : `up to ${formatDistance(reachMi, unit)}`;
+  return city ? `${city} · travels ${far}` : `Travels ${far}`;
 }
 
 /**

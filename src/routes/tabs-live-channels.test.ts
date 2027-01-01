@@ -41,9 +41,12 @@ describe("Profile tab realtime channels", () => {
   });
 
   it("lets the newest join request read sent win", () => {
-    expect(profile).toMatch(
-      /const readNo = \+\+seq\.sent;[\s\S]*?if \(readNo < seq\.applied\) return;\s*seq\.applied = readNo;\s*show\(rows\);/,
-    );
+    // The reads are the hook's. That an older answer never replaces a newer one, that one read failing does not
+    // throw the other away, and that an answer for a member the page has left is dropped are tested there, with
+    // the reads answering out of order for real (src/hooks/use-my-join-requests.test.tsx).
+    expect(profile).toContain("} = useMyJoinRequests(profileUser?.id);");
+    expect(profile).not.toContain("listMyJoinRequests(");
+    expect(profile).not.toContain("listHostJoinRequests(");
   });
 
   it("loads the recaps again on every SUBSCRIBED, newest load winning", () => {

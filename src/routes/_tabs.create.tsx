@@ -124,6 +124,7 @@ import { useMyChildStatus } from "@/lib/child-safety";
 import { HOSTING_BLOCKED_MESSAGE } from "@/lib/hosting-policy";
 import { PreviewGate } from "@/components/public/PreviewGate";
 import { trackEvent, trackTaskError } from "@/lib/analytics";
+import { recordFirstSuccess } from "@/lib/install-offer-store";
 import { trackOpenCreate } from "@/lib/nav-analytics";
 import { BackButton } from "@/components/layout/BackButton";
 import {
@@ -755,7 +756,9 @@ function Create() {
           }),
         );
 
+        // This game is live, which is a first success also when a later day fails or can't be confirmed.
         createdCount += 1;
+        recordFirstSuccess(user.id);
         if (!firstGameId) firstGameId = game.id;
         if (series) series.firstGameId = firstGameId;
         // Found published in a series of its own: the days still to come join that one.

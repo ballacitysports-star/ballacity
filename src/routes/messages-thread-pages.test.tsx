@@ -183,6 +183,7 @@ vi.mock("@/hooks/use-auth", () => ({ useAuth: () => ({ user: auth.user, loading:
 vi.mock("@/lib/child-safety", () => ({
   useMyChildStatus: () => ({ can: () => ({ allowed: true, reason: null }) }),
 }));
+vi.mock("@/lib/moderation", () => ({ useBlock: () => ({ blocked: false }) }));
 vi.mock("@/lib/auth-return", () => ({ useAuthSearchHere: () => ({}) }));
 vi.mock("@/lib/notifications", () => ({ createNotification: vi.fn(async () => undefined) }));
 vi.mock("@/lib/message-attachments.functions", () => ({ finalizeMessageAttachment: vi.fn() }));
@@ -199,7 +200,18 @@ vi.setConfig({ testTimeout: 30_000 });
 const { toast } = await import("sonner");
 const { READ_RETRY_FIRST_MS, READ_RETRY_MAX_MS } = await import("@/lib/read-retry");
 const { Route } = await import("@/routes/messages.$conversationId");
-const Thread = (Route as unknown as { options: { component: () => ReactNode } }).options.component;
+const { component: Page, remountDeps } = (
+  Route as unknown as {
+    options: {
+      component: () => ReactNode;
+      remountDeps: (opts: { params: { conversationId: string } }) => unknown;
+    };
+  }
+).options;
+/** The page as the router shows it: a new one whenever the route's own `remountDeps` answer differently. */
+const Thread = () => (
+  <Page key={JSON.stringify(remountDeps({ params: { conversationId: db.conversation } }))} />
+);
 
 const idOf = (n: number) => `${String(n).padStart(8, "0")}-0000-4000-8000-000000000000`;
 const timeOf = (n: number) =>
@@ -516,6 +528,23 @@ describe("catching up", () => {
     expect(db.marked).toBe(marked + 1);
   });
 
+  it("marks the thread read as its messages go on screen, without waiting for who has agreed to it", async () => {
+    db.messages = thread(20);
+    await open();
+    await live();
+    const marked = db.marked;
+    // After a drop: three more were sent. Their read answers at once; the read of who has agreed never does.
+    db.messages = thread(23);
+    db.header = new Promise(() => {});
+    await live();
+    expect(shown()).toEqual(range(1, 23));
+    expect(db.marked).toBe(marked + 1);
+    // And the next message is marked as it arrives: nothing is missing.
+    event("INSERT", msg(24));
+    await settle();
+    expect(db.marked).toBe(marked + 2);
+  });
+
   it("marks nothing read for a second message that arrives while the read after a failure is out", async () => {
     db.messages = thread(20);
     await open();
@@ -650,6 +679,8 @@ describe("catching up", () => {
     }
     expect(shown()).toEqual(range(1, 20));
     expect(db.marked).toBe(marked);
+    // None of these says so: the member asked for none of them. Only the load as the chat opens and Try again do.
+    expect(toast.error).not.toHaveBeenCalled();
     // The next one fails in a hidden tab: nothing more is sent until the member is back.
     const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
     await pass(READ_RETRY_MAX_MS);
@@ -829,12 +860,68 @@ describe("while who the other person is still loads", () => {
     expect(reads("message_reactions")).toHaveLength(1);
   });
 
+  it("sends nothing until it is known whether this is a request", async () => {
+    let answerHeader!: () => void;
+    db.header = new Promise((resolve) => (answerHeader = resolve));
+    db.messages = thread(3);
+    db.accepted = [THEM];
+    await open();
+    expect(shown()).toEqual(range(1, 3));
+    fireEvent.change(screen.getByPlaceholderText("Message…"), { target: { value: "sure" } });
+    await act(async () => fireEvent.submit(container.querySelector("form")!));
+    await settle();
+    expect(db.messages).toHaveLength(3);
+    await act(async () => answerHeader());
+    await settle();
+    expect(screen.getByText("Message request")).toBeTruthy();
+    expect(screen.getByPlaceholderText<HTMLTextAreaElement>("Accept to reply").disabled).toBe(true);
+  });
+
   it("shows the messages also when that fails, and says so", async () => {
     db.header = Promise.reject(new Error("offline"));
     db.messages = thread(3);
     await open();
     expect(shown()).toEqual(range(1, 3));
     expect(toast.error).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("a message request in a long thread", () => {
+  it("stays one, with a locked box, through earlier messages and a catch-up", async () => {
+    db.messages = thread(300);
+    db.accepted = [THEM];
+    await open();
+    const expectARequest = () => {
+      expect(screen.getByText("Message request")).toBeTruthy();
+      expect(screen.getByPlaceholderText<HTMLTextAreaElement>("Accept to reply").disabled).toBe(
+        true,
+      );
+    };
+    expectARequest();
+    await loadEarlier();
+    expect(shown()).toEqual(range(1, 300));
+    expectARequest();
+    db.messages = thread(310);
+    await live();
+    expect(shown()).toEqual(range(1, 310));
+    expectARequest();
+  });
+});
+
+describe("a chat that could not be read as it opened", () => {
+  it("says so once, is read again by itself, and is marked read only then", async () => {
+    db.messages = thread(3);
+    db.fails = (table) => table === "messages";
+    await open();
+    expect(screen.getByText("Couldn't load this chat.")).toBeTruthy();
+    expect(db.marked).toBe(0);
+    db.fails = () => false;
+    await act(async () => void (await new Promise((r) => setTimeout(r, READ_RETRY_FIRST_MS))));
+    await settle();
+    expect(shown()).toEqual(range(1, 3));
+    expect(screen.queryByText("Couldn't load this chat.")).toBeNull();
+    expect(toast.error).toHaveBeenCalledTimes(1);
+    expect(db.marked).toBe(1);
   });
 });
 

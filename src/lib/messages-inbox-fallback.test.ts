@@ -71,7 +71,7 @@ it("shows each thread's newest message and its unread count, from two bounded re
   expect(list.map((c) => [c.id, c.last_message, c.unread])).toEqual([
     ["long", "newest here", 2],
     ["quiet", "see you", 0],
-    ["empty", null, 0],
+    // Not "empty": a chat nobody has written in is left out, also when the summary call fails.
   ]);
   const newest = h.reads.find((r) =>
     r.calls.some(([name, columns]) => name === "select" && String(columns).includes("messages(")),
